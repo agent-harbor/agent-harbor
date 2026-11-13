@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open — the steer is fixed (2026-11-10); a permitted answer still always approves, and =questions= alone still permits answering a permission gate (see the last section)
+  :status: resolved 2026-11-11 — the steer (2026-11-10), and the answer and category halves (2026-11-11, see the last section)
   :recorded: 2026-11-05
   :observed_in: agent-harbor inbox @ cc8554b6df5 (code read)
   :area: crates/ah-manager-agent/src/delivery/mod.rs (ManagerDelivery::carry_out), crates/ah-rest-server/src/blocking_question_bridge.rs (release_parked_question)
@@ -78,3 +78,46 @@
   question's category, the boundary must be checked against it, and the
   bridge must map the answer onto allow or deny (=BlockingAnswer::Cancel=)
   rather than always allowing.
+
+  *Fixed 2026-11-11, both halves* (operator decision of the same day,
+  [[file:../specs/Agent-Question-Automation.md][Agent-Question-Automation.md]]
+  § Answering a permission gate):
+
+  - =ConsentBoundary= has =allow_answer_permission=, set only by
+    =permissions= (and =all=); =DecisionFramework::decide= clamps an answer
+    against the flag of the wait it answers (=QuestionGate= on the parked
+    =DecisionPoint=). The REST ACP client marks a gate's options with their
+    =PermissionOptionKind=, the inbox lists such a question as
+    =permission_gate=, and the scheduler treats a pending question no
+    question event explains as a gate too.
+  - =release_parked_question= maps the answer onto the gate's options
+    (=answer_selection=): a named option, a refusal denies (reject once, else
+    cancel), an approval allows once (never =allow_always= unless named), and
+    anything else releases nothing and leaves the gate parked.
+
+  Tests: =test_a_permission_gate_needs_the_permissions_category=
+  (crates/ah-manager-agent/tests/auto_answer_boundary_m5.rs),
+  =test_a_question_with_permission_options_is_a_permission_gate=
+  (crates/ah-rest-server/src/inbox_tests.rs),
+  =test_an_answer_selects_the_gate_option_it_says= and
+  =test_a_no_denies_the_gate_and_an_unclear_answer_releases_nothing=
+  (crates/ah-rest-server/src/blocking_question_bridge.rs),
+  =e2e_scheduler_never_answers_a_permission_gate_under_questions_alone= and
+  =e2e_scheduler_answers_a_permission_gate_under_permissions=
+  (crates/ah-rest-server/tests/evaluation_scheduler_rest.rs).
+
+  The adversarial review of the fix found that a Manager answer reaches the
+  release bridge framed (=[from: Manager]=, perhaps after the preamble), so no
+  Manager answer could release a gate; the bridge now maps the body
+  (=attributed_message_body=, =test_attributed_message_body_recovers_what_the_sender_wrote=),
+  and the bridge test delivers through =deliver_as= as the Manager does. The
+  scheduler also requires the same request id before it delivers, and the
+  TypeScript loop driver's boundary splits the two flags in lock-step.
+
+  *Not done:* native-TUI tool-approval dialogs that the recorder's screen
+  recognizers turn into =agentQuestion=s carry no permission kinds yet, so
+  they read as questions. They cannot be answered by the Manager today
+  (issues/2026-11-10-the-manager-cannot-answer-native-tui-or-acp-questions.org);
+  marking them is a precondition of fixing that issue
+  ([[file:../specs/Agent-Question-Automation.md][Agent-Question-Automation.md]]
+  § Answering a permission gate, ☐ Not built).

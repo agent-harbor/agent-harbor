@@ -515,6 +515,9 @@ mod mock_vault_relay;
 #[path = "common/mod.rs"]
 mod common;
 
+// Most helpers and imports serve only the unix-only sign-in status test;
+// gating each would split the shared import list.
+#[cfg_attr(not(unix), allow(dead_code, unused_imports))]
 mod vault_sync {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -987,6 +990,90 @@ mod vault_sync {
             "the sealed profile was pushed: {:?}",
             relay.stored_objects().keys().collect::<Vec<_>>()
         );
+
+        harness.shutdown();
+    }
+
+    /// `GET /api/onboard/browser-profiles` reports, per service, whether the
+    /// managed browser profile already holds its session, so the GUI can skip
+    /// services the vault pull already brought down (User-Onboarding.md, GUI
+    /// Step 7). The managed profile is written with the cookie store's own
+    /// writer at the directory detection resolves, as a vault pull leaves it.
+    #[tokio::test]
+    #[serial(ah_home)]
+    async fn test_browser_profiles_reports_already_synced_for_each_service() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let ah_home = root.path().join("ah-home");
+        let home = root.path().join("home");
+        let xdg_config = home.join(".config");
+        let profiles = root.path().join("profiles");
+        for dir in [&ah_home, &home, &profiles] {
+            std::fs::create_dir_all(dir).expect("create dir");
+        }
+        let _env = EnvGuard::set(&[
+            ("AH_HOME", ah_home.clone().into()),
+            ("HOME", home.clone().into()),
+            ("XDG_CONFIG_HOME", xdg_config.clone().into()),
+            ("AGENT_BROWSER_PROFILES_DIR", profiles.clone().into()),
+        ]);
+
+        // A local Chrome profile with ChatGPT and Claude sessions.
+        let chrome_profile = xdg_config.join("google-chrome/Default");
+        ChromiumCookieStore::new(&chrome_profile)
+            .write_cookies(&[
+                session_cookie(
+                    ".chatgpt.com",
+                    "__Secure-next-auth.session-token",
+                    "local-gpt",
+                ),
+                session_cookie(".claude.ai", "sessionKey", "local-claude"),
+            ])
+            .expect("write the Chrome cookies");
+
+        // The managed profile already holds Claude; ChatGPT is not there yet.
+        let managed = agent_browser_profiles::resolve_profile_dir(None)
+            .expect("managed profile dir")
+            .join("browsers/chromium/Default");
+        ChromiumCookieStore::new(&managed)
+            .write_cookies(&[session_cookie(".claude.ai", "sessionKey", "synced-claude")])
+            .expect("write the managed cookies");
+
+        let harness = RestHarness::start_with_onboarding(
+            Arc::new(TestTaskController::new()),
+            Arc::new(ah_cli::onboard::backend::CliOnboardingBackend::reloading()),
+        )
+        .await;
+        let base = harness.rest_url.clone();
+
+        let body = get_json(format!("{base}/api/onboard/browser-profiles")).await;
+        let chrome = body["profiles"]
+            .as_array()
+            .expect("profiles array")
+            .iter()
+            .find(|profile| {
+                profile["browser_name"] == "Google Chrome" && profile["profile_name"] == "Default"
+            })
+            .unwrap_or_else(|| panic!("the seeded Chrome profile is reported: {body}"));
+        let service = |name: &str| {
+            chrome["services"]
+                .as_array()
+                .expect("services array")
+                .iter()
+                .find(|service| service["service"] == name)
+                .unwrap_or_else(|| panic!("{name} is reported: {chrome}"))
+                .clone()
+        };
+
+        let claude = service("Claude");
+        assert_eq!(claude["has_cookies"], true, "{claude}");
+        assert_eq!(claude["already_synced"], true, "{claude}");
+        let chatgpt = service("ChatGPT");
+        assert_eq!(chatgpt["has_cookies"], true, "{chatgpt}");
+        assert_eq!(chatgpt["already_synced"], false, "{chatgpt}");
+        // Every service carries the key, including one with no session at all.
+        let grok = service("Grok");
+        assert_eq!(grok["has_cookies"], false, "{grok}");
+        assert_eq!(grok["already_synced"], false, "{grok}");
 
         harness.shutdown();
     }

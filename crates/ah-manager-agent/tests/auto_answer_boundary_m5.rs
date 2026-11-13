@@ -32,35 +32,42 @@ fn boundary(flags: Flags) -> ConsentBoundary {
         allow_continue: flags.0,
         allow_async_feedback: flags.1,
         allow_answer_blocking: flags.2,
-        allow_product_decision: flags.3,
+        allow_answer_permission: flags.3,
+        allow_product_decision: flags.4,
     }
 }
 
-/// (continue, async_feedback, answer_blocking, product_decision).
-type Flags = (bool, bool, bool, bool);
+/// (continue, async_feedback, answer_blocking, answer_permission,
+/// product_decision).
+type Flags = (bool, bool, bool, bool, bool);
 
 #[test]
 fn test_auto_answer_maps_to_consent_boundary() {
     // Each category set → expected flags. `allow_continue` is always true.
     let cases: &[(&[C], Flags)] = &[
         // none / empty → only continue.
-        (&[C::None], (true, false, false, false)),
-        (&[], (true, false, false, false)),
-        // questions OR permissions → allow_answer_blocking.
-        (&[C::Questions], (true, false, true, false)),
-        (&[C::Permissions], (true, false, true, false)),
-        (&[C::Questions, C::Permissions], (true, false, true, false)),
+        (&[C::None], (true, false, false, false, false)),
+        (&[], (true, false, false, false, false)),
+        // questions → allow_answer_blocking; permissions →
+        // allow_answer_permission, each only its own (operator decision,
+        // 2026-11-11).
+        (&[C::Questions], (true, false, true, false, false)),
+        (&[C::Permissions], (true, false, false, true, false)),
+        (
+            &[C::Questions, C::Permissions],
+            (true, false, true, true, false),
+        ),
         // feedback → allow_async_feedback.
-        (&[C::Feedback], (true, true, false, false)),
+        (&[C::Feedback], (true, true, false, false, false)),
         // product-decisions → allow_product_decision.
-        (&[C::ProductDecisions], (true, false, false, true)),
+        (&[C::ProductDecisions], (true, false, false, false, true)),
         // a mixed explicit set turns on exactly its flags.
         (
             &[C::Questions, C::Feedback, C::ProductDecisions],
-            (true, true, true, true),
+            (true, true, true, false, true),
         ),
         // all → every gated flag.
-        (&[C::All], (true, true, true, true)),
+        (&[C::All], (true, true, true, true, true)),
     ];
 
     for (set, expected) in cases {
@@ -128,4 +135,56 @@ async fn test_auto_answer_boundary_fed_into_decide() {
         assert!(!out.may_act(), "none → the answer is deferred to the human");
         assert!(matches!(out.consent, ConsentDecision::DeferToHuman(_)));
     }
+}
+
+/// Answering a permission gate needs `permissions`, and answering a question
+/// needs `questions`: neither category permits the other's answer
+/// (`specs/Agent-Question-Automation.md` § "Mapping onto `ConsentBoundary`",
+/// operator decision 2026-11-11). The Manager is shown the boundary of the
+/// wait it answers.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Agent-Question-Automation.md#answering-a-permission-gate
+#[tokio::test]
+async fn test_a_permission_gate_needs_the_permissions_category() {
+    let ctx = DecisionContext::neutral("/repo/specs/Public");
+    let gate = DecisionPoint::parked_on_permission(
+        "acp-question-1",
+        "Permission requested for tool call rm-1",
+        vec![],
+    );
+    let question = DecisionPoint::parked("fr-1", "Which database?", vec![]);
+    let decide = |point: DecisionPoint, set: &'static [C]| {
+        let ctx = ctx.clone();
+        async move {
+            let llm = ScriptedManagerLlm::new().with(
+                ManagerSituation::AnswerImplementerQuestion,
+                r#"{"action":"answer_blocking_question","answer":"Yes."}"#,
+            );
+            let framework = DecisionFramework::new(assembler(), llm);
+            framework
+                .decide(&point, &ctx, &consent_boundary_from_categories(set))
+                .await
+                .expect("decide")
+        }
+    };
+
+    let questions_at_gate = decide(gate.clone(), &[C::Questions]).await;
+    assert!(
+        !questions_at_gate.may_act(),
+        "questions alone must not answer a permission gate"
+    );
+    assert!(
+        questions_at_gate.prompt.full.contains("answer_blocking=false"),
+        "the Manager is shown that it may not answer the gate"
+    );
+    assert!(
+        decide(gate, &[C::Permissions]).await.may_act(),
+        "permissions answers a permission gate"
+    );
+    assert!(
+        !decide(question.clone(), &[C::Permissions]).await.may_act(),
+        "permissions alone must not answer a question"
+    );
+    assert!(decide(question, &[C::Questions]).await.may_act());
 }

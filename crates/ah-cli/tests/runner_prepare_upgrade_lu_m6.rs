@@ -21,7 +21,10 @@
 //! * it does **not** stop the agent: the agent keeps running after the fence;
 //! * input that reaches the agent between the checkpoint and the fence aborts
 //!   the transition: the daemon is told `aborted input`, nothing is fenced,
-//!   and the runner fences at the next checkpoint.
+//!   and the runner fences at the next checkpoint;
+//! * NI-M4: the checkpoint reads the record Claude Code's task ledger feeds,
+//!   so a background sub-agent known only from the transcript postpones the
+//!   upgrade past the `Stop` that leaves it running.
 //!
 //! Stand-ins, and why each is allowed here: the **daemon** is a listener this
 //! test owns that speaks the recorder-control protocol (the daemon's side of
@@ -31,8 +34,17 @@
 //! reachable: the world has no credentials and no network use); the **native
 //! session ledger** line that Claude Code's session watcher would write is
 //! written by the test, because the script writes no transcript for a watcher
-//! to pin. Everything that is under test (the runner, its session socket and
-//! control link, the input gate, the files it writes) is real.
+//! to pin. The cases that reach a checkpoint without writing one have the
+//! agent write its prompt, as Claude Code does when a turn starts, into a new
+//! transcript the watcher follows: the task ledger's classes are known only
+//! while the watcher follows the agent's main transcript
+//! (Session-Activity-States.md T0). The test then lists `native-1` again, so
+//! it stays the session the runner saves. The NI-M4 cases write Claude Code's transcript lines themselves,
+//! into a new transcript where the launcher's config directory puts it, so the
+//! recorder's watcher pins and reads it as Claude Code's own; the agent stays
+//! the same script, and the turn boundaries are the requests its hooks send.
+//! Everything that is under test (the runner, its session socket and control
+//! link, the input gate, the files it writes) is real.
 //!
 //! @tag live-upgrades
 //! @tag integration
@@ -64,7 +76,10 @@ const SESSION: &str = "sess-prepare";
 
 /// The agent: draws Claude Code's idle composer, records where the recorder's
 /// hook socket is, and answers every line it is sent by logging it and
-/// drawing the composer again. It is the executable `ah claude` launches
+/// drawing the composer again. Given a session id (`session-id` in its
+/// directory), it registers it in Claude Code's live-session registry as
+/// Claude Code does when it starts (`<config dir>/sessions/<pid>.json`), which
+/// is how a recorder tells its agent's transcript from another recording's. It is the executable `ah claude` launches
 /// (pinned through `AH_CLAUDE_BINARY`), so the runner's command is the real
 /// shape of one: `ah claude --no-record …`, which a runner can be replaced
 /// from (`specs/Live-Upgrades.md` § Stop and resume, step 4).
@@ -72,6 +87,11 @@ fn agent_script(dir: &Path) -> String {
     format!(
         "#!/bin/sh\n\
          if [ \"$1\" = \"--version\" ]; then echo '2.1.312 (Claude Code)'; exit 0; fi\n\
+         printf '%s\\n%s' \"${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}\" \"$PWD\" > '{dir}/claude-dirs.txt'; \
+         if [ -f '{dir}/session-id' ]; then \
+           cfg=\"${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}\"; mkdir -p \"$cfg/sessions\"; \
+           printf '{{\"pid\":%s,\"sessionId\":\"%s\"}}' $$ \"$(cat '{dir}/session-id')\" > \"$cfg/sessions/$$.json\"; \
+         fi; \
          printf '%s' \"$AH_RECORDER_IPC_SOCKET\" > '{dir}/ipc.txt'; \
          draw() {{ printf '\\033[2J\\033[H────────────────────────\\r\\n❯ \\r\\n────────────────────────\\r\\n  ? for shortcuts\\r\\n'; }}; \
          draw; echo started >> '{dir}/agent.log'; \
@@ -313,6 +333,10 @@ impl Fixture {
             .arg(root.join("runners").join(format!("{SESSION}.json")))
             .arg("--out-file")
             .arg(root.join("rec.ahr"))
+            // The workspace whose native sessions the recorder's watcher
+            // ingests: the agent's repository, as the launcher passes it.
+            .arg("--repo")
+            .arg(&self.repo)
             .arg("--")
             .arg(env!("CARGO_BIN_EXE_ah"))
             .args([
@@ -338,6 +362,40 @@ impl Fixture {
     }
 }
 
+impl Fixture {
+    /// The agent's turn begins: it writes its prompt into a new transcript,
+    /// which the recorder's watcher follows (Session-Activity-States.md T0)
+    /// and lists in the ledger of recorded native sessions. Once it has, the
+    /// test lists `native-1` again: the ledger's last line is the native
+    /// session the runner saves, and these cases check that session's files.
+    fn agent_writes_its_prompt(&self) {
+        let mut transcript = TranscriptWriter::new(self);
+        transcript.append(
+            ah_scenario_format::session_state::TranscriptEntry::UserPrompt {
+                origin: "human".into(),
+            },
+        );
+        let ledger =
+            self.world.ah_home().join(ah_agents::recorded_native_sessions::LEDGER_FILE_NAME);
+        wait_for(
+            "the watcher to follow the agent's transcript",
+            PATIENCE,
+            || {
+                std::fs::read_to_string(&ledger)
+                    .unwrap_or_default()
+                    .contains(&transcript.session_id)
+            },
+        );
+        ah_agents::recorded_native_sessions::RecordedNativeSessionsLedger::new(ledger, SESSION)
+            .record(
+                &ah_core::AgentType::ClaudeCode,
+                "native-1",
+                &self.transcript,
+            )
+            .unwrap();
+    }
+}
+
 fn wait_for(what: &str, timeout: Duration, mut ready: impl FnMut() -> bool) {
     let deadline = Instant::now() + timeout;
     while !ready() {
@@ -359,6 +417,16 @@ impl Hooks {
     async fn notify_activity(&self, awaiting_input: bool) {
         for client in &self.0 {
             client.notify_activity(awaiting_input).await.expect("report to a recorder");
+        }
+    }
+
+    /// What Claude Code's `SubagentStart` / `SubagentStop` hooks send.
+    async fn notify_subagent(&self, started: bool, tool_use_id: &str) {
+        for client in &self.0 {
+            client
+                .notify_subagent(started, tool_use_id)
+                .await
+                .expect("report to a recorder");
         }
     }
 }
@@ -404,6 +472,27 @@ fn recorded_event_names(path: &Path) -> Vec<String> {
         }
     }
     names
+}
+
+/// The payloads of the activity observations named `name` the recording at
+/// `path` holds, in order. Read after the recorder has ended.
+fn recorded_observations(path: &Path, name: &str) -> Vec<serde_json::Value> {
+    let mut reader = ah_recorder::AhrReader::new(path).expect("open the recording");
+    let mut observations = Vec::new();
+    for event in reader.read_all_events().expect("read the recording") {
+        let ah_recorder::AhrEvent::AgentEvent { payload, .. } = event else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&payload) else {
+            continue;
+        };
+        if value["type"] == "session_activity_observation" && value["name"] == name {
+            if let Some(Ok(observation)) = value["payload"].as_str().map(serde_json::from_str) {
+                observations.push(observation);
+            }
+        }
+    }
+    observations
 }
 
 fn agent_log(fixture: &Fixture) -> String {
@@ -573,6 +662,7 @@ async fn prepares_and_fences_at_the_checkpoint(headless: bool, passthrough: bool
     let running = start_recorder(&fixture, headless, passthrough, name);
     let client = ipc_client(&fixture);
     let mut follower = Follower::attach(&fixture.session_socket).await;
+    fixture.agent_writes_its_prompt();
 
     fixture
         .daemon
@@ -688,6 +778,7 @@ async fn a_recorder_that_draws_its_viewer_refuses_to_be_replaced() {
     let running = start_recorder(&fixture, false, true, "refuse-viewer");
     let client = ipc_client(&fixture);
     let follower = Follower::attach(&fixture.session_socket).await;
+    fixture.agent_writes_its_prompt();
     fixture
         .daemon
         .to_runner
@@ -732,6 +823,7 @@ async fn input_before_the_fence_aborts(headless: bool, passthrough: bool, name: 
     let running = start_recorder(&fixture, headless, passthrough, name);
     let client = ipc_client(&fixture);
     let mut follower = Follower::attach(&fixture.session_socket).await;
+    fixture.agent_writes_its_prompt();
     fixture
         .daemon
         .to_runner
@@ -789,4 +881,427 @@ async fn input_before_the_fence_aborts_the_headless_runners_transition() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn input_before_the_fence_aborts_the_native_runners_transition() {
     input_before_the_fence_aborts(true, false, "abort-native").await;
+}
+
+/// Writes a Claude Code transcript as Claude Code writes it: a new
+/// `<session>.jsonl` in the project directory of the agent's working
+/// directory, under the config directory the launcher gave it (the agent
+/// reports both in `claude-dirs.txt`), with the lines `ClaudeTranscript`
+/// renders (the shapes the task ledger reads; the session-state scenarios use
+/// the same renderer). The recorder's session watcher picks it up there, so
+/// the lines reach the runner's task ledger as Claude Code's would.
+struct TranscriptWriter {
+    path: PathBuf,
+    session_id: String,
+    cwd: String,
+    lines: ah_scenario_format::session_state::ClaudeTranscript,
+    parent: Option<String>,
+}
+
+impl TranscriptWriter {
+    fn new(fixture: &Fixture) -> Self {
+        Self::for_session(&fixture.agent_dir, uuid::Uuid::new_v4().to_string())
+    }
+
+    /// The transcript of session `session_id` of the agent whose directory is
+    /// `agent_dir`.
+    fn for_session(agent_dir: &Path, session_id: String) -> Self {
+        let dirs = std::fs::read_to_string(agent_dir.join("claude-dirs.txt"))
+            .expect("the agent reports its config directory and working directory");
+        let (config, cwd) = dirs.split_once('\n').expect("two lines");
+        let project = Path::new(config).join("projects").join(
+            ah_agents::claude_code::session_store::claude_project_dir_for_cwd(Path::new(cwd)),
+        );
+        std::fs::create_dir_all(&project).unwrap();
+        let path = project.join(format!("{session_id}.jsonl"));
+        std::fs::File::create(&path).unwrap();
+        Self {
+            path,
+            session_id,
+            cwd: cwd.to_owned(),
+            lines: Default::default(),
+            parent: None,
+        }
+    }
+
+    fn append(&mut self, entry: ah_scenario_format::session_state::TranscriptEntry) {
+        use std::io::Write as _;
+        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        let mut file = std::fs::OpenOptions::new().append(true).open(&self.path).unwrap();
+        for mut line in self.lines.lines(&entry, None, now_ms) {
+            let uuid = uuid::Uuid::new_v4().to_string();
+            line["sessionId"] = self.session_id.clone().into();
+            line["cwd"] = self.cwd.clone().into();
+            line["uuid"] = uuid.clone().into();
+            line["parentUuid"] = self.parent.replace(uuid).into();
+            writeln!(file, "{line}").unwrap();
+        }
+    }
+}
+
+/// How long a check that the runner does not fence holds: longer than the
+/// quiet period (`ah_agent_activity::QUIET_PERIOD_MS`, 5 s) plus the
+/// runner's one-second look and the transcript watcher's latency.
+const NO_FENCE_HOLD: Duration = Duration::from_secs(12);
+
+/// NI-M4 (`specs/Session-Activity-States.md` § Where the state is computed
+/// and how it travels, Live Upgrades: "the checkpoint reads the same
+/// tracker"): an eager upgrade pending on a
+/// session whose background sub-agent runs does not act at the `Stop` that
+/// leaves the sub-agent running, nor while the turn the sub-agent's
+/// notification starts is running, and acts at the `Stop` after it.
+///
+/// The sub-agent is known only from the transcript (an async `Agent`
+/// launch); no `SubagentStart` hook reports it. So the runner sees it only if
+/// its checkpoint reads the record Claude Code's task ledger feeds: a record
+/// that took the class as known and empty would fence at the first `Stop`.
+async fn checkpoint_waits_for_background_subagent(passthrough: bool, name: &str) {
+    use ah_scenario_format::session_state::TranscriptEntry;
+    let mut fixture = Fixture::new(name);
+    let running = start_recorder(&fixture, true, passthrough, name);
+    let client = ipc_client(&fixture);
+    let mut transcript = TranscriptWriter::new(&fixture);
+    let prepare = || {
+        fixture
+            .daemon
+            .to_runner
+            .send(TaskManagerMessage::PrepareUpgrade(
+                ah_core::task_manager_wire::PrepareUpgradePayload::new(
+                    "/new/claude",
+                    env!("CARGO_BIN_EXE_ah"),
+                ),
+            ))
+            .unwrap();
+    };
+
+    // A turn launches a background sub-agent and ends with it running.
+    client.notify_activity(false).await;
+    transcript.append(TranscriptEntry::UserPrompt {
+        origin: "human".into(),
+    });
+    transcript.append(TranscriptEntry::AsyncAgentLaunched {
+        agent_id: "a1".into(),
+        description: "Review the change".into(),
+    });
+    transcript.append(TranscriptEntry::AssistantText {
+        text: "The review runs in the background.".into(),
+    });
+    // The watcher reads the lines before the turn ends, as Claude Code
+    // writes them before its `Stop` hook runs.
+    std::thread::sleep(Duration::from_secs(2));
+    prepare();
+    client.notify_activity(true).await;
+    std::thread::sleep(NO_FENCE_HOLD);
+    fixture.log.note(&format!(
+        "after the first Stop: {:?}",
+        fixture.daemon.prepared()
+    ));
+    assert!(
+        fixture.daemon.prepared().is_empty(),
+        "the background sub-agent runs: no checkpoint at the Stop"
+    );
+    assert!(
+        !fixture.state_dir.exists(),
+        "nothing is saved while the sub-agent runs"
+    );
+
+    // The sub-agent's notification is queued, taken at once and starts the
+    // next turn: still no checkpoint while that turn runs.
+    transcript.append(TranscriptEntry::TaskNotification {
+        task_id: "a1".into(),
+        status: Some("completed".into()),
+    });
+    transcript.append(TranscriptEntry::Dequeue { reason: None });
+    transcript.append(TranscriptEntry::UserPrompt {
+        origin: "task-notification".into(),
+    });
+    client.notify_activity(false).await;
+    std::thread::sleep(NO_FENCE_HOLD);
+    assert!(
+        fixture.daemon.prepared().is_empty(),
+        "the turn the notification started runs: no checkpoint"
+    );
+
+    // That turn ends with nothing running: the runner fences.
+    transcript.append(TranscriptEntry::AssistantText {
+        text: "The review found nothing.".into(),
+    });
+    client.notify_activity(true).await;
+    wait_for("the runner to fence", PATIENCE, || {
+        !fixture.daemon.prepared().is_empty()
+    });
+    fixture.log.note(&format!("answers: {:?}", fixture.daemon.prepared()));
+    assert_eq!(
+        fixture.daemon.prepared(),
+        [(UPGRADE_PREPARED_FENCED, String::new())]
+    );
+    running.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_ni_m4_checkpoint_waits_for_background_subagent() {
+    checkpoint_waits_for_background_subagent(true, "ni-m4-headless").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_ni_m4_checkpoint_waits_for_background_subagent_native() {
+    checkpoint_waits_for_background_subagent(false, "ni-m4-native").await;
+}
+
+/// Another recording of the same agent in the same repository, started
+/// first, so that it holds the native session lease (it is the tuple's first
+/// recording; `specs/AHR-Event-Fusion.md` § "Native Session Ownership
+/// Invariant", rule 3). Its agent is the stand-in in `agent_dir`, launched
+/// from `mock`. It is not told of any daemon.
+fn start_other_recording(
+    fixture: &Fixture,
+    label: &str,
+    session: &str,
+    agent_dir: &Path,
+    mock: &Path,
+) -> Running {
+    let root = fixture.world.path();
+    let mut command = fixture.world.command(env!("CARGO_BIN_EXE_ah"));
+    command
+        .args(["agent", "record", "--passthrough", "--headless"])
+        .args(["--session-id", session, "--agent-software", "claude"])
+        .args(["--agent-version", "2.1.312"])
+        .arg("--out-file")
+        .arg(root.join(format!("{session}.ahr")))
+        .arg("--repo")
+        .arg(&fixture.repo)
+        .arg("--")
+        .arg(env!("CARGO_BIN_EXE_ah"))
+        .args([
+            "claude",
+            "--no-record",
+            "--no-sandbox",
+            "--working-copy",
+            "in-place",
+        ])
+        .arg("--cwd")
+        .arg(&fixture.repo)
+        .env("AH_CLAUDE_BINARY", mock)
+        .env("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key")
+        .env("CLAUDE_CONFIG_DIR", root.join("claude"))
+        .env_remove("AH_BRANCH_ID")
+        .env_remove("AH_BRANCH_PATH")
+        .env_remove("IN_AGENT_SHELL")
+        .env_remove("AH_SESSION_ID")
+        .env_remove("AH_RUNNER_AGENT_FILE")
+        .env_remove("AH_RECORDER_IPC_SOCKET")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut tree = ah_test_process_tree::ProcessTree::new(&format!("{label}-{session}"));
+    tree.spawn(&mut command).expect("start the other recording");
+    let started = agent_dir.join("ipc.txt");
+    wait_for("the other recording's agent to start", PATIENCE, || {
+        std::fs::read_to_string(&started).is_ok_and(|text| !text.is_empty())
+    });
+    Running {
+        tree: Some(tree),
+        child: None,
+        _terminal: None,
+    }
+}
+
+/// A second stand-in agent, in its own directory `<world>/<name>`, launched
+/// from `<world>/<name>.sh`; given `session_id`, it registers it as Claude
+/// Code does.
+fn second_agent(fixture: &Fixture, name: &str, session_id: Option<&str>) -> (PathBuf, PathBuf) {
+    let dir = fixture.world.path().join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    if let Some(session_id) = session_id {
+        std::fs::write(dir.join("session-id"), session_id).unwrap();
+    }
+    let mock = fixture.world.path().join(format!("{name}.sh"));
+    std::fs::write(&mock, agent_script(&dir)).unwrap();
+    std::fs::set_permissions(&mock, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    (dir, mock)
+}
+
+/// The most sub-agents any `session.activity.state` of the recording at
+/// `path` counted. Read after the recorder has ended.
+fn most_sub_agents(path: &Path) -> Option<u64> {
+    recorded_observations(path, ah_agent_activity::STATE_EVENT)
+        .iter()
+        .filter_map(|state| state["counts"]["sub_agents"].as_u64())
+        .max()
+}
+
+/// The `(recording session, native session)` pairs of the ledger of recorded
+/// native sessions that `ah session import --upload` skips.
+fn recorded_native_sessions(fixture: &Fixture) -> Vec<(String, String)> {
+    let path = fixture
+        .world
+        .ah_home()
+        .join(ah_agents::recorded_native_sessions::LEDGER_FILE_NAME);
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .map(|entry| {
+            (
+                entry["session_id"].as_str().unwrap_or_default().to_owned(),
+                entry["native_session_id"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// NI-M8 (operator decision, 2026-11-12; `specs/Session-Activity-States.md`
+/// § Where the state is computed and how it travels, "Every recording runs
+/// its own ledger, on its own transcript"): two recordings of Claude Code in
+/// one repository and one config directory run at once. Each agent registers
+/// its session as Claude Code does and writes its own transcript, one with a
+/// background sub-agent and the other with two. Each recording's ledger
+/// counts its own sub-agents and never the other's, and each native session
+/// is listed once, under the recording that recorded it, in the ledger the
+/// import skips, so none is recorded or uploaded twice.
+///
+/// Before the fix the second recording lost the native session lease and ran
+/// no ledger: it published no state at all.
+async fn concurrent_recordings_each_count_their_own_sub_agents(passthrough: bool, name: &str) {
+    use ah_scenario_format::session_state::TranscriptEntry;
+    let mut fixture = Fixture::new(name);
+    let other_session = uuid::Uuid::new_v4().to_string();
+    let (other_dir, other_mock) = second_agent(&fixture, "agent-other", Some(&other_session));
+    let other = start_other_recording(&fixture, name, "sess-other", &other_dir, &other_mock);
+    let subject_session = uuid::Uuid::new_v4().to_string();
+    std::fs::write(fixture.agent_dir.join("session-id"), &subject_session).unwrap();
+    let running = start_recorder(&fixture, true, passthrough, name);
+    let client = ipc_client(&fixture);
+
+    let mut theirs = TranscriptWriter::for_session(&other_dir, other_session.clone());
+    let mut ours = TranscriptWriter::for_session(&fixture.agent_dir, subject_session.clone());
+    client.notify_activity(false).await;
+    for (transcript, agents) in [(&mut theirs, &["t1", "t2"][..]), (&mut ours, &["o1"][..])] {
+        transcript.append(TranscriptEntry::UserPrompt {
+            origin: "human".into(),
+        });
+        for agent_id in agents {
+            transcript.append(TranscriptEntry::AsyncAgentLaunched {
+                agent_id: (*agent_id).into(),
+                description: "Review the change".into(),
+            });
+        }
+        transcript.append(TranscriptEntry::AssistantText {
+            text: "The reviews run in the background.".into(),
+        });
+    }
+    // Long enough for both watchers to find and read their transcripts.
+    std::thread::sleep(NO_FENCE_HOLD);
+    running.stop();
+    other.stop();
+
+    let subject_most = most_sub_agents(&fixture.world.path().join("rec.ahr"));
+    let other_most = most_sub_agents(&fixture.world.path().join("sess-other.ahr"));
+    let listed = recorded_native_sessions(&fixture);
+    fixture.log.note(&format!(
+        "subject {subject_session}: {subject_most:?}; other {other_session}: {other_most:?}; \
+         listed {listed:?}"
+    ));
+    assert_eq!(
+        subject_most,
+        Some(1),
+        "the subject's ledger counts its own one sub-agent, not the other's two"
+    );
+    assert_eq!(
+        other_most,
+        Some(2),
+        "the other recording's ledger counts its own two sub-agents"
+    );
+    for (recording, native) in [(SESSION, &subject_session), ("sess-other", &other_session)] {
+        let listings: Vec<_> = listed.iter().filter(|(_, listed)| listed == native).collect();
+        assert_eq!(
+            listings,
+            [&(recording.to_owned(), native.clone())],
+            "native session {native} is listed once, under {recording}: {listed:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_ni_m8_concurrent_recordings_each_count_their_own_sub_agents() {
+    concurrent_recordings_each_count_their_own_sub_agents(true, "ni-m8-concurrent-headless").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_ni_m8_concurrent_recordings_each_count_their_own_sub_agents_native() {
+    concurrent_recordings_each_count_their_own_sub_agents(false, "ni-m8-concurrent-native").await;
+}
+
+/// NI-M4, as NI-M8 leaves it: a recording whose own transcript it cannot
+/// attribute to its agent (its agent never registers, as one in a PID
+/// namespace this host cannot check would not, while another recording of
+/// the same repository and config directory runs) follows no transcript, so
+/// it has no ledger to read. Its checkpoint must not read the ledger's
+/// classes as known and empty: `sub_agents` is unobservable and blocks it,
+/// in both recorders, and Claude Code's `SubagentStart` hook does not stand
+/// in for the ledger (operator decision, 2026-11-12;
+/// `specs/Session-Activity-States.md` § Where the state is computed and how
+/// it travels).
+async fn without_the_ledger_a_subagent_still_blocks_the_checkpoint(passthrough: bool, name: &str) {
+    use ah_scenario_format::session_state::TranscriptEntry;
+    let mut fixture = Fixture::new(name);
+    let (other_dir, other_mock) = second_agent(&fixture, "agent-other", None);
+    let other = start_other_recording(&fixture, name, "sess-other", &other_dir, &other_mock);
+    let running = start_recorder(&fixture, true, passthrough, name);
+    let client = ipc_client(&fixture);
+    let mut transcript = TranscriptWriter::new(&fixture);
+    fixture
+        .daemon
+        .to_runner
+        .send(TaskManagerMessage::PrepareUpgrade(
+            ah_core::task_manager_wire::PrepareUpgradePayload::new(
+                "/new/claude",
+                env!("CARGO_BIN_EXE_ah"),
+            ),
+        ))
+        .unwrap();
+
+    client.notify_activity(false).await;
+    transcript.append(TranscriptEntry::UserPrompt {
+        origin: "human".into(),
+    });
+    transcript.append(TranscriptEntry::AsyncAgentLaunched {
+        agent_id: "a1".into(),
+        description: "Review the change".into(),
+    });
+    client.notify_subagent(true, "toolu_scenario_1").await;
+    std::thread::sleep(Duration::from_secs(2));
+    client.notify_activity(true).await;
+    std::thread::sleep(NO_FENCE_HOLD);
+    fixture.log.note(&format!("after the Stop: {:?}", fixture.daemon.prepared()));
+    assert!(
+        fixture.daemon.prepared().is_empty(),
+        "without the ledger, the running sub-agent still blocks the checkpoint"
+    );
+    running.stop();
+    other.stop();
+    let recording = fixture.world.path().join("rec.ahr");
+    let states = recorded_observations(&recording, ah_agent_activity::STATE_EVENT);
+    fixture.log.note(&format!("recorded states: {states:?}"));
+    assert!(
+        states.iter().all(|state| {
+            state["unobservable"]
+                .as_array()
+                .is_some_and(|classes| classes.iter().any(|class| class == "sub_agents"))
+        }),
+        "a recording that follows no transcript of its own never reads sub_agents as known: \
+         {states:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_ni_m4_without_the_ledger_a_subagent_still_blocks_the_checkpoint() {
+    without_the_ledger_a_subagent_still_blocks_the_checkpoint(true, "ni-m4-no-ledger-headless")
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_ni_m4_without_the_ledger_a_subagent_still_blocks_the_checkpoint_native() {
+    without_the_ledger_a_subagent_still_blocks_the_checkpoint(false, "ni-m4-no-ledger-native")
+        .await;
 }

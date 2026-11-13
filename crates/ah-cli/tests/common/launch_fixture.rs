@@ -20,6 +20,7 @@
 
 #![allow(dead_code)] // each test binary uses the part it needs
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -39,7 +40,11 @@ pub fn write_script(path: &Path, body: &str) {
 }
 
 pub fn git(repo: &Path, args: &[&str]) {
-    let out = Command::new("git").args(args).current_dir(repo).output().expect("run git");
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .reliable_output()
+        .expect("run git");
     assert!(
         out.status.success(),
         "git {args:?}: {}",
@@ -48,7 +53,7 @@ pub fn git(repo: &Path, args: &[&str]) {
 }
 
 pub fn tmux_out(tmux: &PrivateTmux, args: &[&str]) -> String {
-    let out = tmux.command().args(args).output().expect("run tmux");
+    let out = tmux.command().args(args).reliable_output().expect("run tmux");
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
@@ -254,7 +259,7 @@ impl LaunchEnv {
                 shell_quote(&ah_bin().display().to_string()),
             ),
         );
-        let warm = Command::new("sh").arg(&warm_up).output().expect("run the warm-up");
+        let warm = Command::new("sh").arg(&warm_up).reliable_output().expect("run the warm-up");
         log.note(&format!(
             "warm-up: {} {}",
             warm.status,
@@ -338,7 +343,7 @@ impl LaunchEnv {
             .arg("-c")
             .arg("for f in $(find \"$0\" -name '*.log' -size +0 2>/dev/null); do echo \"== $f\"; tail -n 60 \"$f\"; done")
             .arg(&self.base)
-            .output()
+            .reliable_output()
             .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
             .unwrap_or_default();
         log.note(&format!("logs under the root:\n{logs}"));

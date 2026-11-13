@@ -1,0 +1,124 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Unit tests of the per-item Manager claims (`specs/Manager-Agent.md`
+//! § The evaluation scheduler, "No double decisions"). Pure: every time is
+//! given, nothing reads a clock, and nothing is mocked.
+//!
+//! @tag inbox-prioritization
+//! @spec specs/Manager-Agent.md#the-evaluation-scheduler
+
+use super::*;
+
+const NOW: u64 = 1_800_000_000_000;
+/// `manager.claim-lifetime`'s default, 10 minutes.
+const LAPSE: u64 = 10 * 60_000;
+
+/// The default lifetime is ten minutes (operator decision, 2026-11-11).
+#[test]
+fn test_the_default_claim_lifetime_is_ten_minutes() {
+    assert_eq!(DEFAULT_CLAIM_LIFETIME, Duration::from_millis(LAPSE));
+    assert_eq!(InboxClaims::default().lifetime(), DEFAULT_CLAIM_LIFETIME);
+}
+
+/// A configured lifetime is the one a claim lasts (`manager.claim-lifetime`,
+/// operator decision, 2026-11-12).
+#[test]
+fn test_a_configured_lifetime_is_how_long_a_claim_lasts() {
+    let claims = InboxClaims::with_lifetime(Duration::from_secs(90));
+    let claim = claims.claim("item", "manager-a", NOW).expect("unclaimed");
+    assert_eq!(claim.expires_at_ms, NOW + 90_000);
+    assert!(claims.holder("item", NOW + 89_999).is_some());
+    assert!(claims.holder("item", NOW + 90_000).is_none());
+    assert!(claims.claim("item", "manager-b", NOW + 90_000).is_ok());
+}
+
+/// An unclaimed item is claimed; the same claimant renews it; another
+/// claimant is refused with the live claim.
+#[test]
+fn test_a_claim_refuses_another_manager_and_renews_for_its_own() {
+    let claims = InboxClaims::default();
+    assert_eq!(
+        claims.claim("item", "manager-a", NOW),
+        Ok(InboxClaim {
+            claimant: "manager-a".into(),
+            expires_at_ms: NOW + LAPSE,
+        })
+    );
+    assert_eq!(
+        claims.claim("item", "manager-b", NOW + 1_000),
+        Err(InboxClaim {
+            claimant: "manager-a".into(),
+            expires_at_ms: NOW + LAPSE,
+        })
+    );
+    // Renewal moves the lapse.
+    assert_eq!(
+        claims.claim("item", "manager-a", NOW + 60_000).map(|c| c.expires_at_ms),
+        Ok(NOW + 60_000 + LAPSE)
+    );
+    // Another item is independent.
+    assert!(claims.claim("other", "manager-b", NOW).is_ok());
+}
+
+/// A claim lapses 10 minutes after it was taken: another Manager may then
+/// claim the item, and the holder is gone.
+#[test]
+fn test_a_claim_lapses_after_ten_minutes() {
+    let claims = InboxClaims::default();
+    claims.claim("item", "manager-a", NOW).expect("claimed");
+    assert!(claims.holder("item", NOW + LAPSE - 1).is_some());
+    assert!(claims.claim("item", "manager-b", NOW + LAPSE - 1).is_err());
+    assert_eq!(claims.holder("item", NOW + LAPSE), None);
+    assert_eq!(
+        claims.claim("item", "manager-b", NOW + LAPSE).map(|c| c.claimant),
+        Ok("manager-b".into())
+    );
+}
+
+/// Only the claimant releases its claim: a Manager whose claim lapsed and
+/// was taken over cannot release its successor's.
+#[test]
+fn test_only_the_claimant_releases_its_claim() {
+    let claims = InboxClaims::default();
+    claims.claim("item", "manager-a", NOW).expect("claimed");
+    assert!(!claims.release("item", "manager-b"));
+    assert!(claims.holder("item", NOW).is_some());
+    assert!(claims.release("item", "manager-a"));
+    assert_eq!(claims.holder("item", NOW), None);
+    assert!(
+        !claims.release("item", "manager-a"),
+        "nothing left to release"
+    );
+
+    claims.claim("item", "manager-a", NOW).expect("claimed");
+    claims
+        .claim("item", "manager-b", NOW + LAPSE)
+        .expect("the lapsed claim is taken over");
+    assert!(!claims.release("item", "manager-a"));
+    assert_eq!(
+        claims.holder("item", NOW + LAPSE).map(|c| c.claimant),
+        Some("manager-b".into())
+    );
+}
+
+/// An item that left the inbox ends its claim, whoever holds it, and a
+/// lapsed claim is pruned.
+#[test]
+fn test_an_item_leaving_the_inbox_ends_its_claim() {
+    let claims = InboxClaims::default();
+    claims.claim("answered", "manager-a", NOW).expect("claimed");
+    claims.claim("waiting", "manager-a", NOW).expect("claimed");
+    claims.claim("lapsing", "manager-a", NOW - LAPSE).expect("claimed");
+    claims.end("answered");
+    claims.prune_lapsed(NOW);
+    assert_eq!(claims.holder("answered", NOW), None);
+    assert!(claims.holder("waiting", NOW).is_some());
+    // The answered item came back under its id: it is unclaimed.
+    assert!(claims.claim("answered", "manager-b", NOW).is_ok());
+    assert_eq!(
+        claims.lock().get("lapsing"),
+        None,
+        "a lapsed claim is pruned"
+    );
+}

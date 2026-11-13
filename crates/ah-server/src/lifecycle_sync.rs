@@ -569,16 +569,19 @@ async fn fill_executors(
 /// resync waits. Sessions created meanwhile push older ones onto later
 /// pages, where they are read again and kept once. Sessions deleted from
 /// pages already read pull later ones onto those pages, where they would be
-/// missed, so a resumed resync first reads its last page again (see
-/// [`read_pages`]). Whatever changed meanwhile, the feed replays from
-/// [`Self::cursor`] once the resync finishes.
+/// missed, so each page starts inside the one before (see [`read_pages`]).
+/// Whatever changed meanwhile, the feed replays from [`Self::cursor`] once
+/// the resync finishes.
 struct ResyncProgress {
     /// Where the feed was when it asked for this resync (its `resync`
     /// frame's cursor), and where it resumes once the list is read; `None`
     /// for a server without the feed.
     cursor: Option<String>,
-    /// The next page to read, from 1.
-    next_page: u32,
+    /// How many sessions from the top of the list have been read.
+    read_to: u32,
+    /// Whether the server pages only by page number, without `offset` (one
+    /// from before #675).
+    by_page: bool,
     /// The sessions read so far, in list order.
     entries: Vec<RemoteSessionEntry>,
     /// Each read session's position in `entries`.
@@ -594,7 +597,8 @@ impl ResyncProgress {
     fn new(cursor: Option<String>) -> Self {
         Self {
             cursor,
-            next_page: 1,
+            read_to: 0,
+            by_page: false,
             entries: Vec::new(),
             positions: HashMap::new(),
             pages_read: 0,
@@ -604,7 +608,7 @@ impl ResyncProgress {
 
     /// Forget the pages read, to read the list again from page 1.
     fn restart(&mut self) {
-        self.next_page = 1;
+        self.read_to = 0;
         self.entries.clear();
         self.positions.clear();
     }
@@ -703,12 +707,21 @@ impl ResyncRetry {
 /// Read `progress`'s remaining pages through `list`, keeping each in
 /// `progress` as it arrives. A failed page is left to read next time.
 ///
-/// A resumed resync first reads the last page it read again. The pages read
-/// were a prefix of the list; when that page still starts with a session
-/// already read, every session before it in the list now was read too or is
-/// newer than the resync (which the feed replays), so reading on from there
-/// misses nothing. When it does not, deletions moved more than a page of
-/// sessions up past the pages read, and the resync starts over.
+/// Sessions are deleted while the pages are read, and those after them move
+/// up the list, onto pages already read, where they would be missed (#675).
+/// So each page starts one session before the end of the pages read (an
+/// `offset`) and is taken only when it starts with a session already read:
+/// then every session above it was read too, or changed or was created
+/// after the resync started, which the feed replays. When it starts with
+/// one not read, sessions moved up past it: the page is put aside (its
+/// sessions may lie below some that were skipped, so they cannot vouch for
+/// a later page) and the next one starts a page further up the list, until
+/// one starts with a session read.
+///
+/// A server from before `offset` answers by page number, without the
+/// overlap. Its resync is checked only when it resumes: it reads its last
+/// page again, and starts over when that page no longer starts with a
+/// session read.
 async fn read_pages<F, Fut>(
     server: &str,
     progress: &mut ResyncProgress,
@@ -719,43 +732,61 @@ where
     F: FnMut(FilterQuery) -> Fut,
     Fut: Future<Output = Result<SessionListResponse, String>>,
 {
-    /// A bound on the pages one resync reads, against a server whose
-    /// `nextPage` never ends.
+    /// A bound on the pages one attempt reads, against a server whose
+    /// `nextPage` never ends or a list that never stops moving.
     const MAX_PAGES: u32 = 10_000;
-    let mut overlap = progress.next_page > 1;
-    while progress.next_page <= MAX_PAGES {
-        let page = if overlap {
-            progress.next_page - 1
+    // A page of one would only ever read the session it overlaps.
+    let per_page = per_page.max(2);
+    let mut resumed = progress.read_to > 0;
+    for _ in 0..MAX_PAGES {
+        let resuming = std::mem::take(&mut resumed);
+        let (page, offset) = if !progress.by_page {
+            (
+                progress.read_to / per_page + 1,
+                Some(progress.read_to.saturating_sub(1)),
+            )
+        } else if resuming {
+            ((progress.read_to - 1) / per_page + 1, None)
         } else {
-            progress.next_page
+            (progress.read_to / per_page + 1, None)
         };
         let filters = FilterQuery {
             page: Some(page),
-            per_page: Some(per_page.max(1)),
+            per_page: Some(per_page),
+            offset,
             ..FilterQuery::default()
         };
         let response = list(filters).await?;
         progress.pages_read += 1;
         progress.page_timeouts = 0;
-        if std::mem::take(&mut overlap) {
-            if !response.items.first().is_some_and(|session| progress.has_read(&session.id)) {
+        let start = match response.offset {
+            Some(start) => start,
+            None => {
+                progress.by_page = true;
+                (page - 1) * per_page
+            }
+        };
+        let overlaps = start > 0 && start < progress.read_to;
+        if overlaps && !response.items.first().is_some_and(|session| progress.has_read(&session.id))
+        {
+            if progress.by_page {
                 info!(server = %server, page, "the session list moved past the pages read; restarting the resync");
                 progress.restart();
-                continue;
-            }
-            progress.absorb(server, &response);
-            if response.next_page.is_none() {
-                break;
+            } else {
+                info!(server = %server, offset = start, "sessions were deleted from the pages read; reading further up the list");
+                progress.read_to = (start + 1).saturating_sub(per_page);
             }
             continue;
         }
         progress.absorb(server, &response);
-        progress.next_page += 1;
+        progress.read_to = start + response.items.len() as u32;
         if response.next_page.is_none() || response.items.is_empty() {
-            break;
+            return Ok(());
         }
     }
-    Ok(())
+    Err(format!(
+        "the session list was not read in {MAX_PAGES} pages"
+    ))
 }
 
 /// Read the rest of `server`'s session list into `progress` and, once the
@@ -771,10 +802,10 @@ async fn resync(
     progress: &mut ResyncProgress,
 ) -> Result<(), String> {
     let _reading = gate.acquire().await.map_err(|_| "the lifecycle sync stopped".to_string())?;
-    if progress.next_page > 1 {
+    if progress.read_to > 0 {
         info!(
             server = %server,
-            page = progress.next_page,
+            read = progress.read_to,
             sessions = progress.entries.len(),
             "resuming the session-list resync where it stopped"
         );

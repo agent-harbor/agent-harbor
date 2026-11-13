@@ -349,8 +349,11 @@ The recorder (`ah agent record`) emits three span kinds through its session's
   next one. The last turn ends at session end (at its park, if parked). A prevented
   halt counted during a turn adds an `ah.anti_halting.recovery_confirmed` event with
   `ah.recovery.source`.
-- **`ah.command_exec`**: one of the agent's direct child commands (the unit the shim
-  snapshot trigger works on), from its command-trace `CommandStart` to its
+- **`ah.command_exec`**: one of the agent's commands — a command-string shell the
+  agent starts, as the Anti-Halting Monitor defines a command and the shim
+  snapshot trigger selects it (`specs/AHR-Event-Fusion.md` § "How the shim
+  identifies top-level executions"); a launch wrapper later found to launch the
+  agent is dropped without a span — from its command-trace `CommandStart` to its
   `CommandEnd`, a child of the turn it started in (`ah_recorder::CommandExecution`).
   Attributes: `process.executable.name` / `.path`, `process.pid`,
   `process.parent_pid`, `process.working_directory`, `process.exit_code`,
@@ -414,7 +417,7 @@ tracked; only the turn model runs, for the hand-off to the proxy. Both recorders
 the bridge the same way: the foreground recorder (`ah_tui::record::execute`) and the
 headless passthrough recorder (`execute_with_passthrough_api`, which records every
 REST-launched session) build it from `AH_TRACEPARENT` and `RecordArgs::otel`, show it
-every event they record, the agent's direct children from the command trace (on the
+every event they record, the agent's commands from the command trace (on the
 passthrough path, the trace of the command-trace bridge the live Anti-Halting
 Monitor brings; without the monitor that path traces no commands) and every snapshot
 they register, deliver its turns on their notification connection, and finish it

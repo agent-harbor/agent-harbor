@@ -224,6 +224,15 @@ async fn spawn_m2_server_with_recordings_dir(
         ah_rest_server::dependencies::build_default_telegram_m2_state(Arc::clone(&db));
     let chat_room_bindings_for_test =
         ah_rest_server::dependencies::build_default_chat_room_binding_store(Arc::clone(&db));
+    // A server with a recordings directory writes it through a registry,
+    // which keeps the recording summaries the session list reads, as the
+    // server's own dependencies wire it.
+    let ahr_event_writers = config.recordings_dir.as_ref().map(|recordings_dir| {
+        Arc::new(ah_rest_server::ahr_events::AhrEventWriterRegistry::new(
+            recordings_dir.clone(),
+            config.event_storage_policy,
+        ))
+    });
     let state = AppState {
         marketplace_catalog: ah_rest_server::state::MarketplaceCatalogState::new().into(),
         credentials: None,
@@ -253,7 +262,7 @@ async fn spawn_m2_server_with_recordings_dir(
             ah_rest_server::sandbox_defaults::SystemSandboxHostCapacityProvider,
         ),
         server_port: None,
-        ahr_event_writers: None,
+        ahr_event_writers,
         tray_metrics: None,
         multi_server_tray: None,
         servers_catalog_observer: None,
@@ -427,6 +436,7 @@ async fn spawn_m2_server_with_recordings_dir(
         session_presence: Default::default(),
     };
 
+    ah_rest_server::recording_summaries::start(&state);
     let server = Server::with_state(config, state).await?;
     let bound = server.bind().await?;
     let addr = bound.local_addr();
@@ -744,12 +754,26 @@ async fn get_task_sessions_treats_ahr_only_session_id_as_standalone_route() -> a
     ));
 
     let server = spawn_m2_server_with_recordings_dir(Some(recordings_dir)).await?;
-    let sessions_response = reqwest::Client::new()
-        .get(format!("{}/api/v1/sessions?perPage=50", server.base_url))
-        .send()
-        .await?;
-    let sessions_status = sessions_response.status();
-    let sessions_body = sessions_response.text().await?;
+    // The list reads recording summaries, which the server's start-up
+    // backfill builds for recordings written before it started
+    // (Session-Activity-States.md § "Recording summaries are kept as
+    // recordings are written"): the session is listed once it reaches it.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let (sessions_status, sessions_body) = loop {
+        let sessions_response = reqwest::Client::new()
+            .get(format!("{}/api/v1/sessions?perPage=50", server.base_url))
+            .send()
+            .await?;
+        let status = sessions_response.status();
+        let body = sessions_response.text().await?;
+        if !status.is_success()
+            || body.contains(&session_id)
+            || tokio::time::Instant::now() >= deadline
+        {
+            break (status, body);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
     log.record(format!(
         "session list status={sessions_status} body={sessions_body}"
     ));

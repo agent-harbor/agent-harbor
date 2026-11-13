@@ -267,6 +267,15 @@ pub enum TaskManagerMessage {
     /// the runner has fenced its viewers or has aborted the transition.
     /// Appended last to keep every prior SSZ union selector stable.
     UpgradePrepared(UpgradePreparedPayload),
+    /// Recorder → follower: the transition that [`Self::RunnerReplacing`]
+    /// announced was aborted after the fence (the hand-off could not be
+    /// written, the input line did not empty), so the session goes on with the
+    /// runner that sent it (Live-Upgrades "Stop and resume", step 3, abort
+    /// after the fence). A viewer lifts its upgrade placeholder, repaints and
+    /// sends the keystrokes it buffered. Like `RunnerReplacing` it goes to the
+    /// followers connected now and is not kept in the backlog. Appended last
+    /// to keep every prior SSZ union selector stable.
+    RunnerReplacingAborted(RunnerReplacingAbortedPayload),
 }
 
 /// The version byte of [`TaskManagerMessage::ScreenBacklogRequest`] this build
@@ -345,6 +354,30 @@ impl RunnerReplacingPayload {
 
     pub fn to_text(&self) -> String {
         String::from_utf8_lossy(&self.to).into_owned()
+    }
+}
+
+/// Payload of [`TaskManagerMessage::RunnerReplacingAborted`].
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct RunnerReplacingAbortedPayload {
+    /// The `runner_generation` of the runner whose [`RunnerReplacingPayload`]
+    /// this lifts.
+    pub generation: u64,
+    /// Why the transition aborted: the reason code recorded with
+    /// `session.upgrade.aborted`.
+    pub reason: Vec<u8>,
+}
+
+impl RunnerReplacingAbortedPayload {
+    pub fn new(generation: u64, reason: &str) -> Self {
+        Self {
+            generation,
+            reason: reason.as_bytes().to_vec(),
+        }
+    }
+
+    pub fn reason_text(&self) -> String {
+        String::from_utf8_lossy(&self.reason).into_owned()
     }
 }
 
@@ -525,7 +558,33 @@ pub struct SessionEventSeqPayload {
     pub event_bytes: Vec<u8>,
 }
 
+/// The sequence number of a usage-timing carrier frame
+/// ([`SessionEventSeqPayload::usage_timing_carrier`]). No event is ever
+/// numbered 0 (a producer's numbering starts at 1), and every reader drops a
+/// `SessionEventSeq` frame whose number is at or below the last it accepted
+/// before decoding it, so a reader that predates the carrier drops it unread,
+/// consuming no sequence number (no gap in the upload numbering, which the
+/// hub requires to run on). A reader of this build folds it into the usage
+/// record that follows (`ah_rest_api_contract::UsageTimingFold`).
+pub const USAGE_TIMING_CARRIER_SEQ: u64 = 0;
+
 impl SessionEventSeqPayload {
+    /// The frame that carries `event`'s first-usage time just before it
+    /// (`specs/LLM-Request-Capture.md` LRC-AREQ2 "Spending rate"): `None`
+    /// unless `event` is a usage record that knows its time. It is numbered
+    /// [`USAGE_TIMING_CARRIER_SEQ`], never the record's own number.
+    pub fn usage_timing_carrier(event: &SessionEvent) -> Option<Self> {
+        event
+            .usage_timing_carrier()
+            .map(|carrier| Self::new(USAGE_TIMING_CARRIER_SEQ, &carrier))
+    }
+
+    /// Whether this frame is a usage-timing carrier
+    /// ([`USAGE_TIMING_CARRIER_SEQ`]).
+    pub fn is_usage_timing_carrier(&self) -> bool {
+        self.seq == USAGE_TIMING_CARRIER_SEQ
+    }
+
     /// Wrap a typed `SessionEvent` with a sequence number.
     pub fn new(seq: u64, event: &SessionEvent) -> Self {
         Self {
@@ -1629,6 +1688,8 @@ pub fn task_manager_socket_path() -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use ah_process_output::ReliableOutput;
     use std::io::Write;
 
     /// A session id is one file name in the runners directory whatever it
@@ -1743,7 +1804,7 @@ mod tests {
                 Ok(())
             });
         }
-        let output = command.output().expect("re-execute the test in a user namespace");
+        let output = command.reliable_output().expect("re-execute the test in a user namespace");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.status.success(),
@@ -1905,24 +1966,34 @@ mod tests {
         ));
         let prepared = TaskManagerMessage::UpgradePrepared(UpgradePreparedPayload::fenced());
         let aborted = TaskManagerMessage::UpgradePrepared(UpgradePreparedPayload::aborted("input"));
+        let replacing_aborted = TaskManagerMessage::RunnerReplacingAborted(
+            RunnerReplacingAbortedPayload::new(7, "handoff-write-failed"),
+        );
         log.record(format!(
-            "screen={} prepare={} replacing={} prepared={}",
+            "screen={} prepare={} replacing={} prepared={} replacing_aborted={}",
             screen.as_ssz_bytes()[0],
             prepare.as_ssz_bytes()[0],
             replacing.as_ssz_bytes()[0],
-            prepared.as_ssz_bytes()[0]
+            prepared.as_ssz_bytes()[0],
+            replacing_aborted.as_ssz_bytes()[0]
         ));
         let base = screen.as_ssz_bytes()[0];
         assert_eq!(base, 25, "existing selectors must not move");
         assert_eq!(prepare.as_ssz_bytes()[0], base + 1);
         assert_eq!(replacing.as_ssz_bytes()[0], base + 2);
         assert_eq!(prepared.as_ssz_bytes()[0], base + 3);
+        assert_eq!(
+            replacing_aborted.as_ssz_bytes()[0],
+            base + 4,
+            "the abort frame is appended after every frame that exists"
+        );
 
         for frame in [
             prepare.clone(),
             replacing.clone(),
             prepared,
             aborted.clone(),
+            replacing_aborted.clone(),
         ] {
             let (mut writer, mut reader) = tokio::io::duplex(1024);
             frame.write_to(&mut writer).await.expect("write upgrade frame");
@@ -1949,6 +2020,11 @@ mod tests {
             (fence.from_text(), fence.to_text()),
             ("2.1.312".into(), "2.1.320".into())
         );
+        let TaskManagerMessage::RunnerReplacingAborted(lifted) = replacing_aborted else {
+            unreachable!()
+        };
+        assert_eq!(lifted.generation, 7);
+        assert_eq!(lifted.reason_text(), "handoff-write-failed");
         let TaskManagerMessage::UpgradePrepared(reply) = aborted else {
             unreachable!()
         };

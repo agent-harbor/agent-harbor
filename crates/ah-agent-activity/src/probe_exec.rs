@@ -258,6 +258,8 @@ impl ScratchHome {
             "probe-home-{}-{nanos}-{serial}",
             std::process::id()
         ));
+        // Only the unix-only `mode` call below mutates it.
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {

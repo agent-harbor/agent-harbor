@@ -1292,11 +1292,47 @@ impl DetachableWork {
 /// When starting it fails, the returned [`LaunchRegistration`] says how long
 /// the attempt took, so a recorder about to dial the same daemon can be told
 /// not to repeat it ([`LaunchRegistration::daemon_unreachable_after`]).
+///
+/// The session's Git launch baseline is waited for in full: the process that
+/// registers the row is not always the one that ends it (a detached launcher
+/// exits once its child runs). [`register_foreground_launch_session`] bounds
+/// that wait for a launch that settles through the returned handle itself.
 pub async fn register_launch_session(
     launch: &LaunchSession,
     session_id: &str,
     role: &'static str,
     start_daemon: bool,
+) -> Result<LaunchRegistration> {
+    register_launch_session_with(launch, session_id, role, start_daemon, None).await
+}
+
+/// [`register_launch_session`] for a foreground launch that ends its session
+/// through the returned handle: the agent starts after the session's Git
+/// baseline has been waited for at most the launch wait
+/// ([`crate::run_sessions::RunSessions::wait_for_launch_baselines_at_most`],
+/// `specs/CLI/session.md` § "Launch wait", #672).
+pub async fn register_foreground_launch_session(
+    launch: &LaunchSession,
+    session_id: &str,
+    role: &'static str,
+    start_daemon: bool,
+) -> Result<LaunchRegistration> {
+    register_launch_session_with(
+        launch,
+        session_id,
+        role,
+        start_daemon,
+        Some(ah_rest_server::session_git::launch_baseline_wait()),
+    )
+    .await
+}
+
+async fn register_launch_session_with(
+    launch: &LaunchSession,
+    session_id: &str,
+    role: &'static str,
+    start_daemon: bool,
+    baseline_wait: Option<std::time::Duration>,
 ) -> Result<LaunchRegistration> {
     // A `--branch` launch runs in the branch's working copy, so that — and the
     // provider that made it — is what the session records. A branch this host
@@ -1350,7 +1386,10 @@ pub async fn register_launch_session(
         }
     }
 
-    let sessions = crate::run_sessions::RunSessions::open(session_id).await;
+    let mut sessions = crate::run_sessions::RunSessions::open(session_id).await;
+    if let (Some(sessions), Some(wait)) = (sessions.as_mut(), baseline_wait) {
+        sessions.wait_for_launch_baselines_at_most(wait);
+    }
     if sessions.is_none() {
         // The launch goes on without its row, as it does for every other fact
         // the row records; the name is the one a caller is about to quote.
@@ -1508,6 +1547,15 @@ pub async fn settle_interrupted_launch_session(
     .await;
 }
 
+/// Write a run's dormant end to its session row, keeping an operator's stop.
+///
+/// A row an operator already ended (`stopped`, `cancelled`) is kept as
+/// written. A row that reads `stopping` holds a stop in progress: the daemon
+/// writes it before it signals the launch (`ah session stop` of a detached
+/// launch), and the launch, which cannot tell that `SIGTERM` from a reboot's,
+/// reads it as `interrupted`. That stop is the operator's, so the row is
+/// written `stopped`, whatever dormant end the launch saw
+/// (`specs/Session-Activity-States.md` § How an execution ends, decision 1).
 async fn settle_dormant_launch_session(
     sessions: Option<&crate::run_sessions::RunSessions>,
     session_id: &str,
@@ -1516,10 +1564,17 @@ async fn settle_dormant_launch_session(
     let Some(sessions) = sessions else {
         return;
     };
-    if operator_stopped(Some(sessions)).await {
-        sessions.reconcile_parent_task(session_id).await;
-    } else {
-        sessions.end_run_dormant(end).await;
+    match sessions.run_status().await.as_deref() {
+        Some("stopped" | "cancelled") => {
+            // The stop kept its status; the launch's Git end is still this
+            // handle's to record (`specs/CLI/session.md` § "Launch wait").
+            sessions.finish_launch_baseline(session_id).await;
+            sessions.reconcile_parent_task(session_id).await;
+        }
+        Some("stopping") => {
+            sessions.end_run_dormant(crate::run_sessions::DormantEnd::Stopped).await
+        }
+        _ => sessions.end_run_dormant(end).await,
     }
 }
 
@@ -1534,6 +1589,9 @@ async fn settle_session_row(
         return;
     };
     if operator_stopped(Some(sessions)).await {
+        // The stop kept its status; the launch's Git end is still this
+        // handle's to record (`specs/CLI/session.md` § "Launch wait").
+        sessions.finish_launch_baseline(session_id).await;
         sessions.reconcile_parent_task(session_id).await;
     } else {
         // Children before parents, enforced inside `finish_run`
@@ -3861,6 +3919,90 @@ mod tests {
         settlement.recorder_status().record(SessionStatus::Completed);
         settlement.settle(&Ok(())).await;
         assert_eq!(status_and_end(&database, session_id).await.0, "completed");
+    }
+
+    /// NI-M7 (1): a launch or its recorder reads every `SIGTERM` as a lost
+    /// execution, `interrupted`, so the daemon's own stop of a detached
+    /// launch, which signals the launch with `SIGTERM`, survives only on the
+    /// row: the daemon writes `stopping` there before it signals. A launch's
+    /// `interrupted` (its own, or its recorder's handed over in process)
+    /// that reaches a `stopping` row is written `stopped`; an operator's
+    /// `stopped` or `cancelled` is kept as written. A row still `running`
+    /// takes the `interrupted` (a reboot or a logout).
+    ///
+    /// Real SQLite, read back through a second connection.
+    ///
+    /// @tag session-lifecycle
+    /// @tag unit
+    /// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_ni_m7_1_a_launchs_interrupted_keeps_an_operators_stop() {
+        use ah_rest_api_contract::types::SessionStatus;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let _database_path =
+            RestoredEnv::set("AH_DAEMON_DB_PATH", &directory.path().join("daemon.sqlite"));
+        let ended = "2026-11-12T00:00:00+00:00";
+        for (n, (row, expected)) in [
+            (None, "interrupted"),
+            (Some("stopping"), "stopped"),
+            (Some("stopped"), "stopped"),
+            (Some("cancelled"), "cancelled"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // The unrecorded launch's settlement, and the recorded launch's
+            // with its recorder's `interrupted` handed over in process.
+            for recorded in [false, true] {
+                let session_id = format!(
+                    "6f1e5b0e-0000-4000-8000-0000000007{n}{}",
+                    u8::from(recorded)
+                );
+                let (sessions, database) = launch_row(&directory, &session_id).await;
+                if let Some(row) = row {
+                    // The daemon's stop: `stopping` before it signals the
+                    // launch, `stopped` / `cancelled` after.
+                    ah_local_db::SessionStore::new(
+                        database.pool(),
+                        &ah_local_db::TenantContext::default(),
+                    )
+                    .update_status(&session_id, row, (row != "stopping").then_some(ended))
+                    .await
+                    .expect("the daemon's stop");
+                }
+                if recorded {
+                    let settlement = LaunchSettlement {
+                        session_id: session_id.clone(),
+                        unit: "claude",
+                        run_dir: None,
+                        started: Instant::now(),
+                        sessions: Some(sessions),
+                        final_message: None,
+                        report_store: None,
+                        report_path: None,
+                        recorder_status: ah_tui::record::RecorderTerminalStatus::default(),
+                    };
+                    settlement.recorder_status().record(SessionStatus::Interrupted);
+                    settlement.settle(&Ok(())).await;
+                } else {
+                    settle_interrupted_launch_session(Some(&sessions), &session_id).await;
+                }
+                let (status, ended_at, _) = status_and_end(&database, &session_id).await;
+                assert_eq!(
+                    status, expected,
+                    "a launch's interrupted on a row reading {row:?} (recorded: {recorded})"
+                );
+                assert!(ended_at.is_some(), "the settled row records when it ended");
+                if matches!(row, Some("stopped" | "cancelled")) {
+                    assert_eq!(
+                        ended_at.as_deref(),
+                        Some(ended),
+                        "the operator's {row:?} is kept as written"
+                    );
+                }
+            }
+        }
     }
 
     /// NI-OD5 (B1): a detached child's body runs its recorder inside

@@ -3,6 +3,7 @@
 
 //! Non-skipping live evaluation of the actual compact dependency context.
 
+use ah_process_output::ReliableOutput;
 use std::{
     any::Any,
     fs::{self, File, OpenOptions},
@@ -326,7 +327,7 @@ fn write_executable(path: &Path, contents: &str) -> Result<()> {
     let output = Command::new("chmod")
         .args(["0755"])
         .arg(path)
-        .output()
+        .reliable_output()
         .with_context(|| format!("spawn chmod for {}", path.display()))?;
     ensure!(
         output.status.success(),
@@ -341,7 +342,7 @@ fn write_executable(path: &Path, contents: &str) -> Result<()> {
 fn run_logged(log: &mut File, label: &str, command: &mut Command) -> Result<Output> {
     writeln!(log, "=== {label} ===\n$ {command:?}")?;
     log.flush()?;
-    let output = command.output().with_context(|| format!("spawn {label}"))?;
+    let output = command.reliable_output().with_context(|| format!("spawn {label}"))?;
     writeln!(log, "status={}", output.status)?;
     log.write_all(b"stdout:\n")?;
     log.write_all(&output.stdout)?;

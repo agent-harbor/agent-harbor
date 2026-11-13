@@ -47,6 +47,7 @@ use tokio::sync::broadcast;
 
 use crate::acp_client::{BlockingAnswer, BlockingQuestion, BlockingQuestionPark, RestAcpClient};
 use crate::dependencies::TaskController;
+use ah_rest_api_contract::{PermissionOptionKind, SessionAgentQuestionOption};
 
 /// What a session parked on: the `request_id` correlating the held ACP RPC and
 /// the option to select when the delivered answer approves the operation.
@@ -91,9 +92,14 @@ impl ParkedQuestionRegistry {
         self.parked.lock().expect("parked registry poisoned").get(session_id).cloned()
     }
 
-    /// Atomically consume the readiness lease for one parked question.
-    fn take_parked(&self, session_id: &str) -> Option<ParkedQuestion> {
-        self.parked.lock().expect("parked registry poisoned").remove(session_id)
+    /// Atomically consume the readiness lease for the question `session_id`
+    /// is parked on, when it is still `request_id`'s.
+    fn take_parked_request(&self, session_id: &str, request_id: &str) -> Option<ParkedQuestion> {
+        let mut parked = self.parked.lock().expect("parked registry poisoned");
+        if parked.get(session_id)?.request_id != request_id {
+            return None;
+        }
+        parked.remove(session_id)
     }
 
     /// `true` if any session is currently parked.
@@ -143,32 +149,46 @@ impl ParkedQuestionRegistry {
 }
 
 /// Resolve the held ACP `request_permission` RPC for `session_id` by delivering
-/// `answer` (approving the operation — the M8 confirmation E2E always confirms),
-/// selecting the recorded allow option on the [`RestAcpClient`]. This is the one
-/// place the deliver side joins the park side: both the human path
+/// `answer`, mapped onto one of the options the agent offered
+/// ([`answer_selection`]). This is the one place the deliver side joins the park
+/// side: both the human path
 /// ([`deliver_to_session`](crate::session_delivery::deliver_to_session)) and the
 /// Manager path
 /// ([`deliver_manager_decision`](crate::session_delivery::deliver_manager_decision))
 /// route their live-push through here, releasing the SAME real agent.
+///
+/// An answer that cannot be read as a choice of the permission gate's options
+/// releases nothing: the question stays parked for the operator and the
+/// delivery fails.
 async fn release_parked_question(
     acp_client: &RestAcpClient,
     registry: &ParkedQuestionRegistry,
     session_id: &str,
     answer: &str,
 ) -> RunningAgentResult<()> {
-    let parked = registry.take_parked(session_id).ok_or_else(|| {
+    let parked = registry.parked_for(session_id).ok_or_else(|| {
         RunningAgentError::not_supported(format!(
             "no blocking question parked for session {session_id} to release with answer {answer:?}"
         ))
     })?;
-
-    // Map the delivered answer onto the ACP permission mechanism: an answer
-    // approves the operation, so select the recorded allow option. (A dedicated
-    // deny path would map onto `BlockingAnswer::Cancel`; the confirmation E2E
-    // only needs allow.)
-    let blocking_answer = match parked.allow_option_id.clone() {
-        Some(option_id) => BlockingAnswer::SelectOption(option_id),
-        None => BlockingAnswer::Cancel,
+    // The Manager's answer arrives framed for the agent (`[from: Manager]`,
+    // perhaps after the multi-participant preamble); the gate is released on
+    // what the answerer said, not on the framing.
+    let said = ah_rest_api_contract::attributed_message_body(answer);
+    let blocking_answer = answer_selection(&parked, said).ok_or_else(|| {
+        RunningAgentError::not_supported(format!(
+            "the answer {answer:?} neither names an option of permission gate {} nor approves or refuses it",
+            parked.request_id
+        ))
+    })?;
+    // Consume the park only once the answer is known to release it, so an
+    // unreadable answer leaves it for the operator. A delivery racing this one
+    // finds it gone.
+    let Some(parked) = registry.take_parked_request(session_id, &parked.request_id) else {
+        return Err(RunningAgentError::not_supported(format!(
+            "blocking question {} for session {session_id} was released by another delivery",
+            parked.request_id
+        )));
     };
 
     let released = acp_client.answer_question(&parked.request_id, blocking_answer).await;
@@ -179,6 +199,93 @@ async fn release_parked_question(
         )));
     }
     Ok(())
+}
+
+/// The first words that refuse a permission gate, compared case-insensitively
+/// with the answer's first word(s) (`specs/Agent-Question-Automation.md`
+/// § "Answering a permission gate", rule 2).
+const REFUSALS: &[&str] = &[
+    "no", "deny", "reject", "don't", "dont", "do not", "never", "stop", "cancel",
+];
+
+/// The first words that approve a permission gate (rule 3).
+const APPROVALS: &[&str] = &[
+    "yes", "allow", "approve", "proceed", "ok", "okay", "go", "sure", "confirm",
+];
+
+/// Map a delivered `answer` onto the option of `parked` it chooses
+/// (`specs/Agent-Question-Automation.md` § "Answering a permission gate"):
+///
+/// 1. an answer naming an offered option by id or label selects it;
+/// 2. a refusal denies the gate: `reject_once`, else another reject option,
+///    else the request is cancelled;
+/// 3. an approval allows it once: `allow_once`, never `allow_always` unless
+///    named (a gate offering no `allow_once` is not approved by it);
+/// 4. anything else chooses nothing (`None`).
+///
+/// A question that is not a permission gate (its options carry no permission
+/// kind) keeps the rule it has always had after rule 1: its recommended
+/// option, else its first.
+pub fn answer_selection(parked: &ParkedQuestion, answer: &str) -> Option<BlockingAnswer> {
+    let options = &parked.question.options;
+    let wanted = answer.trim();
+    if wanted.is_empty() {
+        return None;
+    }
+    if let Some(id) = options
+        .iter()
+        .find(|option| {
+            option.id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(wanted))
+                || option.label.trim().eq_ignore_ascii_case(wanted)
+        })
+        .and_then(option_id)
+    {
+        return Some(BlockingAnswer::SelectOption(id));
+    }
+    if !SessionAgentQuestionOption::is_permission_gate(options) {
+        return parked.allow_option_id.clone().map(BlockingAnswer::SelectOption);
+    }
+    let with_kind = |kind: PermissionOptionKind| {
+        options
+            .iter()
+            .find(|option| option.permission == Some(kind))
+            .and_then(option_id)
+    };
+    match first_word_verdict(wanted)? {
+        false => Some(
+            with_kind(PermissionOptionKind::RejectOnce)
+                .or_else(|| with_kind(PermissionOptionKind::RejectAlways))
+                .map_or(BlockingAnswer::Cancel, BlockingAnswer::SelectOption),
+        ),
+        // `allow_always` grants more than this gate, so only naming it
+        // (rule 1) selects it.
+        true => with_kind(PermissionOptionKind::AllowOnce).map(BlockingAnswer::SelectOption),
+    }
+}
+
+/// Whether `answer` begins with a refusal (`Some(false)`) or an approval
+/// (`Some(true)`); `None` when it begins with neither. A refusal is checked
+/// first, so "no, go ahead" is not an approval.
+fn first_word_verdict(answer: &str) -> Option<bool> {
+    // A typographic apostrophe (`don’t`), which models often write, reads
+    // as the plain one.
+    let lowered = answer.to_lowercase().replace('\u{2019}', "'");
+    let starts_with_word = |word: &str| {
+        lowered.strip_prefix(word).is_some_and(|rest| {
+            rest.chars().next().is_none_or(|next| !next.is_alphanumeric() && next != '\'')
+        })
+    };
+    if REFUSALS.iter().any(|word| starts_with_word(word)) {
+        Some(false)
+    } else if APPROVALS.iter().any(|word| starts_with_word(word)) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+fn option_id(option: &SessionAgentQuestionOption) -> Option<String> {
+    option.id.clone()
 }
 
 /// A [`TaskController`] whose structured-prompt delivery RELEASES the session's parked
@@ -395,6 +502,7 @@ mod tests {
                     description: None,
                     preview: None,
                     recommended: Some(true),
+                    permission: None,
                 },
                 SessionAgentQuestionOption {
                     id: Some("reject_once".into()),
@@ -402,6 +510,7 @@ mod tests {
                     description: None,
                     preview: None,
                     recommended: Some(false),
+                    permission: None,
                 },
             ],
         }
@@ -480,5 +589,157 @@ mod tests {
             registry.is_empty(),
             "released question must revoke readiness"
         );
+    }
+
+    /// A permission gate as the ACP client parks one: each option carries
+    /// the permission kind it was offered as.
+    fn gate_question(kinds: &[(&str, &str, PermissionOptionKind)]) -> BlockingQuestion {
+        BlockingQuestion {
+            kind: SessionAgentQuestionKind::SingleChoice,
+            prompt: "Permission requested for tool call rm-1".into(),
+            options: kinds
+                .iter()
+                .map(|(id, label, kind)| SessionAgentQuestionOption {
+                    id: Some((*id).into()),
+                    label: (*label).into(),
+                    recommended: Some(kind.allows()),
+                    permission: Some(*kind),
+                    ..Default::default()
+                })
+                .collect(),
+        }
+    }
+
+    fn parked_on(question: BlockingQuestion) -> ParkedQuestion {
+        let registry = ParkedQuestionRegistry::new();
+        registry.park("sess", "req", &question);
+        registry.parked_for("sess").expect("parked")
+    }
+
+    fn selected(id: &str) -> Option<String> {
+        Some(id.to_string())
+    }
+
+    /// The answer's mapping onto a permission gate's options
+    /// (`specs/Agent-Question-Automation.md` § "Answering a permission
+    /// gate"): a named option is selected; a refusal denies (reject once,
+    /// else cancel); an approval allows once and never always; anything else
+    /// chooses nothing. A question that is not a gate keeps its recommended
+    /// fallback.
+    ///
+    /// @tag inbox-prioritization
+    /// @spec specs/Agent-Question-Automation.md#answering-a-permission-gate
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_an_answer_selects_the_gate_option_it_says() {
+        use PermissionOptionKind::{AllowAlways, AllowOnce, RejectAlways, RejectOnce};
+        let full = parked_on(gate_question(&[
+            ("allow_always", "Always Allow", AllowAlways),
+            ("allow", "Allow", AllowOnce),
+            ("reject", "Reject", RejectOnce),
+        ]));
+        let choice = |parked: &ParkedQuestion, answer: &str| match answer_selection(parked, answer)
+        {
+            Some(BlockingAnswer::SelectOption(id)) => Some(id),
+            Some(BlockingAnswer::Cancel) => Some("<cancel>".into()),
+            None => None,
+        };
+        for (answer, expected) in [
+            ("No, do not delete it.", selected("reject")),
+            ("  don't run that", selected("reject")),
+            ("Don\u{2019}t delete it", selected("reject")),
+            ("Deny.", selected("reject")),
+            ("Yes, delete it.", selected("allow")),
+            ("Proceed", selected("allow")),
+            ("always allow", selected("allow_always")),
+            ("reject", selected("reject")),
+            ("No, go ahead", selected("reject")),
+            ("Maybe later.", None),
+            ("nobody would mind", None),
+            ("", None),
+        ] {
+            assert_eq!(choice(&full, answer), expected, "answer {answer:?}");
+        }
+
+        // No reject option: a refusal cancels the request.
+        let allow_only = parked_on(gate_question(&[("allow", "Allow", AllowOnce)]));
+        assert_eq!(choice(&allow_only, "No"), Some("<cancel>".into()));
+        // Only a persistent reject: it is the refusal's option.
+        let reject_always = parked_on(gate_question(&[
+            ("allow", "Allow", AllowOnce),
+            ("never", "Never", RejectAlways),
+        ]));
+        assert_eq!(choice(&reject_always, "no"), selected("never"));
+        // Only a persistent allow: an approval does not take it.
+        let always_only = parked_on(gate_question(&[
+            ("allow_always", "Always Allow", AllowAlways),
+            ("reject", "Reject", RejectOnce),
+        ]));
+        assert_eq!(choice(&always_only, "Yes"), None);
+
+        // Not a gate: a named option, else the recommended one.
+        let plain = parked_on(confirmation_question());
+        assert_eq!(choice(&plain, "Deny"), selected("reject_once"));
+        assert_eq!(choice(&plain, "whatever"), selected("allow_once"));
+    }
+
+    /// A Manager "No" delivered to a session held on a permission gate
+    /// releases the held RPC with the reject option, and an answer that is
+    /// neither leaves the gate parked and its RPC held for the operator.
+    ///
+    /// @tag inbox-prioritization
+    /// @spec specs/Agent-Question-Automation.md#answering-a-permission-gate
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_a_no_denies_the_gate_and_an_unclear_answer_releases_nothing() {
+        let acp = RestAcpClient::with_config(crate::acp_client::RestAcpClientConfig {
+            auto_approve_permissions: false,
+            ..Default::default()
+        });
+        let registry = ParkedQuestionRegistry::new();
+        acp.set_question_park(Arc::new(registry.clone())).await;
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<BlockingAnswer>();
+        acp.insert_pending_question_for_test("req-7", tx).await;
+        registry.park(
+            "sess-7",
+            "req-7",
+            &gate_question(&[
+                ("allow", "Allow", PermissionOptionKind::AllowOnce),
+                ("reject", "Reject", PermissionOptionKind::RejectOnce),
+            ]),
+        );
+        let bridge = Arc::new(BlockingQuestionAgent::new(
+            "sess-7",
+            acp.clone(),
+            registry.clone(),
+        ));
+        let mut session = Session::live("sess-7", bridge);
+        session.set_inbox(Arc::new(NoopInbox));
+        session.set_awaiting_input(true);
+
+        // The Manager's delivery path: its answer reaches the bridge framed
+        // with its `[from: Manager]` header (`ManagerDelivery::deliver_answer`).
+        let manager =
+            || ah_rest_api_contract::Participant::from_deliverer(SessionDeliverer::Manager);
+        assert!(
+            session.deliver_as("Let me think.", manager()).await.is_err(),
+            "an unreadable answer is not delivered"
+        );
+        assert!(rx.try_recv().is_err(), "the RPC is still held");
+        assert!(acp.has_pending_question("req-7").await);
+        assert!(
+            registry.parked_for("sess-7").is_some(),
+            "the gate stays parked"
+        );
+
+        session
+            .deliver_as("No, do not delete it.", manager())
+            .await
+            .expect("a refusal is delivered");
+        match rx.await.expect("the RPC was released") {
+            BlockingAnswer::SelectOption(id) => assert_eq!(id, "reject"),
+            other => panic!("expected the reject option, got {other:?}"),
+        }
+        assert!(registry.is_empty());
     }
 }

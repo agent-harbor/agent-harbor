@@ -20,6 +20,7 @@
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
 
+use ah_process_output::{ReliableOutput, ReliableWaitWithOutput};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -996,7 +997,7 @@ fn create_minimal_pack(host_repo: &Path, object_ids: &BTreeSet<String>, path: &P
             writeln!(stdin, "{oid}").context("writing object id to pack-objects")?;
         }
     }
-    let output = child.wait_with_output().context("waiting for Git pack-objects")?;
+    let output = child.reliable_wait_with_output().context("waiting for Git pack-objects")?;
     ensure!(
         output.status.success(),
         "Git pack-objects failed for {}: {}",
@@ -2055,7 +2056,7 @@ fn git_config_bool(repo: &Path, key: &str, default: bool) -> Result<bool> {
     let mut command = git_command(repo);
     command.args(["config", "--bool", "--get", key]);
     let output = command
-        .output()
+        .reliable_output()
         .with_context(|| format!("reading Git config {key} in {}", repo.display()))?;
     if output.status.success() {
         match output_text(output, "reading Git boolean config")?.as_str() {
@@ -2479,7 +2480,7 @@ fn git_output_os(repo: &Path, args: &[OsString], input: Option<&[u8]>) -> Result
             .context("writing Git command stdin")?;
     }
     let output = child
-        .wait_with_output()
+        .reliable_wait_with_output()
         .with_context(|| format!("waiting for {command_description}"))?;
     ensure!(
         output.status.success(),
@@ -2529,7 +2530,7 @@ fn sanitized_git_command() -> Command {
 fn run_checked(mut command: Command, operation: &str) -> Result<Output> {
     let description = format!("{command:?}");
     let output = command
-        .output()
+        .reliable_output()
         .with_context(|| format!("{operation}: starting {description}"))?;
     ensure!(
         output.status.success(),
@@ -2632,7 +2633,7 @@ mod tests {
             .env("GIT_AUTHOR_DATE", "2001-02-03T04:05:06Z")
             .env("GIT_COMMITTER_DATE", "2001-02-03T04:05:06Z");
         let description = format!("{command:?}");
-        let output = command.output().unwrap_or_else(|error| {
+        let output = command.reliable_output().unwrap_or_else(|error| {
             panic!(
                 "{operation}: start {description}: {error}; full log: {}",
                 log.path().display()
@@ -2664,7 +2665,7 @@ mod tests {
         let mut command = sanitized_git_command();
         command.arg("-C").arg(repo).args(args);
         let description = format!("{command:?}");
-        let output = command.output().unwrap_or_else(|error| {
+        let output = command.reliable_output().unwrap_or_else(|error| {
             panic!(
                 "start expected-failure Git command {description}: {error}; full log: {}",
                 log.path().display()
@@ -2787,6 +2788,7 @@ mod tests {
         mode: &str,
         contents: &[u8],
     ) -> String {
+        use ah_process_output::ReliableWaitWithOutput;
         let mut command = sanitized_git_command();
         command
             .arg("-C")
@@ -2802,7 +2804,7 @@ mod tests {
             .expect("open git hash-object stdin")
             .write_all(contents)
             .expect("write git hash-object stdin");
-        let output = child.wait_with_output().expect("wait for git hash-object");
+        let output = child.reliable_wait_with_output().expect("wait for git hash-object");
         assert!(
             output.status.success(),
             "git hash-object failed: {}; full log: {}",
@@ -4170,7 +4172,7 @@ mod tests {
             let symbolic = {
                 let mut command = sanitized_git_command();
                 command.arg("-C").arg(generated_repo).args(["symbolic-ref", "--quiet", "HEAD"]);
-                let output = command.output().expect("query detached HEAD");
+                let output = command.reliable_output().expect("query detached HEAD");
                 log.record(format!(
                     "detached HEAD query for {}: {:?}",
                     generated_repo.display(),

@@ -41,6 +41,7 @@
 //! discovered resource's [`DiscoveredResource::teardown_rank`], and
 //! [`ResourceProvider::destroy_all`] applies it.
 
+use ah_process_output::ReliableOutput;
 use std::time::SystemTime;
 
 use ah_fs_snapshots_traits::{Error, Result};
@@ -395,7 +396,7 @@ impl CommandRunner for SystemCommandRunner {
     fn run(&self, program: &str, args: &[&str]) -> CommandResult {
         CommandResult::from_output(
             program,
-            std::process::Command::new(program).args(args).output(),
+            std::process::Command::new(program).args(args).reliable_output(),
         )
     }
 

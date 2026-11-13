@@ -326,7 +326,7 @@ mod unix_only {
 
     fn do_unmount(client: &DaemonClient) -> Result<()> {
         client
-            .unmount_agentharborfs_fuse()
+            .unmount_agentharborfs_fuse(b"")
             .map_err(|e| anyhow::anyhow!("daemon unmount failed: {e}"))?;
         writeln!(io::stdout(), "AgentHarborFS FUSE mount unmounted")?;
         Ok(())
@@ -334,7 +334,7 @@ mod unix_only {
 
     fn do_status(client: &DaemonClient, json: bool, allow_not_ready: bool) -> Result<()> {
         let status = client
-            .status_agentharborfs_fuse()
+            .status_agentharborfs_fuse(b"")
             .map_err(|e| anyhow::anyhow!("daemon status failed: {e}"))?;
         let state = print_fuse_status(&status, json)?;
         if state != AgentHarborFsFuseState::Running && !allow_not_ready {
@@ -591,6 +591,10 @@ mod unix_only {
                 opts.prefer_native_snapshots
             ),
             AgentHarborFsFuseBackstore::RamDisk(opts) => format!("RamDisk({}MiB)", opts.size_mb),
+            AgentHarborFsFuseBackstore::Overlay(opts) => format!(
+                "Overlay(lower_root={})",
+                String::from_utf8_lossy(&opts.root)
+            ),
         }
     }
 } // mod unix_only

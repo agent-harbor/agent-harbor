@@ -15,6 +15,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::Write;
@@ -139,7 +140,7 @@ fn build_workspace_binary(binary: WorkspaceBinary) {
     let output = Command::new(&cargo)
         .args(args)
         .current_dir(workspace_root())
-        .output()
+        .reliable_output()
         .unwrap_or_else(|err| {
             panic!(
                 "failed to run `{} {}` for required test binary `{}`: {err}",

@@ -1,6 +1,6 @@
 # Latency bench for the talker + brain conductor
 
-<!-- cspell:ignore afconvert bargein deepdml nosmart utilisation memorystatus noloop minicpm -->
+<!-- cspell:ignore afconvert bargein deepdml nosmart utilisation memorystatus noloop minicpm mdworker -->
 
 `bench.py` runs the conductor (`../conductor`) in file mode over a matrix of
 named presets, `--repeat N` times each, keeps every run's JSON latency report
@@ -164,6 +164,21 @@ VMP-M2 baseline taken there for comparisons. In this mode:
   (`brain_bench.plan`), and may start its Claude Code sessions on m1-mini,
   one at a time, each ended after its run (Q3, decided 2026-11-07 by
   Zahary Karadjov);
+- the bench's caches on m1-mini are kept out of Spotlight (since
+  2026-11-12): a checkout's caches go under `cache.noindex/` at its root
+  (`CONDUCTOR_CACHE=<checkout>/cache.noindex/conductor`,
+  `LATENCY_CACHE=<checkout>/cache.noindex/latency`; the conductor venv is
+  about 2.5 GB). Spotlight skips a folder whose name ends in `.noindex`
+  or starts with a dot (so the default caches, under `~/.cache`, are
+  skipped too), but no longer honours an empty `.metadata_never_index`
+  inside a folder on current macOS ([Eclectic Light, "Excluding folders
+  and files from Time Machine, Spotlight, and iCloud Drive"](https://eclecticlight.co/2024/07/09/excluding-folders-and-files-from-time-machine-spotlight-and-icloud-drive/)).
+  During the 2026-11-12 brain run, with the caches under the checkout
+  elsewhere, m1-mini's load rose from 13.8 to 77–127 with up to 16
+  `mdworker` processes, `mds` still at 70 % CPU afterwards: probably
+  Spotlight indexing the new checkout, not confirmed. On macOS `run.sh`
+  warns about a cache inside the checkout that no such folder covers, and
+  the repository's `.gitignore` ignores `/cache.noindex/`;
 - the checkers take the mode explicitly (`check_results.py`,
   `check_turn_results.py`, `check_stt_prompt_results.py`,
   `check_brain_results.py --host-mode m1-mini`)
@@ -189,7 +204,9 @@ Claude Code is not signed in there (`claude auth status`: `loggedIn` false,
 for the brain's pinned 2.1.272 and the desktop's 2.1.312), since the login
 keychain that holds its credentials cannot be read from an ssh session, and
 no login step may be taken for the bench. The plan's VMP-M3, M5 and M6
-sections have the details.
+sections have the details. 2026-11-12: signed in from a desktop-session
+tmux server, the brain bench was attempted and stopped by the account's
+weekly usage limit ("Brain: first useful event", "On m1-mini" below).
 
 ## Talker connections during the 2026-11-02 runs
 
@@ -592,6 +609,23 @@ conversation against the gpu talker and STT, partials every 0.5 s. Variants:
 | `early`       | `--brain-early`: the stable partial goes at once (`../conductor/README.md`, "Early partials") |
 | `early-facts` | early, and the brain started with `--prefetch-facts` (the repositories and their branches)    |
 
+A brain turn the provider refused for its usage limit is not an answer and
+not an unanswered result: the run failed outright. `brain.usage_limit`
+recognises it from claude-agent-acp's structured error (`data.errorKind`
+`rate_limit` on the `session/prompt` error) or, without one, from Claude
+Code's notice in place of the answer ("You've hit your weekly limit ·
+resets Nov 13 at 8pm (Europe/Sofia)"). The Claude Agent SDK has no
+separate kind for the usage limit, so any `rate_limit` counts, including
+an API rate limit that outlasted Claude Code's own retries: that turn
+failed too, and a retry right away would not fare better. The bench checks each brain's
+warm-up as soon as it starts and each run's turns, rejects the run, and
+stops at once with **exit 5**, printing the reset time the provider gave;
+it writes no export (resume with the same `--stamp` once the limit has
+reset). `check_brain_results.py` refuses an export in which an accepted
+run's turn is such a refusal. The bench's other exits: 2 another bench holds
+the lock, 3 the hosts were not ready (or m1-mini's memory pressure turned
+critical), 4 a run was rejected `--attempts` times.
+
 Every run records both hosts' load and is accepted only inside
 `guard.IdleThreshold`, as for `bench.py`; the brain's turn is broken down
 into model, tool, hook and other time from timestamps (`../brain/README.md`,
@@ -635,7 +669,8 @@ Ways to cut it, with the estimate and how it was made:
 | Warm read-only fork per question                             | little latency (the session is already warm); isolation and parallel partial work | prompt → first update 0.93–1.12 s, before the first model call 0.07–0.08 s              |
 | No user hooks in the brain's session                         | 0.1–0.4 s per turn                                                                | `hook_execution_complete` totals (Stop 0.06–0.35 s, UserPromptSubmit 0.06–0.07 s)       |
 
-**On m1-mini (`--host-mode m1-mini`; not run, 2026-11-08).** The operator
+**On m1-mini (`--host-mode m1-mini`; not run, 2026-11-08; attempted and
+stopped, 2026-11-12, see below).** The operator
 allowed this bench's Claude Code sessions on m1-mini (Q3, decided
 2026-11-07 by Zahary Karadjov: one at a time, each ended after its run,
 nothing left running, no other agent work there, no audio or microphone).
@@ -658,6 +693,18 @@ not signed in on m1-mini (`claude auth status --json`: `loggedIn` false,
 an ssh session cannot read (`security show-keychain-info`: "User
 interaction is not allowed"). No login step may be taken for the bench, so
 it waits for the operator (the plan's VMP-M5, "m1-mini").
+
+Attempted on 2026-11-12 (stamp `20261112-m1-brain`), from a desktop-session
+tmux server where Claude Code was signed in (the operator's answer to Q9):
+the account had hit its weekly usage limit, and the warm-up and question of
+each of the 4 runs made came back as "You've hit your weekly limit · resets
+Nov 13 at 8pm (Europe/Sofia)" (the ACP `session/prompt` error "Internal
+error: …", stop reason `error`; the brain's telemetry, `api_error` with
+status 429). The bench of the time accepted them as unanswered runs; it was
+stopped after 4 runs and nothing was exported. The bench now stops on such
+a refusal (exit 5, above). m1-mini's 1-minute load during those runs was
+77–127 (13.8 before). The rerun is planned for after the reset, with the
+stamp and export dated on the rerun day (the plan's VMP-M5, "m1-mini").
 
 ## STT prompt: on-screen identifiers (VMP-M6)
 

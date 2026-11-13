@@ -4,6 +4,7 @@
 //! The SDS15 fixture scene: a private session with GTK 4 fixture windows
 //! (`fixtures/scene_app.py`) that the capture building block tests capture.
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -162,7 +163,7 @@ pub fn missing_prerequisite() -> Option<String> {
             "-c",
             "import gi; gi.require_version('Gtk', '4.0'); from gi.repository import Gtk",
         ])
-        .output()
+        .reliable_output()
         .map(|o| o.status.success())
         .unwrap_or(false);
     (!gtk).then(|| "python3 has no GTK 4 bindings (enter the Nix dev shell)".to_string())

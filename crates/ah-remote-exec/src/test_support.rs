@@ -24,6 +24,7 @@
 
 use crate::config::{RemoteHost, SshConfig};
 use ah_domain_types::OperatingSystem;
+use ah_process_output::ReliableOutput;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -95,7 +96,7 @@ fn sshd_accepts_config(sshd: &Path, host_key: &Path, fragment: &str) -> bool {
         .arg("-t")
         .arg("-f")
         .arg(&probe)
-        .output()
+        .reliable_output()
         .map(|o| o.status.success())
         .unwrap_or(false)
 }
@@ -111,6 +112,7 @@ pub struct LocalSshd {
     port: u16,
     username: String,
     user_key: PathBuf,
+    host_key: PathBuf,
     _dir: tempfile::TempDir,
 }
 
@@ -121,7 +123,7 @@ impl LocalSshd {
     /// unavailable or the server fails to come up — callers in environments
     /// without an sshd should surface that reason rather than silently passing.
     pub fn start() -> Result<Self, String> {
-        Self::start_with_session_env(&[])
+        Self::start_with(&[], &[])
     }
 
     /// Like [`start`](Self::start), but every session this server starts gets
@@ -135,6 +137,20 @@ impl LocalSshd {
     /// resolved `sshd` does not accept `SetEnv` (an older OpenSSH) or a value
     /// cannot be written into sshd_config (a `"`, `\` or control character).
     pub fn start_with_session_env(session_env: &[(String, String)]) -> Result<Self, String> {
+        Self::start_with(session_env, &[])
+    }
+
+    /// [`Self::start`] that also accepts each public key line in `extra` (an
+    /// OpenSSH `authorized_keys` line), besides the fixture's own user key:
+    /// a key minted by the code under test authenticates against this server
+    /// and no other.
+    pub fn start_with_authorized_keys(extra: &[&str]) -> Result<Self, String> {
+        Self::start_with(&[], extra)
+    }
+
+    /// [`Self::start_with_session_env`] and [`Self::start_with_authorized_keys`]
+    /// in one.
+    fn start_with(session_env: &[(String, String)], extra: &[&str]) -> Result<Self, String> {
         let dir = tempfile::tempdir().map_err(|e| format!("create tempdir: {e}"))?;
         let root = dir.path();
 
@@ -156,7 +172,13 @@ impl LocalSshd {
         let user_pub_path = PathBuf::from(format!("{}.pub", user_key.display()));
         let user_pub =
             std::fs::read(&user_pub_path).map_err(|e| format!("read user public key: {e}"))?;
-        std::fs::write(&authorized_keys, &user_pub)
+        let mut authorized = user_pub;
+        for line in extra {
+            authorized.extend_from_slice(b"\n");
+            authorized.extend_from_slice(line.trim().as_bytes());
+        }
+        authorized.extend_from_slice(b"\n");
+        std::fs::write(&authorized_keys, &authorized)
             .map_err(|e| format!("write authorized_keys: {e}"))?;
         set_mode(&authorized_keys, 0o600)?;
         set_mode(&user_key, 0o600)?;
@@ -263,6 +285,7 @@ impl LocalSshd {
             port,
             username,
             user_key,
+            host_key,
             _dir: dir,
         };
 
@@ -303,6 +326,15 @@ impl LocalSshd {
         &self.user_key
     }
 
+    /// This server's host public key, as an OpenSSH public key line: what a
+    /// client pins instead of disabling host-key checking.
+    pub fn host_public_key(&self) -> Result<String, String> {
+        let path = PathBuf::from(format!("{}.pub", self.host_key.display()));
+        std::fs::read_to_string(&path)
+            .map(|line| line.trim().to_string())
+            .map_err(|e| format!("read host public key {}: {e}", path.display()))
+    }
+
     /// A [`RemoteHost`] pointed at this server, using key-file auth.
     pub fn remote_host(&self) -> RemoteHost {
         RemoteHost::with_key_file(
@@ -341,7 +373,7 @@ fn keygen(key_path: &Path, comment: &str) -> Result<(), String> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .output()
+        .reliable_output()
         .map_err(|e| format!("spawn ssh-keygen ({}): {e}", ssh_keygen_binary().display()))?;
     if !status.status.success() {
         return Err(format!(

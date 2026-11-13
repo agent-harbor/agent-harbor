@@ -1171,10 +1171,10 @@ test-incremental-migration-embedding *args:
 test-rust-package-focused pkg *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single'"$(shift; {{quote-args}})"
 
-[doc("Run the LU-M3 attached-viewer tests (they need the attach-tui-seam feature)")]
+[doc("Run the LU-M3 and LU-M6 attached-viewer tests (they need the attach-tui-seam feature)")]
 [positional-arguments]
 test-live-upgrades-viewer *args: clean-ci-skipped-tests
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --features attach-tui-seam --profile single -E "binary(live_upgrades_m3)" '"$({{quote-args}})"
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --features attach-tui-seam --profile single -E "binary(live_upgrades_m3) | binary(viewer_runner_replacing_lu_m6)" '"$({{quote-args}})"
 
 # Live-Upgrades LU-AREQ7: what lets a build run beside the previous fleet
 # pin's, in both directions, through a daemon hand-over and its rollback. The
@@ -2267,15 +2267,22 @@ voice-models *args:
     python3 "{{root-dir}}/scripts/provision-voice-local-models.py" {{args}}
 
 # Get a Gemini API key for the voice PoC's cloud talker (VMP-M8), verify it
-# and seal it in the macOS login Keychain, where
-# PoC/voice-mode/keys/with-gemini-key reads it for the bench. Two routes:
-# `gcloud services api-keys create` (shows the account and project and asks
-# first) or Google AI Studio's key page; see PoC/voice-mode/keys/README.md.
-# The operator runs it from a terminal: the key is read with hidden input.
+# and seal it into metacraft-labs/infra's dev-credentials set
+# agent-harbor-voice with infra's sealing script ($MCL_INFRA_DIR, default
+# ~/m/dev/infra; FORCE=1 replaces an existing seal). The .age file it writes
+# must then be committed to infra by a pull request into live; once that and
+# ~/dotfiles have landed, home-switch deploys it to
+# ~/.config/metacraft/dev-credentials/agent-harbor-voice/gemini-api-key,
+# where PoC/voice-mode/keys/with-gemini-key reads it for the bench.
+# `--store local-file` writes that file directly instead. Two routes: gcloud
+# (reuses the key it made before, or creates one after showing the account
+# and project and asking) or Google AI Studio's key page; see
+# PoC/voice-mode/keys/README.md and `--help` for the exit statuses. Run it
+# from a terminal: a pasted key is read with hidden input.
 #
 # A shebang recipe, so it bypasses `set shell` (scripts/nix-env.sh) on
-# purpose: it needs only bash, curl, /usr/bin/security and the operator's
-# own gcloud, and entering the repository's dev shell could start a long
+# purpose: it needs only bash, curl, the operator's own gcloud and infra's
+# sealing script with its tools (age, jq, nix-instantiate), and entering the repository's dev shell could start a long
 # Nix build before the operator is even asked anything.
 [doc("Get, verify and seal the voice PoC's Gemini API key (VMP-M8)")]
 [positional-arguments]
@@ -4731,6 +4738,16 @@ test-linux-background-artifacts package appimage deb rpm:
 # Validate that CI collects Nix store garbage only when the runner is short of space.
 test-ci-reclaim-nix-store:
     @"{{root-dir}}/tests/ci-reclaim-nix-store-test"
+
+# Validate the public release channel probe against recorded channel responses.
+test-check-public-channels:
+    @"{{root-dir}}/tests/check-public-channels-test"
+
+# Report the version each public release channel serves (default: latest tag).
+# Probes the live channels anonymously; exits non-zero if any lags or is unreadable.
+[positional-arguments]
+check-public-channels *args:
+    @"{{root-dir}}/scripts/check-public-channels.sh" "$@"
 
 # Validate that every Windows ah.exe build compiles whisper.cpp's ggml portably.
 test-windows-ggml-portable:

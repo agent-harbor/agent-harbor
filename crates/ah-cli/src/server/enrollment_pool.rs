@@ -1680,6 +1680,39 @@ pub(crate) fn executor_workspace_state()
     }))
 }
 
+/// The guest-session router of enrollment `name` (Batch K2c-1): one per
+/// enrollment for the life of the process, so its guests outlive a reconnect.
+async fn guest_session_router(
+    name: &str,
+    entry: &EnrollmentEntry,
+    live: Arc<RwLock<Option<LiveConnection>>>,
+    runtime: &crate::server::guest_sessions::config::SessionRuntime,
+    config: crate::server::guest_sessions::config::GuestRuntimeConfig,
+) -> Arc<crate::server::guest_sessions::GuestSessionServices> {
+    use crate::server::guest_sessions::{GuestSessionOptions, GuestSessionServices};
+    static ROUTERS: std::sync::OnceLock<
+        tokio::sync::Mutex<std::collections::HashMap<String, Arc<GuestSessionServices>>>,
+    > = std::sync::OnceLock::new();
+    let mut routers = ROUTERS.get_or_init(Default::default).lock().await;
+    if let Some(router) = routers.get(name) {
+        return router.clone();
+    }
+    let mut options = GuestSessionOptions::without_runtime(config);
+    options.server_url = Some(entry.remote_server.clone());
+    options.recording_tokens = Some(Arc::new(
+        crate::server::recording_credentials::FleetRecordingCredentials::new(live),
+    ));
+    options.extras_bundle_base64 = std::env::var(crate::agent::extras_remote::EXTRAS_BUNDLE_ENV)
+        .ok()
+        .filter(|bundle| !bundle.trim().is_empty());
+    if let crate::server::guest_sessions::config::SessionRuntime::Misconfigured(reason) = runtime {
+        options.misconfigured = Some(reason.clone());
+    }
+    let router = GuestSessionServices::start(options).await;
+    routers.insert(name.to_string(), router.clone());
+    router
+}
+
 /// Borrowed view of [`TaskChannels`] for the duration of one connection.
 struct DriveHandles<'a> {
     status: &'a Arc<RwLock<EnrollmentRuntimeStatus>>,
@@ -1727,6 +1760,14 @@ async fn drive_connection(
     let operation_feature = operation_runner.feature();
     features.retain(|feature| feature.name != operation_feature.name);
     features.push(operation_feature);
+    // Batch K2c-1: where this host runs its sessions. Unset (the default) is
+    // exactly the code path below; `guest` forwards every session-scoped verb
+    // into a guest of the session's own, and withdraws what a guest-mode host
+    // cannot serve yet (a task operation's program would run on the host).
+    let (session_runtime, guest_config) = crate::server::guest_sessions::config::configured();
+    if session_runtime.is_guest() {
+        crate::server::guest_sessions::withdraw_guest_unsupported_features(&mut features);
+    }
 
     match send_hello_and_await_ack(name, conn, &hello_ident, features).await {
         Ok(HelloOutcome::Accepted) => {}
@@ -1854,6 +1895,14 @@ async fn drive_connection(
     {
         workspace_state.protect(state_dir.to_path_buf());
     }
+    let guest_router = if session_runtime.is_guest() {
+        Some(
+            guest_session_router(name, entry, (*live).clone(), &session_runtime, guest_config)
+                .await,
+        )
+    } else {
+        None
+    };
     let mut in_vm_services = crate::server::in_vm_local_services::InVmLocalServices::new()
         .with_server_url(entry.remote_server.clone())
         .with_vm_id(hello_ident.executor_id.clone())
@@ -1879,9 +1928,16 @@ async fn drive_connection(
     // single socket write on the connection that carried the request — so a
     // mid-run reconnect discarded finished work. The store comes from the
     // enrollment task, so it outlives this connection.
+    // In guest mode the router, never `InVmLocalServices`, serves the
+    // session-scoped verbs: nothing session-scoped runs on the host (D3).
+    let session_services: Arc<dyn crate::server::pull_rpc_dispatcher::LocalServices> =
+        match guest_router {
+            Some(router) => router,
+            None => Arc::new(in_vm_services),
+        };
     let dispatcher_services: Arc<dyn crate::server::pull_rpc_dispatcher::LocalServices> = Arc::new(
         crate::server::agent_result_retention::RetainingLocalServices::new(
-            Arc::new(in_vm_services),
+            session_services,
             (*agent_results).clone(),
         ),
     );
@@ -2408,11 +2464,32 @@ async fn advertised_features(
     // managed-class issuance's shape is trusted (D4), and placement reads it
     // for nothing else; appended after the manifest merge so a manifest
     // cannot claim a guest runtime the daemon does not run.
-    let session_shape =
-        ah_domain_types::executor_features::session_shape::SessionShape::Bare.to_feature();
-    features.retain(|f| f.name != session_shape.name);
-    features.push(session_shape);
+    //
+    // Batch K2c-1: a guest-mode host still reports `bare` (it reports `guest`
+    // only from K2c-2, once its runtime is ready), and withdraws what it does
+    // not serve yet.
+    //
+    // This executor also understands `EndSession` (D8), so the gateway
+    // delivers it the end of every session placed here (`sessions.end`).
+    let (session_runtime, _) = crate::server::guest_sessions::config::configured();
+    crate::server::guest_sessions::apply_session_runtime_to_hello(&mut features, &session_runtime);
     features
+}
+
+/// The `sessions.end` feature (Executor-Enrollment §6.8, Batch K2c-1): this
+/// executor understands `EndSession`.
+pub fn session_end_feature() -> ah_domain_types::executor_features::FeatureDescriptor {
+    use ah_domain_types::executor_features::{
+        FeatureDescriptor, FeatureHealth, FeatureName, FeatureScope,
+    };
+    FeatureDescriptor {
+        name: FeatureName::new(ah_executor_control_proto::SESSION_END_FEATURE)
+            .expect("sessions.end is a valid feature name"),
+        version: ah_executor_control_proto::SESSION_END_FEATURE_VERSION.to_string(),
+        attributes: std::collections::BTreeMap::new(),
+        scope: FeatureScope::SystemWide,
+        health: FeatureHealth::Available,
+    }
 }
 
 /// The runner of task operations' programs for `entry`'s organization, with
@@ -3825,6 +3902,8 @@ pub mod production_connector {
 
     #[cfg(test)]
     mod tests {
+        #[cfg(unix)]
+        use ah_process_output::ReliableOutput;
         use std::path::{Path, PathBuf};
 
         use super::{
@@ -4484,7 +4563,7 @@ pub mod production_connector {
                         .args(["--exact", &test_path, "--nocapture", "--test-threads=1"])
                         .env(PERMISSIVE_UMASK_CHILD_ENV, &test_path)
                         .env(PERMISSIVE_UMASK_DONE_ENV, &done)
-                        .output()
+                        .reliable_output()
                         .expect("spawn the permissive-umask child");
                 assert!(
                     output.status.success() && done.exists(),

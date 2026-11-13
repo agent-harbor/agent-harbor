@@ -2,6 +2,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use ah_process_output::ReliableOutput;
 use anyhow::Context;
 #[cfg(target_os = "linux")]
 use ci_skip_tracker::skip_in_ci_result;
@@ -96,8 +97,9 @@ fn parse_agentharborfs_fskit_mounts(mount_output: &str) -> Vec<String> {
 
 #[cfg(target_os = "macos")]
 fn agentharborfs_fskit_mounts() -> anyhow::Result<Vec<String>> {
+    use ah_process_output::ReliableOutput;
     let output = StdCommand::new("mount")
-        .output()
+        .reliable_output()
         .context("failed to enumerate mounted filesystems")?;
     anyhow::ensure!(
         output.status.success(),
@@ -225,7 +227,7 @@ fn git_snapshot_scenario_runs_successfully() -> anyhow::Result<()> {
         .env("GIT_AUTHOR_EMAIL", "test@example.com")
         .env("GIT_COMMITTER_NAME", "test")
         .env("GIT_COMMITTER_EMAIL", "test@example.com")
-        .output()
+        .reliable_output()
         .context("failed to run harness driver git-snapshot scenario")?;
 
     assert!(
@@ -271,7 +273,7 @@ fn git_provider_matrix_runs_successfully() -> anyhow::Result<()> {
         .env("GIT_AUTHOR_EMAIL", "test@example.com")
         .env("GIT_COMMITTER_NAME", "test")
         .env("GIT_COMMITTER_EMAIL", "test@example.com")
-        .output()
+        .reliable_output()
         .context("failed to run harness driver provider-matrix git")?;
 
     fs_snapshots_test_harness::assert_provider_matrix_success(&output);
@@ -327,7 +329,8 @@ fn agentharborfs_fuse_daemon_readiness_check() -> anyhow::Result<()> {
     }
 
     let client = DaemonClient::with_socket_path(harness.socket_path());
-    let status = match client.status_agentharborfs_fuse() {
+    let harness_mount_bytes = harness.mount_point().to_string_lossy().into_owned().into_bytes();
+    let status = match client.status_agentharborfs_fuse(&harness_mount_bytes) {
         Ok(status) => status,
         Err(err) => {
             info!("Skipping AgentHarborFS readiness check: {err}");
@@ -353,7 +356,7 @@ fn agentharborfs_fuse_daemon_readiness_check() -> anyhow::Result<()> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let mut last_state = status.state;
     while std::time::Instant::now() < deadline {
-        match client.status_agentharborfs_fuse() {
+        match client.status_agentharborfs_fuse(&harness_mount_bytes) {
             Ok(s) => {
                 last_state = s.state;
                 if AgentHarborFsFuseState::from_code(s.state) != AgentHarborFsFuseState::Running {
@@ -400,7 +403,7 @@ fn zfs_snapshot_scenario_runs_successfully() -> anyhow::Result<()> {
     let driver = assert_driver_exists()?;
     let output = StdCommand::new(driver)
         .arg("zfs-snapshot")
-        .output()
+        .reliable_output()
         .context("failed to run harness driver zfs-snapshot scenario")?;
 
     assert!(
@@ -438,7 +441,7 @@ fn zfs_provider_matrix_runs_successfully() -> anyhow::Result<()> {
         .arg("provider-matrix")
         .arg("--provider")
         .arg("zfs")
-        .output()
+        .reliable_output()
         .context("failed to run harness driver provider-matrix zfs")?;
 
     fs_snapshots_test_harness::assert_provider_matrix_success(&output);
@@ -487,7 +490,7 @@ fn btrfs_snapshot_scenario_runs_successfully() -> anyhow::Result<()> {
     let driver = assert_driver_exists()?;
     let output = StdCommand::new(driver)
         .arg("btrfs-snapshot")
-        .output()
+        .reliable_output()
         .context("failed to run harness driver btrfs-snapshot scenario")?;
 
     assert!(
@@ -525,7 +528,7 @@ fn btrfs_provider_matrix_runs_successfully() -> anyhow::Result<()> {
         .arg("provider-matrix")
         .arg("--provider")
         .arg("btrfs")
-        .output()
+        .reliable_output()
         .context("failed to run harness driver provider-matrix btrfs")?;
 
     fs_snapshots_test_harness::assert_provider_matrix_success(&output);
@@ -861,7 +864,7 @@ fn agentharborfs_fuse_provider_matrix_linux() -> anyhow::Result<()> {
         .arg("--provider")
         .arg("agentharborfs")
         .env("AGENTHARBORFS_TRANSPORT", "fuse")
-        .output()
+        .reliable_output()
         .context("failed to run harness driver provider-matrix agentharborfs (fuse)")?;
 
     assert!(
@@ -1092,7 +1095,7 @@ fn agentharborfs_interpose_provider_matrix_linux() -> anyhow::Result<()> {
         .arg("agentharborfs")
         .env("AGENTHARBORFS_TRANSPORT", "interpose")
         .env("LD_PRELOAD", &shim_path)
-        .output()
+        .reliable_output()
         .context("failed to run harness driver provider-matrix agentharborfs (interpose)")?;
 
     assert!(
@@ -1110,6 +1113,7 @@ fn agentharborfs_interpose_provider_matrix_linux() -> anyhow::Result<()> {
 #[cfg(target_os = "windows")]
 #[test]
 fn agentharborfs_provider_matrix_windows() -> anyhow::Result<()> {
+    use ah_process_output::ReliableOutput;
     use std::path::PathBuf;
 
     let cwd = std::env::current_dir().context("failed to resolve current directory")?;
@@ -1132,7 +1136,7 @@ fn agentharborfs_provider_matrix_windows() -> anyhow::Result<()> {
         .arg("agentharborfs")
         .env("AGENTHARBORFS_TRANSPORT", "fuse")
         .env("AGENTHARBORFS_CONTROL_PATH", control_path.as_os_str())
-        .output()
+        .reliable_output()
         .context("failed to run harness driver provider-matrix agentharborfs (windows)")?;
 
     assert!(
@@ -1176,7 +1180,7 @@ fn git_isolated_workspace_does_not_inherit_parent_dirty_state() -> anyhow::Resul
         let output = StdCommand::new("git")
             .args(args)
             .current_dir(&repo)
-            .output()
+            .reliable_output()
             .with_context(|| format!("failed to run git {args:?}"))?;
         anyhow::ensure!(
             output.status.success(),
@@ -1223,7 +1227,7 @@ fn git_isolated_workspace_does_not_inherit_parent_dirty_state() -> anyhow::Resul
     let status = StdCommand::new("git")
         .args(["status", "--porcelain"])
         .current_dir(&prepared.exec_path)
-        .output()
+        .reliable_output()
         .context("git status in prepared worktree")?;
     anyhow::ensure!(
         status.status.success(),
@@ -1241,7 +1245,7 @@ fn git_isolated_workspace_does_not_inherit_parent_dirty_state() -> anyhow::Resul
     let diff = StdCommand::new("git")
         .args(["diff", "HEAD"])
         .current_dir(&prepared.exec_path)
-        .output()
+        .reliable_output()
         .context("git diff HEAD in prepared worktree")?;
     anyhow::ensure!(
         diff.status.success(),

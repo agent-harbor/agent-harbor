@@ -39,6 +39,7 @@ import {
 } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
 import { getLiveClock } from '~/services/clock';
 import { apiClient } from '../lib/api';
+import { createViewingHeartbeat } from '../lib/viewing-heartbeat';
 import { currentRequestScope } from '../state/live-store';
 import { SessionContext } from './SessionContext';
 
@@ -336,6 +337,16 @@ export function InboxProvider(props: { children: JSX.Element }) {
     },
     refresh,
   };
+
+  // The item on screen holds its place with the Manager while the tab is
+  // visible: the viewing heartbeat (specs/Manager-Agent.md § The evaluation
+  // scheduler, "What holds an item: viewer heartbeats"). The task page and the
+  // item reached from the bell's list are both "the item on screen".
+  if (!isServer) {
+    const viewing = createViewingHeartbeat(sessionId => apiClient.putSessionViewing(sessionId));
+    createEffect(() => viewing.show(value.current()?.session.id ?? null));
+    onCleanup(() => viewing.stop());
+  }
 
   return <InboxContext.Provider value={value}>{props.children}</InboxContext.Provider>;
 }

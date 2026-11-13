@@ -64,3 +64,4 @@ tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+ah-process-output = { workspace = true }

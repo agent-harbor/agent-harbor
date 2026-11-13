@@ -262,6 +262,9 @@ pub enum SessionViewerMouseAction {
     /// Click on `N% ctx`: open the context breakdown popup
     /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ3).
     OpenContextBreakdown,
+    /// Click on the cost or the spending-rate segment: open the cost popup
+    /// (SVSB-AREQ6, SVSB-AREQ10).
+    OpenCostPopup,
 }
 
 /// What the live recorder's native status row shows besides the session
@@ -624,6 +627,12 @@ pub struct SessionViewerViewModel {
     /// is attached (standalone native renders), which hides `N% ctx`.
     pub footer_context_percent: Option<u8>,
 
+    /// The cost and spending-rate segments (SVSB-AREQ6, SVSB-AREQ10), set like
+    /// [`Self::footer_context_percent`] from the co-owned Agent Activity
+    /// model's usage source, each frame (the rate moves with the clock).
+    /// `None` hides both.
+    pub footer_cost: Option<crate::view_model::context_breakdown::CostSegment>,
+
     /// Whether the `?` keyboard-shortcut help modal is open. Mirrors the Agent
     /// Activity view so both views expose the same `?` help affordance.
     pub show_shortcut_help: bool,
@@ -757,6 +766,7 @@ impl SessionViewerViewModel {
             pending_seek: None,
             scrub_grid: None,
             footer_context_percent: None,
+            footer_cost: None,
             show_shortcut_help: false,
             moment_fs_correlation: Vec::new(),
         }
@@ -1791,6 +1801,19 @@ impl SessionViewerViewModel {
         self.footer_context_percent = pct;
     }
 
+    /// The cost and spending-rate segments, or `None` to hide them.
+    pub fn footer_cost(&self) -> Option<&crate::view_model::context_breakdown::CostSegment> {
+        self.footer_cost.as_ref()
+    }
+
+    /// Set (or clear) the cost and spending-rate segments.
+    pub fn set_footer_cost(
+        &mut self,
+        cost: Option<crate::view_model::context_breakdown::CostSegment>,
+    ) {
+        self.footer_cost = cost;
+    }
+
     /// Whether the `?` shortcut-help modal is open.
     pub fn show_shortcut_help(&self) -> bool {
         self.show_shortcut_help
@@ -2387,6 +2410,8 @@ impl SessionViewerViewModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use ah_process_output::ReliableOutput;
     // Only the Unix-gated tmux tests below spawn external processes.
     #[cfg(unix)]
     use std::process::Command;
@@ -2413,7 +2438,7 @@ mod tests {
         use std::io::Write;
 
         // Cleanup any stale server on this socket
-        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).output();
+        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).reliable_output();
         std::thread::sleep(std::time::Duration::from_millis(100));
 
         // Create dashboard session with a named window
@@ -2500,7 +2525,7 @@ mod tests {
         let output = Command::new("sh")
             .arg("-c")
             .arg(&target_cmd)
-            .output()
+            .reliable_output()
             .expect("run target resolution");
         let target = String::from_utf8_lossy(&output.stdout).trim().to_string();
         writeln!(log, "resolved target: '{target}'").ok();
@@ -2512,7 +2537,7 @@ mod tests {
         // Verify list-clients works (no client attached in test, so empty)
         let clients_output = Command::new("tmux")
             .args(["-L", socket, "list-clients", "-F", "#{client_name}"])
-            .output()
+            .reliable_output()
             .expect("list clients");
         let clients = String::from_utf8_lossy(&clients_output.stdout).trim().to_string();
         writeln!(log, "clients: '{clients}'").ok();
@@ -2532,7 +2557,7 @@ mod tests {
         let full_output = Command::new("sh")
             .arg("-c")
             .arg(&cmd)
-            .output()
+            .reliable_output()
             .expect("run full switch command");
         writeln!(
             log,
@@ -2543,7 +2568,7 @@ mod tests {
         .ok();
 
         // Cleanup
-        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).output();
+        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).reliable_output();
 
         // Minimal success breadcrumb — the log file has full details.
         // (println! is disallowed by project clippy config)
@@ -2573,7 +2598,7 @@ mod tests {
         use std::io::Write;
 
         // Cleanup any stale server
-        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).output();
+        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).reliable_output();
         std::thread::sleep(std::time::Duration::from_millis(100));
 
         // Step 1: Simulate first dashboard run in session "old-dash"
@@ -2652,7 +2677,7 @@ mod tests {
                 "-v",
                 "@ah_dashboard_window",
             ])
-            .output()
+            .reliable_output()
             .expect("query stale option");
         let stale_value = String::from_utf8_lossy(&stale_output.stdout).trim().to_string();
         writeln!(log, "stale session value on old-dash: '{stale_value}'").ok();
@@ -2669,7 +2694,7 @@ mod tests {
         let output = Command::new("sh")
             .arg("-c")
             .arg(&target_cmd)
-            .output()
+            .reliable_output()
             .expect("run target resolution");
         let target = String::from_utf8_lossy(&output.stdout).trim().to_string();
         writeln!(log, "resolved target: '{target}'").ok();
@@ -2690,7 +2715,7 @@ mod tests {
         );
 
         // Cleanup
-        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).output();
+        let _ = Command::new("tmux").args(["-L", socket, "kill-server"]).reliable_output();
         let _ = writeln!(log, "PASSED");
     }
 

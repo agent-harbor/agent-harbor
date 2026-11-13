@@ -40,6 +40,7 @@
 //!
 //! [`EnrollmentPool`]: ah_cli::server::enrollment_pool::EnrollmentPool
 
+use ah_process_output::ReliableOutput;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -915,7 +916,7 @@ async fn test_enroll_install_promotes_auto_row_in_place() -> Result<()> {
         .arg("spiffe")
         .env("HOME", &host.root)
         .env("AH_HOME", &host.root)
-        .output()
+        .reliable_output()
         .context("run ah login --bootstrap-token-file")?;
     log.record(format!(
         "install status={:?}\nstdout={}\nstderr={}",

@@ -23,6 +23,7 @@
 // proof is visible in `cargo test -- --nocapture` output.
 #![allow(clippy::disallowed_methods)]
 
+use ah_process_output::ReliableOutput;
 use std::ffi::CString;
 use std::fs;
 use std::io::Read;
@@ -107,7 +108,7 @@ fn build_static_target(dir: &Path) -> Option<PathBuf> {
         ])
         .arg(&bin)
         .arg(&src)
-        .output();
+        .reliable_output();
 
     match out {
         Ok(o) if o.status.success() => Some(bin),
@@ -129,7 +130,7 @@ fn build_static_target(dir: &Path) -> Option<PathBuf> {
 /// PT_INTERP. Returns a human-readable description for the test log.
 fn assert_no_pt_interp(bin: &Path) {
     // readelf -l | grep INTERP must be empty.
-    if let Ok(out) = Command::new("readelf").arg("-l").arg(bin).output() {
+    if let Ok(out) = Command::new("readelf").arg("-l").arg(bin).reliable_output() {
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(
             !text.contains("INTERP") && !text.to_lowercase().contains("interpreter"),
@@ -137,7 +138,7 @@ fn assert_no_pt_interp(bin: &Path) {
         );
         eprintln!("target has NO PT_INTERP (confirmed via readelf -l)");
     }
-    if let Ok(out) = Command::new("file").arg(bin).output() {
+    if let Ok(out) = Command::new("file").arg(bin).reliable_output() {
         let text = String::from_utf8_lossy(&out.stdout);
         eprintln!("file: {}", text.trim());
         assert!(

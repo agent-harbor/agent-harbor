@@ -4,6 +4,26 @@
 
 When an agent executes a command that doesn't complete within a configurable timeout, the Anti-Halting Monitor analyzes all launched sub-processes to diagnose the issue and provide actionable feedback. The system uses a **diagnostic escalation ladder** with time budgets to balance responsiveness with diagnostic depth, and produces a **standardized evidence bundle** that agents and review tooling can reliably consume.
 
+### Authoritative Requirements
+
+#### AAH-AREQ1: Commands run through SIP-protected shells are observed through stackable-hooks' drop-in replacements `[status:approved]`
+
+Operator requirement (2026-11-11), verbatim: "This is already a known problem and one addressed
+at the stackable hooks level through a set of binaries that are shipped by stackable hooks which
+act as drop in replacement for the SIP-protected system binaries".
+
+Stated as an outcome: on macOS the live Anti-Halting Monitor observes what an agent runs through
+`/bin/sh` and `/bin/bash` — a helper or MCP server the agent starts through a shell, and an agent
+a wrapper launches through `/bin/sh -c 'exec …'` — because those protected system binaries are
+executed as the drop-in replacements `stackable-hooks` ships, which keep the command-trace shim
+([Command-Execution-Tracing.md](Command-Execution-Tracing.md) CET-AREQ1, § 7). The monitor does
+not fall back to "unobservable" for them, and the SIP state of the host does not matter.
+Rationale: a server the monitor cannot see speak is concluded as a stall, and an agent the
+monitor cannot see has no stall detected at all. Observed:
+`test_executor_launch_shape_monitors_the_agents_commands_only` and
+`test_an_acp_agent_s_commands_are_monitored_in_the_rest_shape`
+(`crates/ah-cli/tests/live_anti_halting_record.rs`) pass on macOS 26.5.1 with SIP enabled.
+
 ### Safety Invariants
 
 The anti-halting system is critical infrastructure. A bug in hang detection or recovery must never cause the system itself to hang or crash. All implementations MUST adhere to these invariants:
@@ -258,12 +278,23 @@ From then on the spawned container's guarantee holds again: anything those proce
 born inside the cgroup — `setsid()` and a double fork included — and `cgroup.kill` ends all of
 them atomically.
 
-- **Where the cgroup goes**: into the caller's **own** cgroup, read from `/proc/self/cgroup`'s
-  unified (`0::`) line. That is the only directory an unprivileged Agent Harbor is guaranteed
-  to be able to create a child of (under systemd, the session's delegated scope); the
-  `/sys/fs/cgroup/ah` root of `[anti_halting.process_grouping]` needs root. Moving a process
-  between cgroups also needs write access to the **common ancestor**'s `cgroup.procs`, which
-  holds because the target is a descendant of this process and so already inside that scope.
+- **Where the cgroup goes**: under the cgroup the tree's **root** is in, read from its
+  `/proc/<pid>/cgroup` unified (`0::`) line, and only the processes in that same cgroup are
+  moved. cgroup limits are hierarchical, so a child directory keeps every limit of the cgroup
+  the command was started in: caps an agent put around a command
+  (`systemd-run --user --scope -p TasksMax=… -p MemoryMax=…`) still apply after the takeover.
+  A member in a cgroup of its own (the scope's command, under a shell that is the tree's root)
+  stays there and is reached by the walk alone, and a root whose cgroup cannot be given
+  children gets no cgroup tier. Neither does a root already inside an earlier takeover's
+  cgroup: that cgroup covers it, and a directory nested in it would keep the earlier takeover
+  from removing its own. The cgroup never goes anywhere else, since that would lift
+  the command's caps (issue #684). An agent's commands run in the session's cgroup unless it
+  moved them, so that is usually where it goes, and it is a directory an unprivileged Agent
+  Harbor can create a child of (under systemd, the session's delegated scope; a scope the
+  agent made is its user's too); the `/sys/fs/cgroup/ah` root of
+  `[anti_halting.process_grouping]` needs root. Moving a process between cgroups also needs
+  write access to the **common ancestor**'s `cgroup.procs`, which is the root's cgroup: the
+  one a child was just created in.
 - **The gap adoption cannot close**: a descendant that forked and was already gone from the
   walk's view when the tree was listed is never moved. The adoption therefore re-lists and
   re-admits until a pass finds nothing new, and the identity-pinned PPID walk
@@ -271,7 +302,7 @@ them atomically.
   for the rest. This tier **adds** a cgroup to the walk rather than replacing it: the cgroup
   reaches what reparented away from the walk, the walk reaches what was outside the cgroup
   when it was made.
-- **Best effort**: a host with no cgroup v2, no delegation of the session's own cgroup, or a
+- **Best effort**: a host with no cgroup v2, no delegation of the root's cgroup, or a
   read-only `/sys/fs/cgroup` gets no cgroup tier and is contained by the walk alone. That is
   reported at `DEBUG`, never silently treated as containment.
 - **A name that is already taken by a cgroup holding processes is refused**, because
@@ -1933,6 +1964,9 @@ relays every trace notification to it, so no bridge shadows another.
   **started by the agent** (an agent-side process, below), and not inside an already-monitored
   command's tree. Every traced process started inside a command joins its tree (its output is
   the command's output); the diagnosis inspects the whole tree regardless.
+  The recorder's command-trace snapshot trigger and its `ah.command_exec` spans select their
+  commands by this same rule and implementation (`specs/AHR-Event-Fusion.md` § "How the shim
+  identifies top-level executions"), whether or not the session runs the monitor.
 - **Who the agent is.** _Agent-side_ processes — the agent's own runtime and the plumbing that
   launches it — are never commands:
   - the recorded command (started by the recorder, or by the command supervisor it starts);
@@ -2072,12 +2106,17 @@ relays every trace notification to it, so no bridge shadows another.
   `stackable-hooks` into anything the agent's processes execute (`exec_image_compat`;
   [Command-Execution-Tracing.md](Command-Execution-Tracing.md) § 7): an `arm64e` image the kernel
   runs with pointer authentication enabled (`/usr/bin/env`, `git`, `/bin/ls`, `/bin/dash`, …;
-  before macOS 26.5.1 the shells and plugin hosts ran with it disabled and were traced, while on
-  26.5.1 `/bin/sh`, `/bin/bash`, `/bin/zsh` and `perl` run with it enabled too, so a command a
-  system shell executes is not traced, and an agent recorded as a system shell gets no shim, so
-  the live monitor cannot observe its commands, with a warning saying so), an `arm64e` image whose
+  on macOS 26.5.1 `/bin/sh`, `/bin/bash`, `/bin/zsh` and `perl` as well), an `arm64e` image whose
   decision could not be observed, a foreign-architecture image, a Node.js single executable
-  application.
+  application. A protected system binary that Agent Harbor ships a drop-in replacement for
+  (`/bin/sh`, `/bin/bash`, the coreutils, …: the `sandbox-tools` package) is not withheld from
+  but **replaced**: the propagation hooks execute the replacement, which keeps the shim, and the
+  recorder and the ACP client start the replacement when the recorded command or the agent is
+  such a binary (AAH-AREQ1; [Command-Execution-Tracing.md](Command-Execution-Tracing.md) § 7,
+  "Drop-in replacements for the protected system binaries"). So an MCP server the agent starts
+  with `/bin/bash -c 'exec …'` is released at its first JSON-RPC message, and an agent a wrapper
+  starts with `/bin/sh -c 'exec "$0" "$@"' agent` has its commands monitored, on any Mac. A
+  protected binary with no replacement (`/bin/zsh`, `/bin/dash`) runs untraced.
   Such a process runs untraced instead of being killed; its start and end still come from its
   parent's spawn and wait hooks. The decision is observed on the image started suspended, inside
   the process about to execute it, so it never blocks that process: the kill is re-sent and the
@@ -3818,12 +3857,12 @@ A backgrounded process:
 
 3. **Crash-resilient orphan reaping (persistent lease journal + OS-level process association)**:
    Even if Agent Harbor (the recorder, supervisor, or daemon) crashes or is killed with `SIGKILL`, taken-over and session-spawned processes MUST still be recognized and reaped — either immediately by the kernel or by a restarted Agent Harbor instance:
-   - **Immediate kernel backstop (Windows & Linux cgroup)**: On Windows, Job Objects configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` terminate all contained processes immediately when the crashed owner's handle closes. On Linux with cgroup v2, all descendants remain trapped inside the cgroup the takeover adopted the tree into — a child of the Agent Harbor process's **own** cgroup, named in the lease — even after the owner dies.
+   - **Immediate kernel backstop (Windows & Linux cgroup)**: On Windows, Job Objects configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` terminate all contained processes immediately when the crashed owner's handle closes. On Linux with cgroup v2, all descendants remain trapped inside the cgroup the takeover adopted the tree into — a child of the cgroup the tree's root was in, named in the lease — even after the owner dies.
    - **Persistent lease record (`<state base>/run/leases/<session_id>.json`)**: Whenever a session starts or `BackgroundProcessManager` takes over a process (and whenever `ProcessTreeContainedProcess` / `walk::Walker` observes new descendant members), Agent Harbor atomically persists a lease record containing:
      - `session_id: Uuid`
      - `owner: ProcessIdentity` — `(pid, start_time)` of the owning Agent Harbor process
      - `boot_id: Option<String>` — the boot the lease was written in, so a `(pid, start_time)` pair cannot be read across a reboot (see below)
-     - `cgroup_paths: Vec<PathBuf>` — Linux cgroup v2 directories created for the session/processes, recorded from the containment handle at the moment a tree is taken over (`TreeContainment::cgroup_dir`). Only a cgroup containment tier creates one: the Linux tier does (see "Adopting an already-running tree" above), on a host that delegates the session's own cgroup; macOS has none, so the field is empty there.
+     - `cgroup_paths: Vec<PathBuf>` — Linux cgroup v2 directories created for the session/processes, recorded from the containment handle at the moment a tree is taken over (`TreeContainment::cgroup_dir`). Only a cgroup containment tier creates one: the Linux tier does (see "Adopting an already-running tree" above), on a host that delegates the cgroup the tree's root is in; macOS has none, so the field is empty there.
      - `tracked_members: Vec<ProcessIdentity>` — `(pid, start_time)` of every taken-over root and remembered descendant member
        The lease file, and the `<session_id>.lock` beside it, are deleted only after `BackgroundProcessManager::terminate_all()` confirms the tree is dead (or a sweep proves it).
 

@@ -27,6 +27,7 @@ use ah_domain_types::{
     AgentChoice, LogLevel, TaskExecution, TaskInfo, TaskState, ToolStatus, WorkspacePrepareOutput,
 };
 use ah_local_db::models::DraftRecord;
+use ah_process_output::ReliableOutput;
 use async_trait::async_trait;
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
@@ -67,6 +68,7 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::PrepareUpgrade(_) => "PrepareUpgrade",
         TaskManagerMessage::RunnerReplacing(_) => "RunnerReplacing",
         TaskManagerMessage::UpgradePrepared(_) => "UpgradePrepared",
+        TaskManagerMessage::RunnerReplacingAborted(_) => "RunnerReplacingAborted",
     }
 }
 
@@ -1524,7 +1526,7 @@ impl GenericLocalTaskManager {
         let git_check = Command::new("git")
             .args(["rev-parse", "--git-dir"])
             .current_dir(workspace_path)
-            .output()
+            .reliable_output()
             .map_err(|e| anyhow::anyhow!("Failed to check git repository: {}", e))?;
 
         if !git_check.status.success() {
@@ -1538,7 +1540,7 @@ impl GenericLocalTaskManager {
         let status_check = Command::new("git")
             .args(["status", "--porcelain"])
             .current_dir(workspace_path)
-            .output()
+            .reliable_output()
             .map_err(|e| anyhow::anyhow!("Failed to check git status: {}", e))?;
 
         let status_output = String::from_utf8_lossy(&status_check.stdout);
@@ -1561,7 +1563,7 @@ impl GenericLocalTaskManager {
                 &format!("refs/heads/{}", branch_name),
             ])
             .current_dir(workspace_path)
-            .output()
+            .reliable_output()
             .map_err(|e| anyhow::anyhow!("Failed to check if branch exists: {}", e))?;
 
         if branch_exists.status.success() {
@@ -1569,7 +1571,7 @@ impl GenericLocalTaskManager {
             let checkout = Command::new("git")
                 .args(["checkout", branch_name])
                 .current_dir(workspace_path)
-                .output()
+                .reliable_output()
                 .map_err(|e| anyhow::anyhow!("Failed to checkout existing branch: {}", e))?;
 
             if !checkout.status.success() {
@@ -1592,7 +1594,7 @@ impl GenericLocalTaskManager {
             let create = Command::new("git")
                 .args(&create_args)
                 .current_dir(workspace_path)
-                .output()
+                .reliable_output()
                 .map_err(|e| anyhow::anyhow!("Failed to create new branch: {}", e))?;
 
             if !create.status.success() {
@@ -1866,7 +1868,7 @@ impl GenericLocalTaskManager {
             // eventual agent. Registration starts an exact PID-bound worker.
             .env("AH_BRANCH_DISABLE_AUTO_HEARTBEAT", "1")
             .env("AH_BRANCH_EPHEMERAL_OWNER", "1")
-            .output()
+            .reliable_output()
             .map_err(|e| format!("Failed to execute `ah branch create` command: {}", e))?;
 
         if !output.status.success() {
@@ -1926,7 +1928,7 @@ impl GenericLocalTaskManager {
             std::env::var_os("TMUX")?;
             let output = std::process::Command::new("tmux")
                 .args(["display-message", "-p", "#{client_termname}"])
-                .output()
+                .reliable_output()
                 .ok()?;
             if !output.status.success() {
                 return None;
@@ -2700,6 +2702,12 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::LlmUsage(_) => {
                             "LlmUsage".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::AgentSessionReport(_) => {
+                            "AgentSessionReport".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::LlmUsageTiming(_) => {
+                            "LlmUsageTiming".to_string()
+                        }
                     };
                     tracing::trace!(
                         "Received session event from recorder for session {}: {}",
@@ -3055,7 +3063,8 @@ impl GenericLocalTaskManager {
                 Ok(
                     TaskManagerMessage::PrepareUpgrade(_)
                     | TaskManagerMessage::RunnerReplacing(_)
-                    | TaskManagerMessage::UpgradePrepared(_),
+                    | TaskManagerMessage::UpgradePrepared(_)
+                    | TaskManagerMessage::RunnerReplacingAborted(_),
                 ) => {
                     // The upgrade frames belong to the per-user daemon's
                     // recording aggregator (Live-Upgrades "Stop and resume");
@@ -4265,6 +4274,14 @@ fn convert_api_session_event(
             record: Box::new(ah_domain_types::LlmUsageRecord::from(&event)),
             ts: datetime_ts,
         }),
+        // Likewise the agent's report of its own session (LRC-AREQ2).
+        ApiSessionEvent::AgentSessionReport(event) => Some(SessionEvent::AgentSessionReport {
+            report: ah_domain_types::AgentSessionReport::from(&event),
+            ts: datetime_ts,
+        }),
+        // A task-manager connection's carrier (a `SessionEventSeq` frame,
+        // which this socket ignores); never an event of its own.
+        ApiSessionEvent::LlmUsageTiming(_) => None,
         // Bridged 1:1 so in-process consumers (the TUI) see priority changes
         // the same way the REST SSE stream does.
         // The contract stamps this event in milliseconds; decode it with the
@@ -4322,8 +4339,12 @@ mod tests {
     use crate::task_manager_wire::{TASK_MANAGER_REGISTRATION_TIMEOUT, TaskManagerMessage};
     use ah_domain_types::TaskState;
     use ah_domain_types::{AgentChoice, AgentSoftware, WorkspacePrepareOutput};
+    #[cfg(unix)]
+    use ah_process_output::ReliableOutput;
     use std::io::Write;
-    use std::path::{Path, PathBuf};
+    #[cfg(unix)]
+    use std::path::Path;
+    use std::path::PathBuf;
     use std::time::SystemTime;
     use tokio::io::AsyncWriteExt;
 
@@ -4828,7 +4849,7 @@ esac
             let output = std::process::Command::new("git")
                 .args(["worktree", "list", "--porcelain"])
                 .current_dir(&self.repo)
-                .output()
+                .reliable_output()
                 .expect("run git worktree list");
             assert!(output.status.success(), "git worktree list failed");
             String::from_utf8_lossy(&output.stdout)
@@ -4897,6 +4918,7 @@ esac
     }
 
     /// The first terminal state `watcher` reports, within a bounded wait.
+    #[cfg(unix)]
     async fn wait_for_terminal_state(
         watcher: &mut tokio::sync::watch::Receiver<TaskState>,
     ) -> TaskState {

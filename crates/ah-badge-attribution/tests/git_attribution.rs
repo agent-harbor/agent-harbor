@@ -15,6 +15,7 @@
 use ah_badge_attribution::{
     RangeBaseline, RepoFingerprints, finalize_repository, git, is_fingerprint,
 };
+use ah_process_output::ReliableOutput;
 use ah_rest_api_contract::SessionEvent;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -60,7 +61,7 @@ impl Sandbox {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_AUTHOR_DATE", &date)
             .env("GIT_COMMITTER_DATE", &date)
-            .output()
+            .reliable_output()
             .expect("run git");
         let transcript = format!(
             "$ git {}\n{}{}\n",

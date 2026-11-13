@@ -58,6 +58,13 @@ impl TestEnv {
         std::fs::create_dir_all(&ah_home).expect("create AH_HOME");
         std::env::set_var("AH_HOME", &ah_home);
         std::env::set_var("AH_DAEMON_DB_PATH", ah_home.join("daemon.sqlite"));
+        // The daemon's enrollment reconciler keeps its registry under
+        // `$XDG_STATE_HOME/agent-harbor/enrollment-daemon` (else
+        // `~/.local/state/…`), which `AH_HOME` does not move: a daemon that
+        // lived long enough to reconcile wrote it into the developer's profile.
+        let state_home = tmp.path().join("xdg-state");
+        std::fs::create_dir_all(&state_home).expect("create XDG_STATE_HOME");
+        std::env::set_var("XDG_STATE_HOME", &state_home);
         let pid_file = tmp.path().join("daemon.pid");
         let control_sock = tmp.path().join("daemon.sock");
         Self {

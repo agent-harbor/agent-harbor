@@ -754,12 +754,13 @@ if [[ -n "${_wt_root:-}" ]]; then
   # The toolchain's own caches stay where they are, pinned through each tool's
   # documented override when the caller has not set one: npm, Yarn, pip, uv and
   # Go keep their package caches, repro its tool store, Playwright its
-  # browsers, gh its login, Python its user site. Without the pins a run
-  # re-downloads them (and cannot, offline). `CARGO_HOME` and `RUSTUP_HOME`
-  # default under `%USERPROFILE%`, which is not moved.
+  # browsers. Without the pins a run re-downloads them (and cannot, offline).
+  # Nothing from the real `%APPDATA%` is pinned: no test runs the gh CLI,
+  # and pinning `GH_CONFIG_DIR` only handed tests its writable login.
+  # `CARGO_HOME` and `RUSTUP_HOME` default under `%USERPROFILE%`, which is
+  # not moved.
   if ((_is_windows)); then
     _real_localappdata="${LOCALAPPDATA:-}"
-    _real_appdata="${APPDATA:-}"
     _pin_tool_dir() { # <variable> <directory>: export the variable when unset and the directory exists
       if [[ -z "${!1:-}" && -n "$2" && -d "$(cygpath -u "$2")" ]]; then
         export "$1=$2"
@@ -773,10 +774,6 @@ if [[ -n "${_wt_root:-}" ]]; then
       _pin_tool_dir GOCACHE "$_real_localappdata\\go-build"
       _pin_tool_dir PLAYWRIGHT_BROWSERS_PATH "$_real_localappdata\\ms-playwright"
       _pin_tool_dir REPRO_STORE_ROOT "$_real_localappdata\\repro\\store"
-    fi
-    if [[ -n "$_real_appdata" ]]; then
-      _pin_tool_dir GH_CONFIG_DIR "$_real_appdata\\GitHub CLI"
-      _pin_tool_dir PYTHONUSERBASE "$_real_appdata\\Python"
     fi
     # Tests that need a second drive (the Windows sandbox's shim logs must not
     # sit on the drive it redirects) used to find one as `%LOCALAPPDATA%\Temp`,

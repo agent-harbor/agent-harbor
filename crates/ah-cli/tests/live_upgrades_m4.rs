@@ -46,6 +46,7 @@
 //! (`common/foreground_launch.rs`). Each test writes its own log under
 //! `target/test-logs/ah-cli/live-upgrades-m4/` and names it in every failure.
 
+use ah_process_output::ReliableOutput;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -584,7 +585,7 @@ fn falls_back(name: &str, on_check: &str, within: Duration) {
         let sockets = |flags: &str| {
             std::process::Command::new("ss")
                 .args([flags, "-p"])
-                .output()
+                .reliable_output()
                 .map(|out| {
                     String::from_utf8_lossy(&out.stdout)
                         .lines()
@@ -811,7 +812,7 @@ fn rollback_launch_has_no_shim_environment() {
 fn pane_died_hook(tmux: &PrivateTmux, pane: &str) -> String {
     tmux.command()
         .args(["show-hooks", "-p", "-t", pane, "pane-died"])
-        .output()
+        .reliable_output()
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
         .unwrap_or_default()
 }

@@ -37,6 +37,8 @@
 
 #![allow(clippy::too_many_lines)]
 
+use ah_process_output::ReliableOutput;
+use ah_process_output::ReliableWaitWithOutput;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write as _;
@@ -340,6 +342,8 @@ struct MachineServices {
     disk: PathBuf,
     runs: Arc<Mutex<Vec<AgentRun>>>,
     exits: RunExits,
+    /// The sessions the server said ended (`EndSession`).
+    ended: Arc<Mutex<Vec<String>>>,
 }
 
 impl MachineServices {
@@ -415,6 +419,11 @@ impl LocalServices for MachineServices {
     ) -> Result<WorkspaceResult, PullRpcError> {
         self.inner.workspace(session_id, &self.on_disk(root), op).await
     }
+
+    async fn end_session(&self, session_id: &str) -> Result<(), PullRpcError> {
+        self.ended.lock().await.push(session_id.to_string());
+        self.inner.end_session(session_id).await
+    }
 }
 
 /// One organization: its owner (the bearer's subject), its active team, and
@@ -429,6 +438,8 @@ struct Tenant {
     disk: tempfile::TempDir,
     runs: Arc<Mutex<Vec<AgentRun>>>,
     exits: RunExits,
+    /// The sessions the server told this executor ended (`EndSession`).
+    ended: Arc<Mutex<Vec<String>>>,
     /// The features this executor advertises on `Hello`.
     features: Vec<&'static str>,
 }
@@ -570,6 +581,10 @@ const SECOND_EXECUTOR_FEATURE: &str = "gpu.metal";
 /// advertises (Enabled-Practices EP2), which placing a session the server
 /// assembles a prompt for requires.
 const PROMPT_SNAPSHOT_FEATURE: &str = ah_executor_control_proto::PROMPT_SNAPSHOT_FEATURE;
+
+/// The capability an executor that understands `EndSession` advertises
+/// (Executor-Enrollment §6.3, §6.8; Batch K2c-1).
+const SESSION_END_FEATURE: &str = ah_executor_control_proto::SESSION_END_FEATURE;
 
 impl Cell {
     async fn new(name: &str) -> Self {
@@ -896,6 +911,7 @@ impl Cell {
             disk: tempfile::tempdir().expect("the second executor's disk"),
             runs: Arc::new(Mutex::new(Vec::new())),
             exits: Arc::new(Mutex::new(HashMap::new())),
+            ended: Arc::new(Mutex::new(Vec::new())),
             features,
         }
     }
@@ -1008,9 +1024,11 @@ impl Cell {
             disk: tempfile::tempdir().expect("the executor's disk"),
             runs: Arc::new(Mutex::new(Vec::new())),
             exits: Arc::new(Mutex::new(HashMap::new())),
+            ended: Arc::new(Mutex::new(Vec::new())),
             // An executor of this build delivers an assembled prompt
-            // (Enabled-Practices EP2), and says so.
-            features: vec![PROMPT_SNAPSHOT_FEATURE],
+            // (Enabled-Practices EP2) and understands `EndSession`
+            // (Executor-Enrollment §6.3), and says so.
+            features: vec![PROMPT_SNAPSHOT_FEATURE, SESSION_END_FEATURE],
         }
     }
 
@@ -1060,6 +1078,7 @@ impl Cell {
             disk,
             runs: tenant.runs.clone(),
             exits: tenant.exits.clone(),
+            ended: tenant.ended.clone(),
         });
         let fence_db = Database::open_in_memory().await.expect("executor-local epoch store");
         let fence = ExecutorEpochFence::new(fence_db.pool().clone());
@@ -1824,7 +1843,7 @@ fn git(directory: &Path, args: &[&str]) {
         .env("GIT_AUTHOR_EMAIL", "e1@example.test")
         .env("GIT_COMMITTER_NAME", "E1")
         .env("GIT_COMMITTER_EMAIL", "e1@example.test")
-        .output()
+        .reliable_output()
         .expect("run git");
     assert!(
         output.status.success(),
@@ -1953,6 +1972,105 @@ async fn hosted_workspace_inspection_runs_on_the_executor() {
         "milestones",
     );
     cell.assert_server_disk_untouched(&[&workspace], "e1-secret");
+    cell.finish().await;
+}
+
+/// Review of Batch K2c-1, owner decision D8 (Executor-Enrollment §3.1.1,
+/// §6.3): a hosted session ends when it is deleted, not when its agent run
+/// does. After its run completed (its placement `succeeded`) the server sends
+/// no `EndSession`, and its post-run surfaces are still served from its
+/// executor. `DELETE /api/v1/sessions/{id}` (the request path, in the
+/// organization's signed transaction under forced row-level security)
+/// enqueues exactly one `EndSession` with the delete, and the gateway delivers
+/// it to the session's executor, fenced like the session's other commands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_hosted_session_ends_on_its_executor_when_deleted_not_when_its_run_ends() {
+    let cell = Cell::new("end-session").await;
+    let a = &cell.a;
+    let workspace = shared_workspace_path("end-session");
+    let a_workspace = a.on_disk(&workspace);
+    std::fs::create_dir_all(&a_workspace).unwrap();
+    git(&a_workspace, &["init", "-q"]);
+    std::fs::write(a_workspace.join("notes.txt"), "base\n").unwrap();
+    git(&a_workspace, &["add", "."]);
+    git(&a_workspace, &["commit", "-q", "-m", "base"]);
+    std::fs::write(a_workspace.join("notes.txt"), "base\nk2c-post-run-edit\n").unwrap();
+    let (task, session) = cell.create_task(a, &workspace, json!({})).await;
+    let command_id = ah_local_db::end_session_command_id(&session);
+    let end_commands = || async {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT executor_id, state FROM public.commands WHERE command_id = $1",
+        )
+        .bind(&command_id)
+        .fetch_all(&cell.admin)
+        .await
+        .expect("read the session's EndSession")
+    };
+
+    // The run completes: the placement is finished, the session is not.
+    cell.finish_run(a, &session, 0).await;
+    cell.wait_assignment(&session, "succeeded").await;
+    let diff = cell.get(&format!("/api/v1/tasks/{task}/diff"), Auth::Member(a)).await;
+    cell.record(format!("post-run diff: {} {}", diff.status, diff.text));
+    assert_eq!(diff.status, StatusCode::OK, "{}", diff.text);
+    assert!(diff.text.contains("k2c-post-run-edit"), "{}", diff.text);
+    // Give a wrongly emitted EndSession time to be enqueued and delivered.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        end_commands().await.is_empty(),
+        "a completed run does not end its session"
+    );
+    assert!(a.ended.lock().await.is_empty());
+    let diff = cell.get(&format!("/api/v1/tasks/{task}/diff"), Auth::Member(a)).await;
+    assert_eq!(diff.status, StatusCode::OK, "{}", diff.text);
+
+    // Deleting the session ends it on its executor, once.
+    let deleted = cell
+        .send(
+            reqwest::Method::DELETE,
+            &format!("/api/v1/sessions/{session}"),
+            Auth::Member(a),
+            None,
+            &[],
+        )
+        .await;
+    cell.record(format!("delete: {} {}", deleted.status, deleted.text));
+    assert!(deleted.status.is_success(), "{}", deleted.text);
+    assert_eq!(
+        cell.placement(&session).await,
+        None,
+        "the placement went with the row"
+    );
+    let ended = a.ended.clone();
+    let session_for_check = session.clone();
+    timeout(STEP_TIMEOUT, async {
+        loop {
+            if ended.lock().await.contains(&session_for_check) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the executor is told the deleted session ended");
+    timeout(STEP_TIMEOUT, async {
+        loop {
+            if end_commands().await.iter().any(|(_, state)| state == "succeeded") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the EndSession completes");
+    let rows = end_commands().await;
+    cell.record(format!("EndSession commands: {rows:?}"));
+    assert_eq!(
+        rows,
+        vec![(a.executor_id.clone(), "succeeded".to_string())],
+        "exactly one, addressed to the session's executor"
+    );
+    assert_eq!(*a.ended.lock().await, vec![session.clone()]);
     cell.finish().await;
 }
 
@@ -2369,11 +2487,12 @@ fn link_directory(target: &Path, link: &Path) {
     std::os::unix::fs::symlink(target, link).expect("dir link");
     #[cfg(windows)]
     {
+        use ah_process_output::ReliableOutput;
         let made = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
             .arg(link)
             .arg(target)
-            .output()
+            .reliable_output()
             .expect("run mklink");
         assert!(
             made.status.success(),
@@ -2498,7 +2617,7 @@ async fn workspace_operations_run_in_the_helper_under_the_same_rules() {
         .expect("helper stdin")
         .write_all(&serde_json::to_vec(&request).unwrap())
         .expect("send the request");
-    let output = helper.wait_with_output().expect("helper output");
+    let output = helper.reliable_wait_with_output().expect("helper output");
     let reply = String::from_utf8_lossy(&output.stdout);
     let reply: WorkspaceOpReply = serde_json::from_str(
         reply.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or_default(),

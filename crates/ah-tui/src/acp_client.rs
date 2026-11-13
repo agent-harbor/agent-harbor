@@ -506,8 +506,11 @@ fn format_task_event_as_text(event: &CoreSessionEvent) -> Option<String> {
         CoreSessionEvent::PriorityChanged { from, to, by, .. } => {
             Some(format!("[priority] {from} -> {to} (by {by})"))
         }
-        // A usage record is ledger data, not output.
-        CoreSessionEvent::LlmUsage { .. } => None,
+        // A usage record and the agent's session report are ledger data,
+        // not output.
+        CoreSessionEvent::LlmUsage { .. }
+        | CoreSessionEvent::AgentSessionReport { .. }
+        | CoreSessionEvent::CostLineage { .. } => None,
     }
 }
 
@@ -1218,8 +1221,11 @@ pub(crate) fn task_event_to_activity_row(
         | CoreSessionEvent::LlmRequest { .. }
         | CoreSessionEvent::SessionAccount { .. }
         | CoreSessionEvent::PriorityChanged { .. }
-        // A usage record feeds the usage ledger, not the timeline.
-        | CoreSessionEvent::LlmUsage { .. } => None,
+        // A usage record feeds the usage ledger, not the timeline; so does
+        // the agent's session report.
+        | CoreSessionEvent::LlmUsage { .. }
+        | CoreSessionEvent::AgentSessionReport { .. }
+        | CoreSessionEvent::CostLineage { .. } => None,
     }
 }
 
@@ -1471,6 +1477,13 @@ fn task_event_to_session_event(session_id: &str, event: &CoreSessionEvent) -> Op
         CoreSessionEvent::LlmUsage { record, .. } => Some(SessionEvent::LlmUsage(
             ah_rest_api_contract::SessionLlmUsageEvent::from(&**record),
         )),
+        CoreSessionEvent::AgentSessionReport { report, .. } => {
+            Some(SessionEvent::AgentSessionReport(
+                ah_rest_api_contract::SessionAgentSessionReportEvent::from(report),
+            ))
+        }
+        // Resolved in the viewing process; it has no wire form.
+        CoreSessionEvent::CostLineage { .. } => None,
     }
 }
 
@@ -2976,6 +2989,12 @@ fn find_installed_shim() -> Option<PathBuf> {
 /// client was itself given (`AH_CMDTRACE_SOCKET`: the recorder hosting the
 /// session, whose bridge runs the session's live Anti-Halting Monitor), so the
 /// agent's commands reach that monitor although the agent reports here.
+///
+/// An agent launched as a protected macOS system binary (`/bin/sh -c 'exec
+/// "$0" "$@"' agent`, as distribution wrappers start agents) is started as
+/// that binary's drop-in replacement, which takes the shim
+/// (`ah_agents::sip_replacement_launch`): the fifth value is the executable
+/// to start in place of `acp_command.binary` when the shim is injected.
 async fn setup_command_tracing(
     acp_command: &AcpLaunchCommand,
 ) -> anyhow::Result<(
@@ -2983,9 +3002,12 @@ async fn setup_command_tracing(
     Vec<(String, String)>,
     Option<tokio::sync::broadcast::Receiver<ah_core::task_manager::SessionEvent>>,
     Option<TempDir>,
+    Option<PathBuf>,
 )> {
     let binary = acp_command.binary.to_string_lossy();
-    if let Some(reason) = ah_agents::recorded_image_blocker(&binary)
+    let replacement = ah_agents::sip_replacement_launch(&binary, None);
+    let launched = replacement.as_deref().unwrap_or(&binary);
+    if let Some(reason) = ah_agents::recorded_image_blocker(launched)
         .or_else(|| ah_agents::agent_shim_incompatibility(&binary, &acp_command.args, None))
     {
         tracing::warn!(
@@ -2993,7 +3015,7 @@ async fn setup_command_tracing(
             "Not injecting the command-trace shim into the ACP agent, so its commands are not \
              traced (and no stalled command of it will be detected): {reason}"
         );
-        return Ok((None, Vec::new(), None, None));
+        return Ok((None, Vec::new(), None, None, None));
     }
 
     // Find shim library
@@ -3001,9 +3023,17 @@ async fn setup_command_tracing(
         Some(path) => path,
         None => {
             tracing::debug!("Command trace shim not found, command tracing disabled");
-            return Ok((None, Vec::new(), None, None));
+            return Ok((None, Vec::new(), None, None, None));
         }
     };
+    if let Some(replacement) = &replacement {
+        tracing::info!(
+            agent = %binary,
+            replacement = %replacement,
+            "Starting the ACP agent's protected system binary as its drop-in replacement, which \
+             takes the command-trace shim"
+        );
+    }
 
     // Create temp directory for socket
     let temp_dir =
@@ -3034,7 +3064,13 @@ async fn setup_command_tracing(
         "Command tracing enabled"
     );
 
-    Ok((Some(bridge), shim_vars, Some(event_rx), Some(temp_dir)))
+    Ok((
+        Some(bridge),
+        shim_vars,
+        Some(event_rx),
+        Some(temp_dir),
+        replacement.map(PathBuf::from),
+    ))
 }
 
 /// Spawn a forwarder task that forwards CommandTrace events to the daemon.
@@ -3328,12 +3364,18 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
     };
 
     // Set up command tracing if task_manager_socket is configured
-    let (command_trace_bridge, shim_env_vars, event_rx, _trace_temp_dir) =
+    let (command_trace_bridge, shim_env_vars, event_rx, _trace_temp_dir, sip_replacement) =
         if config.task_manager_socket.is_some() {
             setup_command_tracing(&config.acp_command).await?
         } else {
-            (None, Vec::new(), None, None)
+            (None, Vec::new(), None, None, None)
         };
+    // The agent's launch command, with a protected system binary replaced by
+    // the drop-in the shim was set up for (`setup_command_tracing`).
+    let mut agent_command = config.acp_command.clone();
+    if let Some(replacement) = sip_replacement {
+        agent_command.binary = replacement;
+    }
 
     let agent_env_vars =
         agent_env_vars_with_session_home(shim_env_vars, config.session_home.as_deref());
@@ -3363,7 +3405,7 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
     let cwd = std::env::current_dir()?;
     tracing::debug!("ACP client workspace_dir (from current_dir): {:?}", cwd);
     let session_config = ah_agents::tui_session::TuiSessionConfig::builder()
-        .agent_command(config.acp_command.clone())
+        .agent_command(agent_command)
         .workspace_dir(cwd.clone())
         .pty_cols(120)
         .pty_rows(40)

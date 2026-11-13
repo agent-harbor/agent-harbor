@@ -94,6 +94,37 @@ restored. Recurring cron jobs expire after 7 days. A converted file carries no
 Claude Code cron jobs, so state from the source agent has to be re-armed
 explicitly (R7).
 
+## Authoritative Requirements
+
+Namespace `NSM`. R1 to R8 below are the design requirements of the
+migration path; this section holds the operator's own decisions.
+
+### NSM-AREQ1: The AntiGravity conversation ID in the history of commit 1f209a047 stays; history is not rewritten `[status:approved]`
+
+✓ Holds today; nothing is to be done. Operator decision of 2026-11-11.
+
+Commit `1f209a0473d` ("feat(session-file): resolve agy source references and
+sniff input (M1)") added the test
+`test_infer_agent_type_antigravity_roots_and_transcripts`
+(`crates/ah-agents/src/session_watchers/mod.rs`) with a conversation ID copied
+from local AntiGravity data, against the fixture policy in
+[Verification outline](#verification-outline). Commit `25fb8c4ff86`
+("test(session-watchers): use a synthetic agy conversation ID") replaced it
+with a random v4 UUID, so the current tree no longer contains it. The ID stays
+in the history of `1f209a0473d`, which has reached `dev`. No branch is
+force-pushed and no history is rewritten to remove it.
+
+Rationale: the ID is an opaque identifier; the commit carries none of the
+conversation's content. Rewriting published history would change the commit
+IDs that every clone, branch and workspace lock record (which pin commit
+SHAs) refers to, for no gain in privacy. The fixture policy still holds for
+every new commit: fixtures are synthetic, and identifiers copied from real
+stores are replaced, as `25fb8c4ff86` did, not rewritten out of history.
+
+Observed when it holds: `1f209a0473d` and `25fb8c4ff86` are ancestors of
+`origin/dev` with those IDs, and searching the current tree for the original
+ID finds nothing.
+
 ## Requirements
 
 ### R1 — Resolve every reasonable source reference (T1, T2, T3, T7)

@@ -38,6 +38,7 @@
 //! verifier.verify_cleanup()?;
 //! ```
 
+use ah_process_output::ReliableOutput;
 use anyhow::{Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -383,7 +384,7 @@ impl FsVerifier {
             .arg("worktree")
             .arg("list")
             .arg("--porcelain")
-            .output();
+            .reliable_output();
 
         match output {
             Ok(output) if output.status.success() => {
@@ -675,7 +676,7 @@ impl CleanupVerifier {
             .arg("-C")
             .arg(path)
             .args(["worktree", "list", "--porcelain"])
-            .output();
+            .reliable_output();
         match output {
             Ok(o) if o.status.success() => {
                 let stdout = String::from_utf8_lossy(&o.stdout);

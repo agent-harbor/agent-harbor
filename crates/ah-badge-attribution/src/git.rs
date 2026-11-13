@@ -19,6 +19,7 @@ use crate::paths::{
     INVENTORY_DOC_PATHSPECS, VENDORED_EXCLUDE_PATHSPECS, inventory_doc_exclusions,
     is_commit_doc_path,
 };
+use ah_process_output::ReliableWaitWithOutput;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -103,13 +104,22 @@ fn run(repo: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Output, GitEr
         command: name.clone(),
         source,
     };
-    let mut child = command.spawn().map_err(io)?;
-    if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
-        // rev-list reads all of stdin before it prints, so writing first
-        // cannot deadlock against a full stdout pipe.
-        pipe.write_all(input).map_err(io)?;
+    let mut child = ah_process_output::spawn(&mut command).map_err(io)?;
+    // rev-list reads all of stdin before it prints, so writing first cannot
+    // deadlock against a full stdout pipe. A write that fails (Git exited
+    // early) is reported only if Git says it succeeded: otherwise Git's own
+    // status and stderr say why, and either way the child is waited for.
+    let wrote = match (stdin, child.stdin.take()) {
+        (Some(input), Some(mut pipe)) => pipe.write_all(input),
+        _ => Ok(()),
+    };
+    // Not `Child::wait_with_output`, which reads stdout and stderr through
+    // poll(2) and panics when poll fails with EAGAIN, as it does while the
+    // kernel is short of memory: that aborted the `ah` wrapper (#679).
+    let output = child.reliable_wait_with_output().map_err(io)?;
+    if output.status.success() {
+        wrote.map_err(io)?;
     }
-    let output = child.wait_with_output().map_err(io)?;
     Ok(Output {
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         status: output.status,

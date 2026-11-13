@@ -103,12 +103,19 @@ pub fn usage_object(value: &Value) -> Option<&Value> {
 /// Gemini repeats a cumulative `usageMetadata` on every chunk — so the last
 /// value of each counter is the authoritative one. A SHALLOW merge would let a
 /// later `cache_creation: {}` erase an earlier tier split.
+///
+/// A `null` in a later piece says nothing and never erases an earlier value:
+/// a `message_delta` may report `"inference_geo": null` after its
+/// `message_start` said `"us"`, and the request was still billed at the US
+/// rate. Claude Code merges its stream's usage the same way (each field is
+/// the delta's `??` the start's).
 pub fn merge_usage(into: &mut Map<String, Value>, from: &Map<String, Value>) {
     for (key, value) in from {
         match (into.get_mut(key), value) {
             (Some(Value::Object(existing)), Value::Object(incoming)) => {
                 merge_usage(existing, incoming);
             }
+            (Some(_), Value::Null) => {}
             _ => {
                 into.insert(key.clone(), value.clone());
             }
@@ -450,6 +457,21 @@ pub struct UsageBreakdown {
     pub output: u64,
 }
 
+impl From<UsageBreakdown> for ah_domain_types::spend::SpendTurnUsage {
+    /// The same six categories, as the spend ledger stores a turn
+    /// (`specs/Spend-Circuit-Breakers.md` §"Precision and Accounting Rules").
+    fn from(usage: UsageBreakdown) -> Self {
+        Self {
+            uncached_input: usage.uncached_input,
+            cache_read: usage.cache_read,
+            cache_write_5m: usage.cache_write_5m,
+            cache_write_1h: usage.cache_write_1h,
+            cache_write_default: usage.cache_write_default,
+            output: usage.output,
+        }
+    }
+}
+
 impl UsageBreakdown {
     /// Split a typed usage record into billing categories.
     pub fn from_usage(usage: &TokenUsage) -> Self {
@@ -597,6 +619,19 @@ mod tests {
         assert_eq!(usage["output_tokens"], 12);
         assert_eq!(usage["cache_read_input_tokens"], 70);
         assert_eq!(usage["cache_creation"]["ephemeral_1h_input_tokens"], 9);
+    }
+
+    /// A later piece's `null` keeps the earlier value (the request's
+    /// `inference_geo` and `speed` are its `message_start`'s), and a
+    /// `null` for a key no earlier piece had is kept as reported.
+    #[test]
+    fn a_null_in_a_later_piece_does_not_erase_an_earlier_value() {
+        let body = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":1,\"inference_geo\":\"us\",\"speed\":\"fast\"}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":12,\"inference_geo\":null,\"speed\":null,\"service_tier\":null}}\n\n";
+        let usage = response_usage(body).expect("usage");
+        assert_eq!(usage["inference_geo"], "us");
+        assert_eq!(usage["speed"], "fast");
+        assert_eq!(usage["output_tokens"], 12);
+        assert!(usage["service_tier"].is_null());
     }
 
     #[test]

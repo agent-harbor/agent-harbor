@@ -1,0 +1,44 @@
+#+TITLE: The operator-initiated switch does not say whether the chosen account or strategy binds the session afterwards
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-12
+  :observed_in: agent-harbor @ efee1bd71
+  :area: specs/Remote-LLM-Proxy-Account-Selection.md (Operator-initiated switch, ASTR-AREQ1), specs/Session-Viewer-Status-Bar.md (SVSB-AREQ7)
+  :END:
+
+* Observed
+
+  With the Switch Account picker (SVSB-AREQ7) the
+  operator either names an account or chooses an Auto entry with a
+  strategy. § Operator-initiated switch says the capture session and its
+  affinity record are re-bound "as for switch above", and that only a
+  session launched with =--account= is =pinned=. It does not say whether
+  (a) an account the operator chose makes the session pinned from then on
+  (so a later limit does not move it and a further Switch Account answers
+  =409 pinned=), or stays an ordinary affinity that the automatic limit
+  handling may move; or (b) a strategy the operator chose at a switch, or at
+  launch, governs the session's later automatic switches (limit, wait-out,
+  an account leaving the pool) or only the one choice.
+
+* Expected
+
+  Not specified. Proposed, and what the specs now imply: (a) a chosen
+  account is an ordinary affinity, not a pin: only =--account= at launch
+  pins; (b) a strategy applies to the one choice it was made for, and later
+  automatic switches use =balanced=. If the operator wants a chosen account or
+  strategy to stick, ASTR-AREQ1 and § Operator-initiated switch need a rule,
+  and the proxy needs to record it with the session.
+
+* Evidence
+
+  - specs/Remote-LLM-Proxy-Account-Selection.md § Operator-initiated switch
+    ("a named session (=--account=) refuses with =409= and the reason
+    =pinned="), § Which account a session gets step 1, and § Runtime
+    switching and wait-out.
+
+* Related
+
+  - specs/Credentials-Management.md § Account picker (ACCP-AREQ2, ACCP-AREQ3)
+  - milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org (M7, M7b, M13)

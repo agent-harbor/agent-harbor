@@ -79,6 +79,7 @@
 //! against a recording [`CommandRunner`], tested on every host; only
 //! [`macos::MacSystemTrust`] runs the real `security` and probes the session.
 
+use ah_process_output::ReliableOutput;
 use serde::Serialize;
 use sha1::Digest as _;
 
@@ -643,7 +644,7 @@ impl CommandRunner for ProcessRunner {
         let output = std::process::Command::new(program)
             .args(args)
             .stdin(std::process::Stdio::null())
-            .output()
+            .reliable_output()
             .map_err(|error| format!("could not run {program}: {error}"))?;
         Ok(CommandOutput {
             success: output.status.success(),

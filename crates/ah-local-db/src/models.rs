@@ -2461,13 +2461,39 @@ impl SessionStore {
     }
 
     /// Publish a terminal outcome without overwriting other session fields or
-    /// an outcome already published by another lifecycle owner.
+    /// an outcome already published by another lifecycle owner. Answers
+    /// whether the row changed; [`Self::publish_terminal_status_returning`]
+    /// answers what it now reads.
     pub async fn publish_terminal_status(
         &self,
         session_id: &str,
         status: &str,
         ended_at: &str,
     ) -> crate::Result<bool> {
+        Ok(self
+            .publish_terminal_status_returning(session_id, status, ended_at)
+            .await?
+            .is_some())
+    }
+
+    /// [`Self::publish_terminal_status`], answering the status the row now
+    /// reads, or `None` when it did not change (another lifecycle owner had
+    /// already ended it, or there is no such row).
+    ///
+    /// An `interrupted` that reaches a row reading `stopping` is written
+    /// `stopped`: the row holds an operator's stop in progress (the daemon
+    /// writes `stopping` before it signals a session's launch), and the
+    /// recorder or launch that the stop's `SIGTERM` ended reads that signal
+    /// as a lost execution because it cannot tell it from a reboot's
+    /// (`specs/Session-Activity-States.md` § How an execution ends, decision
+    /// 1). Decided in the one statement that writes, so a stop that lands
+    /// between a caller's read and this write is still kept.
+    pub async fn publish_terminal_status_returning(
+        &self,
+        session_id: &str,
+        status: &str,
+        ended_at: &str,
+    ) -> crate::Result<Option<String>> {
         if !matches!(
             status,
             "completed"
@@ -2485,17 +2511,20 @@ impl SessionStore {
         let mut tx = self.begin_operation().await?;
         let sql = portable_conn(
             tx.as_mut(),
-            "UPDATE sessions SET status = ?, ended_at = ? WHERE id = ? AND CAST(org_id AS TEXT) = ? AND status NOT IN ('completed', 'failed', 'cancelled', 'stopped', 'finished', 'reclaimed', 'interrupted')",
+            "UPDATE sessions SET status = CASE WHEN status = 'stopping' AND CAST(? AS TEXT) = 'interrupted' THEN 'stopped' ELSE ? END, ended_at = ? WHERE id = ? AND CAST(org_id AS TEXT) = ? AND status NOT IN ('completed', 'failed', 'cancelled', 'stopped', 'finished', 'reclaimed', 'interrupted') RETURNING status",
         );
-        let result = sqlx::query(&sql)
+        let written = sqlx::query(&sql)
+            .bind(status)
             .bind(status)
             .bind(ended_at)
             .bind(session_id)
             .bind(self.tenant.org_id().as_str())
-            .execute(tx.as_mut())
-            .await?;
+            .fetch_optional(tx.as_mut())
+            .await?
+            .map(|row| row.try_get::<String, _>("status"))
+            .transpose()?;
         tx.commit().await?;
-        Ok(result.rows_affected() == 1)
+        Ok(written)
     }
 
     pub async fn update_status(
@@ -3127,6 +3156,15 @@ impl SessionStore {
     /// Delete a session by its ID.
     ///
     /// Only deletes the session if it belongs to the current tenant.
+    ///
+    /// Deleting a session is what **ends** it (`specs/Executor-Enrollment.md`
+    /// §3.1.1, D8; §6.3): its placement on an organization's executor
+    /// (`hosted_executor_assignments`, which routes every post-run surface to
+    /// that executor) goes with it. So the session's `EndSession` command is
+    /// enqueued in this same transaction, before the row and its placement
+    /// are deleted: a guest-mode host then destroys the session's guest. A
+    /// session that was never placed enqueues nothing, and a delete that
+    /// removes no row enqueues nothing either.
     pub async fn delete(&self, session_id: &str) -> crate::Result<()> {
         use crate::session_git_state::Store;
         let removed = self.get(session_id).await?;
@@ -3135,16 +3173,28 @@ impl SessionStore {
             .await
             .map_err(|e| crate::Error::generic(e.to_string()))?;
         let mut tx = self.begin_operation().await?;
+        crate::hosted_executor_assignments::end_session_in_tx(
+            &mut tx,
+            session_id,
+            Some(self.tenant.org_id().as_str()),
+        )
+        .await?;
         let sql = portable_conn(
             tx.as_mut(),
             "DELETE FROM sessions WHERE id = ? AND CAST(org_id AS TEXT) = ?",
         );
-        sqlx::query(&sql)
+        let deleted = sqlx::query(&sql)
             .bind(session_id)
             .bind(self.tenant.org_id().as_str())
             .execute(tx.as_mut())
-            .await?;
-        tx.commit().await?;
+            .await?
+            .rows_affected();
+        if deleted == 0 {
+            // Nothing of this tenant's was deleted: nothing ended either.
+            tx.rollback().await?;
+        } else {
+            tx.commit().await?;
+        }
         if let Some(workspace) = removed.and_then(|row| row.workspace_path) {
             let id = session_id.to_owned();
             tokio::task::spawn_blocking(move || {
@@ -8005,6 +8055,58 @@ mod tests {
                 .expect("a second pass")
                 .is_empty()
         );
+    }
+
+    /// NI-M7 (1): an `interrupted` published over a row reading `stopping`
+    /// (an operator's stop in progress, whose `SIGTERM` the recorder or
+    /// launch read as a lost execution) is written `stopped`; over a
+    /// `running` row it stays `interrupted`; an outcome over `stopping` is
+    /// written as it is; a row another owner already ended is left.
+    ///
+    /// @tag session-lifecycle
+    /// @tag unit
+    /// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
+    #[tokio::test]
+    async fn test_ni_m7_1_an_interrupted_publication_keeps_a_stop_in_progress() {
+        let db = setup_test_db().await;
+        let tenant_ctx = TenantContext::default();
+        let store = SessionStore::new(db.pool(), &tenant_ctx);
+        let org_id = tenant_ctx.org_id().as_str();
+        let ended = "2026-11-12T00:00:00Z";
+        for (id, row, published, expected) in [
+            (
+                "stop-in-progress",
+                "stopping",
+                "interrupted",
+                Some("stopped"),
+            ),
+            ("lost", "running", "interrupted", Some("interrupted")),
+            (
+                "completed-while-stopping",
+                "stopping",
+                "completed",
+                Some("completed"),
+            ),
+            ("already-stopped", "stopped", "interrupted", None),
+            ("already-cancelled", "cancelled", "interrupted", None),
+        ] {
+            test_insert_minimal_session_row(db.pool(), id, org_id).await.unwrap();
+            store.update_status(id, row, None).await.unwrap();
+            let written =
+                store.publish_terminal_status_returning(id, published, ended).await.unwrap();
+            assert_eq!(written.as_deref(), expected, "{published} over {row}");
+            let stored = store.get(id).await.unwrap().unwrap();
+            assert_eq!(
+                stored.status,
+                expected.unwrap_or(row),
+                "{published} over {row}: the row"
+            );
+            assert_eq!(
+                stored.ended_at.as_deref(),
+                expected.map(|_| ended),
+                "{published} over {row}: the end"
+            );
+        }
     }
 
     /// The daemon's start spares the rows whose live recorder it may still

@@ -53,11 +53,13 @@ pub mod secret_patterns;
 pub mod session;
 pub mod session_account;
 pub mod session_event;
+pub mod session_execution_profile;
 pub mod session_handle;
 pub mod session_priority;
 pub mod session_spec;
 pub mod session_supervision;
 pub mod speech_events;
+pub mod spend;
 pub mod starting_point;
 pub mod task;
 pub mod telemetry_badge;
@@ -103,9 +105,14 @@ pub use session_account::{
     SessionAccountEvent, SessionLlmPolicySummary, account_label,
 };
 pub use session_event::{
-    DelegationKind, LlmUsageRecord, ModalityTokenUsage, OrchestrationKind, OutputStats,
-    PipelineSegmentStatus, PlanEntry, PlanEntryStatus, SessionAgentQuestionKind,
-    SessionAgentQuestionOption, SessionEvent, TokenUsage, TokenUsagePhase, TokenUsageSource,
+    AgentSessionReport, CostLineage, DelegationKind, LlmUsageRecord, ModalityTokenUsage,
+    OrchestrationKind, OutputStats, PermissionOptionKind, PipelineSegmentStatus, PlanEntry,
+    PlanEntryStatus, SessionAgentQuestionKind, SessionAgentQuestionOption, SessionEvent,
+    TokenUsage, TokenUsagePhase, TokenUsageSource,
+};
+pub use session_execution_profile::{
+    ProfileChangeKind, ProfileSubject, ProfileVersionRef, SESSION_EXECUTION_PROFILE_CHANGED_EVENT,
+    SessionExecutionProfileChanged,
 };
 pub use session_priority::{ParseSessionPriorityError, SessionPriority};
 pub use session_spec::SessionSpec;

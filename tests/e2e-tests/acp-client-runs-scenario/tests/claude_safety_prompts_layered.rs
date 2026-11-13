@@ -86,6 +86,7 @@
 
 #![cfg(target_os = "linux")]
 
+use ah_process_output::ReliableOutput;
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -218,7 +219,7 @@ fn claude_version(program: &Path) -> String {
     let output = std::process::Command::new(program)
         .arg("--version")
         .stdin(std::process::Stdio::null())
-        .output()
+        .reliable_output()
         .unwrap_or_else(|e| panic!("{} --version: {e}", program.display()));
     let text = String::from_utf8_lossy(&output.stdout).into_owned()
         + &String::from_utf8_lossy(&output.stderr);
@@ -1584,7 +1585,7 @@ fn compile(cc: &Path, source: &Path, output: &Path, extra: &[&str]) -> Result<()
         .arg(output)
         .arg(source)
         .stdin(std::process::Stdio::null())
-        .output();
+        .reliable_output();
     match result {
         Ok(result) if result.status.success() => Ok(()),
         Ok(result) => Err(format!(

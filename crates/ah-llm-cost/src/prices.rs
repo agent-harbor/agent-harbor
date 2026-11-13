@@ -44,6 +44,16 @@ pub struct LongContextRates {
     pub output: f64,
 }
 
+/// A model's fast-mode base rates, USD per million tokens. Fast mode replaces
+/// the model's base rates for the whole prompt (no long-context tier
+/// applies), and the row's prompt-caching multipliers apply on top of them
+/// (Anthropic's "Fast mode pricing").
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FastRates {
+    pub input: f64,
+    pub output: f64,
+}
+
 /// One model's prices, USD per million tokens.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelPrice {
@@ -74,6 +84,12 @@ pub struct ModelPrice {
     /// its default).
     #[serde(default)]
     pub context_window: Option<u64>,
+    /// Fast-mode rates, where the provider prices the model's fast mode
+    /// (a response whose usage reports `speed = "fast"`). A fast request of
+    /// a model without them is priced at its standard rates, as Claude
+    /// Code's pricer does (`specs/LLM-Request-Capture.md` § Pricing parity).
+    #[serde(default)]
+    pub fast: Option<FastRates>,
 }
 
 /// One provider's rows and default multipliers.
@@ -87,6 +103,16 @@ pub struct ProviderPrices {
     pub verified: String,
     pub cache_read_multiplier: f64,
     pub cache_write_multipliers: BTreeMap<String, f64>,
+    /// USD per server-side web search (Anthropic's `server_tool_use
+    /// .web_search_requests`), billed on top of the tokens; `None` where the
+    /// table does not price the provider's searches.
+    #[serde(default)]
+    pub web_search_usd_per_request: Option<f64>,
+    /// Multipliers on every token category by the response's
+    /// `inference_geo` (Anthropic's data-residency pricing: `us` 1.1x). A
+    /// geography not listed costs the standard rates.
+    #[serde(default)]
+    pub inference_geo_multipliers: BTreeMap<String, f64>,
     #[serde(default, rename = "model")]
     pub models: Vec<ModelPrice>,
     #[serde(flatten)]
@@ -118,6 +144,20 @@ pub struct ResolvedRates {
     pub cache_write_1h: f64,
     pub cache_write_default: f64,
     pub long_context: bool,
+    /// Whether the fast-mode rates were used.
+    #[serde(default)]
+    pub fast: bool,
+    /// The `inference_geo` multiplier applied to every token rate (1.0 for
+    /// the standard geography).
+    #[serde(default = "unit_multiplier")]
+    pub geo_multiplier: f64,
+    /// USD per web search (0 when the provider's are not priced).
+    #[serde(default)]
+    pub web_search: f64,
+}
+
+fn unit_multiplier() -> f64 {
+    1.0
 }
 
 /// A request's cost, USD, by billing category.
@@ -130,6 +170,10 @@ pub struct CostBreakdown {
     pub cache_write_1h: f64,
     pub cache_write_default: f64,
     pub output: f64,
+    /// Server-side web searches (Anthropic bills them per search, beside the
+    /// tokens).
+    #[serde(default)]
+    pub web_search: f64,
 }
 
 impl CostBreakdown {
@@ -140,6 +184,22 @@ impl CostBreakdown {
             + self.cache_write_1h
             + self.cache_write_default
             + self.output
+            + self.web_search
+    }
+
+    /// The total as integer microdollars (`1 USD = 1_000_000`), the unit the
+    /// spend ledger stores and compares against ceilings
+    /// (`specs/Spend-Circuit-Breakers.md` §"Precision and Accounting Rules",
+    /// item 1). Rounded to the nearest microdollar once, from the `f64`
+    /// total of one request, so per-turn rounding never accumulates beyond
+    /// half a microdollar a turn. A total that is not finite or is negative
+    /// (a hand-built breakdown; the price table refuses such rates) is
+    /// `None`, and so is one beyond `u64` microdollars.
+    pub fn total_microdollars(&self) -> Option<u64> {
+        let microdollars = (self.total() * MICRODOLLARS_PER_USD).round();
+        // `u64::MAX as f64` rounds up to 2^64, so the bound is exclusive.
+        (microdollars.is_finite() && (0.0..u64::MAX as f64).contains(&microdollars))
+            .then_some(microdollars as u64)
     }
 
     pub fn add(&mut self, other: &Self) {
@@ -149,16 +209,83 @@ impl CostBreakdown {
         self.cache_write_1h += other.cache_write_1h;
         self.cache_write_default += other.cache_write_default;
         self.output += other.output;
+        self.web_search += other.web_search;
     }
 }
 
+/// What a response's usage says about how the request was billed, beyond
+/// its token counts: the multipliers' inputs of `specs/LLM-Request-Capture.md`
+/// § Pricing parity. Read from the provider's usage object as reported
+/// ([`PricingModifiers::from_usage`]); the default is a standard request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PricingModifiers {
+    /// Anthropic `usage.inference_geo` (`"us"`, `"global"`), lower-cased.
+    pub inference_geo: Option<String>,
+    /// Anthropic `usage.speed == "fast"`.
+    pub fast: bool,
+    /// Server-side web searches (`usage.server_tool_use.web_search_requests`).
+    pub web_search_requests: u64,
+}
+
+impl PricingModifiers {
+    /// The modifiers of one typed usage record: `inference_geo` and `speed`
+    /// from the provider's usage object kept verbatim in
+    /// `raw_provider_usage_json` (Anthropic reports them there, beside the
+    /// counts; <https://platform.claude.com/docs/en/build-with-claude/fast-mode>,
+    /// <https://platform.claude.com/docs/en/manage-claude/data-residency>),
+    /// the search count from its typed field.
+    pub fn from_usage(usage: &ah_domain_types::TokenUsage) -> Self {
+        let raw = usage
+            .raw_provider_usage_json
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok());
+        let raw = raw.as_ref().map(|value| crate::usage_object(value).unwrap_or(value));
+        let text = |name: &str| {
+            raw.and_then(|usage| usage.get(name))
+                .and_then(serde_json::Value::as_str)
+                .map(|value| value.trim().to_ascii_lowercase())
+                .filter(|value| !value.is_empty())
+        };
+        Self {
+            inference_geo: text("inference_geo"),
+            fast: text("speed").as_deref() == Some("fast"),
+            web_search_requests: usage.server_web_search_requests.unwrap_or(0),
+        }
+    }
+}
+
+/// The API-equivalent dollars a provider reported for one request itself
+/// (OpenRouter's `usage.cost`,
+/// <https://openrouter.ai/docs/use-cases/usage-accounting>), which
+/// `specs/LLM-Request-Capture.md` § What can be trusted uses verbatim in
+/// place of the price table. `None` when the usage carries none (Anthropic
+/// and OpenAI return no dollar amount).
+pub fn reported_cost_usd(usage: &ah_domain_types::TokenUsage) -> Option<f64> {
+    let raw = serde_json::from_str::<serde_json::Value>(usage.raw_provider_usage_json.as_deref()?)
+        .ok()?;
+    let usage = crate::usage_object(&raw).unwrap_or(&raw);
+    usage
+        .get("cost")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|cost| cost.is_finite() && *cost >= 0.0)
+}
+
 const PER_MILLION: f64 = 1_000_000.0;
+
+/// Microdollars per US dollar: the spend ledger's integer unit.
+pub const MICRODOLLARS_PER_USD: f64 = 1_000_000.0;
 
 /// Strip the provider decorations a model id arrives with: a routing prefix
 /// (`anthropic/…`, `models/…`, Bedrock's `anthropic.`), a Vertex `@date`
 /// snapshot, or a `-YYYYMMDD` dated snapshot.
 pub(crate) fn base_model_id(model: &str) -> String {
     let mut id = model.trim().to_ascii_lowercase();
+    // Claude Code's `[1m]` names the model's 1M-token context variant, billed
+    // at the model's own rates (`specs/LLM-Request-Capture.md` LRC-AREQ3).
+    if let Some(head) = id.strip_suffix(crate::occupancy::ONE_MILLION_VARIANT_SUFFIX) {
+        id = head.to_string();
+    }
     if let Some((_, rest)) = id.rsplit_once('/') {
         id = rest.to_string();
     }
@@ -199,6 +326,17 @@ impl PriceTable {
             });
         }
         for provider in &table.providers {
+            let finite_non_negative = |value: f64| value.is_finite() && value >= 0.0;
+            if provider.web_search_usd_per_request.is_some_and(|v| !finite_non_negative(v))
+                || provider.inference_geo_multipliers.values().any(|v| !finite_non_negative(*v))
+            {
+                return Err(PriceTableError::InvalidRow {
+                    provider: provider.id.clone(),
+                    model: String::new(),
+                    reason: "web search price and geo multipliers must be finite and non-negative"
+                        .to_string(),
+                });
+            }
             for model in &provider.models {
                 let invalid = |reason: &str| PriceTableError::InvalidRow {
                     provider: provider.id.clone(),
@@ -216,6 +354,11 @@ impl PriceTable {
                         .is_some_and(|m| m.values().any(|v| !finite_non_negative(*v)))
                 {
                     return Err(invalid("multipliers must be finite and non-negative"));
+                }
+                if model.fast.as_ref().is_some_and(|fast| {
+                    !finite_non_negative(fast.input) || !finite_non_negative(fast.output)
+                }) {
+                    return Err(invalid("fast rates must be finite and non-negative"));
                 }
                 if model.context_window == Some(0) {
                     return Err(invalid("context_window must be positive"));
@@ -255,21 +398,53 @@ impl PriceTable {
         self.find(model, on).is_some()
     }
 
-    /// The rates for one request of `prompt_tokens` input tokens.
+    /// The rates for one standard request of `prompt_tokens` input tokens.
     pub fn rates(
         &self,
         model: &str,
         prompt_tokens: u64,
         on: Option<NaiveDate>,
     ) -> Option<ResolvedRates> {
+        self.rates_with(model, prompt_tokens, &PricingModifiers::default(), on)
+    }
+
+    /// The rates for one request of `prompt_tokens` input tokens billed with
+    /// `modifiers` (`specs/LLM-Request-Capture.md` § Pricing parity, the
+    /// order Claude Code's pricer applies them in):
+    ///
+    /// - fast mode replaces the base rates with the row's fast rates for
+    ///   the whole prompt (no long-context tier); a row without them keeps
+    ///   its standard rates;
+    /// - otherwise the long-context tier replaces them above its threshold
+    ///   (strictly more prompt tokens than `threshold_tokens`);
+    /// - the cache multipliers apply to whichever base rates were chosen;
+    /// - the `inference_geo` multiplier applies to every token rate, the
+    ///   long-context and fast ones included, but not to web searches.
+    pub fn rates_with(
+        &self,
+        model: &str,
+        prompt_tokens: u64,
+        modifiers: &PricingModifiers,
+        on: Option<NaiveDate>,
+    ) -> Option<ResolvedRates> {
         let (provider, row) = self.find(model, on)?;
         if row.max_prompt_tokens.is_some_and(|max| prompt_tokens > max) {
             return None;
         }
-        let (input, output, long_context) = match &row.long_context {
-            Some(long) if prompt_tokens > long.threshold_tokens => (long.input, long.output, true),
+        let fast = row.fast.as_ref().filter(|_| modifiers.fast);
+        let (input, output, long_context) = match (fast, &row.long_context) {
+            (Some(fast), _) => (fast.input, fast.output, false),
+            (None, Some(long)) if prompt_tokens > long.threshold_tokens => {
+                (long.input, long.output, true)
+            }
             _ => (row.input, row.output, false),
         };
+        let geo = modifiers
+            .inference_geo
+            .as_deref()
+            .and_then(|geo| provider.inference_geo_multipliers.get(geo).copied())
+            .unwrap_or(1.0);
+        let (input, output) = (input * geo, output * geo);
         let read_multiplier = row.cache_read_multiplier.unwrap_or(provider.cache_read_multiplier);
         let write_multiplier = |tier: &str| -> f64 {
             row.cache_write_multipliers
@@ -295,6 +470,9 @@ impl PriceTable {
             cache_write_1h: input * write_multiplier("1h"),
             cache_write_default: input * write_multiplier("default"),
             long_context,
+            fast: fast.is_some(),
+            geo_multiplier: geo,
+            web_search: provider.web_search_usd_per_request.unwrap_or(0.0),
         })
     }
 
@@ -306,7 +484,20 @@ impl PriceTable {
         tokens: &UsageBreakdown,
         on: Option<NaiveDate>,
     ) -> Option<(ResolvedRates, CostBreakdown)> {
-        let rates = self.rates(model, tokens.prompt(), on)?;
+        self.cost_with(model, tokens, &PricingModifiers::default(), on)
+    }
+
+    /// [`Self::cost`] of a request billed with `modifiers`
+    /// ([`Self::rates_with`]): the web searches are added at the provider's
+    /// per-search price.
+    pub fn cost_with(
+        &self,
+        model: &str,
+        tokens: &UsageBreakdown,
+        modifiers: &PricingModifiers,
+        on: Option<NaiveDate>,
+    ) -> Option<(ResolvedRates, CostBreakdown)> {
+        let rates = self.rates_with(model, tokens.prompt(), modifiers, on)?;
         let price = |count: u64, rate: f64| count as f64 * rate / PER_MILLION;
         let cost = CostBreakdown {
             uncached_input: price(tokens.uncached_input, rates.input),
@@ -315,11 +506,28 @@ impl PriceTable {
             cache_write_1h: price(tokens.cache_write_1h, rates.cache_write_1h),
             cache_write_default: price(tokens.cache_write_default, rates.cache_write_default),
             output: price(tokens.output, rates.output),
+            web_search: modifiers.web_search_requests as f64 * rates.web_search,
         };
         Some((rates, cost))
     }
+
+    /// [`Self::cost`]'s total as integer microdollars
+    /// ([`CostBreakdown::total_microdollars`]); `None` when the request is
+    /// unpriced.
+    pub fn cost_microdollars(
+        &self,
+        model: &str,
+        tokens: &UsageBreakdown,
+        on: Option<NaiveDate>,
+    ) -> Option<u64> {
+        self.cost(model, tokens, on).and_then(|(_, cost)| cost.total_microdollars())
+    }
 }
 
+// The spend enforcer test below runs against real stores: an on-disk SQLite
+// database migrated by `ah-local-db`, its `SpendLedgerStore` and its
+// `AccountLimitStore`, and the built-in price table. No mock, stub or fake
+// stands in for any of them.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,5 +645,384 @@ valid_until = "2026-12-31"
         let day = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok();
         assert!(table.prices("m", day("2026-12-31")));
         assert!(!table.prices("m", day("2027-01-01")));
+    }
+
+    /// A subscription account's window utilization of 0-100, as the account
+    /// limits store records a proxy's header reading of a 5-hour window.
+    fn five_hour_reading(
+        account_id: &str,
+        used_percent: f64,
+        observed_at_ms: i64,
+    ) -> ah_account_limits::WindowObservation {
+        use ah_account_limits::{
+            LimitProvider, LimitSource, ObservationId, ResetBasis, WindowKind, WindowObservation,
+            WindowStatus, WindowValues,
+        };
+        WindowObservation {
+            values: WindowValues {
+                account_id: account_id.into(),
+                agent: "claude".into(),
+                limit_provider: LimitProvider::Anthropic,
+                window_kind: WindowKind::Rolling5h,
+                scope: String::new(),
+                label: Some("Current session".into()),
+                used_percent: Some(used_percent),
+                used: None,
+                limit_value: None,
+                unit: None,
+                status: if used_percent >= 80.0 {
+                    WindowStatus::Warning
+                } else {
+                    WindowStatus::Ok
+                },
+                // The window resets three hours after the turn, so it has not
+                // rolled over when the gate reads it.
+                reset_at_ms: Some(TURN_AT_MS + 3 * 3_600_000),
+                window_seconds: Some(18_000),
+                observed_at_ms,
+                source: LimitSource::ProxyHeader,
+                source_detail: Some("anthropic-ratelimit-unified".into()),
+                device_id: "dev-workstation-a".into(),
+                observation_id: ObservationId::generate(observed_at_ms),
+            },
+            observed_at_raw_ms: observed_at_ms,
+            reset_basis: ResetBasis::Absolute,
+        }
+    }
+
+    /// 2026-11-07T10:00:00Z.
+    const TURN_AT_MS: i64 = 1_794_045_600_000;
+
+    /// Subscription turns are held to both the API-equivalent USD caps
+    /// (priced by the table) and the account's live window utilization (from
+    /// the account limits store) under `subscription_accounting = "both"`;
+    /// an unpriced model is refused under a USD cap with
+    /// `unpriced_model_policy = "refuse"`.
+    ///
+    /// @tag spend-circuit-breakers
+    /// @spec specs/Spend-Circuit-Breakers.md#precision-and-accounting-rules-cratesah-llm-cost
+    #[tokio::test]
+    async fn test_spend_enforcer_evaluates_subscription_quota_and_unpriced_models() {
+        use crate::spend::{
+            ScopeSpend, SpendEnforcer, SpendEnforcerPolicy, SpendLimit, SpendNotice, SpendRefusal,
+            SubscriptionAccountingMode, SubscriptionWindowReading, TurnAdmission, TurnRequest,
+            UnpricedModelPolicy,
+        };
+        use ah_domain_types::spend::{SpendScopeKind, SpendTurnUsage, SpendWindowKind};
+        use ah_local_db::{
+            AccountLimitStore, Database, PoolConfig, SpendLedgerStore, SpendRecordOutcome,
+            SpendTurn, SpendTurnScopes,
+        };
+
+        const ORG: &str = "org-spend-enforcer";
+        const ACCOUNT: &str = "claude:work";
+        let table = PriceTable::builtin().expect("table");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::open_sqlite_path(&dir.path().join("spend.db"), &PoolConfig::default())
+            .await
+            .expect("open and migrate SQLite");
+
+        // One settled subscription turn, valued at API-equivalent prices:
+        // $0.51 (see `ah-local-db`'s ledger test for the arithmetic).
+        let usage = UsageBreakdown {
+            uncached_input: 10_000,
+            cache_read: 200_000,
+            cache_write_5m: 30_000,
+            cache_write_1h: 20_000,
+            cache_write_default: 0,
+            output: 6_000,
+        };
+        let cost = table.cost_microdollars("claude-opus-5-5", &usage, None);
+        assert_eq!(cost, Some(510_000));
+        let scopes = SpendTurnScopes {
+            org_id: ORG.into(),
+            team_id: None,
+            campaign_id: Some("campaign-1".into()),
+            session_id: "session-1".into(),
+            role: "implementer".into(),
+        };
+        let ledger = SpendLedgerStore::new(db.pool());
+        let recorded = ledger
+            .record_turn(&SpendTurn {
+                scopes: scopes.clone(),
+                request_id: "req-1".into(),
+                provider: "anthropic".into(),
+                model: "claude-opus-5-5".into(),
+                credential_account: Some(ACCOUNT.into()),
+                usage: SpendTurnUsage::from(usage),
+                cost_microdollars: cost,
+                recorded_at_ms: TURN_AT_MS,
+            })
+            .await
+            .expect("record turn");
+        assert!(matches!(recorded, SpendRecordOutcome::Recorded { .. }));
+        let spend: Vec<ScopeSpend> = ledger
+            .turn_rollups(&scopes, TURN_AT_MS)
+            .await
+            .expect("read rollups")
+            .into_iter()
+            .map(|row| ScopeSpend {
+                scope_kind: row.key.scope_kind,
+                scope_id: row.key.scope_id,
+                window: row.key.window_kind,
+                spent_microdollars: row.spent_microdollars,
+                spent_tokens: row.spent_tokens,
+            })
+            .collect();
+
+        // A $10 daily org cap: $0.51 is well under it.
+        let org_daily = SpendLimit {
+            scope_kind: SpendScopeKind::Org,
+            scope_id: ORG.into(),
+            window: SpendWindowKind::Daily,
+            usd_microdollars: Some(10_000_000),
+            tokens: None,
+            soft_warn_percent: 80,
+            hard_limit_percent: 100,
+        };
+        let org_daily_spent = spend
+            .iter()
+            .find(|row| {
+                row.scope_kind == SpendScopeKind::Org && row.window == SpendWindowKind::Daily
+            })
+            .expect("the org's daily rollup")
+            .spent_microdollars;
+        assert_eq!(org_daily_spent, 510_000);
+        assert!(org_daily_spent < org_daily.usd_microdollars.unwrap());
+
+        let enforcer = |accounting: SubscriptionAccountingMode, limits: Vec<SpendLimit>| {
+            SpendEnforcer::new(
+                &table,
+                SpendEnforcerPolicy {
+                    subscription_accounting: accounting,
+                    unpriced_model_policy: UnpricedModelPolicy::Refuse,
+                    subscription_window_max_percent: Some(90),
+                },
+                limits,
+            )
+        };
+        let accounts = AccountLimitStore::new(db.pool());
+        let live_reading = |used_percent: Option<f64>| SubscriptionWindowReading {
+            account_id: ACCOUNT.into(),
+            used_percent,
+        };
+
+        // The account is at 92% of its 5-hour window.
+        accounts
+            .record_observation(
+                ORG,
+                &five_hour_reading(ACCOUNT, 92.0, TURN_AT_MS - 60_000),
+                None,
+                TURN_AT_MS,
+            )
+            .await
+            .expect("record 92% reading");
+        let used = accounts
+            .subscription_window_used_percent(ORG, ACCOUNT, TURN_AT_MS)
+            .await
+            .expect("read utilization");
+        assert_eq!(used, Some(92.0));
+        let at_92 = live_reading(used);
+        let subscription_turn = TurnRequest {
+            model: "claude-opus-5-5",
+            prompt_tokens: 260_000,
+            on: None,
+            subscription: Some(&at_92),
+        };
+
+        // Vacuity guard: under "both", 92% trips the 90% window cap although
+        // USD spend is under its limit.
+        let both = enforcer(SubscriptionAccountingMode::Both, vec![org_daily.clone()]);
+        let decision = both.check_turn_admission(&subscription_turn, &spend);
+        assert_eq!(
+            decision,
+            TurnAdmission::Refused {
+                refusal: SpendRefusal::SubscriptionWindowExhausted {
+                    account_id: ACCOUNT.into(),
+                    used_percent: 92.0,
+                    max_percent: 90,
+                },
+            }
+        );
+        assert_eq!(
+            decision.refusal().map(SpendRefusal::code),
+            Some("budget_exhausted")
+        );
+        // "quota_only" holds the turn to the window as well; "api_equivalent"
+        // does not read it at all.
+        assert!(
+            !enforcer(
+                SubscriptionAccountingMode::QuotaOnly,
+                vec![org_daily.clone()]
+            )
+            .check_turn_admission(&subscription_turn, &spend)
+            .is_admitted()
+        );
+        assert!(
+            enforcer(
+                SubscriptionAccountingMode::ApiEquivalent,
+                vec![org_daily.clone()]
+            )
+            .check_turn_admission(&subscription_turn, &spend)
+            .is_admitted()
+        );
+
+        // Negative control: the same account at 50% and under the USD cap is
+        // admitted, with nothing to warn about.
+        accounts
+            .record_observation(
+                ORG,
+                &five_hour_reading(ACCOUNT, 50.0, TURN_AT_MS - 30_000),
+                None,
+                TURN_AT_MS,
+            )
+            .await
+            .expect("record 50% reading");
+        let used = accounts
+            .subscription_window_used_percent(ORG, ACCOUNT, TURN_AT_MS)
+            .await
+            .expect("read utilization");
+        assert_eq!(used, Some(50.0));
+        let at_50 = live_reading(used);
+        assert_eq!(
+            both.check_turn_admission(
+                &TurnRequest {
+                    subscription: Some(&at_50),
+                    ..subscription_turn
+                },
+                &spend
+            ),
+            TurnAdmission::Admitted { notices: vec![] }
+        );
+        // An account the store has no reading for is admitted and flagged,
+        // never given an estimated percentage.
+        let unknown = live_reading(None);
+        assert_eq!(
+            both.check_turn_admission(
+                &TurnRequest {
+                    subscription: Some(&unknown),
+                    ..subscription_turn
+                },
+                &spend
+            ),
+            TurnAdmission::Admitted {
+                notices: vec![SpendNotice::SubscriptionWindowUnknown {
+                    account_id: ACCOUNT.into(),
+                }],
+            }
+        );
+
+        // The USD dimension is live for the subscription turn under "both":
+        // a cap at the $0.51 already spent trips it, though the window is at
+        // 50%.
+        let at_spend = SpendLimit {
+            usd_microdollars: Some(510_000),
+            ..org_daily.clone()
+        };
+        let tripped = enforcer(SubscriptionAccountingMode::Both, vec![at_spend.clone()])
+            .check_turn_admission(
+                &TurnRequest {
+                    subscription: Some(&at_50),
+                    ..subscription_turn
+                },
+                &spend,
+            );
+        assert!(
+            matches!(
+                tripped.refusal(),
+                Some(SpendRefusal::BudgetExhausted(utilization))
+                    if utilization.spent == 510_000 && utilization.limit == 510_000
+            ),
+            "{tripped:?}"
+        );
+        // ... and ignored under "quota_only".
+        assert!(
+            enforcer(SubscriptionAccountingMode::QuotaOnly, vec![at_spend])
+                .check_turn_admission(
+                    &TurnRequest {
+                        subscription: Some(&at_50),
+                        ..subscription_turn
+                    },
+                    &spend,
+                )
+                .is_admitted()
+        );
+
+        // An unpriced model under a USD cap is refused before the upstream
+        // send under "refuse", whether the turn is API-billed or
+        // subscription-backed under "both".
+        assert!(!table.prices("claude-opus-9", None));
+        let unpriced = TurnRequest {
+            model: "claude-opus-9",
+            prompt_tokens: 1_000,
+            on: None,
+            subscription: None,
+        };
+        let refused = both.check_turn_admission(&unpriced, &spend);
+        assert_eq!(
+            refused,
+            TurnAdmission::Refused {
+                refusal: SpendRefusal::UnpricedModelUnderUsdBudget {
+                    model: "claude-opus-9".into(),
+                    scope_kind: SpendScopeKind::Org,
+                    scope_id: ORG.into(),
+                },
+            }
+        );
+        assert_eq!(
+            refused.refusal().map(SpendRefusal::code),
+            Some("unpriced_model_under_usd_budget")
+        );
+        assert!(
+            !both
+                .check_turn_admission(
+                    &TurnRequest {
+                        subscription: Some(&at_50),
+                        ..unpriced
+                    },
+                    &spend
+                )
+                .is_admitted()
+        );
+        // With no USD cap in force there is nothing to price against.
+        let tokens_only = SpendLimit {
+            usd_microdollars: None,
+            tokens: Some(1_000_000),
+            ..org_daily.clone()
+        };
+        assert!(
+            enforcer(SubscriptionAccountingMode::Both, vec![tokens_only.clone()])
+                .check_turn_admission(&unpriced, &spend)
+                .is_admitted()
+        );
+        // "allow_if_token_capped" admits it only when the USD-capped scope
+        // also carries a finite token cap.
+        let allow_if_token_capped = |limits: Vec<SpendLimit>| {
+            SpendEnforcer::new(
+                &table,
+                SpendEnforcerPolicy {
+                    subscription_accounting: SubscriptionAccountingMode::Both,
+                    unpriced_model_policy: UnpricedModelPolicy::AllowIfTokenCapped,
+                    subscription_window_max_percent: Some(90),
+                },
+                limits,
+            )
+        };
+        assert!(
+            !allow_if_token_capped(vec![org_daily.clone()])
+                .check_turn_admission(&unpriced, &spend)
+                .is_admitted()
+        );
+        assert!(
+            allow_if_token_capped(vec![
+                org_daily.clone(),
+                SpendLimit {
+                    window: SpendWindowKind::Monthly,
+                    ..tokens_only
+                },
+            ])
+            .check_turn_admission(&unpriced, &spend)
+            .is_admitted()
+        );
     }
 }

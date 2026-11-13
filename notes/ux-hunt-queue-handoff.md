@@ -1,4 +1,4 @@
-# UX-hunt queue: hand-off (2026-11-08, updated 2026-11-10 twice)
+# UX-hunt queue: hand-off (2026-11-08, updated 2026-11-10 twice and 2026-11-12)
 
 State of the UX-hunt queue when its session stopped at its context limit,
 for the session that picks it up. Each item is an open issue under
@@ -217,10 +217,14 @@ Sixth session (ux-hunt7, 2026-11-10):
 - **The queue's state.** The llm-api-proxy stdout-logging issue in the
   list above was already closed (b50a38729). g37 stays parked: its last
   step needs the fleet host's tmux settings and attach history, and the
-  host is not named in the issue; the question went to the manager.
+  host is not named in the issue. On 2026-11-11 the manager answered that
+  g37 stays parked until the incident recurs, as the operator decided.
 - **Goose (issue 2026-11-10, the recorder does not find the agent's
-  commands)** is a real recorder bug, and its fix needs a human decision
-  first (the issue's "Design decision needed"). A name-based classifier
+  commands)** is a real recorder bug, and is now decided (the issue's
+  "Decision (2026-11-11)"): snapshots follow the anti-halting monitor's
+  definition of a command (a command-string shell the agent starts).
+  Next: amend `specs/AHR-Event-Fusion.md` in its own commit, then the fix
+  with its failing test and a review. This is the next item. A name-based classifier
   (`AgentProcessTree`) was written, made the cell pass, and was rejected
   by its reviewer: it misreads the command supervisor as the launcher, and
   it misses the stdin-prompt wrapper, `.ah-wrapped` and the capture
@@ -229,8 +233,7 @@ Sixth session (ux-hunt7, 2026-11-10):
 - **Cursor TUI** is still open in the 2026-11-09 issue: the scenario
   proxy's Cursor mock cannot parse cursor-agent 2026.09.28's BidiAppend
   (`unsupported protobuf wire type 7`) and decodes every shell result as
-  `Failed { reason: "tool_result failure field 2" }`. This is the next
-  item that needs no decision.
+  `Failed { reason: "tool_result failure field 2" }`. It follows Goose.
 - **Codex TUI is not a defect:** it fails only without
   `__NIXOS_SET_ENVIRONMENT_DONE` in the environment.
 - **Run tests in a systemd unit with
@@ -245,3 +248,70 @@ Sixth session (ux-hunt7, 2026-11-10):
 - **Getting the proxy's own log for one run:** add
   `--log-file <path> --log-level debug` to the harness's proxy spawn, in a
   script that restores the file. The proxy's stderr is discarded.
+
+Seventh session (ux-hunt8, 2026-11-11 to 2026-11-12):
+
+| Item                                                                                           | Commits on `agents`                                                     |
+| ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| Goose: snapshots and spans follow the anti-halting definition of a command (operator decision) | 43aa1523c (spec), 06e0339e7 (fix), 73ccf53f6 (issue closed)             |
+| #684: a takeover keeps a command inside its cgroup's caps (GitHub issue closed)                | 2a243a7d8                                                               |
+| four crash-recovery tests expect orphans at pid 1 (filed, not fixed)                           | f4505e530                                                               |
+| snapshot-indicator issue: the Cursor TUI cause re-examined                                     | f3665c57b                                                               |
+| Cursor TUI: `--initial-input` waits for the agent's prompt (never-submitted prompt)            | `fix(recorder): type the initial input once the agent's prompt listens` |
+| the PTY resource gate flags the attach-viewer test helper (filed, not fixed)                   | this commit                                                             |
+
+- **The queue's state.** Next, on m1 (the operator's choice: 10 cores,
+  build with 6 jobs; not m1-mini, m4 or m3): #686 (`ah ask` looks for
+  `AgentHarbor.app`, the bundle is `Agent Harbor.app`; the name is in
+  `electron-app/electron-builder.yml` and `nix/macos-app.nix`), the macOS
+  capture-wrapper stop signals, then the 2026-10-21 macOS `ah agent
+start` stop. g37 stays parked. The orphan-at-pid-1 issue (f4505e530)
+  and the PTY-gate issue (2026-11-12) are not in the queue's order yet.
+- **Cursor TUI: fixed.** The prompt was typed before Cursor read keys
+  itself (the terminal echoed it and made its Enter a line feed) or
+  before its composer listened. `--initial-input` now waits for a raw
+  terminal and bracketed paste on (the composer turns it on when it
+  mounts). The harness's fallback Enter fires after 15 s and can fire on
+  an agent still on its first turn; it prints the screen when it does.
+  The Claude config's 10 s submit delay and welcome-screen resubmit look
+  like workarounds for the same cause and were left alone.
+- **#686, read but not started.** The Electron bundle is `Agent
+Harbor.app/Contents/MacOS/Agent Harbor` (electron-builder's default:
+  `productName: Agent Harbor` in `electron-app/electron-builder.yml`,
+  repeated in `nix/macos-app.nix`). The old `AgentHarbor.app` is still
+  produced, but by `apps/macos/AgentHarbor`, the native Swift host of the
+  FSKit extension: its `Contents/MacOS/AgentHarbor` is not Electron, so
+  `ah ask` must not use it, though the issue suggests keeping the old
+  name. The Windows candidates in `crates/ah-core/src/nodejs_interpreter.rs`
+  drift the same way: `nsis.perMachine: true` installs `Program
+Files\Agent Harbor\Agent Harbor.exe`, and the code looks for
+  `AgentHarbor\AgentHarbor.exe`. Suggested shape: one product-name
+  constant checked against the builder config by a test, and a pure
+  candidate function over a list of Applications directories, so the
+  issue's temporary-directory tests run on any host. m1 has 39 GB free
+  (2026-11-12), not 60.
+- **On this host the ah-tui test binary takes 30 to 45 minutes to build**
+  at load 60 to 130, and the cargo-target prune after a run often removes
+  enough that the next run rebuilds it: batch every run into one unit.
+- **Goose fix's shape:** the placement the anti-halting monitor did
+  (`LiveCommands`) is now `command_trace_bridge::command_placement`,
+  shared by the monitor and the recorder's `AgentCommands` feed. A fork
+  is recognised by its argv fingerprint only (all of a pid's reports are
+  kept), because a process's reports spell its image differently.
+- **#684's shape:** `AdoptedCgroup::adopt` nests the takeover's cgroup
+  under the root's own cgroup and moves only processes in that cgroup; a
+  root already inside an earlier takeover's cgroup gets none.
+- **`systemd-run` expands `$` in its command line**: a test that runs
+  `perl -e '<script>'` under it gets a rewritten script. Pass a script
+  file.
+- **Under a `systemd-run --user` unit, four ah-background-proc tests
+  fail on unchanged code** (orphans go to the user manager, not pid 1):
+  f4505e530.
+- **`crates/ah-tui/src/record.rs` is close to the 1 MiB
+  `check-added-large-files` limit.** Move a test module into `record/`
+  when it grows (the OTel tests are in `record/passthrough_otel_tests.rs`).
+- **The pre-push gate takes about ten minutes**, and `agents` moves in
+  that time: push from a script that fetches, rebases and retries.
+- **`fleet-campaign send` to agent-upgrades failed all session** with "a
+  dialog or menu is open on agent-upgrades"; reports were left in the
+  session's own pane.

@@ -308,7 +308,7 @@ belong to the fleet manager.
 
 | Role             | How many                                              | Goal it can be checked against                               | Started by                                                                                                             |
 | ---------------- | ----------------------------------------------------- | ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
-| Fleet manager    | One per operator of a server                          | Every initiative has an owner; the fleet is used and healthy | Any session the operator asks to take the role (`ah manager assign`); the server can start one under `[fleet_manager]` |
+| Fleet manager    | One per workspace (operator decision, 2026-11-11)     | Every initiative has an owner; the fleet is used and healthy | Any session the operator asks to take the role (`ah manager assign`); the server can start one under `[fleet_manager]` |
 | Campaign manager | One per milestones campaign (or set of sibling plans) | Every selected milestone reaches a terminal status           | `ah implement`, another manager, or `ah manager assign`                                                                |
 
 There is no third tier. `ah implement` already starts the Manager that drives a
@@ -1250,9 +1250,12 @@ time by writing a short Markdown document in their workspace at **`.ah/autonomy.
 
 Which of the four actions above the Manager is **permitted** to take at all is governed by the
 internal `ConsentBoundary` (`crates/ah-manager-agent/src/decision/boundary.rs`), enforced by
-`DecisionFramework::decide` after the LLM chooses. Its four flags —
+`DecisionFramework::decide` after the LLM chooses. Its flags —
 `allow_continue` / `allow_async_feedback` / `allow_answer_blocking` / `allow_product_decision`
-— map one-to-one onto the four decision cases.
+— map onto the four decision cases, and case 3 has a second flag, `allow_answer_permission`:
+answering a permission gate needs that one, answering a question the first
+([Agent-Question-Automation.md → Answering a permission gate](Agent-Question-Automation.md#answering-a-permission-gate);
+operator decision, 2026-11-11).
 
 The **user-facing surface** for this boundary is the single `--auto-answer` knob (a set of
 category values: `questions`, `permissions`, `feedback`, `product-decisions`, plus `all` /
@@ -1313,7 +1316,8 @@ the REST server and the daemon (both run `ah-rest-server`). It keeps one timer
 per waiting item, and at the fire time that the item's timing mode computes it
 calls `DecisionFramework::decide` and carries out the decision. It does this for
 every session the server sees: sessions it launched, and the direct sessions that
-daemons register with it.
+daemons register with it. The Manager's own sessions are the exception (§ The
+Manager's own waits, below).
 
 Before this decision, the timing mode
 ([Inbox-Prioritization.md → Deadline-anchored timing](Inbox-Prioritization.md#deadline-anchored-timing))
@@ -1395,8 +1399,13 @@ was given, and so it does not schedule evaluations.
   ```
 
   where `L` is the session's cache lifetime as the server's warmth estimate
-  reads it (`ttl`), and the default below when the server has no estimate for
-  the session. The bias the Manager is shown there is the autonomy curve's at
+  reads it (`ttl`), capped at `manager.acting-lifetime` (operator decision,
+  2026-11-11: an estimate longer than the default does not delay the acting
+  point past it), and that default when the server has no estimate for
+  the session. An estimate with no deadline (a cache reported cold, with no
+  expiry) counts as no estimate, so `L` is the default then too; the acting
+  point is planned on the estimate as it reads when the item is planned, and
+  until the item is first evaluated a new estimate plans it again. The bias the Manager is shown there is the autonomy curve's at
   that time, so on the default curve it acts at low autonomy: it keeps the
   session moving without deciding what depends on the operator
   (§ Autonomy bias), within the item's `--auto-answer` boundary.
@@ -1406,13 +1415,31 @@ was given, and so it does not schedule evaluations.
   the Manager's decision p90. With no decision history (p90 = 0) the Manager
   acts at **54 min**; with a decision p90 of about 4 minutes, at about
   **50 min**. Both are inside the warm hour.
-  - ☐ Proposed for the operator to confirm: `manager.acting-lifetime`
-    (default **`1h`**), the `L` used when the server has no estimate for the
-    session; and the rule itself for short caches, where it acts early: a
-    5-minute API cache gives an acting point about 4 minutes after entry.
+  - `manager.acting-lifetime` (default **`1h`**) is the `L` used when the
+    server has no estimate for the session (operator decision, 2026-11-11),
+    and the most `L` can be when it has one: a 2-hour estimate acts as a
+    1-hour one would (operator decision, 2026-11-11).
+    The rule holds for short caches too, where it acts early: a 5-minute API
+    cache gives an acting point about 4 minutes after entry (operator
+    decision, 2026-11-11).
+  - **The cap holds in every timing mode** (operator decision, 2026-11-12).
+    Every item the scheduler evaluates has its first evaluation **planned**
+    no later than its acting point, whatever its `--auto-answer-timing`; on
+    the elapsed schedule, which does not advance while the item is held,
+    that is within `manager.acting-lifetime` of its entry into the inbox. An
+    evaluation that does not decide is retried as below. `elapsed` and
+    `earliest` already are: neither plans its first evaluation later than
+    the acting point. Under
+    `cache-deadline` the deadline evaluation is used only when it falls no
+    later than the item's acting point; a cache deadline later than that is
+    not waited for, and the item is evaluated at its acting point instead,
+    as under `elapsed`. A deadline that comes later still is evaluated then
+    if the item is still waiting, like any deadline not yet evaluated.
   - After an evaluation that defers, the item is planned again where the
-    curve reaches the **deciding bias**, `manager.acting-bias` (☐ proposed,
-    default **`0.5`**, 2 hours on the default curve), and then at the curve's
+    curve reaches the **deciding bias**, `manager.acting-bias` (default
+    **`0.5`**, 2 hours on the default curve; operator decision, 2026-11-11:
+    it applies only to this re-planning, never to the first evaluation), and
+    then at the curve's
     later changes (3 hours, where the ramp ends). A change of the curve before
     the deciding bias (the end of the defer window at 1 hour) plans nothing:
     the bias there is the one the Manager just deferred at.
@@ -1444,8 +1471,11 @@ was given, and so it does not schedule evaluations.
     claiming session) and releases the claim when its decision is delivered or
     it defers. While an item is claimed no other Manager evaluates it: the
     scheduler claims before it evaluates and passes over a claimed item. A
-    claim lapses on its own after ☐ **10 minutes** (proposed), so a Manager
-    that died while deciding does not hold the item for good. The loop
+    claim lapses on its own after `manager.claim-lifetime`
+    ([Configuration.md → `[manager]` Section](Configuration.md#manager-section)),
+    **10 minutes** by default (operator decision, 2026-11-11; a setting by
+    operator decision, 2026-11-12), so a Manager that died while deciding
+    does not hold the item for good. The loop
     driver's decision point (`smart`) and an agentic campaign manager claim
     through the same endpoint.
   - **Delivery to the same wait.** A decision is delivered only while the
@@ -1485,6 +1515,108 @@ was given, and so it does not schedule evaluations.
     scheduled; the server logs why. The proposed `[fleet_manager] agent` and
     `model` keys are these two keys: the fleet manager is the Manager session
     the scheduler uses when one runs.
+  - **`manager.agent` names an agent that is not installed** (operator
+    decision, 2026-11-12). It is the case above: there is no Manager and
+    nothing is scheduled. The server neither refuses to start nor falls back
+    to another agent. In both cases the server logs why **and shows the
+    reason in its status**, not only in the log: `GET /api/v1/manager/status`
+    reports that nothing is evaluated and why
+    ([REST-Service/API.md → Manager Status](REST-Service/API.md#manager-status)).
+  - **Where it runs, and what it may touch** (operator decision,
+    2026-11-11). The Manager session runs in the **workspace root**, the
+    directory that holds the workspace's `.ah/`, and it is **read-mostly**:
+    - it runs sandboxed, like any session Agent Harbor launches;
+    - the only files it writes are its own, under `.ah/`: the Manager
+      Journal, the Workspace Index and the Manager Behavior Files (§ The
+      Manager's Three-Part Context);
+    - it acts on other sessions only by the decisions it returns, which the
+      server delivers (§ How a decision is delivered);
+    - it edits no code.
+  - **Its lifetime: one canonical session, a fork per evaluation**
+    (operator decision, 2026-11-11). The scheduler follows the execution
+    model this spec already gives the Manager, and adds no lifecycle of its
+    own. There is one long-lived **canonical** Manager session (§ Visible,
+    attachable sessions; § Fork-From-Main-Manager Execution). Each
+    evaluation runs in a **short-lived fork** of it, as each conversation
+    with the operator does (FM-AREQ25): the scheduler forks the canonical
+    session at its latest state, gives the fork the evaluation's prompt,
+    reads the decision from the fork's reply and discards the fork, so
+    nothing the evaluation does enters the canonical session's history.
+    The fork is made by the agent's own mechanism
+    ([Persistent-Agents.md → How a fork is made](Persistent-Agents.md#how-a-fork-is-made)).
+    When no canonical session is running, the scheduler starts it first.
+    The canonical session is bounded by the zero-compaction rolling restart
+    (FM-AREQ24), not by the scheduler.
+    - **After a restart, a new canonical session** (operator decision,
+      2026-11-12; replaces the rule proposed in commit `9564de69c`, which
+      looked the Manager's handle up and resumed the session it named).
+      When the server or daemon restarts, the scheduler starts a **new**
+      canonical Manager session, seeded from the three file groups on disk
+      exactly as the rolling restart seeds its replacement (§ Zero-Compaction
+      Rolling Session Restart, step 1), and that session takes the Manager's
+      handle (`@fleet-manager`, in the workspace's scope;
+      [CLI/session.md → Session aliases](CLI/session.md#planned-changes-session-names-descriptions-and-questions)).
+      The handle moves as in the rolling restart's step 2: the old session,
+      if it still runs, is retired, and the successor record that step
+      drafts applies here too. A previous session is never resumed by looking its handle up. The
+      operator's reasoning: the Manager session is designed to be easy to
+      restart. The alternative to compaction is a new session initialized
+      from the journal, and a restart does the same thing.
+  - **One Manager per workspace** (operator decision, 2026-11-11). Each
+    workspace has its own Manager session, and an organization with several
+    workspaces has one per workspace. A server evaluates each waiting item
+    with the Manager of the workspace the item's session belongs to; on a
+    hub, each workspace's items go to that workspace's Manager and to no
+    other. "The global Manager" in the table above is that workspace's
+    Manager.
+  - **The Manager's own waits** (operator decision, 2026-11-12). The
+    canonical Manager session and its forks park like any session, so their
+    questions and ended turns would become inbox items too. The rule that "the
+    scheduler skips no session" (above) does not reach them.
+    - **Every item is evaluated from the baseline.** The baseline is the
+      canonical session. An evaluation always runs in a fork of the
+      baseline, never in the fork in which a question was raised.
+    - **The Manager's own questions go to the operator.** A question the
+      canonical session or one of its forks raises is shown in the
+      operator's inbox and is **not auto-answered** by default. The
+      scheduler does not evaluate it.
+    - ☐ Proposed, for the operator: **the Manager's ended turns make no
+      inbox item.** A fork ends its turn when it replies to an evaluation,
+      and the canonical session ends its turn after each monitor delta it
+      absorbs; neither waits on the operator, and evaluating them would loop
+      the scheduler on its own replies. A question a Manager session raises
+      is an item as above; its ended turns are not.
+    - **Opt-in experiment: the baseline answers a fork's question.** The
+      key `manager.self-answer` (default `false`;
+      [Configuration.md → `[manager]` Section](Configuration.md#manager-section))
+      lets the baseline auto-answer a question raised by a Manager fork, as
+      it evaluates any other session's item. It never applies to a question
+      the canonical session raises itself, which has no baseline to answer
+      it. It is gated by how far the fork has diverged from the baseline; a
+      fork past the threshold has its question go to the operator as above.
+      - ☐ Proposed, for the operator: **the divergence measure** is the
+        context the fork has added since its fork point (its own turns and
+        tool output, in tokens), as a share of the baseline's context at
+        that point. The scheduler reads both from the sessions' token
+        counts, which every supported agent reports.
+      - ☐ Proposed, for the operator: **the threshold** is **10%**. A fork
+        at or below it may be answered by the baseline; above it the
+        question goes to the operator. An evaluation fork answers within
+        a turn or two, so a fork within 10% has done about one exchange;
+        one that has worked through several has context the baseline cannot
+        see, and its question is better put to the operator.
+      - **Every self-answer is recorded with its divergence measure**:
+        the question, the fork, the measure and the threshold in force, and
+        the answer delivered. The operator's reason: so that the policy's
+        performance can be judged over real tasks.
+      - ☐ Proposed, for the operator: **the boundary and timing of a
+        self-answer.** A Manager fork has no stored `--auto-answer` set, so
+        under "Which boundary" below it could only be told to continue. A
+        self-answer is evaluated under the boundary `questions` (it may
+        answer the question, and nothing else: no permission gate, no
+        product decision) and is evaluated at once, under `earliest`
+        timing with no autonomy curve, since the fork waits within a
+        running evaluation.
 - **What holds an item: viewer heartbeats** (operator decision, 2026-11-10).
   Every surface that shows an item to the operator sends the server a short-lived
   "viewing" heartbeat for the item's session while it shows it: the WebUI task
@@ -1498,11 +1630,11 @@ was given, and so it does not schedule evaluations.
     `204 No Content`, `404` for a session the caller cannot see. It names the
     session, not the item: a surface shows a session, and the hold applies to
     whichever item the session is waiting on.
-  - ☐ Proposed for the operator to confirm: the hold lasts **60 s** after the
-    last heartbeat, and a surface sends one every **20 s** while the item is
+  - The hold lasts **60 s** after the last heartbeat, and a surface sends
+    one every **20 s** while the item is
     visible (a hidden browser tab, a TUI view that is not on screen and a
     detached terminal send none), so two lost heartbeats in a row do not
-    release it.
+    release it (operator decision, 2026-11-11).
   - A heartbeat is not an answer: it moves no timeline and records nothing on
     the session. The elapsed schedule does not advance while the item is held
     (§ The hold), and a cache deadline does not move.
@@ -1524,7 +1656,9 @@ These points the decisions above leave to the implementation:
   engine a session ran under. A session with no stored timing mode is
   evaluated as `elapsed`.
 - **What it does not evaluate.** A login request is never evaluated: the
-  Manager cannot log in for the operator. An item that turns out to be one
+  Manager cannot log in for the operator. Nor is a wait of the Manager's own
+  sessions, except a fork's question under `manager.self-answer` (§ The
+  Manager's own waits). An item that turns out to be one
   (a wait refines in place, keeping its id) loses its timer.
 - **Delivering to the same wait.** Just before it delivers, the scheduler
   checks again that the operator has not opened the item, and that the
@@ -1540,14 +1674,63 @@ These points the decisions above leave to the implementation:
   schedule is not used up: it is retried a minute later (or when the item is
   released), unlike an evaluation that defers. An ended turn is shown to the
   Manager with no outstanding request: only a question is one.
+- **How long it waits for the Manager's reply** (operator decision,
+  2026-11-12). The scheduler waits for the fork's reply for exactly the claim
+  lifetime, `manager.claim-lifetime`. At expiry it cancels the fork and
+  retries the item as an evaluation that does not decide (above), so a stalled
+  fork neither holds the item past its claim nor delivers a decision after
+  the claim lapsed.
+- ☐ Proposed, for the operator: **an evaluation that asks the operator.**
+  The evaluation prompt lets the Manager reframe the question for the
+  operator or ask further questions, and then answer the original session
+  with the operator's input
+  ([Manager-Agent-Invocations.md → The evaluation prompt](Manager-Agent-Invocations.md#the-evaluation-prompt)).
+  The fork does not wait for those answers: it raises its questions, which
+  go to the operator's inbox as the Manager's own questions (§ The
+  Manager's own waits), and ends the evaluation as one that defers. The
+  original item stays in the inbox and keeps its schedule. When the operator
+  answers the last of those questions, the original item is planned again
+  at once and evaluated in a new fork of the baseline, whose prompt carries
+  the operator's answers.
+- **Its claim.** The scheduler claims an item just before it evaluates it,
+  as `evaluation-scheduler` while its Manager is not a session with an id of
+  its own, and releases the claim when the evaluation ends, whatever its
+  outcome. An item another Manager holds is passed over as an evaluation
+  that did not decide: it is retried a minute later. When the scheduler sees
+  an item leave the inbox it ends the item's claim, whoever holds it.
 - **The hold.** The scheduler holds an item for as long as anything holds it
   open (`EvaluationHolds`): a viewing heartbeat for its session that has not
   lapsed ("What holds an item" above), or a hold taken in-process.
+- **Across a restart.** Each item's evaluation record is kept in the
+  server's database under the item's id (`manager_item_evaluations`). The
+  record holds the point on the elapsed schedule the item was last evaluated
+  at, the deadlines it was evaluated at, how long it has been held and since
+  when it is held now, and whether a decision was delivered to it. It is
+  written when an evaluation starts, as if the point were used up, and again
+  when it ends (an evaluation that reached no decision writes the point back
+  as unused), and when a hold starts or ends. A restarted scheduler takes each
+  waiting item's record back up and plans from it, so a point or a deadline
+  evaluated before the restart, or being evaluated when the server stopped, is
+  not evaluated again after it, and an item a decision was delivered to is not
+  decided again. A hold under way at the restart lasts until the restarted
+  scheduler's first read, so the time down counts as held; from then on the
+  surface that held the item holds it again with its next viewing heartbeat.
+  A record is deleted when its item leaves the inbox or stops being one the
+  Manager evaluates; a record left behind by a failed delete is deleted after
+  the next restart's first read.
 - **What the Manager is shown.** The item's question and the session's last
   five agent messages; the autonomy bias at the time on the elapsed schedule,
   which a hold does not advance; and for a deadline evaluation, the deadline it
   was planned on. The server does not know where a session's specs are, so it
-  injects no spec root.
+  injects no spec root. ☐ To be added with the evaluation prompt below: the
+  number of the operator's concurrent sessions (`{{CONCURRENT_USER_SESSIONS}}`)
+  and the time of the operator's last interaction with the item's session
+  (Inbox-Prioritization.md § The Operator's Memory of a Session). The fork
+  reads the operator's profile from Agent Memory itself. What the evaluation prompt asks of the Manager (no
+  stalling, further questions to the operator, what it weighs, the context it
+  gives, and the feedback mechanisms it may use) is specified in
+  [Manager-Agent-Invocations.md → The evaluation prompt](Manager-Agent-Invocations.md#the-evaluation-prompt)
+  (operator decision, 2026-11-12).
 
 ### How a decision is delivered
 

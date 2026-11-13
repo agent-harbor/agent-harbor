@@ -507,6 +507,8 @@ impl TestRunRelease {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use ah_process_output::ReliableOutput;
     use std::cell::Cell;
     use std::collections::HashMap;
 
@@ -680,7 +682,9 @@ mod tests {
     /// The format the suite records is the one `ps` prints: this process's
     /// `LC_ALL=C TZ=UTC0 ps -o lstart=` plus the marker parses to its start
     /// second as the kernel records it, and `parse_owner` accepts it off
-    /// Linux. procps on Linux prints `lstart` as BSD `ps` does.
+    /// Linux. procps on Linux prints `lstart` as BSD `ps` does. Unix only:
+    /// `process_start_secs` and `ps` exist there alone.
+    #[cfg(unix)]
     #[test]
     fn the_recorded_ps_lstart_of_this_process_is_its_start_second() {
         let Some(actual) = process_start_secs(std::process::id()) else {
@@ -690,7 +694,7 @@ mod tests {
             .args(["-o", "lstart=", "-p", &std::process::id().to_string()])
             .env("LC_ALL", "C")
             .env("TZ", "UTC0")
-            .output()
+            .reliable_output()
             .expect("run ps");
         let recorded = format!(
             "{}{UTC_LSTART_SUFFIX}",

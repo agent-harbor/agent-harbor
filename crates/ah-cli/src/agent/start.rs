@@ -5,6 +5,7 @@
 
 use crate::agent::launch_wait::LaunchWait;
 use crate::agent::launch_worktree::{GitWorktreeRemovedOnReturn, is_launch_owned_git_worktree};
+use ah_process_output::ReliableOutput;
 use clap::Args;
 use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
@@ -85,6 +86,9 @@ use ah_agents::llm_credentials::CUSTOM_LLM_API_PLACEHOLDER_KEY;
 /// caller's complete credential store.
 pub(crate) const CREDENTIALS_STORAGE_OVERRIDE_ENV: &str = "_AH_INTERNAL_CREDENTIALS_STORAGE_PATH";
 const RAW_CONNECT_REDIRECT_SHIM_ENV: &str = "AH_CMDTRACE_CONNECT_REDIRECT_SHIM";
+/// The wrapper-hop count the raw MITM launcher sets; a connect-redirect
+/// launch no longer forwards it (`propagate_raw_connect_redirect_env`).
+#[cfg(test)]
 const RAW_CONNECT_HIDE_PRELOAD_SKIP_COUNT_ENV: &str = "AH_CMDTRACE_HIDE_PRELOAD_SKIP_COUNT";
 const VM_SESSION_GUEST_CWD_ENV: &str = "AH_VM_SESSION_GUEST_CWD";
 const RECORD_TASK_PROMPT_ENV: &str = "AH_RECORD_TASK_PROMPT";
@@ -1938,7 +1942,7 @@ fn git_stdout_for_starting_point(workdir: &Path, args: &[&str]) -> Option<String
         .arg("-C")
         .arg(workdir)
         .args(args)
-        .output()
+        .reliable_output()
         .ok()
         .filter(|output| output.status.success())
         .and_then(|output| String::from_utf8(output.stdout).ok())
@@ -3818,6 +3822,10 @@ const SANDBOX_RUNTIME_PARENT_ENV_VARS: &[&str] = &[
     "AH_MONITORING",
     "AH_MONITORING_CAPABILITIES",
     "AH_NOTIFICATION_SOCKET",
+    // The recorder's declaration that it reads the capture's usage-timing
+    // frames (`ah_core::expected_events_client::NOTIFICATION_USAGE_TIMING_ENV`):
+    // the capture inside the sandbox sends them only where it is declared.
+    "AH_NOTIFICATION_USAGE_TIMING",
     // The organization the session was bootstrapped for. Not a control-plane
     // secret — it names the session's own tenant — and the in-session readers
     // of the notification queue (`ah agent monitor`, the notification hook)
@@ -5460,7 +5468,8 @@ impl AgentStartArgs {
         tracing::debug!("Executing `ah branch create` command: {:?}", cmd);
 
         // Execute the command and capture output
-        let output = cmd.output().context("Failed to execute `ah branch create` command")?;
+        let output =
+            cmd.reliable_output().context("Failed to execute `ah branch create` command")?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -5990,7 +5999,7 @@ impl AgentStartArgs {
                 "{{.Config.WorkingDir}}",
                 image_ref,
             ])
-            .output()
+            .reliable_output()
             .ok()?;
         if !output.status.success() {
             return None;
@@ -18732,6 +18741,12 @@ fn task_event_to_session_event(
         CoreSessionEvent::LlmUsage { record, .. } => Some(ApiSessionEvent::LlmUsage(
             ah_rest_api_contract::SessionLlmUsageEvent::from(&**record),
         )),
+        CoreSessionEvent::AgentSessionReport { report, .. } => {
+            Some(ApiSessionEvent::AgentSessionReport(
+                ah_rest_api_contract::SessionAgentSessionReportEvent::from(report),
+            ))
+        } // Resolved in the viewing process; it has no wire form.
+        CoreSessionEvent::CostLineage { .. } => None,
     }
 }
 
@@ -19309,17 +19324,15 @@ fn propagate_raw_connect_redirect_env(mut config: AgentLaunchConfig) -> AgentLau
     };
 
     config = config.env("AH_CMDTRACE_CONNECT_REDIRECTS", redirects);
-    // macOS needs to restrict propagation to avoid loading the Rust-built
-    // arm64 shim into system arm64e binaries; Linux/Windows want the shim
-    // in every descendant so AHR event fusion can attribute their syscalls.
-    if cfg!(target_os = "macos") {
-        config = config
-            .env("AH_CMDTRACE_DISABLE_AUTO_PROPAGATION", "1")
-            .env("AH_CMDTRACE_HIDE_PRELOAD_ENV", "1");
-        if let Ok(skip_count) = std::env::var(RAW_CONNECT_HIDE_PRELOAD_SKIP_COUNT_ENV) {
-            config = config.env(RAW_CONNECT_HIDE_PRELOAD_SKIP_COUNT_ENV, skip_count);
-        }
-    }
+    // The shim propagates into every descendant on every platform, so the
+    // live monitor sees what the agent's shells run and AHR event fusion can
+    // attribute their syscalls. On macOS this once stopped at the agent
+    // (`AH_CMDTRACE_DISABLE_AUTO_PROPAGATION` + `AH_CMDTRACE_HIDE_PRELOAD_ENV`)
+    // because the arm64 shim propagated into Apple's arm64e tools made dyld
+    // kill them; the propagation hooks now withhold the shim from any image
+    // that cannot take it (`exec_image_compat`) and execute stackable-hooks'
+    // drop-in replacement for a protected system binary such as `/bin/sh`
+    // (`AH_SANDBOX_TOOLS_DIR`, specs/Command-Execution-Tracing.md § 7).
 
     if let Some(shim_path) = raw_connect_redirect_shim_path() {
         let preload_var = native_preload_var();

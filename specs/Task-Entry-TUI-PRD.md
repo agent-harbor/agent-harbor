@@ -324,19 +324,24 @@ When suggestions are visible, the input system enters `Autocomplete Active` mode
 
 When buttons are activated (`keys:move-to-next-field`/`keys:activate-current-item`), overlay dialog windows are displayed.
 
-- **Common Characteristics**:
-  - Full-screen overlay.
-  - Dedicated input box.
-  - `keys:dismiss-overlay` to cancel.
-  - `keys:activate-current-item` to confirm.
+- **Common Characteristics**: every single-choice dialog here is an instance of
+  the [picker dialog](TUI-PRD.md#picker-dialog) (TPK-AREQ1 to TPK-AREQ5): the
+  fuzzy filter at the top, the keys and mouse, disabled items with a reason and
+  the optional confirm step are defined there and not repeated. Each instance
+  below states only its items and what choosing does.
 
 #### 6.3.1 Repository Selector
 
-- **Behavior**: Fuzzy search through available repositories.
+- **Items**: the available repositories.
+- **Match fields**: name, path and remote URL. The default order is most recently used first.
+- **Choosing**: sets the draft's repository and returns focus to the task description.
 
 #### 6.3.2 Branch Selector
 
-- **Behavior**: Fuzzy search through repository branches.
+- **Items**: the selected repository's branches.
+- **Match fields**: the branch name. The default order puts the current branch, then the default branch, first.
+- **Disabled items**: in `in-place` working copy mode every branch but the checked-out one, with the reason (TPK-AREQ4).
+- **Choosing**: sets the draft's branch and returns focus to the task description.
 
 #### 6.3.3 Agent Multi-Selector
 
@@ -382,6 +387,20 @@ repo)` default set; toggling maps to per-task `--with` / `--without` (removals
   its remediation text and cannot be toggled on.
 - **Persistence**: Per-task selections are saved per-draft and restored;
   per-scope default edits persist to the database.
+
+#### 6.3.5 Account Picker
+
+Opened from the Advanced Launch Options modal's **Account** row, one row per
+agent of the draft (a draft with two agents has two rows, each opening the
+picker for that agent's accounts). It is the
+[account picker](Credentials-Management.md#account-picker) of
+Credentials-Management.md (ACCP-AREQ1 to ACCP-AREQ3): choosing an account
+**pins** the launch to it, exactly as `--account NAME` does; choosing an
+**Auto** entry leaves the account to the selection policy and names the
+strategy, as `--accounts-strategy NAME` does. The row shows the choice
+(`Auto · balanced` for the default strategy, `Auto · <strategy>` for another, or the account's name) and the choice is part of
+the advanced launch options, so it follows their persistence rules (TUI-PRD.md
+§ Advanced Task Launch Options Modal).
 
 ---
 

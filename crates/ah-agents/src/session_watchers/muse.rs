@@ -1242,6 +1242,7 @@ mod tests {
     /// HOME (file credential backend, telemetry off, every proxy variable on
     /// a dead loopback port).
     mod live {
+        use ah_process_output::ReliableOutput;
         use std::path::{Path, PathBuf};
 
         pub(super) const NO_MUSE: &str = "`muse` (Muse Code) is not on PATH and AH_MUSE_BINARY \
@@ -1294,7 +1295,7 @@ mod tests {
                     prompt,
                 ])
                 .stdin(std::process::Stdio::null())
-                .output()
+                .reliable_output()
                 .expect("run muse exec --provider echo");
             assert!(
                 output.status.success(),

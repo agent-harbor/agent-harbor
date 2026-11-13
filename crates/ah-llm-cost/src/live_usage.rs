@@ -478,6 +478,9 @@ pub struct UsageRecord {
     pub started_at_ms: u64,
     /// See [`Self::started_at_ms`].
     pub completed_at_ms: u64,
+    /// When the response's first usage event arrived, Unix milliseconds; 0
+    /// when unknown (`SessionLlmUsageEvent::first_usage_at_ms`).
+    pub first_usage_at_ms: u64,
 }
 
 /// The typed record of an in-process usage record (the form session events
@@ -499,6 +502,7 @@ impl From<&ah_domain_types::LlmUsageRecord> for UsageRecord {
             provider_host: record.provider_host.clone(),
             started_at_ms: record.started_at_ms,
             completed_at_ms: record.completed_at_ms,
+            first_usage_at_ms: record.first_usage_at_ms,
         }
     }
 }
@@ -592,6 +596,11 @@ impl UsageLedger {
     /// Whether the ledger counts a request with this id.
     pub fn contains(&self, request_id: &str) -> bool {
         self.by_request_id.contains_key(request_id)
+    }
+
+    /// Where the record of the request `request_id` is in [`Self::records`].
+    pub fn index_of(&self, request_id: &str) -> Option<usize> {
+        self.by_request_id.get(request_id).copied()
     }
 
     /// The records, one per request, in the order their requests were first

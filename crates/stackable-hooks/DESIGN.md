@@ -137,7 +137,8 @@ chains interposers of the same function:
 of the target image, which `posix_spawn`s) ran the other copy's dispatcher
 with a depth of zero, whose hook made the same call back into the first
 copy, until the stack overflowed (issue
-`2026-11-08-on-macos-live-anti-halting-concludes-an-mcp-server-and-misses-an-acp-agents-stall`).
+`2026-11-08-on-macos-live-anti-halting-concludes-an-mcp-server-and-misses-an-acp-agents-stall`,
+resolved and removed; see the history of `issues/`).
 
 So exactly one copy is active:
 
@@ -575,12 +576,20 @@ For a library with 10 hooks: ~1KB static memory.
 
 ### macOS SIP (System Integrity Protection)
 
-SIP prevents `DYLD_INSERT_LIBRARIES` from affecting system binaries.
-Workarounds:
+SIP prevents `DYLD_INSERT_LIBRARIES` from affecting system binaries, and on
+macOS 26.5.1 the kernel also runs Apple's shells with pointer authentication
+enabled, so dyld would refuse an `arm64` library in them even with SIP off.
+The propagation hooks handle both without any change to the machine:
 
-- Disable SIP (not recommended for production)
-- Use code signing entitlements
-- Only hook non-system processes
+- an image that cannot take the libraries is withheld them
+  (`exec_image_compat::injection_verdict`), so it runs unhooked rather than
+  being killed;
+- a protected binary (`/bin/*`, `/usr/bin/*`, `/sbin/*`, `/usr/sbin/*`) that
+  the directory named by `AH_SANDBOX_TOOLS_DIR` has a drop-in replacement for
+  in its `bin/` is executed as that replacement, with the same `argv`, and
+  keeps the libraries (`src/sip_rewrite.rs`). Agent Harbor ships the
+  replacements as its `sandbox-tools` package. See README.md, "macOS SIP
+  Limitations and `AH_SANDBOX_TOOLS_DIR`".
 
 ### Linux seccomp
 

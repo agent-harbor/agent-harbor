@@ -66,6 +66,7 @@
 //! meta-tool tool set is model-forced while its skill catalog surfaces
 //! deterministically in the instruction surface.
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -173,7 +174,10 @@ enum CellSurface {
 fn init_git_workspace(workspace: &Path) -> Result<()> {
     std::fs::create_dir_all(workspace)?;
     let run = |args: &[&str]| {
-        std::process::Command::new("git").args(args).current_dir(workspace).output()
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(workspace)
+            .reliable_output()
     };
     let git_init = run(&["init"])?;
     if !git_init.status.success() {

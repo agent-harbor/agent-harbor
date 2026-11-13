@@ -12,6 +12,8 @@ use ah_fs_snapshots_traits::{
     FsSnapshotProvider, PreparedWorkspace, ProviderCapabilities, Result, SnapshotFileScope,
     SnapshotOptions, SnapshotPresence, SnapshotProviderKind, SnapshotRef, WorkingCopyMode,
 };
+use ah_process_output::ReliableOutput;
+use ah_process_output::ReliableWaitWithOutput;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -624,7 +626,7 @@ impl GitProvider {
             .current_dir(shadow_repo)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output()
+            .reliable_output()
             .map_err(|error| {
                 ah_fs_snapshots_traits::Error::provider(format!(
                     "Failed to inspect Git snapshot revision {revision}: {error}"
@@ -670,7 +672,7 @@ impl GitProvider {
             .current_dir(&shadow_repo)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output()
+            .reliable_output()
             .map_err(|error| {
                 ah_fs_snapshots_traits::Error::provider(format!(
                     "Failed to inspect Git snapshot ref {snapshot_ref}: {error}"
@@ -697,7 +699,7 @@ impl GitProvider {
             .current_dir(&shadow_repo)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output()
+            .reliable_output()
             .map_err(|error| {
                 ah_fs_snapshots_traits::Error::provider(format!(
                     "Failed to delete Git snapshot ref {snapshot_ref}: {error}"
@@ -799,7 +801,7 @@ impl GitProvider {
             .current_dir(repo)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .output()
+            .reliable_output()
         {
             if output.status.success() {
                 let root = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -857,7 +859,7 @@ impl GitProvider {
             .current_dir(repo)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .output()
+            .reliable_output()
         {
             Ok(output) if output.status.success() => {
                 let dir = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -1059,7 +1061,7 @@ impl GitProvider {
             .arg(shadow_path)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .output()
+            .reliable_output()
             .map_err(|error| {
                 ah_fs_snapshots_traits::Error::provider(format!(
                     "Failed to initialize Git shadow repository: {error}"
@@ -1081,7 +1083,7 @@ impl GitProvider {
                 .current_dir(shadow_path)
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
-                .output()
+                .reliable_output()
                 .map_err(|error| {
                     ah_fs_snapshots_traits::Error::provider(format!(
                         "Failed to configure Git shadow repository: {error}"
@@ -1128,7 +1130,7 @@ impl GitProvider {
             .current_dir(shadow_path)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output()
+            .reliable_output()
             .map_err(|error| {
                 ah_fs_snapshots_traits::Error::provider(format!(
                     "Failed to validate Git shadow repository '{}': {error}",
@@ -1183,7 +1185,7 @@ impl GitProvider {
             .current_dir(repo_path)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .output()
+            .reliable_output()
             .map_err(|e| {
                 ah_fs_snapshots_traits::Error::provider(format!(
                     "Failed to get git common dir: {}",
@@ -1228,7 +1230,7 @@ impl GitProvider {
             .current_dir(worktree_repo)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .output()
+            .reliable_output()
             .map_err(|e| {
                 ah_fs_snapshots_traits::Error::provider(format!("Failed to get HEAD commit: {}", e))
             })?;
@@ -1275,7 +1277,7 @@ impl GitProvider {
             .env("GIT_COMMITTER_EMAIL", SNAPSHOT_IDENTITY_EMAIL)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output()
+            .reliable_output()
             .map_err(|e| {
                 ah_fs_snapshots_traits::Error::provider(format!("Failed to create commit: {}", e))
             })?;
@@ -1310,7 +1312,7 @@ impl GitProvider {
             .current_dir(shadow_repo)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .output()
+            .reliable_output()
             .map_err(|error| {
                 ah_fs_snapshots_traits::Error::provider(format!(
                     "Failed to validate snapshot commit connectivity: {error}"
@@ -1416,7 +1418,7 @@ impl GitProvider {
             )),
         };
         drop(child.stdin.take());
-        let output = child.wait_with_output().map_err(|error| {
+        let output = child.reliable_wait_with_output().map_err(|error| {
             ah_fs_snapshots_traits::Error::provider(format!(
                 "Failed to wait for Git snapshot object localization: {error}"
             ))
@@ -1442,7 +1444,8 @@ impl GitProvider {
     ) -> std::result::Result<Output, GitStagingFailure> {
         // Retry classification below matches Git's stable C-locale diagnostics.
         command.env("LC_ALL", "C");
-        let output = command.output().map_err(|error| GitStagingFailure::io(step, error))?;
+        let output =
+            command.reliable_output().map_err(|error| GitStagingFailure::io(step, error))?;
         if output.status.success() {
             Ok(output)
         } else {
@@ -1461,7 +1464,7 @@ impl GitProvider {
             .current_dir(shadow_repo)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output()
+            .reliable_output()
             .map_err(|e| {
                 ah_fs_snapshots_traits::Error::provider(format!(
                     "Failed to inspect snapshot commit parents: {e}"
@@ -1487,7 +1490,7 @@ impl GitProvider {
             .current_dir(worktree_path)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .output()
+            .reliable_output()
             .map_err(|e| {
                 ah_fs_snapshots_traits::Error::provider(format!(
                     "Failed to reset snapshot worktree to parent commit: {e}"
@@ -1778,7 +1781,7 @@ impl FsSnapshotProvider for GitProvider {
                     .current_dir(repo)
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
-                    .output()
+                    .reliable_output()
                     .map_err(|e| {
                         ah_fs_snapshots_traits::Error::provider(format!(
                             "Failed to execute git worktree command: {}",
@@ -1851,7 +1854,7 @@ impl FsSnapshotProvider for GitProvider {
                 .current_dir(&shadow_repo)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
-                .output()
+                .reliable_output()
                 .map_err(|error| {
                     ah_fs_snapshots_traits::Error::provider(format!(
                         "Failed to publish retained Git snapshot ref {snapshot_ref}: {error}"
@@ -1885,7 +1888,7 @@ impl FsSnapshotProvider for GitProvider {
             .current_dir(&shadow_repo)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output()
+            .reliable_output()
             .map_err(|error| {
                 ah_fs_snapshots_traits::Error::provider(format!(
                     "Failed to validate Git shadow repository '{}': {error}",
@@ -1939,7 +1942,7 @@ impl FsSnapshotProvider for GitProvider {
             .current_dir(&shadow_repo)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output()
+            .reliable_output()
             .map_err(|e| {
                 ah_fs_snapshots_traits::Error::provider(format!(
                     "Failed to execute git worktree command: {}",
@@ -2019,7 +2022,7 @@ impl FsSnapshotProvider for GitProvider {
                     .current_dir(&shadow_repo)
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
-                    .output()
+                    .reliable_output()
                     .map_err(|e| {
                         ah_fs_snapshots_traits::Error::provider(format!(
                             "Failed to execute git worktree command: {}",
@@ -2232,7 +2235,7 @@ mod tests {
                 .current_dir(cwd)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
-                .output()
+                .reliable_output()
                 .unwrap_or_else(|error| {
                     panic!(
                         "failed to run git command in {}: {error}; full log: {}",
@@ -3222,7 +3225,7 @@ mod tests {
             .env("LC_ALL", "C")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output()
+            .reliable_output()
             .expect("run git read-tree");
         log.record(format!(
             "read-tree status={} stderr={}",

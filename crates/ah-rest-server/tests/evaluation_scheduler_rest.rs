@@ -41,6 +41,7 @@ use ah_rest_api_contract::{
 use ah_rest_server::cache_warmth::ManualWarmthClock;
 use ah_rest_server::config::ServerConfig;
 use ah_rest_server::evaluation_scheduler::{EvaluationHolds, ManagerEvaluationSetup};
+use ah_rest_server::inbox_claims::InboxClaims;
 use ah_rest_server::models::SessionStore as _;
 use ah_rest_server::test_harness::test_controller::{InjectedFrame, TestTaskController};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -118,17 +119,59 @@ impl Fixture {
 
     async fn start_with(llm: ScriptedManagerLlm) -> Self {
         let llm = Arc::new(llm);
-        let setup = ManagerEvaluationSetup::new(llm.clone());
+        Self::start_with_llm(llm.clone(), llm).await
+    }
+
+    /// A server whose Manager is `manager`; `recorded` is the script it
+    /// answers from, kept to read which decisions were asked for.
+    async fn start_with_llm(
+        manager: Arc<dyn ah_manager_agent::decision::ManagerLlm>,
+        llm: Arc<ScriptedManagerLlm>,
+    ) -> Self {
+        Self::start_over(manager, llm, None, None).await
+    }
+
+    /// A server over `database` (a fresh in-memory one when `None`), whose
+    /// clock starts at `now` (the wall clock's second when `None`): a second
+    /// server over the first one's database and clock is the first one
+    /// restarted.
+    async fn start_over(
+        manager: Arc<dyn ah_manager_agent::decision::ManagerLlm>,
+        llm: Arc<ScriptedManagerLlm>,
+        database: Option<Arc<ah_local_db::Database>>,
+        now: Option<DateTime<Utc>>,
+    ) -> Self {
+        Self::start_configured(manager, llm, database, now, InboxClaims::default()).await
+    }
+
+    /// [`Self::start_over`], with the server's claims `claims`
+    /// (`manager.claim-lifetime`).
+    async fn start_configured(
+        manager: Arc<dyn ah_manager_agent::decision::ManagerLlm>,
+        llm: Arc<ScriptedManagerLlm>,
+        database: Option<Arc<ah_local_db::Database>>,
+        now: Option<DateTime<Utc>>,
+        claims: InboxClaims,
+    ) -> Self {
+        let setup = ManagerEvaluationSetup::new(manager);
         let holds = setup.holds.clone();
         let config = ServerConfig {
             bind_addr: "127.0.0.1:0".parse().expect("valid REST bind addr"),
             api_key: None,
+            inbox_claims: claims,
             ..ServerConfig::default()
         };
         config.manager_evaluation.install(setup);
         let controller = Arc::new(TestTaskController::new());
-        let harness = RestHarness::start_with_config(controller.clone(), config).await;
-        let now = DateTime::from_timestamp(Utc::now().timestamp(), 0).expect("now");
+        let harness = match database {
+            Some(database) => {
+                RestHarness::start_with_config_and_database(controller.clone(), config, database)
+                    .await
+            }
+            None => RestHarness::start_with_config(controller.clone(), config).await,
+        };
+        let now = now
+            .unwrap_or_else(|| DateTime::from_timestamp(Utc::now().timestamp(), 0).expect("now"));
         let clock = Arc::new(ManualWarmthClock::new(now));
         harness.cache_warmth.use_clock(clock.clone());
         Self {
@@ -266,27 +309,32 @@ impl Fixture {
     }
 }
 
-/// An ended turn is continued when the autonomy curve reaches the acting
-/// bias (two hours on the default curve), and not a moment before.
+/// An ended turn of a session the server has no warmth estimate for is
+/// continued at the acting point: `manager.acting-lifetime` (1 h) minus its
+/// 6-minute fire margin, 54 minutes after it entered, and not a moment
+/// before (operator decisions of 2026-11-10 and 2026-11-11).
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_scheduler_continues_an_ended_turn_at_the_acting_bias() {
-    let mut log = TestLog::new("acting-bias");
+async fn e2e_scheduler_continues_an_ended_turn_at_the_acting_point() {
+    let mut log = TestLog::new("acting-point");
     let fixture = Fixture::start().await;
     let (session_id, _) = fixture.ended_turn().await;
 
-    fixture.at(ChronoDuration::hours(2) - ChronoDuration::seconds(1));
+    fixture.at(ChronoDuration::minutes(54) - ChronoDuration::seconds(1));
     let early = fixture.delivered_within(&session_id, QUIET, &mut log).await;
     assert!(
         early.is_empty(),
-        "nothing before the acting bias: {early:?}"
+        "nothing before the acting point: {early:?}"
     );
 
-    fixture.at(ChronoDuration::hours(2));
+    fixture.at(ChronoDuration::minutes(54));
     let delivered = fixture.delivered_within(&session_id, DUE, &mut log).await;
     assert_eq!(
         delivered.len(),
         1,
-        "one continuation at the acting bias: {delivered:?}"
+        "one continuation at the acting point: {delivered:?}"
     );
     assert!(
         delivered[0].contains(CONTINUE),
@@ -307,11 +355,11 @@ async fn e2e_scheduler_cancels_the_evaluation_when_the_operator_answers() {
     let fixture = Fixture::start().await;
     let (session_id, _) = fixture.ended_turn().await;
 
-    fixture.at(ChronoDuration::hours(1));
+    fixture.at(ChronoDuration::minutes(30));
     fixture
         .event(
             &session_id,
-            SessionEvent::session_resumed(SessionDeliverer::Human, millis(fixture.now) + 3_600_000),
+            SessionEvent::session_resumed(SessionDeliverer::Human, millis(fixture.now) + 1_800_000),
         )
         .await;
     fixture.at(ChronoDuration::hours(3));
@@ -337,24 +385,25 @@ async fn e2e_scheduler_holds_the_item_while_the_operator_has_it_open() {
     let fixture = Fixture::start().await;
     let (session_id, item) = fixture.ended_turn().await;
 
-    fixture.at(ChronoDuration::hours(1));
+    fixture.at(ChronoDuration::minutes(30));
     let hold = fixture.holds.hold(&item);
-    // Let the scheduler see the hold at 1 h before the clock moves on, and
-    // the release at 90 min before it moves again.
+    // Let the scheduler see the hold at 30 min before the clock moves on,
+    // and the release at 60 min before it moves again.
     tokio::time::sleep(QUIET).await;
-    fixture.at(ChronoDuration::minutes(90));
+    fixture.at(ChronoDuration::minutes(60));
     tokio::time::sleep(QUIET).await;
     drop(hold);
     tokio::time::sleep(QUIET).await;
 
-    fixture.at(ChronoDuration::hours(2));
+    // The acting point (54 min) moves on by the held half hour.
+    fixture.at(ChronoDuration::minutes(84) - ChronoDuration::seconds(1));
     let early = fixture.delivered_within(&session_id, QUIET, &mut log).await;
     assert!(
         early.is_empty(),
         "the held half hour does not count: {early:?}"
     );
 
-    fixture.at(ChronoDuration::minutes(150));
+    fixture.at(ChronoDuration::minutes(84));
     let delivered = fixture.delivered_within(&session_id, DUE, &mut log).await;
     assert_eq!(
         delivered.len(),
@@ -394,6 +443,92 @@ async fn e2e_scheduler_never_steers_a_session_held_on_its_question() {
     assert!(
         delivered.is_empty(),
         "a continue must not reach a session held on its question: {delivered:?}"
+    );
+}
+
+/// The Manager's continuing script: every item it is asked about, the ended
+/// turns and the questions alike, it continues.
+fn continuing() -> Arc<ScriptedManagerLlm> {
+    let decision = format!(r#"{{"action":"continue","message":"{CONTINUE}"}}"#);
+    Arc::new(
+        ScriptedManagerLlm::new()
+            .with(ManagerSituation::HeartbeatDecision, decision.clone())
+            .with(ManagerSituation::AnswerImplementerQuestion, decision),
+    )
+}
+
+/// Wait until `llm` was asked `count` times, or [`DUE`] passed.
+async fn asked_within(llm: &ScriptedManagerLlm, count: usize) -> usize {
+    let until = tokio::time::Instant::now() + DUE;
+    while llm.recorded_prompts().len() < count && tokio::time::Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    llm.recorded_prompts().len()
+}
+
+/// The scheduler's evaluations outlive the server (`specs/Manager-Agent.md`
+/// § The evaluation scheduler, "Across a restart"): a question the Manager
+/// was asked at its acting point, and deferred, is not asked again at that
+/// point by the server restarted over the same database, which resumes the
+/// item from its record. Its twins: the first server does ask, so the item
+/// is live and due when the second one starts; and the second server does
+/// evaluate an ended turn it has no record of, due at the same moment.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_scheduler_resumes_its_evaluations_after_a_restart() {
+    let mut log = TestLog::new("restart-resumes");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = format!("sqlite:{}", dir.path().join("state.sqlite").display());
+    let database = Arc::new(
+        ah_local_db::Database::open(&url, &ah_local_db::PoolConfig::default())
+            .await
+            .expect("open db"),
+    );
+
+    let llm = continuing();
+    let first = Fixture::start_over(llm.clone(), llm, Some(database.clone()), None).await;
+    let (session_id, item) = first.held_on_question().await;
+    let now = first.now;
+    first.at(ChronoDuration::minutes(54));
+    let asked = asked_within(&first.llm, 1).await;
+    log.record(format!("first server asked {asked} time(s) about {item}"));
+    assert_eq!(
+        asked, 1,
+        "the first server evaluates the question at its acting point"
+    );
+    // The evaluation ends (and is recorded) after the Manager answers.
+    tokio::time::sleep(QUIET).await;
+    first.harness.shutdown();
+
+    let llm = continuing();
+    let second = Fixture::start_over(llm.clone(), llm, Some(database), Some(now)).await;
+    assert_eq!(
+        second.item_of(&session_id).await,
+        item,
+        "the same wait is in the restarted server's inbox"
+    );
+    // An ended turn parked at the same moment, which the second server has
+    // no record of: its acting point is due too, so the second server is
+    // asked about it, and only about it. (It also wakes the scheduler, which
+    // first planned before the fixture's clock was installed.)
+    let (fresh, _) = second.ended_turn().await;
+    second.at(ChronoDuration::minutes(55));
+    let asked = asked_within(&second.llm, 1).await;
+    tokio::time::sleep(QUIET).await;
+    let situations: Vec<ManagerSituation> = second
+        .llm
+        .recorded_prompts()
+        .into_iter()
+        .map(|(situation, _)| situation)
+        .collect();
+    log.record(format!("second server asked {asked}: {situations:?}"));
+    assert_eq!(
+        situations,
+        [ManagerSituation::HeartbeatDecision],
+        "the fresh ended turn ({fresh}) is evaluated, and the question evaluated \
+         before the restart is not evaluated again after it"
     );
 }
 
@@ -531,91 +666,591 @@ async fn e2e_scheduler_continues_before_a_warm_cache_expires() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_scheduler_answers_a_permitted_question_at_the_acting_bias() {
     use ah_domain_types::AutoAnswerCategory;
-    use ah_local_db::{
-        CreateFeedbackRequestParams, CreateTaskParams, FeedbackRequestId, FeedbackRequestStore,
-        FeedbackStatus, FeedbackType, TaskId, TaskStore, TenantContext,
-    };
     let mut log = TestLog::new("permitted-answer");
-    let fixture = Fixture::start_with(ScriptedManagerLlm::new().with(
-        ManagerSituation::AnswerImplementerQuestion,
-        r#"{"action":"answer_blocking_question","answer":"Yes, delete it."}"#,
-    ))
-    .await;
-    let mut request = RestHarness::sample_task_request();
-    request.manager = Some(ah_rest_api_contract::ManagerRequest {
-        auto_answer: vec![AutoAnswerCategory::Questions],
-        question_automation: None,
-        auto_answer_timing: None,
-    });
-    let session_id = fixture.running_session_with(request).await;
-    let tenant = TenantContext::default();
-    TaskStore::new(fixture.harness.db.pool(), &tenant)
-        .create(&CreateTaskParams {
-            id: Some(TaskId(session_id.clone())),
-            prompt: "do the work".into(),
-            workspace_path: None,
-            created_by_user_id: None,
-        })
+    let fixture = Fixture::answering("Yes, delete it.").await;
+    let (_, feedback) = fixture.parked_on_feedback(&[AutoAnswerCategory::Questions], &[]).await;
+
+    fixture.at(ChronoDuration::hours(2));
+    assert_eq!(
+        fixture.feedback_status_within(feedback, DUE, &mut log).await,
+        Some(ah_local_db::FeedbackStatus::Answered),
+        "the Manager answered it"
+    );
+}
+
+/// A permission gate's options, as the REST ACP client reports a
+/// `session/request_permission`.
+fn gate_options() -> Vec<ah_rest_api_contract::SessionAgentQuestionOption> {
+    use ah_rest_api_contract::PermissionOptionKind;
+    [
+        ("allow", "Allow", PermissionOptionKind::AllowOnce),
+        ("reject", "Reject", PermissionOptionKind::RejectOnce),
+    ]
+    .into_iter()
+    .map(
+        |(id, label, kind)| ah_rest_api_contract::SessionAgentQuestionOption {
+            id: Some(id.into()),
+            label: label.into(),
+            recommended: Some(kind.allows()),
+            permission: Some(kind),
+            ..Default::default()
+        },
+    )
+    .collect()
+}
+
+/// `questions` alone never answers a permission gate (operator decision,
+/// 2026-11-11): the scheduler asks the Manager at the acting bias, the
+/// Manager answers, and the answer is deferred to the operator, so the
+/// gate's request stays pending and nothing reaches the session.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Agent-Question-Automation.md#answering-a-permission-gate
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_scheduler_never_answers_a_permission_gate_under_questions_alone() {
+    use ah_domain_types::AutoAnswerCategory;
+    let mut log = TestLog::new("gate-under-questions");
+    let fixture = Fixture::answering("Yes, delete it.").await;
+    let (session_id, feedback) = fixture
+        .parked_on_feedback(&[AutoAnswerCategory::Questions], &gate_options())
+        .await;
+
+    fixture.at(ChronoDuration::hours(2));
+    let until = tokio::time::Instant::now() + DUE;
+    while fixture.llm.recorded_prompts().is_empty() && tokio::time::Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        fixture.llm.recorded_prompts().first().map(|(situation, _)| *situation),
+        Some(ManagerSituation::AnswerImplementerQuestion),
+        "the gate is evaluated at the acting bias"
+    );
+    assert_eq!(
+        fixture.feedback_status_within(feedback, QUIET, &mut log).await,
+        Some(ah_local_db::FeedbackStatus::Pending),
+        "questions alone must not answer a permission gate"
+    );
+    let delivered = fixture.delivered_within(&session_id, Duration::ZERO, &mut log).await;
+    assert!(
+        delivered.is_empty(),
+        "nothing reaches the gate: {delivered:?}"
+    );
+}
+
+/// The permitted twin: with `permissions` in the set, the Manager's answer
+/// to the permission gate is delivered and its request answered.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Agent-Question-Automation.md#answering-a-permission-gate
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_scheduler_answers_a_permission_gate_under_permissions() {
+    use ah_domain_types::AutoAnswerCategory;
+    let mut log = TestLog::new("gate-under-permissions");
+    let fixture = Fixture::answering("Yes, delete it.").await;
+    let (_, feedback) = fixture
+        .parked_on_feedback(&[AutoAnswerCategory::Permissions], &gate_options())
+        .await;
+
+    fixture.at(ChronoDuration::hours(2));
+    assert_eq!(
+        fixture.feedback_status_within(feedback, DUE, &mut log).await,
+        Some(ah_local_db::FeedbackStatus::Answered),
+        "permissions answers the gate"
+    );
+}
+
+impl Fixture {
+    /// A server whose Manager answers every question with `answer`.
+    async fn answering(answer: &str) -> Self {
+        Self::start_with(ScriptedManagerLlm::new().with(
+            ManagerSituation::AnswerImplementerQuestion,
+            format!(r#"{{"action":"answer_blocking_question","answer":"{answer}"}}"#),
+        ))
         .await
-        .expect("create task row");
-    let feedback = FeedbackRequestStore::new(fixture.harness.db.pool(), &tenant)
-        .create(&CreateFeedbackRequestParams {
-            task_id: session_id.clone(),
-            feedback_type: FeedbackType::Question,
-            question: "Delete the build cache?".into(),
-            options: None,
-            attachments: None,
-            context: None,
-            session_id: Some(session_id.clone()),
-            content_dir: None,
-            timeout: None,
-            expires_at: None,
-            origin: None,
-        })
-        .await
-        .expect("create feedback request")
-        .id
-        .0;
-    let at = millis(fixture.now);
-    fixture
-        .event(
+    }
+
+    /// A running session of a task whose `--auto-answer` set is
+    /// `categories`, held since the fixture's now on a question opened by a
+    /// feedback request and offering `options`. Returns the session and the
+    /// feedback request's id.
+    async fn parked_on_feedback(
+        &self,
+        categories: &[ah_domain_types::AutoAnswerCategory],
+        options: &[ah_rest_api_contract::SessionAgentQuestionOption],
+    ) -> (String, i64) {
+        use ah_local_db::{
+            CreateFeedbackRequestParams, CreateTaskParams, FeedbackRequestStore, FeedbackType,
+            TaskId, TaskStore, TenantContext,
+        };
+        let mut request = RestHarness::sample_task_request();
+        request.manager = Some(ah_rest_api_contract::ManagerRequest {
+            auto_answer: categories.to_vec(),
+            question_automation: None,
+            auto_answer_timing: None,
+        });
+        let session_id = self.running_session_with(request).await;
+        let tenant = TenantContext::default();
+        TaskStore::new(self.harness.db.pool(), &tenant)
+            .create(&CreateTaskParams {
+                id: Some(TaskId(session_id.clone())),
+                prompt: "do the work".into(),
+                workspace_path: None,
+                created_by_user_id: None,
+            })
+            .await
+            .expect("create task row");
+        let feedback = FeedbackRequestStore::new(self.harness.db.pool(), &tenant)
+            .create(&CreateFeedbackRequestParams {
+                task_id: session_id.clone(),
+                feedback_type: FeedbackType::Question,
+                question: "Delete the build cache?".into(),
+                options: None,
+                attachments: None,
+                context: None,
+                session_id: Some(session_id.clone()),
+                content_dir: None,
+                timeout: None,
+                expires_at: None,
+                origin: None,
+            })
+            .await
+            .expect("create feedback request")
+            .id
+            .0;
+        let at = millis(self.now);
+        self.event(
             &session_id,
             SessionEvent::agent_question(
                 feedback.to_string(),
                 SessionAgentQuestionKind::Confirmation,
                 "Delete the build cache?",
-                &[],
+                options,
                 at,
             ),
         )
         .await;
-    fixture
-        .event(
+        self.event(
             &session_id,
             SessionEvent::session_awaiting_input(feedback.to_string(), at),
         )
         .await;
-    let _ = fixture.item_of(&session_id).await;
-
-    fixture.at(ChronoDuration::hours(2));
-    let store = FeedbackRequestStore::new(fixture.harness.db.pool(), &tenant);
-    let until = tokio::time::Instant::now() + DUE;
-    let mut status = None;
-    while tokio::time::Instant::now() < until {
-        status = store
-            .get(FeedbackRequestId(feedback))
-            .await
-            .expect("read feedback")
-            .map(|record| record.status);
-        if status == Some(FeedbackStatus::Answered) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = self.item_of(&session_id).await;
+        (session_id, feedback)
     }
-    log.record(format!("feedback status: {status:?}"));
+
+    /// The status of feedback request `feedback` once it is answered, or as
+    /// it reads when `within` has passed.
+    async fn feedback_status_within(
+        &self,
+        feedback: i64,
+        within: Duration,
+        log: &mut TestLog,
+    ) -> Option<ah_local_db::FeedbackStatus> {
+        use ah_local_db::{FeedbackRequestId, FeedbackRequestStore, FeedbackStatus, TenantContext};
+        let tenant = TenantContext::default();
+        let store = FeedbackRequestStore::new(self.harness.db.pool(), &tenant);
+        let until = tokio::time::Instant::now() + within;
+        loop {
+            let status = store
+                .get(FeedbackRequestId(feedback))
+                .await
+                .expect("read feedback")
+                .map(|record| record.status);
+            if status == Some(FeedbackStatus::Answered) || tokio::time::Instant::now() >= until {
+                log.record(format!("feedback {feedback} status: {status:?}"));
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+impl Fixture {
+    /// `POST /api/v1/inbox/items/{item}/claim` as `claimant`: the status and
+    /// the claim the server answers with.
+    async fn claim(&self, item: &str, claimant: &str) -> (u16, serde_json::Value) {
+        let response = reqwest::Client::new()
+            .post(format!(
+                "{}/api/v1/inbox/items/{item}/claim",
+                self.harness.rest_url
+            ))
+            .json(&serde_json::json!({ "claimant": claimant }))
+            .send()
+            .await
+            .expect("POST claim");
+        let status = response.status().as_u16();
+        let body = response.json().await.unwrap_or(serde_json::Value::Null);
+        (status, body)
+    }
+
+    /// `DELETE /api/v1/inbox/items/{item}/claim` as `claimant`: the status.
+    async fn release(&self, item: &str, claimant: &str) -> u16 {
+        reqwest::Client::new()
+            .delete(format!(
+                "{}/api/v1/inbox/items/{item}/claim",
+                self.harness.rest_url
+            ))
+            .query(&[("claimant", claimant)])
+            .send()
+            .await
+            .expect("DELETE claim")
+            .status()
+            .as_u16()
+    }
+}
+
+/// A claim refuses a second Manager until its claimant releases it
+/// (`specs/REST-Service/API.md` § Claim an inbox item): `200` with the claim
+/// and its 10-minute lapse, a renewal by the same claimant, `409` with the
+/// holder for another, `404` for an item that is not waiting, and `204` on
+/// release, after which the other Manager may claim it.
+///
+/// @tag inbox-prioritization
+/// @spec specs/REST-Service/API.md#claim-an-inbox-item
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_inbox_claim_refuses_a_second_manager_until_released() {
+    let mut log = TestLog::new("claim");
+    let fixture = Fixture::start().await;
+    let (_, item) = fixture.ended_turn().await;
+
+    let (status, claim) = fixture.claim(&item, "campaign-manager").await;
+    log.record(format!("claim: {status} {claim}"));
+    assert_eq!(status, 200, "the first claim: {claim}");
+    assert_eq!(claim["claimant"], "campaign-manager");
+    let expires: DateTime<Utc> =
+        serde_json::from_value(claim["expiresAt"].clone()).expect("expiresAt");
     assert_eq!(
-        status,
-        Some(FeedbackStatus::Answered),
-        "the Manager answered it"
+        expires,
+        fixture.now + ChronoDuration::minutes(10),
+        "lapses in 10 min"
     );
+
+    let (status, renewed) = fixture.claim(&item, "campaign-manager").await;
+    assert_eq!(status, 200, "the same claimant renews: {renewed}");
+
+    let (status, held) = fixture.claim(&item, "another-manager").await;
+    log.record(format!("second claimant: {status} {held}"));
+    assert_eq!(status, 409, "another Manager is refused: {held}");
+    assert_eq!(
+        held["claimant"], "campaign-manager",
+        "with the holder named"
+    );
+
+    let (status, _) = fixture.claim("no-such-item", "another-manager").await;
+    assert_eq!(status, 404, "an item that is not waiting cannot be claimed");
+
+    assert_eq!(fixture.release(&item, "another-manager").await, 204);
+    let (status, _) = fixture.claim(&item, "another-manager").await;
+    assert_eq!(status, 409, "a release by a non-holder changes nothing");
+
+    assert_eq!(fixture.release(&item, "campaign-manager").await, 204);
+    let (status, claim) = fixture.claim(&item, "another-manager").await;
+    assert_eq!(status, 200, "released, it may be claimed again: {claim}");
+}
+
+/// The scheduler passes over an item another Manager has claimed: at the
+/// acting point it neither asks its Manager nor delivers, and once the claim
+/// is released it evaluates the item at its retry, a minute later
+/// (`specs/Manager-Agent.md` § The evaluation scheduler, "No double
+/// decisions").
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_scheduler_passes_over_an_item_another_manager_claimed() {
+    let mut log = TestLog::new("claimed");
+    let fixture = Fixture::start().await;
+    let (session_id, item) = fixture.ended_turn().await;
+    // Claimed shortly before the acting point, so the claim is live there.
+    fixture.at(ChronoDuration::minutes(50));
+    let (status, claim) = fixture.claim(&item, "campaign-manager").await;
+    assert_eq!(status, 200, "claimed: {claim}");
+
+    fixture.at(ChronoDuration::minutes(54));
+    let delivered = fixture.delivered_within(&session_id, QUIET, &mut log).await;
+    assert!(
+        delivered.is_empty(),
+        "a claimed item is not decided: {delivered:?}"
+    );
+    assert!(
+        fixture.llm.recorded_prompts().is_empty(),
+        "the scheduler's Manager is never asked while another holds the item"
+    );
+
+    assert_eq!(fixture.release(&item, "campaign-manager").await, 204);
+    fixture.at(ChronoDuration::minutes(55));
+    let delivered = fixture.delivered_within(&session_id, DUE, &mut log).await;
+    assert_eq!(delivered.len(), 1, "evaluated at the retry: {delivered:?}");
+    assert!(
+        delivered[0].contains(CONTINUE),
+        "the Manager's message: {delivered:?}"
+    );
+}
+
+/// The lapse twin: a claim taken at the item's entry has lapsed by the
+/// acting point 54 minutes later (claims last 10 minutes), so a Manager that
+/// died while deciding does not hold the item for good and the scheduler
+/// decides it on time.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_scheduler_decides_an_item_whose_claim_lapsed() {
+    let mut log = TestLog::new("claim-lapsed");
+    let fixture = Fixture::start().await;
+    let (session_id, item) = fixture.ended_turn().await;
+    let (status, claim) = fixture.claim(&item, "campaign-manager").await;
+    assert_eq!(status, 200, "claimed: {claim}");
+
+    fixture.at(ChronoDuration::minutes(54));
+    let delivered = fixture.delivered_within(&session_id, DUE, &mut log).await;
+    assert_eq!(
+        delivered.len(),
+        1,
+        "decided at the acting point: {delivered:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Viewing heartbeats (decision 2)
+
+impl Fixture {
+    /// `PUT /api/v1/sessions/{session}/viewing`: the status.
+    async fn viewing(&self, session_id: &str) -> u16 {
+        reqwest::Client::new()
+            .put(format!(
+                "{}/api/v1/sessions/{session_id}/viewing",
+                self.harness.rest_url
+            ))
+            .send()
+            .await
+            .expect("PUT viewing")
+            .status()
+            .as_u16()
+    }
+}
+
+/// The heartbeat answers `204` for a session the caller can see and `404`
+/// for one it cannot, and it is not an answer: the item still waits.
+///
+/// @tag inbox-prioritization
+/// @spec specs/REST-Service/API.md#viewing-heartbeat
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_viewing_heartbeat_answers_and_is_not_an_answer() {
+    let fixture = Fixture::start().await;
+    let (session_id, item) = fixture.ended_turn().await;
+
+    assert_eq!(fixture.viewing(&session_id).await, 204);
+    assert_eq!(fixture.viewing(&session_id).await, 204, "idempotent");
+    assert_eq!(fixture.viewing("no-such-session").await, 404);
+    assert_eq!(
+        fixture.item_of(&session_id).await,
+        item,
+        "the same item still waits"
+    );
+}
+
+/// A viewing heartbeat holds the session's item, and the hold lapses 60 s
+/// after the last heartbeat: beats at 30:00 and 30:50 hold it until 31:50.
+/// The elapsed schedule does not advance while it is held, so the acting
+/// point (54 min) moves on by the 1 min 50 s held, and no further, however
+/// late the scheduler notices the lapse (`specs/Manager-Agent.md` § The
+/// evaluation scheduler, "What holds an item: viewer heartbeats").
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_viewing_heartbeat_holds_the_item_until_it_lapses() {
+    let mut log = TestLog::new("viewing");
+    let fixture = Fixture::start().await;
+    let (session_id, _) = fixture.ended_turn().await;
+    let held_for = ChronoDuration::seconds(110);
+
+    fixture.at(ChronoDuration::minutes(30));
+    assert_eq!(fixture.viewing(&session_id).await, 204);
+    tokio::time::sleep(QUIET).await;
+    fixture.at(ChronoDuration::minutes(30) + ChronoDuration::seconds(50));
+    assert_eq!(fixture.viewing(&session_id).await, 204);
+    tokio::time::sleep(QUIET).await;
+
+    // Beyond the unheld acting point, still inside the held one.
+    fixture.at(ChronoDuration::minutes(54) + held_for - ChronoDuration::seconds(1));
+    let early = fixture.delivered_within(&session_id, QUIET, &mut log).await;
+    assert!(
+        early.is_empty(),
+        "the held 1 min 50 s does not count: {early:?}"
+    );
+
+    fixture.at(ChronoDuration::minutes(54) + held_for);
+    let delivered = fixture.delivered_within(&session_id, DUE, &mut log).await;
+    assert_eq!(
+        delivered.len(),
+        1,
+        "delivered 1 min 50 s after the acting point: {delivered:?}"
+    );
+}
+
+/// The live-lease twin: a heartbeat kept up across the acting point keeps
+/// the Manager from deciding at all.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_scheduler_does_not_decide_an_item_being_viewed() {
+    let mut log = TestLog::new("viewed");
+    let fixture = Fixture::start().await;
+    let (session_id, _) = fixture.ended_turn().await;
+
+    for seconds in (53 * 60..=56 * 60).step_by(20) {
+        fixture.at(ChronoDuration::seconds(seconds));
+        assert_eq!(fixture.viewing(&session_id).await, 204);
+    }
+    let delivered = fixture.delivered_within(&session_id, QUIET, &mut log).await;
+    assert!(
+        delivered.is_empty(),
+        "a viewed item is not decided: {delivered:?}"
+    );
+    assert!(
+        fixture.llm.recorded_prompts().is_empty(),
+        "the Manager is not asked while the operator looks"
+    );
+}
+
+/// A Manager LLM that answers as its script says, but only once the test
+/// lets it: the test can act while the Manager decides. Stands in for a slow
+/// model; the decision's text is still `ScriptedManagerLlm`'s.
+struct GatedLlm {
+    inner: Arc<ScriptedManagerLlm>,
+    /// A permit per prompt received.
+    asked: tokio::sync::Semaphore,
+    /// A permit per prompt allowed to answer.
+    gate: tokio::sync::Semaphore,
+}
+
+#[async_trait::async_trait]
+impl ah_manager_agent::decision::ManagerLlm for GatedLlm {
+    async fn respond(
+        &self,
+        situation: ManagerSituation,
+        prompt: &str,
+    ) -> Result<String, ah_manager_agent::decision::ManagerLlmError> {
+        self.asked.add_permits(1);
+        self.gate.acquire().await.expect("gate open").forget();
+        self.inner.respond(situation, prompt).await
+    }
+}
+
+/// The operator opens the item while the Manager decides: a viewing heartbeat
+/// that lands after the evaluation fired, before it delivers, stops the
+/// delivery ("Just before it delivers, the scheduler checks again that the
+/// operator has not opened the item"; review finding, 2026-11-11). Once the
+/// operator looks away the item is decided again, later.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_a_heartbeat_while_the_manager_decides_stops_the_delivery() {
+    let mut log = TestLog::new("viewing-mid-decision");
+    let decision = format!(r#"{{"action":"continue","message":"{CONTINUE}"}}"#);
+    let scripted =
+        Arc::new(ScriptedManagerLlm::new().with(ManagerSituation::HeartbeatDecision, decision));
+    let llm = Arc::new(GatedLlm {
+        inner: scripted.clone(),
+        asked: tokio::sync::Semaphore::new(0),
+        gate: tokio::sync::Semaphore::new(0),
+    });
+    let fixture = Fixture::start_with_llm(llm.clone(), scripted).await;
+    let (session_id, _) = fixture.ended_turn().await;
+
+    fixture.at(ChronoDuration::minutes(54));
+    tokio::time::timeout(DUE, llm.asked.acquire())
+        .await
+        .expect("the Manager is asked at the acting point")
+        .expect("open")
+        .forget();
+    assert_eq!(fixture.viewing(&session_id).await, 204);
+    llm.gate.add_permits(1);
+    let delivered = fixture.delivered_within(&session_id, QUIET, &mut log).await;
+    assert!(
+        delivered.is_empty(),
+        "nothing is delivered to an item the operator opened mid-decision: {delivered:?}"
+    );
+
+    // The lease ends at 55:00 and the evaluation that did not decide is
+    // retried after it: the Manager is asked again and delivers.
+    llm.gate.add_permits(1);
+    fixture.at(ChronoDuration::minutes(57));
+    let delivered = fixture.delivered_within(&session_id, DUE, &mut log).await;
+    assert_eq!(
+        delivered.len(),
+        1,
+        "decided once the operator looked away: {delivered:?}"
+    );
+}
+
+/// The scheduler waits for the Manager's reply for exactly the claim
+/// lifetime, `manager.claim-lifetime`, measured on the server's clock like
+/// the claim itself. At expiry it cancels the evaluation and retries the
+/// item a minute later, as an evaluation that did not decide (operator
+/// decision, 2026-11-12). The Manager is a `GatedLlm` whose gate stays shut
+/// until the retry: a Manager that stalls.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_a_manager_that_does_not_reply_within_the_claim_lifetime_is_cancelled() {
+    let mut log = TestLog::new("claim-lifetime");
+    let decision = format!(r#"{{"action":"continue","message":"{CONTINUE}"}}"#);
+    let scripted =
+        Arc::new(ScriptedManagerLlm::new().with(ManagerSituation::HeartbeatDecision, decision));
+    let llm = Arc::new(GatedLlm {
+        inner: scripted.clone(),
+        asked: tokio::sync::Semaphore::new(0),
+        gate: tokio::sync::Semaphore::new(0),
+    });
+    let fixture = Fixture::start_configured(
+        llm.clone(),
+        scripted,
+        None,
+        None,
+        InboxClaims::with_lifetime(Duration::from_secs(5 * 60)),
+    )
+    .await;
+    let (session_id, item) = fixture.ended_turn().await;
+
+    fixture.at(ChronoDuration::minutes(54));
+    tokio::time::timeout(DUE, llm.asked.acquire())
+        .await
+        .expect("the Manager is asked at the acting point")
+        .expect("open")
+        .forget();
+    // Within the lifetime the scheduler still waits, holding its claim.
+    fixture.at(ChronoDuration::minutes(59) - ChronoDuration::seconds(1));
+    let (status, body) = fixture.claim(&item, "another-manager").await;
+    assert_eq!(status, 409, "the evaluation still holds its claim: {body}");
+
+    // At the lifetime the stalled evaluation is cancelled and delivers
+    // nothing. It did not decide, so it is retried a minute later, and not
+    // before.
+    fixture.at(ChronoDuration::minutes(59));
+    tokio::time::sleep(QUIET).await;
+    fixture.at(ChronoDuration::minutes(59) + ChronoDuration::seconds(30));
+    let early = tokio::time::timeout(QUIET, llm.asked.acquire()).await;
+    assert!(early.is_err(), "no retry before a minute has passed");
+    let delivered = fixture.delivered_within(&session_id, QUIET, &mut log).await;
+    assert!(
+        delivered.is_empty(),
+        "a cancelled evaluation delivers nothing: {delivered:?}"
+    );
+
+    // The retry asks again, and this time the Manager replies.
+    llm.gate.add_permits(1);
+    fixture.at(ChronoDuration::minutes(60) + ChronoDuration::seconds(1));
+    tokio::time::timeout(DUE, llm.asked.acquire())
+        .await
+        .expect("the Manager is asked again a minute later")
+        .expect("open")
+        .forget();
+    let delivered = fixture.delivered_within(&session_id, DUE, &mut log).await;
+    assert_eq!(delivered.len(), 1, "the retry delivers: {delivered:?}");
 }

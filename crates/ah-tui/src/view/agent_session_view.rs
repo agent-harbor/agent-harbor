@@ -1815,11 +1815,21 @@ pub fn render_agent_session(
         let acp = (!vm.show_switch_affordance())
             .then(|| StatusWidget::acp(vm.acp_info_label(), theme))
             .flatten();
+        // `{halts} {changes} {cost} {cost-rate} … {spacer} {context} {switch}
+        // {acp}` (§ Layout); the cost segments while a usage source is
+        // attached (SVSB-AREQ6, SVSB-AREQ10).
+        let cost = vm.cost_segment();
         let row = StatusRow::new(
             DEFAULT_STATUS_ROW_INSET,
             [
                 Some(StatusWidget::halts(&indicators, theme)),
                 StatusWidget::changes(&indicators, theme),
+                cost.as_ref().map(|segment| {
+                    StatusWidget::cost(segment, theme, AgentSessionMouseAction::OpenCostPopup)
+                }),
+                cost.as_ref().map(|segment| {
+                    StatusWidget::cost_rate(segment, theme, AgentSessionMouseAction::OpenCostPopup)
+                }),
             ],
             [
                 vm.context_percent_opt().map(|percent| {

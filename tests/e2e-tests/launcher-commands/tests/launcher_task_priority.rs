@@ -13,6 +13,7 @@
 //! property under test is what the CLI sends and the server stores, not what
 //! an agent does. Nothing in Agent Harbor is mocked.
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -287,7 +288,7 @@ fn git(dir: &Path, args: &[&str]) {
         .arg("-C")
         .arg(dir)
         .args(args)
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| panic!("git {args:?}: {error}"));
     assert!(
         output.status.success(),

@@ -6,6 +6,7 @@
 
 #![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout/stderr
 
+use ah_process_output::ReliableWaitWithOutput;
 use std::path::{Path, PathBuf};
 
 use ah_domain_types::desktop_artifacts::{ArtifactEntry, ArtifactManifest, ArtifactType};
@@ -835,7 +836,7 @@ fn transpile_with_esbuild(esbuild_bin: &Path, ts_code: &str) -> Result<String> {
         .write_all(ts_code.as_bytes())
         .context("failed to write to esbuild stdin")?;
 
-    let output = child.wait_with_output().context("esbuild failed")?;
+    let output = child.reliable_wait_with_output().context("esbuild failed")?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -852,6 +853,7 @@ fn transpile_with_esbuild(esbuild_bin: &Path, ts_code: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
 
     struct TestLog {
         path: PathBuf,
@@ -1126,7 +1128,7 @@ mod tests {
         std::fs::write(&script_path, script).expect("write script");
         std::process::Command::new(find_node().expect("find node"))
             .arg(script_path)
-            .output()
+            .reliable_output()
             .expect("run node script")
     }
 

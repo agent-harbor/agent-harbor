@@ -38,6 +38,7 @@
 use std::{fmt, io, sync::Arc, time::Duration};
 
 pub mod account_limits;
+pub mod guest;
 pub mod svid_renewal;
 pub mod workspace;
 pub use account_limits::{
@@ -509,7 +510,35 @@ pub enum PullRpcRequest {
     /// one of the `RESUME_*` codes, [`SESSION_IDENTITY_REFUSED_CODE`] or
     /// [`workspace::PATH_REFUSED_CODE`].
     ResumeAgent(ResumeAgentRequest),
+
+    /// The session `session_id` has ended on the server: its row was deleted
+    /// (which deletes its placement, the route of every post-run surface to
+    /// this executor), or the reaper ended it past its deadline
+    /// (`specs/Executor-Enrollment.md` §3.1.1, owner decision D8; §6.3). Its
+    /// agent run ending does not end it: the session's diff, file reads,
+    /// review, recording and forks are still served from this executor after
+    /// its run completed, failed or was cancelled.
+    ///
+    /// The executor releases what it holds for the session. A guest-mode host
+    /// tears the session's guest down (its VM, its disk, its key). A host-mode
+    /// executor releases only the session's in-memory state (its retained
+    /// result) and never deletes a workspace, a snapshot or a recording.
+    ///
+    /// Idempotent, answered [`PullRpcResponse::Ack`]: a session the executor
+    /// holds nothing for is no error. The server enqueues exactly one per
+    /// session end, durably, under a command id derived from the session, and
+    /// delivers it only to an executor that advertises [`SESSION_END_FEATURE`].
+    EndSession { session_id: String },
 }
+
+/// The feature an executor advertises when it understands
+/// [`PullRpcRequest::EndSession`] (§6.8). The gateway delivers an
+/// `EndSession` only to an executor that advertises it; for one built before
+/// it, the command is completed without delivery.
+pub const SESSION_END_FEATURE: &str = "sessions.end";
+
+/// [`SESSION_END_FEATURE`]'s version.
+pub const SESSION_END_FEATURE_VERSION: &str = "1.0.0";
 
 // =============================================================================
 // Resuming a session on an executor (Fleet-Session-Archive FSA7, FSA7b)
@@ -926,7 +955,8 @@ impl PullRpcRequest {
             | PullRpcRequest::StreamSessionEvents { session_id }
             | PullRpcRequest::AwaitAgentResult { session_id, .. }
             | PullRpcRequest::Workspace { session_id, .. }
-            | PullRpcRequest::CancelOperation { session_id } => Some(session_id),
+            | PullRpcRequest::CancelOperation { session_id }
+            | PullRpcRequest::EndSession { session_id } => Some(session_id),
             PullRpcRequest::ExecuteAgent { session_id, .. } => session_id.as_deref(),
             PullRpcRequest::ExecuteOperation(request) => Some(&request.session_id),
             PullRpcRequest::ResumeAgent(request) => Some(&request.session_id),
@@ -965,6 +995,7 @@ impl PullRpcRequest {
             PullRpcRequest::ExecuteOperation(_) => "execute_operation",
             PullRpcRequest::CancelOperation { .. } => "cancel_operation",
             PullRpcRequest::ResumeAgent(_) => "resume_agent",
+            PullRpcRequest::EndSession { .. } => "end_session",
         }
     }
 

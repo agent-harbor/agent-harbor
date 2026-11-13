@@ -73,6 +73,9 @@ ah-macos-keychain = { workspace = true }
 ah-macos-launcher = { workspace = true }
 ah-sandbox-macos = { workspace = true }
 core-foundation = { workspace = true }
+# Where the drop-in replacements for the protected system binaries are
+# (`sandbox_tools_dir`), found as every other launcher finds them.
+exec-image-compat = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 aes = "0.8"
@@ -386,6 +389,7 @@ vault-tpm = ["ah-vault/tpm"]
 test-mock = []
 
 [dependencies]
+ah-process-output = { workspace = true }
 
 # AH core dependencies
 agent-browser-profiles = { workspace = true }
@@ -582,6 +586,7 @@ ah-vm-recipe = { workspace = true }
 ah-voice = { workspace = true, default-features = false }
 ah-workflows = { workspace = true }
 ah-workspace-delta = { workspace = true }
+ah-workspace-template = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1"
 atty = "0.2"
@@ -906,4 +911,11 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 [[test]]
 name = "live_upgrades_m3"
 path = "tests/live_upgrades_m3.rs"
+required-features = ["attach-tui-seam"]
+
+# The LU-M6 viewer tests shorten the viewer's reconnect window with
+# `AH_ATTACH_RECONNECT_WINDOW_MS`, which only a build with this feature reads.
+[[test]]
+name = "viewer_runner_replacing_lu_m6"
+path = "tests/viewer_runner_replacing_lu_m6.rs"
 required-features = ["attach-tui-seam"]

@@ -4,11 +4,13 @@
 //! Two copies of the command-trace shim inserted into one process on macOS.
 //!
 //! Spec: `specs/Command-Execution-Tracing.md` § "Several copies of the shim";
-//! `crates/stackable-hooks/DESIGN.md`, macOS, "Several copies". Issue:
-//! `issues/2026-11-08-on-macos-live-anti-halting-concludes-an-mcp-server-and-misses-an-acp-agents-stall.org`
-//! (the `acp_client` cell: an ACP agent given one shim by its client and
-//! another by the recorder's propagation died with `SIGSEGV` at its first
-//! command).
+//! `crates/stackable-hooks/DESIGN.md`, macOS, "Several copies". Found as
+//! the `acp_client` cell of `crates/ah-cli/tests/live_anti_halting_record.rs`
+//! (issue
+//! `2026-11-08-on-macos-live-anti-halting-concludes-an-mcp-server-and-misses-an-acp-agents-stall`,
+//! resolved and removed; see the history of `issues/`): an ACP agent given
+//! one shim by its client and another by the recorder's propagation died
+//! with `SIGSEGV` at its first command.
 //!
 //! dyld chains the interposers of one function: every image's calls reach
 //! the copy loaded last, and each copy's own calls reach the other one. With
@@ -453,6 +455,7 @@ const OLDER_COPY_MARKER: &str = "older-copy-dispatched-posix_spawn";
 /// Compile [`OLDER_COPY_SOURCE`] into `dir` as a library with the file and
 /// install name of `shim`, and return its path.
 fn build_older_copy(dir: &Path, shim: &Path) -> PathBuf {
+    use ah_process_output::ReliableOutput;
     let name = shim.file_name().expect("the shim's file name");
     let library = dir.join(name);
     let source = dir.join("older_copy.c");
@@ -463,7 +466,7 @@ fn build_older_copy(dir: &Path, shim: &Path) -> PathBuf {
         .arg("-o")
         .arg(&library)
         .arg(&source)
-        .output()
+        .reliable_output()
         .expect("run cc");
     assert!(
         compile.status.success(),

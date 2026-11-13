@@ -44,6 +44,8 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
+use ah_process_output::ReliableWaitWithOutput;
 #[path = "common/env_snapshot.rs"]
 mod env_snapshot;
 
@@ -261,7 +263,7 @@ fn await_worker_exit(mut worker: Child) -> (bool, String) {
     loop {
         match worker.try_wait().expect("poll the owner-liveness worker") {
             Some(status) => {
-                let output = worker.wait_with_output().expect("collect worker output");
+                let output = worker.reliable_wait_with_output().expect("collect worker output");
                 return (
                     status.success(),
                     format!(
@@ -320,7 +322,7 @@ async fn a_preserved_workspace_survives_its_owners_death() {
             "--exec-path",
         ])
         .arg(workspace.path())
-        .output()
+        .reliable_output()
         .expect("run `ah agent workspace preserve`");
     assert!(
         preserved.status.success(),
@@ -444,7 +446,7 @@ async fn a_preserved_workspace_stays_discoverable_and_reclaimable() {
     // Still listed, with its ownership root intact.
     let listing = ah_command()
         .args(["branch", "resources", "--json"])
-        .output()
+        .reliable_output()
         .expect("run `ah branch resources`");
     assert!(
         listing.status.success(),
@@ -622,7 +624,7 @@ fn git(dir: &Path, args: &[&str]) {
         .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
         .env("GIT_COMMITTER_NAME", "ah test")
         .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| {
             panic!("git {args:?} in {} failed to start: {error}", dir.display())
         });

@@ -262,7 +262,7 @@ pub struct InVmLocalServices {
     /// session being uploaded, instead of a REST credential from the
     /// environment (`AH_REST_TOKEN` / `AH_REST_BEARER`).
     pub recording_credentials:
-        Option<crate::server::recording_credentials::FleetRecordingCredentials>,
+        Option<Arc<dyn crate::server::recording_credentials::RecordingCredentialSource>>,
     /// The hosted workspace verb's state: per-file write locks and this
     /// executor's AgentHarborFS snapshot service
     /// ([`crate::server::executor_workspace`]). Shared by every clone, so the
@@ -436,9 +436,9 @@ impl InVmLocalServices {
     /// ([`Self::recording_credentials`]).
     pub fn with_recording_credentials(
         mut self,
-        credentials: crate::server::recording_credentials::FleetRecordingCredentials,
+        credentials: impl crate::server::recording_credentials::RecordingCredentialSource + 'static,
     ) -> Self {
-        self.recording_credentials = Some(credentials);
+        self.recording_credentials = Some(Arc::new(credentials));
         self
     }
 
@@ -2896,6 +2896,23 @@ fn is_safe_session_id_component(session_id: &str) -> bool {
     matches!(first, Some(std::path::Component::Normal(_)))
 }
 
+/// The recordings root a guest runner set for this process
+/// ([`set_recordings_root_override`]).
+static RECORDINGS_ROOT_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Keep every session recording of this process below `root` (Batch K2c): a
+/// guest runner (`ah server guest-runner serve`) keeps its session's recording
+/// on the guest's own disk, never where a host daemon would. Only the first
+/// call takes effect; a host daemon never makes one.
+pub fn set_recordings_root_override(root: PathBuf) {
+    let _ = RECORDINGS_ROOT_OVERRIDE.set(root);
+}
+
+/// The recordings root a guest runner set ([`set_recordings_root_override`]).
+pub fn recordings_root_override() -> Option<&'static std::path::Path> {
+    RECORDINGS_ROOT_OVERRIDE.get().map(PathBuf::as_path)
+}
+
 /// SC8: best-effort recordings directory inside the VM.
 ///
 /// Prefers `/var/lib/ah/recordings/<session_id>` so the recordings
@@ -2910,12 +2927,20 @@ fn is_safe_session_id_component(session_id: &str) -> bool {
 /// [`is_safe_session_id_component`]; this fallback exists so a bug or
 /// misrouted RPC that reaches this helper still cannot cause the daemon to
 /// create directories or read files outside the recordings root.
+///
+/// A guest runner's override ([`set_recordings_root_override`]) replaces
+/// both roots.
 fn pick_recordings_dir(session_id: &str) -> PathBuf {
     let safe_component: &str = if is_safe_session_id_component(session_id) {
         session_id
     } else {
         INVALID_SESSION_ID_PLACEHOLDER
     };
+    if let Some(root) = recordings_root_override() {
+        let dir = root.join(safe_component);
+        let _ = std::fs::create_dir_all(&dir);
+        return dir;
+    }
     let canonical = PathBuf::from("/var/lib/ah/recordings").join(safe_component);
     if std::fs::create_dir_all(&canonical).is_ok() {
         return canonical;
@@ -4829,6 +4854,8 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::SessionRepoInventorySample(_)
         | RestSessionEvent::SessionGitCommitPatchId(_)
         | RestSessionEvent::SessionDeepResearchCompleted(_)
+        | RestSessionEvent::AgentSessionReport(_)
+        | RestSessionEvent::LlmUsageTiming(_)
         | RestSessionEvent::AgentCacheReport(_) => EVENT_TAG_SESSION_INFO,
         RestSessionEvent::LlmTraffic(_) => EVENT_TAG_AGENT_MESSAGE,
         RestSessionEvent::LinkSpans(_) => EVENT_TAG_LINK_SPANS,
@@ -4890,7 +4917,7 @@ impl LocalServices for InVmLocalServices {
         let context = crate::server::archived_resume_executor::ExecutorResumeContext {
             executor: &executor,
             server_url: self.server_url.as_deref(),
-            credentials: self.recording_credentials.as_ref(),
+            credentials: self.recording_credentials.as_deref(),
             check_cwd: &check_cwd,
             runs_as_daemon: &runs_as_daemon,
         };
@@ -4919,6 +4946,21 @@ impl LocalServices for InVmLocalServices {
                 "cancel_operation: this executor does not run operation programs",
             )),
         }
+    }
+
+    /// Host mode's answer to `EndSession` (D8): nothing on disk is released.
+    /// The session's per-run state (its working-directory registration, its
+    /// AgentHarborFS branch handle, its recorder) is released when its agent
+    /// exits, and a run still going keeps it. Its workspace, its snapshots and
+    /// its recording are kept exactly as before `EndSession` existed: a host
+    /// that runs sessions itself never deletes a user's workspace when the
+    /// server says the session ended.
+    async fn end_session(&self, session_id: &str) -> Result<(), PullRpcError> {
+        debug!(
+            component = "in-vm-local-services",
+            session_id, "the server ended the session; host mode keeps its workspace"
+        );
+        Ok(())
     }
 
     async fn get_session_diff(&self, session_id: &str) -> Result<SessionDiffPayload, PullRpcError> {
@@ -5618,7 +5660,8 @@ impl LocalServices for InVmLocalServices {
                     Some(credentials) => {
                         let credential = credentials.for_session(&session_id);
                         let initial = credential.initial().await;
-                        AhrUploader::new_with_renewal(url, recordings_root, initial, credential)
+                        let renewal: Arc<dyn ah_rest_client::CredentialRenewal> = credential;
+                        AhrUploader::new_with_renewal(url, recordings_root, initial, renewal)
                     }
                     None => AhrUploader::new(url, recordings_root),
                 };
@@ -8192,6 +8235,7 @@ fn parse_unified_diff_files(diff: &str) -> Vec<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
     use ah_rest_api_contract::SessionToolStatus;
 
     fn harness_credentials(entries: &[(&str, &str)]) -> Vec<AgentCredentialEnv> {
@@ -11459,8 +11503,12 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial_test::parallel(env)]
+    #[serial_test::serial(env)]
     async fn execute_agent_nonzero_exit_returns_captured_pty_tail() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        // A session given no working directory gets a scratch workspace under
+        // the user's Agent Harbor data directory: this test's own.
+        let _profile = crate::test_env::TestUserProfile::enter();
         let log_path = create_test_log("execute-agent-nonzero-pty-tail");
         let script_dir = tempfile::tempdir().expect("temp dir should be created");
         let script = script_dir.path().join("failing-agent.sh");
@@ -11523,11 +11571,12 @@ mod tests {
         std::os::unix::fs::symlink(&daemon, &link).expect("link");
         #[cfg(windows)]
         {
+            use ah_process_output::ReliableOutput;
             let made = std::process::Command::new("cmd")
                 .args(["/C", "mklink", "/J"])
                 .arg(&link)
                 .arg(&daemon)
-                .output()
+                .reliable_output()
                 .expect("run mklink");
             assert!(made.status.success(), "mklink /J failed");
         }
@@ -12815,7 +12864,7 @@ diff --git a/y b/y
         // git, but dev sandboxes may not.
         if std::process::Command::new("git")
             .arg("--version")
-            .output()
+            .reliable_output()
             .map(|out| !out.status.success())
             .unwrap_or(true)
         {
@@ -12834,7 +12883,7 @@ diff --git a/y b/y
                 .arg("-C")
                 .arg(&cwd)
                 .args(args)
-                .output()
+                .reliable_output()
                 .expect("run git");
             assert!(
                 out.status.success(),
@@ -12916,7 +12965,7 @@ diff --git a/y b/y
             .arg("-C")
             .arg(&cwd)
             .args(["status", "--porcelain", "--", new_rel])
-            .output()
+            .reliable_output()
             .expect("git status");
         assert!(
             status.status.success(),
@@ -13190,7 +13239,7 @@ diff --git a/y b/y
                 .arg("-C")
                 .arg(&cwd)
                 .args(args)
-                .output()
+                .reliable_output()
                 .expect("run git");
             assert!(
                 out.status.success(),
@@ -13425,7 +13474,7 @@ diff --git a/y b/y
     fn make_repo() -> Option<(tempfile::TempDir, std::path::PathBuf)> {
         if std::process::Command::new("git")
             .arg("--version")
-            .output()
+            .reliable_output()
             .map(|out| !out.status.success())
             .unwrap_or(true)
         {
@@ -13438,7 +13487,7 @@ diff --git a/y b/y
                 .arg("-C")
                 .arg(&cwd)
                 .args(args)
-                .output()
+                .reliable_output()
                 .expect("run git");
             assert!(
                 out.status.success(),
@@ -13486,7 +13535,7 @@ diff --git a/y b/y
             .arg("-C")
             .arg(&cwd)
             .args(["branch", "feature-a"])
-            .output()
+            .reliable_output()
             .expect("branch");
         let payload = services.list_branches(None).await.expect("list ok");
         let names: Vec<&str> = payload.branches.iter().map(|b| b.id.as_str()).collect();
@@ -13645,7 +13694,7 @@ diff --git a/y b/y
             .arg("-C")
             .arg(&cwd)
             .args(["add", "other.txt"])
-            .output()
+            .reliable_output()
             .expect("git add");
         let payload = services.get_session_diff_path(session_id, "README.md").await.expect("diff");
         assert!(
@@ -13694,7 +13743,7 @@ diff --git a/y b/y
             .arg("-C")
             .arg(&cwd)
             .args(["status", "--porcelain", "--", new_rel])
-            .output()
+            .reliable_output()
             .expect("git status");
         assert!(
             status.status.success(),
@@ -14314,8 +14363,12 @@ diff --git a/y b/y
     /// isn't running, but the no-daemon contract is what `execute_agent`
     /// relies on.
     #[test]
-    #[serial_test::parallel(env)]
+    #[serial_test::serial(env)]
     fn sc31_prepare_agentharborfs_session_falls_back_when_daemon_absent() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        // The provider takes the AgentHarborFS spawn lock beside the per-user
+        // mount point (`%LOCALAPPDATA%\AgentHarbor`): this test's own.
+        let _profile = crate::test_env::TestUserProfile::enter();
         let tmp = tempfile::tempdir().expect("tempdir");
         // Force a clean env: nothing in env should make the provider
         // accidentally see a daemon. On a host where the developer

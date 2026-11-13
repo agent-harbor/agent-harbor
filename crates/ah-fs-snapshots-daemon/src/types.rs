@@ -441,6 +441,16 @@ pub enum AgentHarborFsFuseBackstore {
     InMemory(Vec<u8>),
     HostFs(AgentHarborFsHostFsBackstore),
     RamDisk(AgentHarborFsRamDiskBackstore),
+    /// Overlay an existing host path as the read-through lower layer, with the
+    /// daemon choosing a separate per-workspace backstore for copy-up
+    /// (`FsConfig::for_workspace`). `root` is the lower-layer path (the
+    /// workspace), NOT the backstore — the two must differ
+    /// (`config::default_backstore_root`). This is the on-demand branch-create
+    /// shape: the source repo does not live inside a pre-existing mount
+    /// (`specs/AgentHarborFS/AgentHarborFS.md:23`), so the host is launched
+    /// with the workspace overlaid as the lower layer and branch divergence
+    /// materialized into the daemon-owned backstore.
+    Overlay(AgentHarborFsHostFsBackstore),
 }
 
 impl Default for AgentHarborFsFuseBackstore {
@@ -710,12 +720,16 @@ impl Request {
         Self::MountAgentHarborFsFuse(request)
     }
 
-    pub fn unmount_agentharborfs_fuse() -> Self {
-        Self::UnmountAgentHarborFsFuse(vec![])
+    /// `mount_point` selects the host to act on; an empty vector means every
+    /// host (daemon shutdown / legacy callers that name no mount point).
+    pub fn unmount_agentharborfs_fuse(mount_point: Vec<u8>) -> Self {
+        Self::UnmountAgentHarborFsFuse(mount_point)
     }
 
-    pub fn status_agentharborfs_fuse() -> Self {
-        Self::StatusAgentHarborFsFuse(vec![])
+    /// `mount_point` selects the host to report; an empty vector reports a
+    /// representative live host, if any (legacy callers, `ah health`).
+    pub fn status_agentharborfs_fuse(mount_point: Vec<u8>) -> Self {
+        Self::StatusAgentHarborFsFuse(mount_point)
     }
 
     pub fn mount_agentharborfs_interpose(request: AgentHarborFsInterposeMountRequest) -> Self {

@@ -235,6 +235,11 @@ pub struct ServiceInfo {
     pub service: String,
     /// Whether active session cookies were found
     pub has_cookies: bool,
+    /// Whether Agent Harbor's managed browser profile already holds a session
+    /// for this service (for example, materialized by the post-sign-in vault
+    /// pull). The GUI migrates, and offers to migrate, only services where
+    /// this is `false` (User-Onboarding.md, GUI Step 7).
+    pub already_synced: bool,
 }
 
 /// Response for GET /api/onboard/browser-profiles
@@ -937,6 +942,7 @@ pub async fn get_browser_profiles(
                 .map(|s| ServiceInfo {
                     service: s.service,
                     has_cookies: s.has_cookies,
+                    already_synced: s.already_synced,
                 })
                 .collect(),
         })

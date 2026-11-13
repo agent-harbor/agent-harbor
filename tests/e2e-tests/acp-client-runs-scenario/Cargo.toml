@@ -360,6 +360,7 @@ harness = true
 # ACP protocol support
 agent-client-protocol = { workspace = true }
 agent-client-protocol-schema = { workspace = true }
+ah-process-output = { workspace = true }
 
 # Agent session watchers (for native TUI mode testing)
 ah-agents = { workspace = true }

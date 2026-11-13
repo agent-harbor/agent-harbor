@@ -150,7 +150,7 @@ fn optional_duration(
 // What a session waits on
 
 /// What a session waits on now.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Waiting {
     pub kind: ah_inbox::InboxItemKind,
     /// When the agent stopped: the first park of this wait.
@@ -177,7 +177,7 @@ impl Waiting {
 /// it travels). Only `state` is required. The inbox fold and the session view
 /// read the payload with this one parser, so a payload one of them takes is
 /// never one the other ignores.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PublishedState {
     pub state: ah_agent_activity::SessionState,
     #[serde(default)]
@@ -205,8 +205,10 @@ impl PublishedState {
     }
 }
 
-/// The fold over a session's timeline (module docs).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// The fold over a session's timeline (module docs). Serializable, so that a
+/// recording summary stores it and its next fold resumes from it
+/// (`crate::recording_summaries`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WaitFold {
     waiting: Option<Waiting>,
     /// Whether the recorder published a `session.activity.state`, which
@@ -379,7 +381,7 @@ impl WaitFold {
             }
             SessionEvent::AgentQuestion(question) => self.park(
                 event,
-                Kind::BlockedQuestion,
+                question_kind(question),
                 Some(String::from_utf8_lossy(&question.prompt).into_owned()),
             ),
             SessionEvent::LoginRequired(_) => self.park(event, Kind::LoginRequest, None),
@@ -556,13 +558,31 @@ fn terminal_state(
     }
 }
 
+/// The kind of wait a question event opens: a permission gate when its
+/// options carry ACP permission kinds, otherwise a blocked question
+/// (`specs/Agent-Question-Automation.md` § "Answering a permission gate").
+fn question_kind(
+    question: &ah_rest_api_contract::SessionAgentQuestionEvent,
+) -> ah_inbox::InboxItemKind {
+    let options: Vec<ah_rest_api_contract::SessionAgentQuestionOption> =
+        serde_json::from_slice(&question.options_json).unwrap_or_default();
+    if ah_rest_api_contract::SessionAgentQuestionOption::is_permission_gate(&options) {
+        ah_inbox::InboxItemKind::PermissionGate
+    } else {
+        ah_inbox::InboxItemKind::BlockedQuestion
+    }
+}
+
 /// How much a kind says about a wait: an ended turn is the least specific.
+/// A permission gate says more than a pending question, which may be one, so
+/// a gate's question event refines a pending question that arrived first.
 fn specificity(kind: ah_inbox::InboxItemKind) -> u8 {
     match kind {
         ah_inbox::InboxItemKind::EndedTurn => 0,
         ah_inbox::InboxItemKind::AsyncFeedback => 0,
-        ah_inbox::InboxItemKind::BlockedQuestion | ah_inbox::InboxItemKind::PermissionGate => 1,
-        ah_inbox::InboxItemKind::LoginRequest => 2,
+        ah_inbox::InboxItemKind::BlockedQuestion => 1,
+        ah_inbox::InboxItemKind::PermissionGate => 2,
+        ah_inbox::InboxItemKind::LoginRequest => 3,
     }
 }
 
@@ -593,10 +613,6 @@ pub struct InboxTracker {
     /// Signalled on every event that can change what a session waits on,
     /// so the cache-expiry notifier re-reads the inbox.
     changed: Arc<tokio::sync::Notify>,
-    /// The summaries of the sessions that exist only as a recording, read
-    /// again only when a recording changes, so a read of the inbox (each
-    /// change wakes the notifier into one) does not parse every recording.
-    recordings: Arc<crate::handlers::sessions::RecordingSummaries>,
 }
 
 impl std::fmt::Debug for InboxTracker {
@@ -723,13 +739,6 @@ impl InboxTracker {
         tracked.fold.waiting().cloned()
     }
 
-    /// The cached summaries of the recording-only sessions.
-    pub(crate) fn recording_summaries(
-        &self,
-    ) -> &Arc<crate::handlers::sessions::RecordingSummaries> {
-        &self.recordings
-    }
-
     /// Every hydrated session that waits now, with what it waits on.
     pub fn waiting_sessions(&self) -> Vec<(String, Waiting)> {
         let sessions = self.sessions.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -804,7 +813,6 @@ async fn ranked_inbox(
     // of them: the inbox has no pages.
     let recorded = crate::handlers::sessions::recording_only_inbox_sessions(
         state,
-        state.inbox.recording_summaries(),
         org_id,
         team,
         allow_unscoped,

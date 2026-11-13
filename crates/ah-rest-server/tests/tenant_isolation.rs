@@ -19,6 +19,7 @@
 // server the devshell provides — both are needed so the same-tenant
 // control below genuinely completes an install rather than merely
 // clearing the authorization gate.
+use ah_process_output::ReliableOutput;
 mod email_fixtures;
 mod irc_fixtures;
 
@@ -324,7 +325,7 @@ fn create_starting_point_test_repo() -> (TempDir, String) {
     let output = Command::new("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(repo)
-        .output()
+        .reliable_output()
         .expect("git rev-parse");
     assert!(
         output.status.success(),
@@ -605,7 +606,7 @@ fn run_git(repo_root: &std::path::Path, args: &[&str]) {
     let output = Command::new("git")
         .args(args)
         .current_dir(repo_root)
-        .output()
+        .reliable_output()
         .expect("run git command");
     assert!(
         output.status.success(),

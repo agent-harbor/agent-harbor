@@ -8,4 +8,9 @@
 # resulting output. Override the workspace-level disallowed-methods list so
 # this stub binary can model that contract faithfully.
 
-disallowed-methods = []
+# Printing stays allowed here; std's poll-based output readers do not
+# (#681, see the workspace clippy.toml).
+disallowed-methods = [
+  { path = "std::process::Command::output", reason = "#681: use ah_process_output::ReliableOutput::reliable_output" },
+  { path = "std::process::Child::wait_with_output", reason = "#681: use ah_process_output::ReliableWaitWithOutput::reliable_wait_with_output" },
+]

@@ -43,6 +43,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -67,7 +68,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .arg("-C")
         .arg(dir)
         .args(args)
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| panic!("failed to run git {args:?} in {}: {error}", dir.display()));
     assert!(
         output.status.success(),
@@ -92,7 +93,7 @@ fn resolves(dir: &Path, rev: &str) -> bool {
         .arg(dir)
         .args(["rev-parse", "--verify", "--quiet"])
         .arg(format!("{rev}^{{commit}}"))
-        .output()
+        .reliable_output()
         .map(|output| output.status.success())
         .unwrap_or(false)
 }
@@ -162,7 +163,7 @@ fn collect_like_the_review_loop(caller: &Path, reviewers: &[ReviewerBranchToColl
             .args(["fetch", "--no-tags", "--force"])
             .arg(&reviewer.exec_path)
             .arg(format!("HEAD:refs/heads/{branch}"))
-            .output()
+            .reliable_output()
             .expect("failed to run git fetch");
         collected_all &= fetch.status.success();
     }
@@ -454,7 +455,7 @@ fn cleanup_refuses_to_release_a_workspace_whose_commits_were_not_collected() {
             ah_cli::review::cleanup::WORKSPACE_RELEASER_TEST_ENV,
             &fake_ah,
         )
-        .output()
+        .reliable_output()
         .expect("failed to run ah review cleanup");
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();

@@ -494,9 +494,11 @@ in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inb
   row (single-user mode, under the list's filter rules): the inbox lists what
   the session list lists. It reads every recording, not the list's page window
   of the newest ones: the inbox has no pages, and a parked session stops writing
-  to its recording. It parses only the recordings of sessions the store does
-  not hold, so the active sessions' growing recordings are not re-read on each
-  park and release. An agent's exit is not final for an unanswered question: a
+  to its recording. For sessions the store does not hold it reads each
+  recording's stored summary, never the recording itself
+  ([Session-Activity-States.md § Recording summaries are kept as recordings are written](Session-Activity-States.md#recording-summaries-are-kept-as-recordings-are-written)),
+  so neither thousands of recordings nor the active sessions' growing ones
+  are decoded on each park and release. An agent's exit is not final for an unanswered question: a
   session that stopped, exited or went dormant on one stays in the inbox, as
   [Agent-Question-Automation.md](Agent-Question-Automation.md#human-fallback-inline-card--inbox-on-stop)
   requires, until it is answered, dismissed (`cancelled`, `reclaimed`) or
@@ -523,10 +525,13 @@ in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inb
   kept per session, hydrated from the session's history (store and recording) the
   first time the inbox reads it and then fed each live event: the store's, and
   for a recorded session the events the daemon's recording aggregator writes.
-- **Kinds.** A question or a pending-question refinement is a blocked question; a
-  login request is a login request; any other park is an ended turn. A native
-  agent's permission prompt reaches the server as a pending question, so it is
-  listed as a blocked question: no timeline event tells a permission gate apart yet.
+- **Kinds.** A question whose options carry ACP permission kinds is a permission
+  gate ([Agent-Question-Automation.md → Answering a permission gate](Agent-Question-Automation.md#answering-a-permission-gate));
+  any other question or a pending-question refinement is a blocked question; a
+  login request is a login request; any other park is an ended turn. A pending
+  question no question event explains is listed as a blocked question, and the
+  Manager treats it as a gate. A native agent's tool-approval dialog the recorder
+  recognizes is listed as a blocked question until its options are marked.
   Async feedback requests are not collected yet.
 - **Entered time.** The first park of the wait; the item's id is the session and
   that time, so it stays the same while the wait is refined.
@@ -787,11 +792,17 @@ evaluated by the server's
 [evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler) (operator
 decision, 2026-11-10):
 
-| Value            | Evaluated                                                                                                                                                                                       |
-| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `elapsed`        | At `time-to-answer` after the item entered the inbox, or when an explicit autonomy curve schedules it ([answering timeline](Agent-Question-Automation.md#the-answering-timeline)). The default. |
-| `cache-deadline` | At `deadline − fire margin` if the user has not answered by then; otherwise as `elapsed`.                                                                                                       |
-| `earliest`       | At whichever of the two comes first.                                                                                                                                                            |
+| Value            | Evaluated                                                                                                                                                                                                                                       |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `elapsed`        | First at the acting point ([Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler)); after an evaluation that defers, where the autonomy curve reaches the acting bias, and at its later changes. The default. |
+| `cache-deadline` | At `deadline − fire margin` if the user has not answered by then and that is no later than the acting point; otherwise as `elapsed`, and a later deadline is still evaluated if the item still waits.                                           |
+| `earliest`       | At whichever of the two comes first.                                                                                                                                                                                                            |
+
+In every mode the item's first evaluation is planned no later than its acting
+point, within `manager.acting-lifetime` of its entry on the elapsed schedule (time
+held excluded) (operator decision, 2026-11-12;
+[Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler)):
+a cache deadline later than that is not waited for.
 
 The cache deadline is used only when the session is `warm`, the confidence is
 `exact` or `estimated`, and the stake is at least `boost-threshold`. On other

@@ -118,6 +118,7 @@
 //! [`TrackedRepositorySource`]. Which source a server uses is wiring, not
 //! this module's concern; see [`spawn_commit_sweep`].
 
+use ah_process_output::ReliableOutput;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -923,7 +924,9 @@ fn anonymous_environment(command: &mut Command, home: &Path) {
 /// Run a prepared Git command (`args` names it in the error): its stdout, or
 /// its stderr as the error.
 fn run_git<S: AsRef<str>>(mut command: Command, args: &[S]) -> anyhow::Result<Vec<u8>> {
-    let output = command.output().map_err(|error| anyhow::anyhow!("cannot run git: {error}"))?;
+    let output = command
+        .reliable_output()
+        .map_err(|error| anyhow::anyhow!("cannot run git: {error}"))?;
     if !output.status.success() {
         anyhow::bail!(
             "git {} failed: {}",

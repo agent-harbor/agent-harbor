@@ -20,6 +20,7 @@
 
 use crate::protocol::{EVIDENCE_GIT_HEAD, MaterializeResult, Plan};
 use crate::validate::classify_path;
+use ah_process_output::ReliableOutput;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -273,7 +274,7 @@ pub fn git_head(dir: &Path) -> Result<GitHead, String> {
         .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         .env_remove("GIT_COMMON_DIR")
         .stdin(std::process::Stdio::null())
-        .output()
+        .reliable_output()
         .map_err(|error| format!("cannot run git: {error}"))?;
     if !output.status.success() {
         return Err(format!(

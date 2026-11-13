@@ -17,6 +17,7 @@
 // ZFS provider is only available on Unix.
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -151,7 +152,7 @@ fn run_git(dir: &Path, args: &[&str], log: &mut ZfsTestLog) -> Result<std::proce
         .current_dir(dir)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .output()
+        .reliable_output()
         .with_context(|| format!("execute git {}", args.join(" ")))?;
     log.record(format!(
         "$ git {}\nstatus={}\nstdout:\n{}\nstderr:\n{}",
@@ -206,7 +207,7 @@ async fn delete_repo_starting_points(
 fn zfs_resources_with_prefix(prefix: &str) -> Result<Vec<String>> {
     let output = Command::new("zfs")
         .args(["list", "-H", "-t", "filesystem,snapshot", "-o", "name"])
-        .output()
+        .reliable_output()
         .context("list ZFS resources for exact residue assertion")?;
     anyhow::ensure!(
         output.status.success(),

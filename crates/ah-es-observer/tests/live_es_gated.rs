@@ -21,7 +21,8 @@ use std::process::Command;
 /// Whether `csrutil status` reports SIP disabled. On a SIP-on host (this dev
 /// machine) this is false, so the live body is skipped.
 fn sip_disabled() -> bool {
-    let out = match Command::new("csrutil").arg("status").output() {
+    use ah_process_output::ReliableOutput;
+    let out = match Command::new("csrutil").arg("status").reliable_output() {
         Ok(o) => o,
         Err(_) => return false,
     };

@@ -30,6 +30,7 @@ ah-core = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-mux = { workspace = true, features = ["tmux"] }
 ah-mux-core = { workspace = true }
+ah-process-output = { workspace = true }
 ah-repo = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-server = { workspace = true }

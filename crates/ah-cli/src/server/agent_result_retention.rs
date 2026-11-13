@@ -469,6 +469,22 @@ impl AgentResultRetention {
         });
     }
 
+    /// Release `session_id`'s entry if its run has finished (its session
+    /// ended, `EndSession`). An entry still in flight is kept: evicting it would
+    /// orphan the agent that is still working. Answers whether one was released.
+    pub async fn release_finished(&self, session_id: &str) -> bool {
+        let finished = self
+            .entries
+            .lock()
+            .await
+            .get(session_id)
+            .is_some_and(|entry| entry.completed_at.is_some() || entry.is_dead());
+        if finished {
+            self.evict(session_id, "its session ended").await;
+        }
+        finished
+    }
+
     /// Drop one entry and release whatever it was holding.
     async fn evict(&self, session_id: &str, reason: &str) {
         let removed = self.entries.lock().await.remove(session_id);
@@ -743,6 +759,15 @@ impl LocalServices for RetainingLocalServices {
 
     async fn await_agent_result(&self, session_id: &str) -> Result<AgentExitPayload, PullRpcError> {
         self.retention.await_result(session_id).await
+    }
+
+    /// The session ended (`EndSession`, D8): its finished result is not
+    /// fetched again, so it is released now rather than at the end of the
+    /// retention window. A run still in flight keeps its entry; ending it is
+    /// what the wrapped services do (a guest-mode host tears its guest down).
+    async fn end_session(&self, session_id: &str) -> Result<(), PullRpcError> {
+        self.retention.release_finished(session_id).await;
+        self.inner.end_session(session_id).await
     }
 }
 

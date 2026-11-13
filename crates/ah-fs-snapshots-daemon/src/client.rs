@@ -935,8 +935,8 @@ impl DaemonClient {
         }
     }
 
-    pub fn unmount_agentharborfs_fuse(&self) -> Result<(), DaemonError> {
-        match self.send_request(Request::unmount_agentharborfs_fuse())? {
+    pub fn unmount_agentharborfs_fuse(&self, mount_point: &[u8]) -> Result<(), DaemonError> {
+        match self.send_request(Request::unmount_agentharborfs_fuse(mount_point.to_vec()))? {
             Response::Success(_) => Ok(()),
             Response::Error(msg) => Err(DaemonError::DaemonError(
                 String::from_utf8_lossy(&msg).to_string(),
@@ -947,8 +947,11 @@ impl DaemonClient {
         }
     }
 
-    pub fn status_agentharborfs_fuse(&self) -> Result<AgentHarborFsFuseStatusData, DaemonError> {
-        match self.send_request(Request::status_agentharborfs_fuse())? {
+    pub fn status_agentharborfs_fuse(
+        &self,
+        mount_point: &[u8],
+    ) -> Result<AgentHarborFsFuseStatusData, DaemonError> {
+        match self.send_request(Request::status_agentharborfs_fuse(mount_point.to_vec()))? {
             Response::AgentHarborFsFuseStatus(status) => Ok(status),
             Response::Error(msg) => Err(DaemonError::DaemonError(
                 String::from_utf8_lossy(&msg).to_string(),

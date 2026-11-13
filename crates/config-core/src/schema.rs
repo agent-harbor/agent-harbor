@@ -27,6 +27,10 @@ pub struct SchemaRoot {
     /// Keep path-local sections as fields (not flattened):
     pub repo: Option<ah_config_types::repo::RepoSection>,
 
+    /// Milestone complexity mapping and per-entry specification approval policy.
+    #[serde(default)]
+    pub milestones: Option<ah_config_types::milestones::MilestonesConfig>,
+
     /// Organization, people, and grants sections (`[org]`, `[[org.roles]]`,
     /// `[[org.people]]`, `[org.escalation]`, `[org.spend]`).
     /// See `specs/Organizational-Context.md` §"`org` configuration schema"
@@ -119,6 +123,10 @@ pub struct SchemaRoot {
     /// Session-sharing origin and audience-scope policy.
     /// See `specs/Session-Sharing.md` §"Custom Domains and Permalink Base URL".
     pub sharing: Option<ah_config_types::sharing::SharingConfig>,
+
+    /// The terminal UI's sections: `[tui.status-bar]`, the session viewer's
+    /// status row (`specs/Session-Viewer-Status-Bar.md` § Configuration).
+    pub tui: Option<ah_config_types::ui::TuiSection>,
 
     /// Inbound-email (agent mailbox) address model: `inbound-email.mail-domain`
     /// or `inbound-email.address-template`. See `specs/Communication-Channels.md`
@@ -332,6 +340,96 @@ mod manager_config_tests {
                     "FM1 config test log: {} ({} bytes)",
                     self.path.display(),
                     self.file.metadata().map(|m| m.len()).unwrap_or(0)
+                );
+            }
+        }
+    }
+
+    // No mocks: run the ordinary runtime validator and the canonically generated
+    // build-time schema over identical inputs, then use the real shared types.
+    #[test]
+    fn test_milestones_spec_approval_config_schemas() {
+        use ah_config_types::milestones::SpecApprovalMode;
+        let mut log = TestLog::new();
+        let checked_in: serde_json::Value =
+            serde_json::from_str(include_str!("../../../specs/config.schema.expected.json"))
+                .unwrap();
+        let validator = jsonschema::JSONSchema::options()
+            .with_draft(jsonschema::Draft::Draft202012)
+            .compile(&checked_in)
+            .unwrap();
+        for (value, expected) in [
+            (serde_json::json!({}), true),
+            (serde_json::json!({"milestones": null}), true),
+            (serde_json::json!({"milestones": {}}), true),
+            (
+                serde_json::json!({"milestones": {"spec-approval": "required"}}),
+                true,
+            ),
+            (
+                serde_json::json!({"milestones": {"spec-approval": "advisory", "complexity-tiers": {"large": "operator-tier"}}}),
+                true,
+            ),
+            (
+                serde_json::json!({"milestones": {"spec-approval": "optional"}}),
+                false,
+            ),
+            (
+                serde_json::json!({"milestones": {"spec-approval": false}}),
+                false,
+            ),
+            (
+                serde_json::json!({"milestones": {"spec-approval": null}}),
+                false,
+            ),
+            (
+                serde_json::json!({"milestones": {"spec-approval": {"required": null}}}),
+                false,
+            ),
+            (
+                serde_json::json!({"milestones": {"spec-approval": {"advisory": null}}}),
+                false,
+            ),
+            (
+                serde_json::json!({"milestones": {"spec-approvals": "required"}}),
+                false,
+            ),
+            (
+                serde_json::json!({"milestones": {"complexity-tiers": {"large": 1}}}),
+                false,
+            ),
+            (serde_json::json!({"milestones": []}), false),
+            (serde_json::json!({"milestones": "advisory"}), false),
+            (serde_json::json!({"milestones": true}), false),
+        ] {
+            let faults = crate::loader::schema_faults(&value);
+            let build_result = validator
+                .validate(&value)
+                .map_err(|errors| errors.map(|error| error.to_string()).collect::<Vec<_>>());
+            let typed = serde_json::from_value::<super::SchemaRoot>(value.clone());
+            log.record((&value, &faults, &build_result, &typed));
+            assert_eq!(faults.is_empty(), expected, "runtime {value}");
+            assert_eq!(build_result.is_ok(), expected, "build {value}");
+            assert_eq!(typed.is_ok(), expected, "serde {value}");
+            if expected {
+                let config = typed.unwrap().milestones.unwrap_or_default();
+                let advisory = value.pointer("/milestones/spec-approval").and_then(|v| v.as_str())
+                    == Some("advisory");
+                assert_eq!(
+                    config.spec_approval,
+                    if advisory {
+                        SpecApprovalMode::Advisory
+                    } else {
+                        SpecApprovalMode::Required
+                    }
+                );
+                assert_eq!(
+                    config.tier_for_complexity("LARGE"),
+                    if advisory {
+                        Some("operator-tier")
+                    } else {
+                        None
+                    }
                 );
             }
         }

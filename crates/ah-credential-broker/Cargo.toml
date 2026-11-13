@@ -28,6 +28,7 @@ ah-config-types = { workspace = true }
 # table this crate's allowlist is cross-checked against, so the allowlist is not
 # validated only by itself.
 ah-domain-types = { workspace = true }
+ah-process-output = { workspace = true }
 # The isolation profile is enforced with real syscalls: `prctl(PR_SET_DUMPABLE)`,
 # `setrlimit(RLIMIT_CORE)`, `getuid`, `ptrace`. A mock in the isolation path lets
 # the walk pass while proving nothing about the isolation the profile exists to

@@ -20,6 +20,7 @@
 
 #![cfg(target_os = "linux")]
 
+use ah_process_output::ReliableOutput;
 use ah_project_materializer::conformance::{
     ConformanceFixture, ConformanceOptions, ConformanceReport, checks, compare_fingerprints,
     fingerprint, run_conformance,
@@ -329,7 +330,7 @@ async fn e2e_wa2_materializer_conformance_git_adapter() {
             ])
             .arg("--")
             .args(argv);
-        let output = command.output().expect("run the conformance runner");
+        let output = command.reliable_output().expect("run the conformance runner");
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         log.line(format!("runner {name}: {}\n{stdout}", output.status));
         (output.status.code(), stdout)

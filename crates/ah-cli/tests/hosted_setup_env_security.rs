@@ -8,6 +8,8 @@
 #![cfg(unix)]
 
 #[cfg(unix)]
+use ah_process_output::ReliableOutput;
+#[cfg(unix)]
 use std::fs;
 #[cfg(unix)]
 use std::io::Write;
@@ -85,7 +87,7 @@ fn hosted_setup_env_rejects_shell_startup_and_path_hijack() {
         .env_remove("ENV")
         .env_remove("LD_PRELOAD")
         .env_remove("DYLD_INSERT_LIBRARIES")
-        .output()
+        .reliable_output()
         .expect("run copied hosted setup script");
 
     log.write_output(&output);

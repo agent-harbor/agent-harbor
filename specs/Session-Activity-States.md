@@ -152,21 +152,25 @@ item until the session is deleted
 The session status (`sessions.status`, `SessionStatus`) tells two causes
 apart that it used to write as one `stopped`:
 
-| Status        | Written when                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Writer                                                                                                                                                                                                                  |
-| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `stopped`     | someone decided the session stops: `ah session stop` and `POST /api/v1/sessions/{id}/stop`, a task's stop applied to its sessions, a stop that withdraws a launch before its agent starts, a launch process that receives a stop signal (`SIGTERM`, `SIGINT`, `SIGQUIT`), and the recorder when the agent exits because the recorder itself stopped it on request                                                                                                                                 | the store's stop (`TaskExecutor::stop_task`, `stop_session`, the task lifecycle fan-out, the launch fence), the launch's settlement (`RunSessions::stop_run`), the recorder                                             |
-| `interrupted` | the execution was lost and nobody decided it: a daemon that starts and finds rows a previous daemon, a crashed process or a rebooted host left `running`; a recorder that disconnected without a final status; a recorder no one restarted within the adoption grace period; an agent process killed by a signal the recorder did not send (the OOM killer's `SIGKILL`, a `SIGSEGV`), and likewise an agent a launch runs without a recorder; a launch process that loses its terminal (`SIGHUP`) | the daemon's startup reconciliation (`mark_running_sessions_interrupted`, `mark_stale_recording_interrupted`), the daemon's recorder-disconnect marker, the recorder (its exit-status mapping), the launch's settlement |
+| Status        | Written when                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | Writer                                                                                                                                                                                                                  |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `stopped`     | someone decided the session stops: `ah session stop` and `POST /api/v1/sessions/{id}/stop`, a task's stop applied to its sessions, a stop that withdraws a launch before its agent starts, a launch process that receives `SIGINT` or `SIGQUIT`, and the recorder when the agent exits because the recorder itself stopped it on request (the task manager's stop, a `SIGINT` to a headless recorder)                                                                                                                                                                                                                                                   | the store's stop (`TaskExecutor::stop_task`, `stop_session`, the task lifecycle fan-out, the launch fence), the launch's settlement (`RunSessions::stop_run`), the recorder                                             |
+| `interrupted` | the execution was lost and nobody decided it: a daemon that starts and finds rows a previous daemon, a crashed process or a rebooted host left `running`; a recorder that disconnected without a final status; a recorder no one restarted within the adoption grace period; an agent process killed by a signal the recorder did not send (the OOM killer's `SIGKILL`, a `SIGSEGV`), and likewise an agent a launch runs without a recorder; an agent that exits with a non-zero code no stop explains (a crash, 2026-11-12); a launch process or recorder that loses its terminal (`SIGHUP`) or receives a `SIGTERM` (a reboot or logout, 2026-11-12) | the daemon's startup reconciliation (`mark_running_sessions_interrupted`, `mark_stale_recording_interrupted`), the daemon's recorder-disconnect marker, the recorder (its exit-status mapping), the launch's settlement |
 
 The recorder tells the two apart by who ended its agent. The agent exits
 because the recorder stopped it on request when the task manager asked it to
-(`ah session stop`) or the recorder itself received `SIGTERM` (a headless
-recorder: also `SIGINT`): `stopped`. It is `interrupted` when the recorder
-ended it because the recorder lost its terminal (`SIGHUP`) or the process
-that launched it, and when the agent died by a signal the recorder did not
-send. An agent that exits on its own remains `completed` or `failed` by its
-exit code. A launch that runs its agent without a recorder reads its agent's
-end by the same rule: a death by a signal the launch did not send is
-`interrupted`, not `failed`.
+(`ah session stop`, which reaches the recorder as a stop over its task-manager
+connection, never as a signal to the recorder's process) or, for a headless
+recorder, when it received `SIGINT`: `stopped`. It is `interrupted` when the
+recorder ended it because the recorder received `SIGTERM` (a reboot or a
+logout: [§ How an execution ends](#how-an-execution-ends-operator-decisions-2026-11-12),
+decision 1), lost its terminal (`SIGHUP`) or the process that launched it,
+when the agent died by a signal the recorder did not send, and when the agent
+exited with a non-zero code without a signal and without a stop
+(decision 2). An agent that exits on its own with code `0` remains
+`completed`. A launch that runs its agent without a recorder reads its
+agent's end by the same rule: a death by a signal the launch did not send,
+and a non-zero exit no stop explains, are `interrupted`, not `failed`.
 
 **A later settlement keeps a dormant status.** One execution's row is
 settled by more than one writer, in turn, and the later one must not write
@@ -180,9 +184,11 @@ outcome would end the session and release its turn end's wait:
   the child's), not the row, and writes a `stopped` or `interrupted` from
   there instead of its outcome, even while the row still reads `running`
   because the daemon has not applied the recorder's status yet. From the
-  row itself it keeps only an operator's stop in progress or done:
-  `stopping`, `stopped` or `cancelled`, which no settlement overwrites,
-  whatever the recorder emitted. An `interrupted` the row holds without
+  row itself it keeps only an operator's stop in progress or done: a
+  `stopped` or `cancelled`, which no settlement overwrites, whatever the
+  recorder emitted, and a `stopping`, which it writes `stopped`
+  ([§ How an execution ends](#how-an-execution-ends-operator-decisions-2026-11-12),
+  decision 1). An `interrupted` the row holds without
   this execution's recorder having emitted it (a daemon's startup mark,
   possibly from before this execution) is not kept: the launch's outcome
   replaces it.
@@ -201,10 +207,18 @@ outcome would end the session and release its turn end's wait:
   `session_resumed`, a local fork its attempt marker, and activation
   appends `running`.
 - The recorder-disconnect marker appends nothing for a session whose row
-  holds an operator's `stopped` or `cancelled`: a status event later than
-  a terminal row's end decides the session view, so a marker would
-  relabel the stop. The marker's only status is `interrupted`, whether the
-  recorder's connection closed cleanly or failed with a read error.
+  holds an operator's `stopped` or `cancelled`, or the `stopping` of one
+  in progress: a status event later than a terminal row's end decides the
+  session view, so a marker would relabel the stop. The marker's only
+  status is `interrupted`, whether the recorder's connection closed
+  cleanly or failed with a read error.
+- The session view does not let a recorded `interrupted` later than the
+  end of a row that holds `stopped` or `cancelled` decide the session's
+  status. A daemon's stop of a launch it signals writes the row before the
+  recorder exits, and the recorder reads that `SIGTERM` as a lost
+  execution ([§ How an execution ends](#how-an-execution-ends-operator-decisions-2026-11-12),
+  decision 1), so its `interrupted` lands after the row's stop. A later
+  status of any other kind still decides, as before.
 
 Both are **dormant** statuses: the execution has ended and the session has
 not. Neither is an outcome. Both stay resumable as `stopped` always was
@@ -318,8 +332,11 @@ that publishes no state at all.
   a registration, an append or a finalize stops replicating that session to
   that server for good: it settles the session's upload to that server as
   given up and never registers it there again, across reconnections and
-  daemon restarts. It keeps its own copy of the session; the deletion on a
-  server does not delete it on the machine that ran it.
+  daemon restarts. It also deletes its own copy of the session, so the
+  deletion on a server deletes it on the machine that ran it too
+  ([§ How an execution ends](#how-an-execution-ends-operator-decisions-2026-11-12),
+  decision 6, which on 2026-11-12 replaced the earlier rule that the daemon
+  keeps its copy).
 - **A sub-session's reason reaches its parent.** When the deleted session
   is a sub-session (its row records a parent in `parent_session_ids`), the
   server publishes the sub-session's `session.finished` to the parent
@@ -345,8 +362,8 @@ that publishes no state at all.
   - _No follow-up._ The event carries no follow-up command: a deleted
     session has no report to read (`ah session report` answers `404`).
   - _Reaching the parent._ Its `correlation_id` is the sub-session's. When
-    the parent was already told a `session.finished` for it (a stopped
-    sub-session's `cancelled`), the deletion **replaces** that entry: it is
+    the parent was already told a `session.finished` for it (a stopped or interrupted sub-session's
+    `stopped` or `interrupted`, decision 3), the deletion **replaces** that entry: it is
     appended at a new id carrying `supersedes`, so it reaches a parent whose
     cursor is already past the earlier entry, and a parent that had not read
     that entry reads only this one. The deletion notice is final: a later
@@ -366,6 +383,166 @@ that publishes no state at all.
     feed. It is published once the session is deleted, and a failure to
     publish is logged rather than undoing the deletion; a server with no
     notification store tells no parent.
+
+### How an execution ends (operator decisions, 2026-11-12)
+
+> **Operator decisions, 2026-11-12.** They answer the six questions the
+> NI-M3 hand-off of 2026-11-11 left open
+> (`milestones/2026-11-05-Needs-Input-Classifier.milestones.org`, NI-M3 §
+> Hand-off (2026-11-11)). Each one changed a rule of NI-OD5 or NI-OD6 that
+> read the end of an execution as more final than it was.
+
+1. **A `SIGTERM` at reboot or logout is `interrupted`, not `stopped`.**
+   Nobody chose to stop the session, and it can be resumed. A recorder or a
+   launch cannot tell a reboot's or a logout's `SIGTERM` from any other
+   `SIGTERM` sent to its process, so every `SIGTERM` it receives is read as
+   a lost execution. A deliberate stop is still `stopped`, because it never
+   depends on that signal alone:
+   - `ah session stop` and `POST /api/v1/sessions/{id}/stop`, a cancel and
+     a rate-limit park (RAR5) reach a recorder as a stop over its
+     task-manager connection (`TaskManagerMessage::Signal`), sent before the
+     daemon retires or signals the session's process, which the recorder
+     reads as a stop request, whatever the signal number;
+   - every other stop the daemon makes (a stop or cancel of a session whose
+     launch it signals, `DetachedOwnerStop`) writes `stopping` to the
+     session row before it signals anything. A row that reads `stopping` (or
+     `stopped` or `cancelled`) keeps the operator's stop: a recorder's or
+     launch's `interrupted` that reaches such a row, in the daemon's
+     application of a status event or in a launch's settlement, is written
+     `stopped` (or left `cancelled`), never `interrupted`.
+
+   `SIGINT` (a person's Ctrl-C, or a headless recorder's interrupt) and the
+   sandbox's `SIGQUIT` stay `stopped`. `SIGHUP` stays `interrupted`.
+
+   _Why:_ `stopped` and `interrupted` lead to different handling. A stopped
+   session waits for the operator to resume it. An interrupted one is what
+   the supervisor's recovery rules restore and resume. A reboot read as
+   `stopped` would leave every session the reboot ended dormant until someone
+   noticed, and would tell the operator that someone chose to stop it. The
+   signal alone cannot tell a reboot from a `kill`. Every deliberate stop in
+   Agent Harbor is already recorded before or without that signal, so reading
+   the signal as a lost execution loses no deliberate stop.
+
+2. **A crash that exits with a code and no signal is `interrupted`**, as
+   § States already defined it ("its agent process crashed"). An agent that
+   exits with a non-zero code, was not killed by a signal and was not
+   stopped (decision 1) ends its execution `interrupted`, not `failed`, in
+   the recorder (both backends), in a launch that runs its agent without a
+   recorder, and for a remote agent (decision 4). An exit with code `0` stays
+   `completed`. Because `interrupted` is dormant, an open question and a
+   turn end both stay waits and inbox items, as for any lost execution. The
+   exit is not lost: the session's `failure_reason` keeps saying `agent exited
+with status N` for such a session
+   ([REST-Service/API.md](REST-Service/API.md), the session's `failure_reason`),
+   and `[exit] status=N` is logged as before. Decision 2 changes only how a
+   bare exit code is read: a `failed` that a launch or recorder emits from a
+   failure it observed itself (a task refused before it started, an ACP
+   agent's model error) stays `failed`.
+   _Why:_ `failed` is an outcome. It ends a turn end's wait, so the
+   operator's inbox item for a session that crashed mid-conversation would
+   vanish, and recovery would not resume it. A crash is not the agent ending
+   its work. Telling a crash from a deliberate error exit by the code alone is
+   not possible, so the code is read as the crash § States names, and a
+   failure that was actually observed keeps its own status.
+
+3. **A parent's `session.finished` carries the sub-session's real status and
+   whether it can be resumed**, instead of `cancelled` for a stopped or
+   interrupted sub-session. The outcome word in the summary is `stopped` or
+   `interrupted` for those two statuses (`succeeded`, `failed` and
+   `cancelled` keep their meaning), and the summary says the session can be
+   resumed and with which command (`ah session resume <id>`). The event also
+   carries two optional fields, `status` (the sub-session's `SessionStatus`
+   word) and `resumable` (`true` exactly for `stopped` and `interrupted`),
+   present only on `session.finished`
+   ([Agent-Notification-Channel.md § Event shape](Agent-Notification-Channel.md#event-shape)).
+   An `interrupted` sub-session's event is a `warning` (its execution was
+   lost); a `stopped` one's stays `info`, like a cancellation. A fan-out
+   folds a worker's `stopped` or `interrupted` into the run's outcome as it
+   folded `cancelled`. A deletion's notice keeps its outcome rule
+   (§ Abandoning a session is deleting it) and is never resumable.
+   _Why:_ `cancelled` told the parent the work was called off for good. A
+   manager agent reading it would relaunch the work or report it failed,
+   when one `ah session resume` continues it with its context. With the
+   status and the flag, the parent can choose without asking anyone. The
+   fields are optional, and the summary repeats them, so readers and hooks
+   that predate them keep working.
+
+4. **`PtyExit` gets an optional signal, versioned so that old peers ignore
+   it.** A recorder that reads its agent from a remote PTY source then reads
+   a remote signal death as a local one (`interrupted`, decision 2 and
+   NI-OD5) instead of `failed`. The signal travels in a new frame appended to
+   the task-manager union (so every existing selector keeps its tag), which
+   carries a version byte and the signal number and is sent immediately
+   before `PtyExit` on the same connection. A peer that predates it fails to
+   decode the selector, drops that frame as an unknown payload without
+   closing the connection, and reads the `PtyExit` that follows exactly as
+   before, so it keeps today's `failed`. A sender never omits `PtyExit`, and
+   a reader that sees no signal frame reads the exit as before.
+   _Why:_ a remote session read `failed` for the same event a local session
+   reads as `interrupted`, so the same crash showed differently depending on
+   where the agent ran. Changing `PtyExit`'s own payload would make every
+   older peer fail to decode the exit itself, and a follower that cannot
+   decode the exit waits for the socket to close. An appended frame costs an
+   old peer one dropped payload and nothing else.
+
+5. **The IDE plugins show `Stopped` and `Interrupted` as their own states,
+   each marked resumable where that applies**, not as a failure. In VS Code's
+   chat sessions, whose `ChatSessionStatus` has no such value, a stopped or
+   interrupted session shows the label in its description and tooltip with
+   no `Failed` status; Emacs and Neovim show the word with their own face or
+   highlight, not the failure one. A `stopped` or `interrupted` session is
+   marked resumable; a `failed`, `cancelled` or `completed` one is not.
+   Agent Harbor has no JetBrains plugin today; when one is built it follows
+   the same rule ([Editor-Support.md](Editor-Support/Editor-Support.md)).
+   _Why:_ a stopped or lost session painted as `Failed` told the user that
+   something broke, and hid that it can be continued. The editors should say
+   what the session view and inbox say.
+
+6. **A hub delete also deletes the origin daemon's local copy.** The daemon
+   removes its copy once the hub has recorded the deletion, by the same
+   deletion a local `DELETE /api/v1/sessions/{id}` makes (the row, the
+   session-index entry and a `deleted.json` marker in the recording
+   directory), without publishing a second `session.finished` to a parent.
+   It learns of the deletion in two ways:
+   - while it still uploads the session, from the hub's `410
+session_deleted` to a registration, an append or a finalize;
+   - after the upload is done, from the hub over the daemon's reverse
+     stream: the hub sends a session-deleted request for each deleted
+     session of that origin, when the deletion happens if the origin's
+     stream is connected, and on every new stream of that origin for every
+     deletion the origin has not acknowledged yet. The daemon acknowledges a
+     request once its copy is deleted (or it holds none), and the hub then
+     forgets it. A daemon that predates the request answers it as an unknown
+     request, which is not an acknowledgement, so the hub keeps it for a
+     later daemon; a hub that predates it sends none, and that daemon keeps
+     its copy of a session it has finished uploading.
+
+   This replaces the earlier rule, under which the daemon kept its copy and
+   only stopped uploading. The origin does not forward the deletion to the
+   other servers it uploads the session to: it stops uploading a session it
+   no longer holds, and each of those servers keeps its copy until it is
+   deleted there.
+
+   _Why:_ deletion is the only way to abandon a session (NI-OD6). A copy the
+   origin kept would still show in that machine's session list, inbox and
+   search, so the user would have to delete the session twice and could not
+   tell which deletion counted. The `410` reaches only a daemon that is still
+   uploading. A session that ended before it was deleted never sees one,
+   which is why the hub also sends the request over the reverse stream and
+   repeats it until the daemon acknowledges it.
+
+**Compatibility.** Pin 21 ships the hub that knows `interrupted` before any
+recorder or launch sends it (§ A stop or a lost execution does not end a
+session). Decisions 1 and 2 only make more executions end `interrupted`, so
+they need that hub and nothing newer. Decisions 3 to 6 add optional fields,
+an appended frame and a new reverse-stream request, each of which a peer one
+pin older ignores or answers as unknown without changing what it does today.
+A local daemon one pin older than the recorders and launches it serves (one
+that kept running across an upgrade) does not send the task-manager stop
+before it signals, and its session view lets the recorder's later
+`interrupted` decide over its `stopped` row: until that daemon restarts, a
+stop it makes can read `interrupted`. That reading is resumable, and a
+`stopped` session is resumable as well, so nothing is lost by it.
 
 ### Why "idle" is separate
 
@@ -405,6 +582,37 @@ id, so the hooks alone cannot keep the ledger. The transcript can.
 The runner follows the session's transcript files (the native session-file
 watcher of [Unified-Capture-Path.md](Unified-Capture-Path.md) already tails
 the main one) and keeps one ledger of tasks, keyed by task id:
+
+- **T0. The ledger knows only a transcript the watcher follows.** The
+  classes the ledger observes are known once the session watcher follows
+  the agent's current main transcript: it has taken the transcript the
+  agent writes now (a new one it found, or the resumed one handed over by
+  the launch) and read it to its end. They are then counted from what the
+  ledger reads, and an idle resumed agent that writes nothing is known with
+  zero work, which is true: the earlier process's background tasks died
+  with it. While the watcher follows no transcript (none taken yet, the
+  resumed one left in the pre-spawn baseline, the recorder's "records as
+  before" fallback) they are unobservable, never read as empty because the
+  ledger runs (OD-19 (c)). A sub-agent's transcript does not stand for the
+  main one; work the ledger reads before the watcher follows makes known
+  only its own class. A fresh launch that has not yet written its
+  transcript (Claude Code writes it with the first prompt) is therefore
+  unobservable until then; it reaches no checkpoint either way, since no
+  hook has yet made its turn observable.
+
+  > **Manager decision, 2026-11-12 (gates pin 21).** NI-M6's BEFORE sample
+  > found every ledger-sourced session waiting on the operator with all
+  > counts zero and nothing unobservable, while their screens showed
+  > Monitors, shells, sub-agents and a pending wakeup. They were resumed
+  > launches (`ah claude -- --resume <id>`) on builds that left the resumed
+  > transcript in the watcher's baseline, so no line reached the ledger
+  > ([issue](../issues/2026-11-11-ledger-sourced-sessions-report-no-background-work-their-screens-show.org)).
+  > c628f94e5b6 hands the resumed transcript to the watcher; this rule
+  > closes the fail-open state wherever the watcher still follows none.
+  > A live upgrade's resume is confirmed on this record unchanged
+  > (Live-Upgrades.md § Stop and resume): a resumed agent whose transcript
+  > the watcher follows reads zero work at its idle prompt, and one whose
+  > transcript it does not take is not confirmed.
 
 - **T1. Sub-agent start.** A `tool_result` whose `toolUseResult` has
   `status: "async_launched"` starts sub-agent `agentId`. A `SendMessage`
@@ -622,9 +830,11 @@ waiting_on_operator`); a consumer keys on `state` and falls back to
   tool call or user input after the park releases it.
 
   A hub's session list and detail project these fields from the recording
-  each direct session's origin uploads, through the same fold. (The session
-  list of a multi-tenant server replays no recordings and carries none of
-  them.)
+  each direct session's origin uploads, through the same fold. The list
+  reads them from the summary the server keeps as the recording is written
+  ([§ Recording summaries are kept as recordings are written](#recording-summaries-are-kept-as-recordings-are-written));
+  the detail still folds the recording. (The session list of a
+  multi-tenant server replays no recordings and carries none of them.)
 
 - **Hub registration.** A session registered with the hub carries its last
   `state` (coordinated with the hub-session-identity work), so a
@@ -633,8 +843,138 @@ waiting_on_operator`); a consumer keys on `state` and falls back to
   declaration's `sub_agent_report` becomes "the task ledger (transcript)"
   once a real-agent lab run has measured it (NI-M5; until then the version
   probe would rightly fail an unmeasured report), and its `sub_agents` class
-  is observable only through the ledger; until the ledger runs, the class is
-  unobservable and blocks the checkpoint, as OD-19 (c) requires.
+  is observable through the ledger once the watcher follows the main
+  transcript (T0).
+- **Every recording runs its own ledger, on its own transcript** (operator
+  decision, 2026-11-12). Concurrent recordings of one agent home and
+  workspace (two host-home launches, the concurrent reviewers of
+  `ah implement --loop rigid`) each follow the transcripts that the agent's
+  session map names for their own agent process, and no other
+  ([AHR-Event-Fusion.md § Native Session Ownership Invariant](AHR-Event-Fusion.md#native-session-ownership-invariant),
+  rule 3), so none is left without a ledger because another one recorded
+  first, and no transcript reaches two ledgers. Which agents that covers:
+  - **Claude Code**, whose live-session registry names each session's
+    process: every recording runs its ledger;
+  - **Codex** on Linux, whose process holds its rollout open: every
+    recording follows its own rollout (Codex has no ledger, and observes tool
+    executions only; § Other agents);
+  - **every other agent**, and Codex elsewhere: no session map. A second
+    concurrent recording of one home and workspace runs without native
+    ingestion, as before, and the classes its transcript would report are
+    unobservable.
+
+  Where the ledger follows no transcript of the recording's own agent (no
+  session watcher; or a transcript it cannot attribute to its agent, such as
+  an agent in a PID namespace this host cannot check while another recording
+  shares its home and workspace), `sub_agents` and every class only the
+  ledger reports are unobservable (T0) and block the checkpoint, as OD-19 (c)
+  requires, and are never read as empty. Claude Code's `SubagentStart` /
+  `SubagentStop` hooks do not stand in for the ledger: the amendment that
+  counted sub-agents through them where the ledger does not run was rejected
+  (operator decision, 2026-11-12), since it worked for one agent only and
+  left the recording that lost the lease without its ledger.
+
+### Recording summaries are kept as recordings are written
+
+**Serves:** NI-AREQ1. Operator decision, 2026-11-11 (agent-harbor#673).
+
+The session list and the inbox read what a session's recording says
+(its status, its activity and wait state, its agent and model) from a
+summary the server keeps as the recording is written. They do not read
+the recording. Before this change, every `GET /api/v1/sessions` decoded the whole
+`events.ahr` of every session it listed, up to a thousand per call, and a
+fleet hub's four async workers spent their time on that alone.
+
+- **One row per recording.** `recording_summaries` (both database
+  backends) holds, per session that has an `events.ahr`:
+  - the fold over its events, the one "The REST server keeps it" (above)
+    describes and the list projects: its status and when it was set,
+    the times of its first and latest event, its agent and model, its
+    workspace, its failure reason, its activity and wait state (the
+    `WaitFold` itself, so that folding resumes where it stopped), and
+    the count of its agent events;
+  - where the fold stopped: the recording's file identity, the offset
+    just past the last complete block folded, the recording's first 256
+    bytes and the 256 bytes before that offset, and the recording's
+    length and modification time at that point;
+  - `fold_version`, the version of the fold's rules that wrote it.
+- **Kept as the recording is written.** Every writer of an `events.ahr`
+  writes through `AhrEventWriterRegistry`: the recording upload
+  (`recording/append`), QUIC recording ingest, an import, the session
+  store's own sessions, and direct sessions. After each write, flush,
+  truncation or finalize, the registry tells the summary maintainer which
+  session changed. The maintainer is a background task:
+  - It reads the recording from the row's offset, decodes only the blocks
+    appended since, folds them into the stored fold and writes the row
+    in one statement.
+  - It runs at most one fold per session at a time; a change that
+    arrives during a fold causes one more fold after it.
+  - Folds run on the blocking pool, a bounded number at once.
+  - A fold task that ends without finishing (its runtime shut down, or it
+    was aborted) leaves its session free to be folded by the next change.
+  - No request waits for a fold. A row trails its recording by the time
+    of one fold, normally well under a second.
+  - A process that writes recordings beside the server's registry (the
+    daemon's recorder) is given the same maintainer for its own registry,
+    so that its sessions are not left to the backfill below.
+- **The recording stays the source of truth.** A fold starts again from
+  the recording's beginning when the recording is another file than the
+  one the row followed, is shorter than the row's offset, or no longer
+  has the row's first bytes or the row's bytes just before its offset (a
+  re-import, or a recorder that created the file again). A truncation for a re-import deletes the row
+  while it holds the session's events lock, and a fold of that session
+  that began reading the recording before the truncation, in the process
+  that made it, keeps no row and is made again from the file as it is
+  then, whether the truncation came before its row was written or while
+  the write waited for the transaction. A truncation by another process
+  sharing the recordings directory is noticed only by the comparison of the
+  recording with the row's position. A recording whose next block
+  cannot be decoded keeps a row that says so. Such a recording has no
+  summary, as a recording that could not be read whole had none before
+  this change, until it changes again.
+- **Backfill and missed writes.** At start-up, and every 10 minutes after
+  that, the maintainer compares every recording with its row and folds
+  each one that differs: no row yet, another file identity, another length
+  or modification time, or a `fold_version` older than the server's. This runs
+  in the background, a bounded number of recordings at a time. It builds
+  the rows of recordings written before this change, and of writes whose
+  notification was lost to a crash or to a recording written outside the
+  registry. On the first start after the upgrade it reads every
+  recording once. The hub's 3,445 recordings take minutes, and requests
+  are served throughout.
+  A row of an older `fold_version` is listed as it is until its fold is
+  redone. A backfill only deletes a row for a recording it finds missing:
+  a recordings directory that cannot be listed ends the pass without
+  changes, and a recording that cannot be `stat`ed for any reason but not
+  existing keeps its row.
+- **Readers read rows only.** These read only rows; none of them opens,
+  stats or decodes an `events.ahr`:
+  - the list's reconciliation of its store sessions with their
+    recordings;
+  - the sessions it lists from their recording alone, and their order,
+    newest recording first by the row's modification time, as before;
+  - its active-status scan window;
+  - the inbox's candidates that have no store row.
+
+  A store session whose recording has no row yet is listed from its store
+  row alone. A recording-only session without a row is not listed until
+  its first fold. That is normally within a second of its first write,
+  and after the upgrade, once the backfill reaches it. The session detail,
+  the event streams and the chat history still read the recording itself,
+  as before.
+
+- **Deletion.** Deleting a session ([§ Abandoning a session is deleting it](#abandoning-a-session-is-deleting-it))
+  deletes its row. A recording carrying `deleted.json` gets no row, and
+  the backfill skips it.
+- **Prompt text.** A row keeps the session's task prompt and the title
+  taken from its first prompt in plain columns, as `tasks.prompt` keeps a
+  store session's prompt, so the list shows them for a recording-only
+  session without opening its recording (operator decision, 2026-11-11).
+  They are among the plaintext copies of
+  [Encrypted-Chat-History-Database.md](Encrypted-Chat-History-Database.md)
+  item 5, which encrypting `daemon.sqlite` (SDS3) covers.
+- **Multi-tenant servers** replay no recordings for their list (above) and
+  keep no rows.
 
 ## Scenario Files
 
@@ -812,3 +1152,12 @@ sub-session's reason is delivered to the agent that launched it
 ([§ Abandoning a session is deleting it](#abandoning-a-session-is-deleting-it)).
 Proposed before the decision: an explicit dismissal from the inbox, or a
 bound on the age of such an item.
+
+### NI-OD7: How an execution ends
+
+**Decided by the operator, 2026-11-12:** a reboot or logout `SIGTERM` and a
+crash's non-zero exit are `interrupted`; a parent's `session.finished` carries
+the real status and a resumable flag; `PtyExit` gains a versioned signal; the
+IDE plugins show `Stopped` and `Interrupted`; a hub delete deletes the origin
+daemon's copy
+([§ How an execution ends](#how-an-execution-ends-operator-decisions-2026-11-12)).

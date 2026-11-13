@@ -17,6 +17,7 @@
 //!
 //! Spec: `specs/Sandboxing/Local-Sandboxing-on-Linux.md` §4, §7, §14.
 
+use ah_process_output::{ReliableOutput, ReliableWaitWithOutput};
 use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -78,7 +79,7 @@ fn same_port_illusion(helper: &Path, tester: &Path) -> anyhow::Result<()> {
         in_sandbox(helper, tester, &[&p, "3"]).spawn()?,
     ];
     for child in children {
-        let out = child.wait_with_output()?;
+        let out = child.reliable_wait_with_output()?;
         anyhow::ensure!(
             out.status.success() && String::from_utf8_lossy(&out.stdout).contains("bound"),
             "a sandbox could not bind/round-trip port {port}: {}",
@@ -93,7 +94,7 @@ fn no_egress_route(helper: &Path, connect: &Path) -> anyhow::Result<()> {
     // sbx-helper maps any non-zero workload exit to its own exit 1, so the
     // probe's code is reported on stdout instead.
     let script = format!("{} 1.1.1.1:80; echo rc=$?", connect.display());
-    let out = in_sandbox(helper, Path::new("sh"), &["-c", &script]).output()?;
+    let out = in_sandbox(helper, Path::new("sh"), &["-c", &script]).reliable_output()?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     anyhow::ensure!(
         stdout.lines().any(|l| l == "rc=3"),

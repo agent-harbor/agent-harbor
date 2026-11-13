@@ -30,8 +30,10 @@
 //! period, so a step that needs input waits for the park, and a step that
 //! waits on background work or is idle holds for longer than the quiet
 //! period and reads again, so a park that should never come is caught.
-//! `checkpoint` is the safe checkpoint, which nothing publishes yet (NI-M4),
-//! and is not checked here.
+//! `checkpoint` is the safe checkpoint, which the readers here do not carry
+//! and is not checked here; NI-M4 checks it where it acts, in the runner's
+//! upgrade preparation (`runner_prepare_upgrade_lu_m6.rs`,
+//! `test_ni_m4_checkpoint_waits_for_background_subagent`).
 //!
 //! An `advance:` step moves the recorder's session-state clock
 //! (`_AH_TEST_STATE_CLOCK_OFFSET_FILE`, crates/ah-tui/src/record.rs) instead
@@ -39,6 +41,7 @@
 //! clock.
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 #[path = "common/daemon_stand_in.rs"]
 mod daemon_stand_in;
 
@@ -200,7 +203,7 @@ fn initialize_workspace(workspace: &Path) {
             .arg("-C")
             .arg(workspace)
             .args(args)
-            .output()
+            .reliable_output()
             .unwrap();
         assert!(
             output.status.success(),

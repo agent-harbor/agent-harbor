@@ -33,6 +33,10 @@ contextBridge.exposeInMainWorld('electron', {
     ipcRenderer.invoke('wizard:save-agents', multiplexer, agents),
   wizardImportCredentials: (agent: string, accountName: string) =>
     ipcRenderer.invoke('wizard:import-credentials', agent, accountName),
+  wizardReauthProvider: (agent: string, accountName: string, browserProfile?: string) =>
+    ipcRenderer.invoke('wizard:reauth-provider', agent, accountName, browserProfile),
+  wizardMigrateCookies: (profilePaths: string[]) =>
+    ipcRenderer.invoke('wizard:migrate-cookies', profilePaths),
   wizardComplete: () => ipcRenderer.invoke('wizard:complete'),
   wizardClose: () => ipcRenderer.invoke('wizard:close'),
 });
@@ -121,6 +125,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.invoke('wizard:save-agents', multiplexer, agents),
   wizardImportCredentials: (agent: string, accountName: string) =>
     ipcRenderer.invoke('wizard:import-credentials', agent, accountName),
+  wizardReauthProvider: (agent: string, accountName: string, browserProfile?: string) =>
+    ipcRenderer.invoke('wizard:reauth-provider', agent, accountName, browserProfile),
+  wizardMigrateCookies: (profilePaths: string[]) =>
+    ipcRenderer.invoke('wizard:migrate-cookies', profilePaths),
   wizardComplete: () => ipcRenderer.invoke('wizard:complete'),
   wizardClose: () => ipcRenderer.invoke('wizard:close'),
 
@@ -236,6 +244,12 @@ declare global {
       wizardFskitActivated: (activated: boolean) => Promise<any>;
       wizardSaveAgents: (multiplexer: string | undefined, agents: string[]) => Promise<any>;
       wizardImportCredentials: (agent: string, accountName: string) => Promise<any>;
+      wizardReauthProvider: (
+        agent: string,
+        accountName: string,
+        browserProfile?: string,
+      ) => Promise<any>;
+      wizardMigrateCookies: (profilePaths: string[]) => Promise<any>;
       wizardComplete: () => Promise<any>;
       wizardClose: () => Promise<any>;
       // Legacy IPC communication channel
@@ -256,6 +270,12 @@ declare global {
       wizardFskitActivated: (activated: boolean) => Promise<any>;
       wizardSaveAgents: (multiplexer: string | undefined, agents: string[]) => Promise<any>;
       wizardImportCredentials: (agent: string, accountName: string) => Promise<any>;
+      wizardReauthProvider: (
+        agent: string,
+        accountName: string,
+        browserProfile?: string,
+      ) => Promise<any>;
+      wizardMigrateCookies: (profilePaths: string[]) => Promise<any>;
       wizardComplete: () => Promise<any>;
       wizardClose: () => Promise<any>;
     };
