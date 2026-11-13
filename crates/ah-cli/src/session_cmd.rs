@@ -2584,8 +2584,17 @@ async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> 
         }
         crate::session_attach_terminal::AttachExit::Detached => None,
     };
+    let replacement_lost = matches!(
+        exit,
+        crate::session_attach_terminal::AttachExit::ReplacementLost { .. }
+    );
     report_attach_exit(&session_id, exit);
     if launched {
+        exit_as_the_agent_did(status);
+    } else if replacement_lost {
+        // A viewer that gave up waiting through a runner replacement ends with
+        // `EX_TEMPFAIL` launched or not (the operator's decision of
+        // 2026-11-12); the other ends of a plain attach exit 0, as before.
         exit_as_the_agent_did(status);
     }
     Ok(())

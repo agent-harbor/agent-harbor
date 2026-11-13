@@ -10,7 +10,13 @@
  * agent configuration, and status checks.
  */
 
-import type { PlatformConnectionBody, ResidentModesBody, OnboardingStatus } from './wizard-state';
+import type {
+  BrowserProfileBody,
+  OnboardingStatus,
+  PlatformConnectionBody,
+  ResidentModesBody,
+  SignInPromptBody,
+} from './wizard-state';
 
 export interface SystemSetupRequest {
   install_daemon: boolean;
@@ -41,6 +47,37 @@ export interface ImportCredentialsRequest {
 export interface ImportCredentialsResponse {
   success: boolean;
   imported_from?: string;
+  /** Why the import did not happen, in the user's terms. */
+  error?: string;
+}
+
+export interface ReauthProviderRequest {
+  agent: string;
+  account_name: string;
+  browser_profile?: string;
+  timeout_seconds?: number;
+}
+
+export interface ReauthProviderResponse {
+  success: boolean;
+  method: string;
+  browser_profile: string;
+  error?: string;
+}
+
+export interface BrowserProfilesResponse {
+  profiles: BrowserProfileBody[];
+}
+
+export interface MigrationResult {
+  source: string;
+  cookies_written: number;
+  cookies_skipped: number;
+  warnings: string[];
+}
+
+export interface MigrateCookiesResponse {
+  results: MigrationResult[];
 }
 
 export interface CompleteResponse {
@@ -133,6 +170,54 @@ export class WizardApiClient {
   }
 
   /**
+   * Re-authenticate an agent through its provider's web login
+   * (`POST /api/onboard/reauth-provider`). Blocks until the login finishes or
+   * the server's timeout runs out, because a human completes it in a browser.
+   */
+  async reauthProvider(request: ReauthProviderRequest): Promise<ReauthProviderResponse> {
+    const response = await fetch(`${this.baseUrl}/api/onboard/reauth-provider`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(request),
+    });
+    if (!response.ok) {
+      throw new Error(`Failed to authenticate: ${response.statusText}`);
+    }
+    return response.json();
+  }
+
+  /**
+   * Local browser profiles holding AI service sessions, each service marked
+   * `already_synced` when the vault already provided it.
+   *
+   * A server that does not serve the endpoint (or answers something that is
+   * not a profile list) yields no profiles: the browser step then has nothing
+   * to offer and is skipped, which is the safe reading — it never migrates on
+   * a guess.
+   */
+  async browserProfiles(): Promise<BrowserProfileBody[]> {
+    const response = await fetch(`${this.baseUrl}/api/onboard/browser-profiles`);
+    if (!response.ok) {
+      throw new Error(`Failed to list browser profiles: ${response.statusText}`);
+    }
+    const body = (await response.json()) as Partial<BrowserProfilesResponse> | null;
+    return Array.isArray(body?.profiles) ? body.profiles : [];
+  }
+
+  /** Migrate the unsynced AI sessions of `profilePaths` into the managed profile. */
+  async migrateCookies(profilePaths: string[]): Promise<MigrateCookiesResponse> {
+    const response = await fetch(`${this.baseUrl}/api/onboard/migrate-cookies`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ profile_paths: profilePaths }),
+    });
+    if (!response.ok) {
+      throw new Error(`Failed to migrate browser sessions: ${response.statusText}`);
+    }
+    return response.json();
+  }
+
+  /**
    * Enable the FSKit extension (macOS only)
    */
   async enableFskit(): Promise<EnableFskitResponse> {
@@ -156,9 +241,10 @@ export class WizardApiClient {
    * Returns as soon as the grant is issued, carrying the code the wizard shows.
    * It deliberately does NOT wait for the human to finish: the step polls
    * {@link signInStatus} and is free to move on while enrollment is still
-   * `connecting`.
+   * `connecting`. The answer is what to show meanwhile (a device code), never
+   * whether the machine is signed in.
    */
-  async signIn(server?: string): Promise<PlatformConnectionBody> {
+  async signIn(server?: string): Promise<SignInPromptBody> {
     const response = await fetch(`${this.baseUrl}/api/onboard/sign-in`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

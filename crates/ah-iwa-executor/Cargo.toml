@@ -48,4 +48,5 @@ test-support = ["ah-native-root/test-support"]
 # is the mechanism that makes the gate observable from a *build*.
 ah-iwa-executor = { path = ".", features = ["test-support"] }
 ah-native-root = { workspace = true, features = ["test-support"] }
+ah-process-output = { workspace = true }
 tempfile = { workspace = true }

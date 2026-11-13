@@ -14,6 +14,7 @@ blake3 = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+ah-process-output = { workspace = true }
 ci-skip-tracker = { workspace = true }
 tracing = { workspace = true }
 

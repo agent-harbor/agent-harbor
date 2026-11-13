@@ -23,6 +23,7 @@
 
 #![allow(clippy::disallowed_methods)]
 
+use ah_process_output::ReliableOutput;
 #[path = "common/fleet_connect_harness.rs"]
 mod fleet_connect_harness;
 #[path = "common/walk_hosts.rs"]
@@ -159,7 +160,7 @@ async fn e2e_fleet_connect_acceptance_walk() -> Result<()> {
         let out = std::process::Command::new("git")
             .args(&args)
             .current_dir(&workspace)
-            .output()
+            .reliable_output()
             .with_context(|| format!("git {args:?} in the scratch workspace"))?;
         anyhow::ensure!(
             out.status.success(),
@@ -176,7 +177,7 @@ async fn e2e_fleet_connect_acceptance_walk() -> Result<()> {
         let out = std::process::Command::new("git")
             .args(&args)
             .current_dir(&workspace)
-            .output()
+            .reliable_output()
             .with_context(|| format!("git {args:?} in the scratch workspace"))?;
         anyhow::ensure!(
             out.status.success(),
@@ -626,9 +627,10 @@ async fn e2e_fleet_connect_acceptance_walk() -> Result<()> {
 fn local_machine_id() -> Result<String> {
     #[cfg(target_os = "macos")]
     {
+        use ah_process_output::ReliableOutput;
         let out = std::process::Command::new("/usr/sbin/ioreg")
             .args(["-rd1", "-c", "IOPlatformExpertDevice"])
-            .output()
+            .reliable_output()
             .context("read the platform id")?;
         let text = String::from_utf8_lossy(&out.stdout);
         for line in text.lines() {

@@ -26,6 +26,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::io::Read;
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -135,7 +136,7 @@ os.exit(0)
         .arg("NONE")
         .arg("-l")
         .arg(&script_path)
-        .output()
+        .reliable_output()
         .expect("run nvim headless probe");
     let wall = started.elapsed();
     let _ = std::fs::remove_file(&script_path);

@@ -28,6 +28,7 @@
 //! contract, the launcher, the recorder, the credential projection, the review
 //! gates and the session registration are all real.
 
+use ah_process_output::ReliableOutput;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -68,7 +69,7 @@ pub const REFRESH_SECRET: &str = "sk-ant-ort01-review-cleanup-refresh-marker";
 pub const AGENT: &str = "claude";
 
 fn run_git(cwd: &Path, args: &[&str]) -> Result<()> {
-    let output = Command::new("git").arg("-C").arg(cwd).args(args).output()?;
+    let output = Command::new("git").arg("-C").arg(cwd).args(args).reliable_output()?;
     anyhow::ensure!(
         output.status.success(),
         "git {args:?} in {} failed: {}",

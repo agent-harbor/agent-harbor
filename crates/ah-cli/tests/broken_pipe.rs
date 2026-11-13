@@ -5,6 +5,7 @@
 
 #[cfg(unix)]
 mod unix {
+    use ah_process_output::ReliableWaitWithOutput;
     use std::ffi::{OsStr, OsString};
     use std::fs::{self, File, OpenOptions};
     use std::io::{self, Write};
@@ -143,7 +144,7 @@ mod unix {
             .spawn()
             .unwrap_or_else(|error| log.fail(&format!("spawn {case}"), error));
         let output = child
-            .wait_with_output()
+            .reliable_wait_with_output()
             .unwrap_or_else(|error| log.fail(&format!("wait for {case}"), error));
         log.record_output(case, &args, &output);
         output

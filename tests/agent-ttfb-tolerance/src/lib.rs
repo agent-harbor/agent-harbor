@@ -39,6 +39,7 @@
 
 pub mod validated_versions;
 
+use ah_process_output::ReliableOutput;
 use anyhow::{Context as _, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -134,7 +135,7 @@ pub fn detect_version(spec: &AgentSpec) -> Result<String> {
         .args(spec.version_args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .reliable_output()
         .with_context(|| {
             format!(
                 "spawning `{} {:?}` for version detection",
@@ -308,7 +309,7 @@ pub async fn run_probe(spec: &AgentSpec, retry_after_seconds: u32) -> Result<Pro
     }
 
     let started = Instant::now();
-    let output = tokio::task::spawn_blocking(move || cmd.output())
+    let output = tokio::task::spawn_blocking(move || cmd.reliable_output())
         .await
         .context("agent task join")?
         .context("running agent")?;

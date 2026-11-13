@@ -100,6 +100,10 @@ fn every_minute_task(name: &str, next_fire_at: Option<DateTime<Utc>>) -> Schedul
         notify_on_failure: false,
         created_at: t0(),
         updated_at: t0(),
+        workspace_uid: None,
+        repository_id: None,
+        owner: None,
+        retired_at: None,
     }
 }
 

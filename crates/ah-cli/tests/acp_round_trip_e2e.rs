@@ -6,12 +6,16 @@
 //! recording to ensure milestone 1 parity.
 
 use ah_core::task_manager::SessionEvent;
+use ah_process_output::ReliableOutput;
 use ah_recorder::replay::{InterleavedItem, create_branch_points};
 use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
     process::Command,
 };
+
+#[path = "common/user_profile.rs"]
+mod user_profile;
 
 fn scenario_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -47,7 +51,9 @@ fn isolated_agent_harbor_dirs(test_run_dir: &Path) -> (PathBuf, PathBuf) {
 
 fn apply_isolated_agent_harbor_env(cmd: &mut Command, test_run_dir: &Path) {
     let (fake_home, ah_state) = isolated_agent_harbor_dirs(test_run_dir);
-    cmd.env("_AH_TEST_HOME", fake_home).env("AH_HOME", ah_state);
+    cmd.env("_AH_TEST_HOME", fake_home).env("AH_HOME", ah_state).envs(
+        user_profile::user_profile_env(&test_run_dir.join(".test-profile")),
+    );
 }
 
 fn parse_task_events_from_stdout(stdout: &str) -> Vec<SessionEvent> {
@@ -139,7 +145,7 @@ fn acp_round_trip_json_normalized() {
         .env("AH_ACP_CLIENT_TEST_WATCHDOG_MS", "15000");
     apply_isolated_agent_harbor_env(&mut cmd, &test_run_dir);
 
-    let output = cmd.output().expect("failed to run acp client");
+    let output = cmd.reliable_output().expect("failed to run acp client");
 
     assert!(
         output.status.success(),
@@ -224,7 +230,7 @@ fn acp_round_trip_recording() {
         .env("AH_ACP_CLIENT_TEST_WATCHDOG_MS", "60000");
     apply_isolated_agent_harbor_env(&mut cmd, &test_run_dir);
 
-    let output = cmd.output().expect("failed to run recorder");
+    let output = cmd.reliable_output().expect("failed to run recorder");
     if !output.status.success() {
         panic!(
             "acp recording failed: {:?}\nstdout:\n{}\nstderr:\n{}",

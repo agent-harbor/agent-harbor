@@ -20,6 +20,7 @@
 
 #![allow(dead_code)]
 
+use ah_process_output::ReliableOutput;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -74,7 +75,7 @@ pub fn owner_watchdog_args() -> [String; 4] {
 pub fn tmux_available() -> bool {
     Command::new("tmux")
         .arg("-V")
-        .output()
+        .reliable_output()
         .is_ok_and(|output| output.status.success())
 }
 
@@ -153,7 +154,7 @@ impl PrivateTmux {
             .arg(height.to_string())
             .args(pane_command)
             .args(owner_watchdog_args())
-            .output()
+            .reliable_output()
             .expect("run tmux new-session");
         assert!(
             output.status.success(),
@@ -168,7 +169,7 @@ impl PrivateTmux {
         let output = self
             .command()
             .args(["capture-pane", "-p", "-t", "t"])
-            .output()
+            .reliable_output()
             .expect("tmux capture-pane");
         String::from_utf8_lossy(&output.stdout).into_owned()
     }

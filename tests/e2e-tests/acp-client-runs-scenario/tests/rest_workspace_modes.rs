@@ -63,6 +63,7 @@
 //! `crates/ah-cli/src/agent/workspace.rs`).
 
 use acp_client_runs_scenario::RestTaskHarnessBuilder;
+use ah_process_output::ReliableOutput;
 use anyhow::{Context, Result};
 use ci_skip_tracker::{skip, skip_in_ci_result};
 use std::path::{Path, PathBuf};
@@ -82,7 +83,7 @@ use tracing::{info, warn};
 fn is_git_repo(path: &Path) -> bool {
     Command::new("git")
         .args(["-C", &path.to_string_lossy(), "rev-parse", "--git-dir"])
-        .output()
+        .reliable_output()
         .map(|o| o.status.success())
         .unwrap_or(false)
 }
@@ -93,7 +94,7 @@ fn init_git_repo(path: &Path) -> Result<()> {
     let status = Command::new("git")
         .args(["init"])
         .current_dir(path)
-        .output()
+        .reliable_output()
         .context("Failed to run git init")?;
 
     if !status.status.success() {
@@ -107,20 +108,20 @@ fn init_git_repo(path: &Path) -> Result<()> {
     Command::new("git")
         .args(["config", "user.email", "test@test.local"])
         .current_dir(path)
-        .output()
+        .reliable_output()
         .context("Failed to configure git email")?;
 
     Command::new("git")
         .args(["config", "user.name", "Test User"])
         .current_dir(path)
-        .output()
+        .reliable_output()
         .context("Failed to configure git name")?;
 
     // Disable GPG signing to avoid failures when global config has commit.gpgsign=true
     Command::new("git")
         .args(["config", "commit.gpgsign", "false"])
         .current_dir(path)
-        .output()
+        .reliable_output()
         .context("Failed to disable GPG signing")?;
 
     // Create initial commit
@@ -128,13 +129,13 @@ fn init_git_repo(path: &Path) -> Result<()> {
     Command::new("git")
         .args(["add", "."])
         .current_dir(path)
-        .output()
+        .reliable_output()
         .context("Failed to stage files")?;
 
     Command::new("git")
         .args(["commit", "-m", "Initial commit"])
         .current_dir(path)
-        .output()
+        .reliable_output()
         .context("Failed to create initial commit")?;
 
     Ok(())
@@ -160,7 +161,7 @@ fn is_zfs_available() -> bool {
     // Check if zfs command exists
     if !Command::new("which")
         .arg("zfs")
-        .output()
+        .reliable_output()
         .map(|o| o.status.success())
         .unwrap_or(false)
     {
@@ -170,7 +171,7 @@ fn is_zfs_available() -> bool {
     // Check if we can list ZFS datasets (implies ZFS is working)
     Command::new("zfs")
         .args(["list", "-H"])
-        .output()
+        .reliable_output()
         .map(|o| o.status.success())
         .unwrap_or(false)
 }
@@ -185,7 +186,7 @@ fn is_container_runtime_available() -> bool {
     // Check for Docker
     if Command::new("docker")
         .args(["version"])
-        .output()
+        .reliable_output()
         .map(|o| o.status.success())
         .unwrap_or(false)
     {
@@ -195,7 +196,7 @@ fn is_container_runtime_available() -> bool {
     // Check for Podman
     Command::new("podman")
         .args(["version"])
-        .output()
+        .reliable_output()
         .map(|o| o.status.success())
         .unwrap_or(false)
 }
@@ -312,11 +313,11 @@ async fn test_workspace_git_worktree() -> Result<()> {
     Command::new("git")
         .args(["add", "source_file.txt"])
         .current_dir(temp_dir.path())
-        .output()?;
+        .reliable_output()?;
     Command::new("git")
         .args(["commit", "-m", "Add source file"])
         .current_dir(temp_dir.path())
-        .output()?;
+        .reliable_output()?;
 
     // Create harness with git worktree mode
     // Note: The REST API would use working_copy_mode: "git_worktree"
@@ -353,11 +354,14 @@ async fn test_workspace_git_worktree_isolation() -> Result<()> {
     // Create a file in source
     let source_content = "This is the source content - should not be modified";
     std::fs::write(source_dir.path().join("protected.txt"), source_content)?;
-    Command::new("git").args(["add", "."]).current_dir(source_dir.path()).output()?;
+    Command::new("git")
+        .args(["add", "."])
+        .current_dir(source_dir.path())
+        .reliable_output()?;
     Command::new("git")
         .args(["commit", "-m", "Add protected file"])
         .current_dir(source_dir.path())
-        .output()?;
+        .reliable_output()?;
 
     // Create worktree directory
     let worktree_dir = TempDir::new()?;
@@ -373,7 +377,7 @@ async fn test_workspace_git_worktree_isolation() -> Result<()> {
             "HEAD",
         ])
         .current_dir(source_dir.path())
-        .output()?;
+        .reliable_output()?;
 
     assert!(
         status.status.success(),
@@ -416,7 +420,7 @@ async fn test_workspace_git_worktree_isolation() -> Result<()> {
             &worktree_path.to_string_lossy(),
         ])
         .current_dir(source_dir.path())
-        .output()?;
+        .reliable_output()?;
 
     info!("Git worktree isolation test passed");
     Ok(())
@@ -551,7 +555,8 @@ async fn test_workspace_zfs_snapshot() -> Result<()> {
     info!("Using ZFS pool: {} (mount: {:?})", pool, zfs_mount);
 
     // Verify test dataset exists - skip if not available
-    let dataset_check = Command::new("zfs").args(["list", "-H", &source_dataset]).output()?;
+    let dataset_check =
+        Command::new("zfs").args(["list", "-H", &source_dataset]).reliable_output()?;
 
     if !dataset_check.status.success() {
         skip!(&format!(
@@ -795,7 +800,7 @@ async fn test_workspace_devcontainer() -> Result<()> {
     // Determine which runtime to use
     let runtime = if Command::new("docker")
         .args(["version"])
-        .output()
+        .reliable_output()
         .map(|o| o.status.success())
         .unwrap_or(false)
     {
@@ -819,7 +824,7 @@ async fn test_workspace_devcontainer() -> Result<()> {
             "cat",
             "source.txt",
         ])
-        .output();
+        .reliable_output();
 
     match result {
         Ok(output) => {
@@ -857,7 +862,7 @@ async fn test_workspace_devcontainer() -> Result<()> {
             "-c",
             "echo 'Container content' > container_file.txt && cat container_file.txt",
         ])
-        .output();
+        .reliable_output();
 
     if let Ok(output) = writable_result {
         if output.status.success() {
@@ -893,7 +898,7 @@ async fn test_detect_available_modes() {
     // Git worktree
     if Command::new("git")
         .args(["--version"])
-        .output()
+        .reliable_output()
         .map(|o| o.status.success())
         .unwrap_or(false)
     {
@@ -921,7 +926,7 @@ async fn test_detect_available_modes() {
     // Btrfs
     if Command::new("which")
         .arg("btrfs")
-        .output()
+        .reliable_output()
         .map(|o| o.status.success())
         .unwrap_or(false)
     {
@@ -942,7 +947,7 @@ async fn test_detect_available_modes() {
     if is_container_runtime_available() {
         let runtime = if Command::new("docker")
             .args(["version"])
-            .output()
+            .reliable_output()
             .map(|o| o.status.success())
             .unwrap_or(false)
         {
@@ -1066,17 +1071,17 @@ fn isolated_workspace_with_only_git_provider_emits_fallback_diagnostic() {
     let _ = Command::new("git")
         .args(["add", "seed.txt"])
         .current_dir(temp_dir.path())
-        .output();
+        .reliable_output();
     let _ = Command::new("git")
         .args(["commit", "-m", "seed"])
         .current_dir(temp_dir.path())
-        .output();
+        .reliable_output();
 
     let output = ah_workspace_prepare_cmd(temp_dir.path())
         .args(["--working-copy", "isolated"])
         .args(["--fs-snapshots", "git"])
         .arg("--json")
-        .output()
+        .reliable_output()
         .expect("spawn ah branch create");
 
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1102,17 +1107,17 @@ fn worktree_workspace_with_explicit_git_provider_does_not_warn() {
     let _ = Command::new("git")
         .args(["add", "seed.txt"])
         .current_dir(temp_dir.path())
-        .output();
+        .reliable_output();
     let _ = Command::new("git")
         .args(["commit", "-m", "seed"])
         .current_dir(temp_dir.path())
-        .output();
+        .reliable_output();
 
     let output = ah_workspace_prepare_cmd(temp_dir.path())
         .args(["--working-copy", "worktree"])
         .args(["--fs-snapshots", "git"])
         .arg("--json")
-        .output()
+        .reliable_output()
         .expect("spawn ah branch create");
 
     let stderr = String::from_utf8_lossy(&output.stderr);

@@ -42,6 +42,7 @@
 //!
 //! See <https://lima-vm.io/docs/> for full documentation.
 
+use ah_process_output::ReliableOutput;
 use std::fs::File;
 #[cfg(test)]
 use std::fs::OpenOptions;
@@ -534,7 +535,10 @@ impl LimaOrchestrator {
     /// Returns the raw [`std::process::Output`] on success, or a
     /// [`VmError::Io`] if the process could not be spawned.
     fn run_limactl(&self, args: &[&str]) -> Result<std::process::Output, VmError> {
-        Command::new(&self.limactl_path).args(args).output().map_err(VmError::Io)
+        Command::new(&self.limactl_path)
+            .args(args)
+            .reliable_output()
+            .map_err(VmError::Io)
     }
 
     /// Run a `limactl` command and return `Ok(())` if it exits with status 0.
@@ -1413,7 +1417,7 @@ fn import_lima_image_atomically(
                     &source_image.to_string_lossy(),
                     &update.tmp_path().to_string_lossy(),
                 ])
-                .output()
+                .reliable_output()
                 .map_err(VmError::Io)?;
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr);

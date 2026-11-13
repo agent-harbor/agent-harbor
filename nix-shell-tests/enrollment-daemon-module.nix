@@ -23,13 +23,11 @@
 #   7. Executor-Enrollment.md §2.3.3: the module provisions the `agent`
 #      session account, and the unit declares the account it runs the daemon
 #      as (AH_ENROLLMENT_SERVICE_USER), also under a `user =` override.
-#   8. Self-Hosted-Fleet.md §3.2 declarative enrollments: a
-#      `bootstrapTokenFile` enrollment keeps its credential and install flag;
-#      an `apiKeyFile` enrollment loads the key as a systemd credential and
-#      the provisioning script reads it from $CREDENTIALS_DIRECTORY via
-#      `--api-key-file`, so the key's path never reaches ExecStart or the
-#      script; an enrollment with both or neither credential fails the
-#      module's assertions with a message naming it.
+#   8. Self-Hosted-Fleet.md §3.2 declarative enrollments: each
+#      `bootstrapTokenFile` is loaded as a systemd credential and the
+#      provisioning script reads it from $CREDENTIALS_DIRECTORY via
+#      `--bootstrap-token-file`, so the token's path never reaches ExecStart
+#      or the script.
 #   9. Login-First-Onboarding M6: each declarative enrollment runs the
 #      unattended `ah login --server … --enrollment … --unless-enrolled`,
 #      never the retired `ah enroll`.
@@ -175,8 +173,8 @@ let
     ];
   };
 
-  # Self-Hosted-Fleet.md §3.2: one enrollment of each credential kind, and
-  # the two invalid shapes (both set, neither set).
+  # Self-Hosted-Fleet.md §3.2: two declarative enrollments, one with a fleet
+  # URL and one without.
   enrollmentsEval =
     enrollments:
     import (pkgsPath + "/nixos/lib/eval-config.nix") {
@@ -196,7 +194,7 @@ let
       ];
     };
   tokenKeyPath = "/run/secrets/example-bootstrap-token";
-  apiKeyPath = "/run/secrets/example-enroll-api-key";
+  edgeTokenPath = "/run/secrets/example-edge-bootstrap-token";
   credsConfig =
     (enrollmentsEval {
       hub = {
@@ -206,21 +204,7 @@ let
       };
       edge = {
         remoteServer = "https://edge.example.test:3001";
-        apiKeyFile = apiKeyPath;
-      };
-    }).config;
-  bothConfig =
-    (enrollmentsEval {
-      both = {
-        remoteServer = "https://hub.example.test:3001";
-        bootstrapTokenFile = tokenKeyPath;
-        apiKeyFile = apiKeyPath;
-      };
-    }).config;
-  neitherConfig =
-    (enrollmentsEval {
-      neither = {
-        remoteServer = "https://hub.example.test:3001";
+        bootstrapTokenFile = edgeTokenPath;
       };
     }).config;
   # This module's failed assertions (the bare test system also fails NixOS's
@@ -417,36 +401,21 @@ let
     if
       failedAssertions credsConfig == [ ]
       && builtins.elem "bootstrap-token-hub:${tokenKeyPath}" sc.LoadCredential
-      && builtins.elem "api-key-edge:${apiKeyPath}" sc.LoadCredential
+      && builtins.elem "bootstrap-token-edge:${edgeTokenPath}" sc.LoadCredential
       && builtins.length sc.LoadCredential == 2
-      && lib.hasInfix "--api-key-file \"$CREDENTIALS_DIRECTORY\"/api-key-edge" script
       && lib.hasInfix "--bootstrap-token-file \"$CREDENTIALS_DIRECTORY\"/bootstrap-token-hub" script
-      && !(lib.hasInfix apiKeyPath script)
+      && lib.hasInfix "--bootstrap-token-file \"$CREDENTIALS_DIRECTORY\"/bootstrap-token-edge" script
       && !(lib.hasInfix tokenKeyPath script)
-      && !(lib.hasInfix apiKeyPath execStart)
-      && !(lib.hasInfix "api-key" execStart)
-      && !(builtins.hasAttr "AH_API_KEY" credsUnit.environment)
-      && builtins.elem "network-online.target" credsUnit.after
-      && !(builtins.elem "network-online.target" unit.after)
+      && !(lib.hasInfix edgeTokenPath script)
+      && !(lib.hasInfix tokenKeyPath execStart)
+      && !(lib.hasInfix edgeTokenPath execStart)
+      # A headless host holding a long-lived API key enrolls through the
+      # per-user daemon, not this module (Self-Hosted-Fleet.md §3.2).
+      && !(lib.hasInfix "--api-key-file" script)
     then
       true
     else
-      throw "§3.2 assertion failed: each enrollment's secret must reach the unit only as a LoadCredential entry read through $CREDENTIALS_DIRECTORY (--bootstrap-token-file / --api-key-file), never by path in ExecStart or the provisioning script; got LoadCredential ${builtins.toJSON sc.LoadCredential}, failed assertions ${builtins.toJSON (failedAssertions credsConfig)}, script:\n${script}";
-
-  assertExactlyOneEnrollmentCredential =
-    let
-      both = failedAssertions bothConfig;
-      neither = failedAssertions neitherConfig;
-      names =
-        messages: name:
-        lib.any (
-          m: lib.hasInfix "exactly one of bootstrapTokenFile and apiKeyFile" m && lib.hasInfix name m
-        ) messages;
-    in
-    if names both "both" && names neither "neither" then
-      true
-    else
-      throw "§3.2 assertion failed: an enrollment with both or neither of bootstrapTokenFile/apiKeyFile must fail the module assertions with a message naming it; got both=${builtins.toJSON both} neither=${builtins.toJSON neither}";
+      throw "§3.2 assertion failed: each enrollment's token must reach the unit only as a LoadCredential entry read through $CREDENTIALS_DIRECTORY (--bootstrap-token-file), never by path in ExecStart or the provisioning script; got LoadCredential ${builtins.toJSON sc.LoadCredential}, failed assertions ${builtins.toJSON (failedAssertions credsConfig)}, script:\n${script}";
 
   # Login-First-Onboarding M6: every declarative enrollment is made by the
   # unattended form of `ah login` (CLI/login.md § Unattended enrollment and
@@ -476,7 +445,7 @@ let
           "--bootstrap-token-file \"$CREDENTIALS_DIRECTORY\"/bootstrap-token-hub"
       &&
         enrolls "edge" "https://edge.example.test:3001"
-          "--api-key-file \"$CREDENTIALS_DIRECTORY\"/api-key-edge"
+          "--bootstrap-token-file \"$CREDENTIALS_DIRECTORY\"/bootstrap-token-edge"
       && !(lib.any (lib.hasInfix "/bin/ah enroll") invocations)
       && !(lib.any (lib.hasInfix " --remote-server ") invocations)
     then
@@ -499,7 +468,6 @@ let
     assertSessionUserDeclared
     assertServiceAccountDeclared
     assertEnrollmentCredentials
-    assertExactlyOneEnrollmentCredential
     assertEnrollmentsUseLogin
   ];
 

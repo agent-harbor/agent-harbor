@@ -35,6 +35,7 @@ use ah_cli::{AgentCommands, Cli, Commands, Parser};
 use ah_fleetctl::{
     Cli as FleetctlCli, Commands as FleetctlCommands, DEFAULT_SYNC_FENCE_TIMEOUT_SECS,
 };
+use ah_process_output::ReliableOutput;
 use std::process::Command;
 
 #[path = "common/workspace_bin.rs"]
@@ -117,7 +118,7 @@ fn extract_followers_list_args(cli: Cli) -> FollowersListArgs {
 fn test_access_pointd_help_available() {
     let output = Command::new(bin("ah-access-pointd"))
         .arg("--help")
-        .output()
+        .reliable_output()
         .expect("failed to execute ah-access-pointd --help");
 
     assert!(
@@ -141,7 +142,7 @@ fn test_access_pointd_help_available() {
 fn test_ah_agent_access_point_help_available() {
     let output = Command::new(bin("ah"))
         .args(["agent", "access-point", "--help"])
-        .output()
+        .reliable_output()
         .expect("failed to execute ah agent access-point --help");
 
     assert!(
@@ -233,7 +234,7 @@ fn test_ah_access_point_fleet_config_arg() {
 fn test_fleetctl_help_available() {
     let output = Command::new(bin("ah-fleetctl"))
         .arg("--help")
-        .output()
+        .reliable_output()
         .expect("failed to execute ah-fleetctl --help");
 
     assert!(output.status.success(), "ah-fleetctl --help should succeed");
@@ -254,7 +255,7 @@ fn test_fleetctl_help_available() {
 fn test_ah_agent_followers_help_available() {
     let output = Command::new(bin("ah"))
         .args(["agent", "followers", "--help"])
-        .output()
+        .reliable_output()
         .expect("failed to execute ah agent followers --help");
 
     assert!(
@@ -567,12 +568,12 @@ fn test_invalid_flag_values_rejected() {
 fn test_exec_run_help_shared_options() {
     let fleetctl_output = Command::new(bin("ah-fleetctl"))
         .args(["exec", "--help"])
-        .output()
+        .reliable_output()
         .expect("failed to execute ah-fleetctl exec --help");
 
     let ah_output = Command::new(bin("ah"))
         .args(["agent", "followers", "run", "--help"])
-        .output()
+        .reliable_output()
         .expect("failed to execute ah agent followers run --help");
 
     assert!(fleetctl_output.status.success());
@@ -604,12 +605,12 @@ fn test_exec_run_help_shared_options() {
 fn test_sync_fence_help_shared_options() {
     let fleetctl_output = Command::new(bin("ah-fleetctl"))
         .args(["sync-fence", "--help"])
-        .output()
+        .reliable_output()
         .expect("failed to execute ah-fleetctl sync-fence --help");
 
     let ah_output = Command::new(bin("ah"))
         .args(["agent", "followers", "sync-fence", "--help"])
-        .output()
+        .reliable_output()
         .expect("failed to execute ah agent followers sync-fence --help");
 
     assert!(fleetctl_output.status.success());

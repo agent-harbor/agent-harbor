@@ -24,6 +24,7 @@
 
 use crate::config::{RemoteHost, SshConfig};
 use ah_domain_types::OperatingSystem;
+use ah_process_output::ReliableOutput;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -95,7 +96,7 @@ fn sshd_accepts_config(sshd: &Path, host_key: &Path, fragment: &str) -> bool {
         .arg("-t")
         .arg("-f")
         .arg(&probe)
-        .output()
+        .reliable_output()
         .map(|o| o.status.success())
         .unwrap_or(false)
 }
@@ -372,7 +373,7 @@ fn keygen(key_path: &Path, comment: &str) -> Result<(), String> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .output()
+        .reliable_output()
         .map_err(|e| format!("spawn ssh-keygen ({}): {e}", ssh_keygen_binary().display()))?;
     if !status.status.success() {
         return Err(format!(

@@ -45,6 +45,49 @@ const MANAGER_MODEL_SETTING: LayeredSetting = LayeredSetting {
     expected: "a model name",
 };
 
+/// The environment variable that sets `manager.claim-lifetime`.
+pub const MANAGER_CLAIM_LIFETIME_ENV_VAR: &str = "AH_MANAGER_CLAIM_LIFETIME";
+
+const MANAGER_CLAIM_LIFETIME_SETTING: LayeredSetting = LayeredSetting {
+    env_var: MANAGER_CLAIM_LIFETIME_ENV_VAR,
+    env_key: "manager-claim-lifetime",
+    env_label: "Manager claim lifetime",
+    file_key: "manager.claim-lifetime",
+    file_label: "[manager] claim-lifetime",
+    expected: "a duration above zero such as 10m",
+};
+
+/// A `manager.claim-lifetime` value: a duration in the configuration syntax,
+/// above zero. A zero lifetime would lapse every claim as it is taken and
+/// cancel every evaluation before the Manager could reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClaimLifetime(std::time::Duration);
+
+impl std::str::FromStr for ClaimLifetime {
+    type Err = String;
+
+    fn from_str(raw: &str) -> std::result::Result<Self, Self::Err> {
+        match ah_config_types::duration::parse_config_duration(raw) {
+            Ok(lifetime) if lifetime.is_zero() => {
+                Err("a claim lifetime must be above zero".to_string())
+            }
+            Ok(lifetime) => Ok(Self(lifetime)),
+            Err(error) => Err(format!("{raw:?} is not a duration such as 10m: {error}")),
+        }
+    }
+}
+
+/// `manager.claim-lifetime` as the precedence chain resolved it (the
+/// `--config` file, `AH_MANAGER_CLAIM_LIFETIME`, then the repo-user, repo,
+/// user and system `[manager] claim-lifetime`); `None` when no layer sets it,
+/// and the 10-minute default applies. A value that is not a duration, or is
+/// zero, is an error naming its layer.
+pub fn layered_claim_lifetime(provenance: &Provenance) -> Result<Option<std::time::Duration>> {
+    Ok(MANAGER_CLAIM_LIFETIME_SETTING
+        .effective::<ClaimLifetime>(provenance)?
+        .map(|(_, ClaimLifetime(lifetime))| lifetime))
+}
+
 /// The two keys as the precedence chain resolved them, before the defaults.
 ///
 /// `flag_agent` and `flag_model` are `--manager-agent` and `--manager-model`
@@ -255,5 +298,80 @@ mod tests {
         let message = format!("{error:#}");
         assert!(message.contains("[manager] agent"), "{message}");
         assert!(message.contains("user"), "{message}");
+    }
+
+    /// The claim lifetime's layers through the real loader: the user file's
+    /// `[manager]` body, and `AH_MANAGER_CLAIM_LIFETIME`.
+    fn claim_lifetime(
+        dir: &Path,
+        user: &str,
+        env: Option<&str>,
+    ) -> Result<Option<std::time::Duration>> {
+        let paths = config_core::paths::Paths {
+            system: write(dir, "system", &body(None, None)),
+            user: write(dir, "user", user),
+            repo: None,
+            repo_user: None,
+            cli_config: None,
+        };
+        let _env = crate::test_env::EnvSnapshot::take();
+        match env {
+            Some(value) => unsafe { std::env::set_var(MANAGER_CLAIM_LIFETIME_ENV_VAR, value) },
+            None => unsafe { std::env::remove_var(MANAGER_CLAIM_LIFETIME_ENV_VAR) },
+        }
+        let resolved = config_core::load_all(&paths, None).expect("load layers");
+        assert!(
+            resolved.layer_errors.is_empty(),
+            "every layer must load with [manager] claim-lifetime: {:?}",
+            resolved.layer_errors
+        );
+        layered_claim_lifetime(&resolved.provenance)
+    }
+
+    /// `manager.claim-lifetime` is read from the files and the environment,
+    /// the environment above the user file; unset, it is left to the
+    /// 10-minute default.
+    ///
+    /// @tag inbox-prioritization
+    /// @spec specs/Configuration.md#manager-section
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_the_claim_lifetime_follows_the_precedence_chain() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = dir.path();
+        let minutes = |m: u64| Some(std::time::Duration::from_secs(m * 60));
+        assert_eq!(claim_lifetime(dir, &body(None, None), None).unwrap(), None);
+        assert_eq!(
+            claim_lifetime(dir, "[manager]\nclaim-lifetime = \"5m\"\n", None).unwrap(),
+            minutes(5),
+            "the user file"
+        );
+        assert_eq!(
+            claim_lifetime(dir, "[manager]\nclaim-lifetime = \"5m\"\n", Some("20m")).unwrap(),
+            minutes(20),
+            "the environment beats the user file"
+        );
+    }
+
+    /// A zero claim lifetime, or one that is not a duration, is refused,
+    /// naming its layer.
+    ///
+    /// @tag inbox-prioritization
+    /// @spec specs/Configuration.md#manager-section
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_a_zero_or_malformed_claim_lifetime_names_its_layer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = dir.path();
+        for (user, env, layer) in [
+            ("[manager]\nclaim-lifetime = \"0m\"\n", None, "user"),
+            ("[manager]\nclaim-lifetime = \"ten\"\n", None, "user"),
+            ("ui = \"tui\"\n", Some("0"), "AH_MANAGER_CLAIM_LIFETIME"),
+        ] {
+            let error = claim_lifetime(dir, user, env).expect_err("refused");
+            let message = format!("{error:#}");
+            assert!(message.contains("claim"), "{message}");
+            assert!(message.contains(layer), "{message}");
+        }
     }
 }

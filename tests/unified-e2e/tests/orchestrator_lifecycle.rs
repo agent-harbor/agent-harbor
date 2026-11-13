@@ -6,6 +6,7 @@
 //! Verifies that the orchestrator starts the proxy, REST server, and workspace
 //! correctly and shuts down cleanly.
 
+use ah_process_output::ReliableOutput;
 use std::path::PathBuf;
 use unified_e2e::process_orchestrator::UltimateTestOrchestrator;
 
@@ -121,7 +122,7 @@ async fn test_orchestrator_starts_and_stops() {
     let git_log = std::process::Command::new("git")
         .args(["log", "--oneline", "-1"])
         .current_dir(&orch.workspace_dir)
-        .output()
+        .reliable_output()
         .expect("Failed to run git log");
     assert!(
         git_log.status.success(),

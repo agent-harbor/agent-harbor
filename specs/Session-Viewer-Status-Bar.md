@@ -171,7 +171,7 @@ choose either an account or how Agent Harbor chooses one. _Observed_: the
 segment counts down with the fleet's burn rate; **Switch Account**, an account
 chosen and the confirmation accepted, moves the session's next request to that
 account, and an **Auto** entry moves it to the account its strategy picks.
-_Amended 2026-11-12 (approved by the operator 2026-11-12)._
+The Switch Account design is approved by the operator on 2026-11-12.
 
 <a id="svsb-areq8"></a>
 
@@ -558,7 +558,7 @@ Serves: SVSB-AREQ7.
 parts:
 
 - **The target.** For an account, `Switch to <account>`; for an **Auto** entry,
-  `Switch to the account <strategy> picks`, because the proxy host chooses when
+  `Switch to the account <strategy title> picks`, because the proxy host chooses when
   it receives the request, and the confirmation says so rather than naming an
   account it cannot promise.
 - **The cost.** The next request after a switch reads no cache the old account

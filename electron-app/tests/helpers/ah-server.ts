@@ -58,6 +58,18 @@ export interface AhServerOptions {
    */
   fleetPort?: number;
   env?: Record<string, string>;
+  /**
+   * Run in this existing directory instead of a fresh temporary one, so a test
+   * can stage files the server must find at startup (a vault's wrapped key,
+   * agent shims on `PATH`) under the same `home` / `ah-home` layout. It must
+   * be short and canonical, for the reasons given where the default is made.
+   */
+  root?: string;
+}
+
+/** The `home` and `ah-home` directories a server rooted at `root` uses. */
+export function ahServerLayout(root: string): { home: string; ahHome: string } {
+  return { home: join(root, 'home'), ahHome: join(root, 'ah-home') };
 }
 
 export async function spawnAhServer(
@@ -84,9 +96,8 @@ export async function spawnAhServer(
   // `os.tmpdir()` on macOS is `/var/folders/<two long opaque segments>` —
   // enough that `<home>/Library/Caches/io.agentharbor/<id>/acp.sock` exceeds
   // the ~104-byte `SUN_LEN` cap and the listener cannot bind.
-  const root = realpathSync(mkdtempSync(join('/tmp', 'ah-e2e-')));
-  const home = join(root, 'home');
-  const ahHome = join(root, 'ah-home');
+  const root = options.root ?? realpathSync(mkdtempSync(join('/tmp', 'ah-e2e-')));
+  const { home, ahHome } = ahServerLayout(root);
   // macOS writes logs under ~/Library/Logs; create it so startup does not fail
   // on a home that has never been used.
   mkdirSync(join(home, 'Library', 'Logs'), { recursive: true });

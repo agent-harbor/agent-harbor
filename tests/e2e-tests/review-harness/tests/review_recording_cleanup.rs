@@ -30,6 +30,7 @@
 //! directly, without a launcher, to exercise the review gates against scripted
 //! file-system effects. That use never reaches a provider.
 
+use ah_process_output::ReliableOutput;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -67,7 +68,7 @@ macro_rules! require_host {
 
 /// Read a git command's stdout from `cwd`.
 fn git_stdout(cwd: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git").arg("-C").arg(cwd).args(args).output()?;
+    let output = Command::new("git").arg("-C").arg(cwd).args(args).reliable_output()?;
     anyhow::ensure!(
         output.status.success(),
         "git {args:?} in {} failed: {}",

@@ -68,11 +68,21 @@ export interface ValidateScheduleResponse {
   next_fires: string[];
 }
 
-/** Error envelope returned by the validate endpoint on 4xx / 5xx. */
+/** Error envelope returned by the scheduled-task endpoints on 4xx / 5xx. */
 export interface ValidateScheduleErrorBody {
   error?: string;
   kind?: string;
   message?: string;
+  /**
+   * The server's explanation, shown to the operator. A refused edit of a
+   * practice-owned task carries why: the owning Extension and the option that
+   * controls the field.
+   */
+  detail?: string;
+  /** The owning Extension of a refused practice-owned task. */
+  extension?: string;
+  /** The option that controls the refused field, when one does. */
+  option?: string | null;
 }
 
 // =============================================================================
@@ -97,6 +107,28 @@ export type ScheduledTaskRunState =
   | 'Cancelled'
   | 'Replaced';
 
+/**
+ * The owner of a practice-owned scheduled task (Enabled-Practices EP5): the
+ * Extension part that materialized it in one instantiation scope. Its
+ * recurrence, target, concurrency policy and scope come from the Extension's
+ * manifest and options; the server refuses to change them directly or to
+ * delete the task, and pause / resume stay allowed.
+ */
+export interface ScheduledTaskOwnerDto {
+  extension: string;
+  part_kind: string;
+  part_id: string;
+  scope:
+    | { kind: 'workspace'; workspace_id: string }
+    | { kind: 'repository'; workspace_id: string; repository_id: number };
+  extension_title?: string | null;
+  on_retire?: 'finish' | 'cancel';
+  /** Managed field (=recurrence=, =target=, =concurrency_policy=) -> option key. */
+  controls?: Record<string, string>;
+  /** The part's latest reconciliation failure, naming the part and option. */
+  error?: string | null;
+}
+
 /** One scheduled-task row as returned by =GET /scheduled-tasks=. */
 export interface ScheduledTaskDto {
   id: string;
@@ -118,6 +150,27 @@ export interface ScheduledTaskDto {
   notify_on_failure: boolean;
   created_at: string;
   updated_at: string;
+  /** The workspace the task is instantiated for (=ws_<ULID>=). */
+  workspace_uid?: string | null;
+  /** The catalog repository the task is instantiated for. */
+  repository_id?: number | null;
+  /** The owning practice, or =null= for a manual task. */
+  owner?: ScheduledTaskOwnerDto | null;
+  /** When reconciliation retired this practice-owned task. */
+  retired_at?: string | null;
+}
+
+/**
+ * "practice <title>" for a practice-owned task (the Extension's title, else
+ * its name), or =undefined= for a manual one: how the surfaces label a task
+ * a practice manages.
+ */
+export function managedByLabel(task: Pick<ScheduledTaskDto, 'owner'>): string | undefined {
+  const owner = task.owner;
+  if (!owner) {
+    return undefined;
+  }
+  return `practice ${owner.extension_title ?? owner.extension}`;
 }
 
 /** Run-history row. */
@@ -185,7 +238,9 @@ export class ScheduledTasksClientError extends Error {
   public readonly body: ValidateScheduleErrorBody;
 
   constructor(status: number, body: ValidateScheduleErrorBody, message?: string) {
-    super(message ?? body.error ?? body.message ?? `HTTP ${status}`);
+    // The server's explanation first: a refusal of a practice-owned task's
+    // edit names the Extension and the controlling option in =detail=.
+    super(message ?? body.detail ?? body.error ?? body.message ?? `HTTP ${status}`);
     this.name = 'ScheduledTasksClientError';
     this.status = status;
     this.body = body;

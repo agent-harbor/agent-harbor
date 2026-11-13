@@ -5,6 +5,7 @@
 //! cross-language Rust/TypeScript conformance suite
 //! (`specs/Click-To-Open-File.md`).
 
+use ah_process_output::ReliableOutput;
 use ah_rest_api_contract::link_map::{
     LinkSpan, LinkTarget, abs_line, hit_test_activity, hit_test_terminal,
 };
@@ -173,17 +174,16 @@ fn test_hit_test_rust_and_ts_conformance_agree() {
 
     // TypeScript side: run the real WebUI implementation via Node.
     let runner = manifest_dir().join("tests/hit_test_conformance_runner.mts");
-    let output =
-        Command::new("node")
-            .arg(&runner)
-            .arg(fixture_path())
-            .output()
-            .unwrap_or_else(|e| {
-                panic!(
-                    "failed to spawn `node` for the TS conformance runner ({}): {e}",
-                    runner.display()
-                )
-            });
+    let output = Command::new("node")
+        .arg(&runner)
+        .arg(fixture_path())
+        .reliable_output()
+        .unwrap_or_else(|e| {
+            panic!(
+                "failed to spawn `node` for the TS conformance runner ({}): {e}",
+                runner.display()
+            )
+        });
     assert!(
         output.status.success(),
         "TS conformance runner failed: status={:?}\nstdout={}\nstderr={}",

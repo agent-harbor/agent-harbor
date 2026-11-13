@@ -28,6 +28,7 @@
 //! file and the local enrollment record), set once at the start of each test;
 //! nextest runs every test in its own process.
 
+use ah_process_output::ReliableOutput;
 #[path = "common/env_snapshot.rs"]
 mod env_snapshot;
 
@@ -299,7 +300,7 @@ fn run_ah(home: &Path, cwd: &Path, args: &[&str], log: &mut TestLog) -> std::pro
         .env("AH_LOG_LEVEL", "error")
         .env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .output()
+        .reliable_output()
         .expect("run ah");
     log.line(format!(
         "$ ah {} (in {})\nstatus={:?}\n--- stdout ---\n{}\n--- stderr ---\n{}",

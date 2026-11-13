@@ -108,6 +108,10 @@ apps/macos/AgentHarbor/PlugIns/
 ehthumbs.db
 Thumbs.db
 
+# A checkout's own caches, kept out of Spotlight by the .noindex suffix
+# (PoC/voice-mode/latency/README.md, "m1-mini: everyday-use figures")
+/cache.noindex/
+
 # Temporary files
 *.tmp
 *.swp

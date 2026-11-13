@@ -31,7 +31,13 @@ toml = { workspace = true }
 # credentials stack.
 ah-account-limits = { workspace = true }
 ah-credentials = { workspace = true }
+# Spend Circuit-Breakers M2: the enforcer test reads committed spend from the
+# real spend ledger and live window utilization from the real account limits
+# store, both on an on-disk SQLite database. `ah-local-db` does not depend on
+# this crate, so no second copy of it is built.
+ah-local-db = { workspace = true }
 # The opt-in `live_cost_predicted_hit_billed_as_hit` test talks to the real
 # provider APIs; it is the only consumer of an HTTP client here.
 reqwest = { workspace = true, features = ["json", "rustls-tls"] }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

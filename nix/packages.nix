@@ -125,6 +125,10 @@
           rev = "9c8c9216e3341085a5337b6faea4e960ff4af9ca";
           hash = "sha256-4rlVPEyeCtziEJbVMlpxSaKrCh2J90a4C8dT508Zs5Y=";
         };
+        "tokio-1.52.3" = {
+          rev = "15756c882a7b9ab8e0a7bb51972e708a45e5afb1";
+          hash = "sha256-Jhr5NX4ZrTr0w+WZy5HlM8vQC9fmPtoS8YMnrz6Uj8M=";
+        };
       };
 
       # Every git-sourced package in the workspace lock, keyed the way

@@ -55,6 +55,7 @@
 //!
 //! Each test logs to its own file and prints the path only on failure.
 
+use ah_process_output::ReliableOutput;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -466,7 +467,7 @@ impl Proxy {
             .args(["serve-remote", "rotate-ca", "--state-dir"])
             .arg(&self.state_dir)
             .args(["--public-name", PUBLIC_NAME])
-            .output()
+            .reliable_output()
             .expect("rotate-ca");
         log.line(format!(
             "rotate-ca: {} {}",

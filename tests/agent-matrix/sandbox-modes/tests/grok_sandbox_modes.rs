@@ -7,6 +7,7 @@
 //! The cells use a fake Grok binary selected through `AH_GROK_BINARY`, so they
 //! do not need real xAI credentials, network access, or a live Grok install.
 
+use ah_process_output::ReliableOutput;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -224,7 +225,7 @@ fn run_cell(test_name: &str, mode: SandboxMode) {
         // `--llm-api` endpoint into the developer's real `~/.grok/config.toml`.
         .env("_AH_TEST_HOME", home_dir.path())
         .env("NO_COLOR", "1")
-        .output()
+        .reliable_output()
         .unwrap_or_else(|err| panic!("failed to spawn {:?}: {}", ah_bin, err));
 
     write_log(&log_path, &output).expect("write command log");
@@ -297,7 +298,7 @@ fn fake_grok_contract_self_check() {
 
     let version = Command::new(&fake_grok_binary)
         .arg("--version")
-        .output()
+        .reliable_output()
         .expect("run fake grok --version");
 
     let launch = Command::new(&fake_grok_binary)
@@ -305,7 +306,7 @@ fn fake_grok_contract_self_check() {
         .arg("test prompt")
         .env("GROK_HOME", "/tmp/fake-grok-home")
         .env("XAI_API_KEY", "xai-test-key")
-        .output()
+        .reliable_output()
         .expect("run fake grok launch");
     write_named_log(&log_path, &[("version", &version), ("launch", &launch)])
         .expect("write command log");

@@ -1,0 +1,232 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# cspell:words rosetta shellcheck errexit
+
+# Regression test for the install script and Intel Macs (specs/Packaging.md,
+# PKG-AREQ4; issues/2026-11-12-install-script-requests-an-intel-macos-dmg-*.org).
+#
+# Before the fix the script mapped an Intel Mac to `AgentHarbor-latest-x86_64.dmg`
+# (HTTP 404: no Intel macOS build has been released since v0.4.0) and to the
+# `x86_64-darwin` Nix platform. Now an Intel Mac gets one clear message and a
+# non-zero exit before any download, prompt or Nix step; an Apple Silicon Mac
+# (including a shell running under Rosetta 2, where `uname -m` says x86_64)
+# requests the arm64 DMG.
+#
+# Both the development script (install/install.sh) and the BUNDLED script
+# (scripts/bundle-install-script.sh), which is what install.agent-harbor.com
+# serves and has its own entry point, are run.
+#
+# Mock justification: the scripts run unchanged on this Linux host, so the
+# machine is faked at its boundary: `uname` and `sysctl` report a Mac, and
+# `curl`, `wget`, `brew`, `nix` and `sudo` are fakes that record the request
+# and fail (the test needs the URL the script asks for, never a real download
+# or a real install). Nothing here can install anything.
+
+set -uo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log="$(mktemp "${log_dir}/install-script-intel-macos.XXXXXX.log")"
+work="$(mktemp -d)"
+trap 'rm -rf "${work:?}"' EXIT
+
+failures=0
+checks=0
+fail() {
+  printf 'FAIL %s\n' "$1" >>"$log"
+  failures=$((failures + 1))
+}
+pass() { checks=$((checks + 1)); }
+
+# --- the faked machine -------------------------------------------------------
+bin="${work}/bin"
+mkdir -p "$bin"
+cat >"${bin}/uname" <<'EOF'
+#!/bin/sh
+case "$1" in
+-s) printf '%s\n' "${FAKE_UNAME_S:?}" ;;
+-m) printf '%s\n' "${FAKE_UNAME_M:?}" ;;
+*) printf '%s\n' "${FAKE_UNAME_S:?}" ;;
+esac
+EOF
+cat >"${bin}/sysctl" <<'EOF'
+#!/bin/sh
+# Apple Silicon (also under Rosetta 2) answers 1; an Intel Mac has no such key.
+if [ "$2" = "hw.optional.arm64" ] && [ "${FAKE_SYSCTL_ARM64:-0}" = "1" ]; then
+  echo 1
+  exit 0
+fi
+exit 1
+EOF
+for tool in curl wget; do
+  cat >"${bin}/${tool}" <<'EOF'
+#!/bin/sh
+printf '%s %s\n' "$(basename "$0")" "$*" >>"${FAKE_NET_LOG:?}"
+exit 22
+EOF
+done
+for tool in nix sudo hdiutil; do
+  cat >"${bin}/${tool}" <<'EOF'
+#!/bin/sh
+printf '%s %s\n' "$(basename "$0")" "$*" >>"${FAKE_NET_LOG:?}"
+exit 1
+EOF
+done
+# brew succeeds, so install_macos proceeds to the download it is being tested for.
+cat >"${bin}/brew" <<'EOF'
+#!/bin/sh
+printf '%s %s\n' "$(basename "$0")" "$*" >>"${FAKE_NET_LOG:?}"
+exit 0
+EOF
+chmod +x "${bin}"/*
+
+# The host's other tools, and nothing else: a real `ah`, `brew` or `nix` on this
+# machine's PATH would change what the script does ("already installed").
+for tool in bash env sed awk grep find mktemp head tail tr cat dirname basename ls rm mkdir \
+  id date cut sort wc xargs tee readlink realpath cp mv chmod stat touch uniq cmp diff expr \
+  sleep tar gzip hostname whoami getent; do
+  found="$(command -v "$tool" 2>/dev/null || true)"
+  if [ -n "$found" ] && [ ! -e "${bin}/${tool}" ]; then ln -s "$found" "${bin}/${tool}"; fi
+done
+
+# --- the scripts under test --------------------------------------------------
+bundle="${work}/bundle"
+if ! "${root}/scripts/bundle-install-script.sh" "$bundle" >>"$log" 2>&1; then
+  printf 'FAIL bundle-install-script.sh failed (log: %s)\n' "$log" >&2
+  exit 1
+fi
+
+# run_script SCRIPT UNAME_S UNAME_M ARM64 ARGS...: runs it in the faked
+# machine; sets out, rc and net (the requests the fakes saw).
+out="" rc=0 net=""
+run_script() {
+  local script="$1" s="$2" m="$3" arm="$4"
+  shift 4
+  : >"${work}/net.log"
+  out="$(env -i PATH="${bin}" HOME="${work}" NO_COLOR=true \
+    FAKE_UNAME_S="$s" FAKE_UNAME_M="$m" FAKE_SYSCTL_ARM64="$arm" FAKE_NET_LOG="${work}/net.log" \
+    bash "$script" "$@" </dev/null 2>&1)"
+  rc=$?
+  net="$(cat "${work}/net.log")"
+  {
+    printf '$ %s (uname %s %s, arm64=%s) %s -> exit %s\n' "${script#"$root"/}" "$s" "$m" "$arm" "$*" "$rc"
+    printf '%s\nrequests:\n%s\n' "$out" "$net"
+  } >>"$log"
+}
+
+for entry in "install/install.sh" "${bundle}/install.sh"; do
+  case "$entry" in
+  /*) script="$entry" label="bundled" ;;
+  *) script="${root}/${entry}" label="development" ;;
+  esac
+
+  # An Intel Mac: refused for each install mode, before anything is requested.
+  modes="--native --nix --yes"
+  [ "$label" = bundled ] && modes="$modes --auto"
+  for mode in $modes; do
+    run_script "$script" Darwin x86_64 0 "$mode" --no-confirm
+    if [ "$rc" -eq 0 ]; then fail "[$label $mode] an Intel Mac must fail, exit was 0"; else pass; fi
+    case "$out" in
+    *"Apple Silicon (arm64) only"*"Nothing was installed"*) pass ;;
+    *) fail "[$label $mode] the Intel message is missing: $out" ;;
+    esac
+    if [ -n "$net" ]; then fail "[$label $mode] an Intel Mac reached the network or a package tool: $net"; else pass; fi
+    case "$out" in
+    *x86_64.dmg* | *x86_64-darwin*) fail "[$label $mode] output still offers an Intel build: $out" ;;
+    *) pass ;;
+    esac
+  done
+done
+
+# --- the macOS installer's DMG request ---------------------------------------
+# install_macos (install/install-native.sh) on Apple Silicon, natively and under
+# Rosetta 2 (uname says x86_64, hw.optional.arm64 is 1), asks for the arm64 DMG;
+# on Intel it stops with the message and asks for nothing. (The scripts above
+# stop earlier on this host: detect_os reads the host's /etc/os-release, which a
+# fake uname cannot change, so the function is called directly.)
+mac_install() { # mac_install UNAME_M ARM64: run install_macos in the faked machine
+  : >"${work}/net.log"
+  # shellcheck disable=SC2016 # the script text expands in the child shell, which gets $1
+  out="$(env -i PATH="${bin}" HOME="${work}" NO_COLOR=true NO_CONFIRM=true \
+    FAKE_UNAME_S=Darwin FAKE_UNAME_M="$1" FAKE_SYSCTL_ARM64="$2" FAKE_NET_LOG="${work}/net.log" \
+    bash -c 'source "$1/install/install-native.sh" && install_macos' _ "$root" </dev/null 2>&1)"
+  rc=$?
+  net="$(cat "${work}/net.log")"
+  printf '$ install_macos (uname Darwin %s, arm64=%s) -> exit %s\n%s\nrequests:\n%s\n' "$1" "$2" "$rc" "$out" "$net" >>"$log"
+}
+for machine in "arm64 0" "x86_64 1"; do
+  # shellcheck disable=SC2086 # two words on purpose: uname -m, then the sysctl answer
+  set -- $machine
+  mac_install "$1" "$2"
+  case "$net" in
+  *"AgentHarbor-latest-arm64.dmg"*) pass ;;
+  *) fail "[install_macos darwin $1 arm64=$2] the arm64 DMG was not requested; requests: ${net:-none}; output: $out" ;;
+  esac
+  case "$net$out" in
+  *x86_64.dmg* | *"supports Apple Silicon (arm64) only"*) fail "[install_macos darwin $1 arm64=$2] refused or Intel build requested: $net $out" ;;
+  *) pass ;;
+  esac
+done
+mac_install x86_64 0
+if [ "$rc" -eq 0 ]; then fail "[install_macos Intel] must fail"; else pass; fi
+case "$out" in
+*"Apple Silicon (arm64) only"*) pass ;;
+*) fail "[install_macos Intel] the message is missing: $out" ;;
+esac
+case "$net" in
+*curl*) fail "[install_macos Intel] requested a download: $net" ;;
+*) pass ;;
+esac
+
+# --- the helpers, sourced ----------------------------------------------------
+# Linux is never refused, and detect_platform no longer yields x86_64-darwin.
+# shellcheck source=../install/lib/common.sh
+source "${root}/install/lib/common.sh"
+set +e           # common.sh sets errexit; the checks below read exit statuses
+fake_machine() { # fake_machine S M ARM64: PATH-shadow uname and sysctl for a subshell
+  export FAKE_UNAME_S="$1" FAKE_UNAME_M="$2" FAKE_SYSCTL_ARM64="$3" FAKE_NET_LOG="${work}/net.log"
+  PATH="${bin}:${PATH}"
+}
+check_helper() { # check_helper WHAT S M ARM64 WANT-RC WANT-OUTPUT-SUBSTRING FUNCTION...
+  local what="$1" s="$2" m="$3" arm="$4" want_rc="$5" want_out="$6" got got_rc
+  shift 6
+  got="$( (
+    fake_machine "$s" "$m" "$arm"
+    "$@"
+  ) 2>&1)"
+  got_rc=$?
+  if [ "$got_rc" -ne "$want_rc" ]; then
+    fail "[$what] exit $got_rc, want $want_rc ($got)"
+  elif [[ "$got" != *"$want_out"* ]]; then
+    fail "[$what] output '$got' lacks '$want_out'"
+  else
+    pass
+  fi
+}
+check_helper "require: linux x86_64" Linux x86_64 0 0 "" require_apple_silicon_on_macos
+check_helper "require: linux aarch64" Linux aarch64 0 0 "" require_apple_silicon_on_macos
+check_helper "require: darwin arm64" Darwin arm64 0 0 "" require_apple_silicon_on_macos
+check_helper "require: darwin Intel" Darwin x86_64 0 1 "Apple Silicon (arm64) only" require_apple_silicon_on_macos
+check_helper "require: darwin Rosetta" Darwin x86_64 1 0 "" require_apple_silicon_on_macos
+check_helper "platform: darwin arm64" Darwin arm64 0 0 "aarch64-darwin" detect_platform
+check_helper "platform: darwin Rosetta" Darwin x86_64 1 0 "aarch64-darwin" detect_platform
+check_helper "platform: darwin Intel" Darwin x86_64 0 1 "Apple Silicon (arm64) only" detect_platform
+check_helper "platform: linux x86_64" Linux x86_64 0 0 "x86_64-linux" detect_platform
+check_helper "platform: linux aarch64" Linux aarch64 0 0 "aarch64-linux" detect_platform
+
+# The probe (scripts/lib/public-channels.sh, channel 9) reads the bundled script
+# and must find no Intel mapping in it.
+if grep -q 'x86_64-darwin' "${bundle}/install.sh"; then
+  fail "the bundled script still contains x86_64-darwin"
+else
+  pass
+fi
+
+if [ "$failures" -ne 0 ]; then
+  printf 'install-script-intel-macos: %s of %s checks failed; log: %s (%s bytes)\n' \
+    "$failures" "$((checks + failures))" "$log" "$(wc -c <"$log")" >&2
+  exit 1
+fi
+printf 'ok: %s checks: an Intel Mac is refused with one message before any request, Apple Silicon (also under Rosetta) requests the arm64 DMG\n' "$checks"

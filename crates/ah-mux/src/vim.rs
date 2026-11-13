@@ -6,6 +6,7 @@
 //! This implementation supports both Vim and Neovim, with Neovim being preferred
 //! due to its better RPC interface for automation.
 
+use ah_process_output::ReliableOutput;
 use std::fs;
 use std::process::Command;
 use tempfile;
@@ -78,10 +79,11 @@ impl VimMultiplexer {
             self.vim_command(),
             args
         );
-        let output = Command::new(self.vim_command()).args(args).output().map_err(|e| {
-            error!("Failed to execute {}: {}", self.vim_command(), e);
-            MuxError::Other(format!("Failed to execute {}: {}", self.vim_command(), e))
-        })?;
+        let output =
+            Command::new(self.vim_command()).args(args).reliable_output().map_err(|e| {
+                error!("Failed to execute {}: {}", self.vim_command(), e);
+                MuxError::Other(format!("Failed to execute {}: {}", self.vim_command(), e))
+            })?;
 
         if output.status.success() {
             let result = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -291,6 +293,7 @@ file {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
 
     /// Verifies that version() returns a valid version string when Vim is available.
     #[test]
@@ -302,7 +305,7 @@ mod tests {
         let version = mux.version();
 
         // If vim is installed, we should get a version
-        if std::process::Command::new("vim").arg("--version").output().is_ok() {
+        if std::process::Command::new("vim").arg("--version").reliable_output().is_ok() {
             assert!(
                 version.is_some(),
                 "version() should return Some when vim is available"

@@ -24,6 +24,7 @@ ah-desktop-guiassert = { workspace = true }
 # The isolated re-execution and the private-session check, shared with the
 # SDS15 capture building block tests.
 ah-private-desktop = { workspace = true }
+ah-process-output = { workspace = true }
 ah-screen-activity = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true }

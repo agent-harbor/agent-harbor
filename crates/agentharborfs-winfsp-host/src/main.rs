@@ -7403,11 +7403,12 @@ mod short_name_enforcement_tests {
     /// Create a directory junction `link` → `target` with `mklink /J` (which
     /// needs no privilege, unlike a symlink).  Returns whether it succeeded.
     fn mklink_junction(link: &Path, target: &Path) -> bool {
+        use ah_process_output::ReliableOutput;
         std::process::Command::new("cmd")
             .args(["/c", "mklink", "/J"])
             .arg(link)
             .arg(target)
-            .output()
+            .reliable_output()
             .map(|o| o.status.success())
             .unwrap_or(false)
     }
@@ -8304,11 +8305,12 @@ mod reparse_point_tests {
     }
 
     fn mklink_junction(link: &Path, target: &Path) -> bool {
+        use ah_process_output::ReliableOutput;
         std::process::Command::new("cmd")
             .args(["/c", "mklink", "/J"])
             .arg(link)
             .arg(target)
-            .output()
+            .reliable_output()
             .map(|o| o.status.success())
             .unwrap_or(false)
     }

@@ -36,6 +36,8 @@
 
 #![allow(clippy::disallowed_methods)] // Tests print diagnostics.
 
+use ah_process_output::ReliableOutput;
+use ah_process_output::ReliableWaitWithOutput;
 use std::process::Command;
 
 use serde_json::{Value, json};
@@ -77,7 +79,7 @@ fn run_ah(ah_home: &std::path::Path, args: &[&str]) -> (bool, String, String) {
         .env_remove("AH_REMOTE_SERVER")
         .env_remove("AH_REST_BASE_URL")
         .env("AH_VAULT_PASSPHRASE", PASSPHRASE)
-        .output()
+        .reliable_output()
         .expect("spawn ah");
     (
         output.status.success(),
@@ -258,7 +260,7 @@ fn run_ah_with_stdin(
         .expect("stdin")
         .write_all(stdin.as_bytes())
         .expect("write stdin");
-    let output = child.wait_with_output().expect("wait ah");
+    let output = child.reliable_wait_with_output().expect("wait ah");
     (
         output.status.success(),
         String::from_utf8_lossy(&output.stdout).to_string(),
@@ -538,7 +540,7 @@ fn run_ah_isolated_logins_with_env(
         .env("AH_VAULT_PASSPHRASE", PASSPHRASE)
         .env_remove("AH_GROK_BINARY")
         .envs(extra_env.iter().copied())
-        .output()
+        .reliable_output()
         .expect("spawn ah");
     (
         output.status.success(),

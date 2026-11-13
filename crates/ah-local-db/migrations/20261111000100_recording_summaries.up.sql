@@ -14,9 +14,9 @@
 -- itself backfills nothing.
 --
 -- * Where the fold stopped: `file_identity` (the device and inode, or the
---   volume and file id, of the recording folded), `head_bytes` (its first 16
---   bytes), `folded_offset` (the end of the last complete block folded) and
---   `boundary_bytes` (the 16 bytes before it), `stalled` (1 when the block at
+--   volume and file id, of the recording folded), `head_bytes` (its first bytes,
+--   up to 256), `folded_offset` (the end of the last complete block folded) and
+--   `boundary_bytes` (the bytes before it, up to 256), `stalled` (1 when the block at
 --   `folded_offset` could not be decoded), and the recording's length and
 --   modification time at the fold. A recording that no longer matches is
 --   folded again from its start.

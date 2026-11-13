@@ -54,6 +54,7 @@
 #![cfg(unix)]
 #![allow(clippy::disallowed_methods)]
 
+use ah_process_output::ReliableOutput;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -124,7 +125,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
         .env("GIT_COMMITTER_NAME", "fixture")
         .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| panic!("failed to run git {args:?} in {}: {error}", dir.display()));
     assert!(
         output.status.success(),
@@ -147,7 +148,7 @@ fn commit_as(dir: &Path, who: &Identity, message: &str) {
         .env("GIT_AUTHOR_EMAIL", who.email)
         .env("GIT_COMMITTER_NAME", who.name)
         .env("GIT_COMMITTER_EMAIL", who.email)
-        .output()
+        .reliable_output()
         .expect("failed to run git commit");
     assert!(
         output.status.success(),
@@ -339,7 +340,7 @@ fn merging(worktree: &Path) -> bool {
         .arg("-C")
         .arg(worktree)
         .args(["rev-parse", "-q", "--verify", "MERGE_HEAD"])
-        .output()
+        .reliable_output()
         .map(|out| out.status.success())
         .unwrap_or(false)
 }
@@ -483,7 +484,7 @@ async fn test_the_resolved_loop_mode_is_recorded_in_the_banner_and_report() {
             "--dry-run",
         ]);
         command.args(flag);
-        let output = command.output().expect("run ah review changes --dry-run");
+        let output = command.reliable_output().expect("run ah review changes --dry-run");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             stdout.contains(expected),
@@ -525,7 +526,7 @@ async fn test_the_resolved_loop_mode_is_recorded_in_the_banner_and_report() {
         .arg("--config")
         .arg(&config)
         .args(["session", "report", "loopmode1"])
-        .output()
+        .reliable_output()
         .expect("run ah session report");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
@@ -578,7 +579,7 @@ async fn test_program_is_refused_with_a_reason() {
             "--loop",
             "program",
         ])
-        .output()
+        .reliable_output()
         .expect("run ah review changes --loop program");
     assert!(
         !output.status.success(),
@@ -1054,7 +1055,7 @@ async fn test_the_resolver_commit_is_attributable() {
         .arg("--config")
         .arg(&config)
         .args(["session", "report", "attributed"])
-        .output()
+        .reliable_output()
         .expect("run ah session report");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(

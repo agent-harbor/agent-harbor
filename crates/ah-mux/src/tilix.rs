@@ -20,6 +20,7 @@
 //!
 //! - Tilix documentation: https://gnunn1.github.io/tilix-web/manual/
 
+use ah_process_output::ReliableOutput;
 use std::ffi::OsStr;
 use std::process::{Child, Command, Stdio};
 use tracing::{debug, error, info, instrument, warn};
@@ -95,7 +96,7 @@ impl TilixMultiplexer {
         let sanitized_args = sanitize_args_for_logging(args);
         info!("Running tilix command with args: {:?}", sanitized_args);
 
-        let output = Command::new("tilix").args(args).output().map_err(|e| {
+        let output = Command::new("tilix").args(args).reliable_output().map_err(|e| {
             error!("Failed to execute tilix: {}", e);
             MuxError::Other(format!("Failed to execute tilix: {}", e))
         })?;
@@ -437,7 +438,7 @@ impl TestMultiplexer for TilixMultiplexer {
         // This is a best-effort cleanup
 
         // Try using wmctrl to close window by title (X11 only)
-        let _ = Command::new("wmctrl").args(["-c", session_id]).output();
+        let _ = Command::new("wmctrl").args(["-c", session_id]).reliable_output();
 
         // Also try xdotool as a fallback
         // xdotool requires proper command chaining: search finds windows, windowclose operates on them
@@ -445,7 +446,7 @@ impl TestMultiplexer for TilixMultiplexer {
         // See: https://github.com/jordansissel/xdotool/blob/master/xdotool.pod#window-stack
         let _ = Command::new("xdotool")
             .args(["search", "--name", session_id, "windowclose", "%@"])
-            .output();
+            .reliable_output();
 
         // Give it a moment to close
         std::thread::sleep(std::time::Duration::from_millis(200));
@@ -455,6 +456,7 @@ impl TestMultiplexer for TilixMultiplexer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
     use tempfile::TempDir;
 
     fn availability_test_log(name: &str) -> std::path::PathBuf {
@@ -998,7 +1000,7 @@ mod tests {
             let version = mux.version();
 
             // If tilix is installed, we should get a version
-            if std::process::Command::new("tilix").arg("--version").output().is_ok() {
+            if std::process::Command::new("tilix").arg("--version").reliable_output().is_ok() {
                 assert!(
                     version.is_some(),
                     "version() should return Some when tilix is available"

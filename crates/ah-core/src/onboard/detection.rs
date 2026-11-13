@@ -711,8 +711,10 @@ mod tests {
     // other `env` tests and restores the variables it changes.
 
     /// Restores the environment variables a test changed, whatever it asserts.
+    #[cfg(unix)]
     struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
 
+    #[cfg(unix)]
     impl EnvGuard {
         fn set(pairs: &[(&'static str, &std::path::Path)]) -> Self {
             let saved = pairs.iter().map(|(key, _)| (*key, std::env::var_os(key))).collect();
@@ -723,6 +725,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for EnvGuard {
         fn drop(&mut self) {
             for (key, value) in &self.0 {
@@ -735,6 +738,7 @@ mod tests {
     }
 
     /// A persistent session cookie for `domain`, valid far into the future.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn session_cookie(domain: &str, name: &str) -> browser_credentials_migration::Cookie {
         use browser_credentials_migration::{Cookie, CookieExpiry, CookieValue, SameSite};
         Cookie {
@@ -751,6 +755,10 @@ mod tests {
         }
     }
 
+    // Seeded only where Linux and macOS keep Chrome: Windows resolves it
+    // through `BaseDir::LocalAppData`, which `EnvGuard` does not override, so
+    // that location is unverified here rather than guessed at.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     #[serial_test::serial(env)]
     fn test_detect_browser_profiles_marks_services_already_in_managed_profile() {
@@ -788,15 +796,6 @@ mod tests {
             .join("Google")
             .join("Chrome")
             .join("Default");
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let source_dir = {
-            // Windows resolves Chrome through `BaseDir::LocalAppData`, which
-            // this test's `EnvGuard` does not override, and the Windows shards
-            // have never reached their Rust tests, so that path is unverified
-            // here rather than guessed at.
-            println!("  skipped: no seeded Chrome location for this platform");
-            return;
-        };
         ChromiumCookieStore::new(&source_dir)
             .write_cookies(&[
                 session_cookie(".chatgpt.com", "__Secure-next-auth.session-token"),

@@ -5,7 +5,12 @@
 
 import { render } from 'solid-js/web';
 import { createSignal, Show, onMount } from 'solid-js';
-import type { WizardState, OnboardingStatus } from '../../main/onboarding-wizard/wizard-state';
+import type {
+  BrowserProfileBody,
+  WizardState,
+  OnboardingStatus,
+} from '../../main/onboarding-wizard/wizard-state';
+import { stepNumberIn } from '../../main/onboarding-wizard/step-plan';
 
 import { WelcomeScreen } from './welcome-screen';
 import { SystemSetupScreen } from './system-setup-screen';
@@ -13,11 +18,13 @@ import { FskitActivationScreen } from './fskit-activation-screen';
 import { AgentSetupScreen } from './agent-setup-screen';
 import { ConnectAccountScreen } from './connect-account-screen';
 import { RunModesScreen } from './run-modes-screen';
+import { BrowserMigrationScreen } from './browser-migration-screen';
 import { CompletionScreen } from './completion-screen';
 
 const WizardApp = () => {
   const [state, setState] = createSignal<WizardState | null>(null);
   const [status, setStatus] = createSignal<OnboardingStatus | null>(null);
+  const [browserProfiles, setBrowserProfiles] = createSignal<BrowserProfileBody[]>([]);
   const [loading, setLoading] = createSignal(true);
   const [error, setError] = createSignal<string | null>(null);
 
@@ -27,6 +34,7 @@ const WizardApp = () => {
       if (result.success) {
         setState(result.state);
         setStatus(result.status);
+        setBrowserProfiles(result.browserProfiles ?? []);
       } else {
         setError(result.error || 'Failed to initialize wizard');
       }
@@ -41,7 +49,9 @@ const WizardApp = () => {
     const result = await (window as any).electron.wizardNextStep();
     if (result.success) {
       const currentState = state();
-      if (currentState) {
+      if (result.state) {
+        setState(result.state);
+      } else if (currentState) {
         setState({ ...currentState, currentStep: result.step });
       }
     } else {
@@ -53,7 +63,9 @@ const WizardApp = () => {
     const result = await (window as any).electron.wizardPreviousStep();
     if (result.success) {
       const currentState = state();
-      if (currentState) {
+      if (result.state) {
+        setState(result.state);
+      } else if (currentState) {
         setState({ ...currentState, currentStep: result.step });
       }
     } else {
@@ -67,6 +79,7 @@ const WizardApp = () => {
       if (result.success) {
         setState(result.state);
         setStatus(result.status);
+        setBrowserProfiles(result.browserProfiles ?? []);
       }
     } catch (err) {
       console.error('Failed to refresh status:', err);
@@ -74,35 +87,10 @@ const WizardApp = () => {
   };
 
   const currentStep = () => state()?.currentStep || 'welcome';
-  const totalSteps = () => state()?.totalSteps || 3;
-  const stepNumber = () => {
-    const s = state();
-    if (!s) return 1;
-
-    let num = 1;
-    if (currentStep() === 'welcome') return num;
-    num++;
-
-    const needsSystemSetup =
-      s.platform === 'darwin' && (!s.daemonInstallSucceeded || !s.cliSymlinkSucceeded);
-    if (needsSystemSetup) {
-      if (currentStep() === 'system-setup') return num;
-      num++;
-    }
-
-    const needsFskit = s.platform === 'darwin' && !s.fskitActivated;
-    if (needsFskit) {
-      if (currentStep() === 'fskit-activation') return num;
-      num++;
-    }
-
-    if (currentStep() === 'agent-setup') return num;
-    num++;
-
-    if (currentStep() === 'completion') return num;
-
-    return num;
-  };
+  // Both numbers come from the plan the main process navigates by, so the
+  // header can never count a step the wizard skips, or skip one it shows.
+  const totalSteps = () => state()?.steps?.length || state()?.totalSteps || 1;
+  const stepNumber = () => stepNumberIn(state()?.steps ?? [], currentStep());
 
   return (
     <div class="wizard-container">
@@ -116,7 +104,7 @@ const WizardApp = () => {
       >
         <div class="wizard-header">
           <h1 class="wizard-title">Agent Harbor Setup</h1>
-          <div class="wizard-progress">
+          <div class="wizard-progress" data-testid="wizard-progress">
             Step {stepNumber()} of {totalSteps()}
           </div>
         </div>
@@ -172,6 +160,15 @@ const WizardApp = () => {
               status={status()!}
               onNext={nextStep}
               onBack={previousStep}
+            />
+          </Show>
+
+          <Show when={currentStep() === 'browser-migration'}>
+            <BrowserMigrationScreen
+              profiles={browserProfiles()}
+              onNext={nextStep}
+              onBack={previousStep}
+              onRefresh={refreshStatus}
             />
           </Show>
 

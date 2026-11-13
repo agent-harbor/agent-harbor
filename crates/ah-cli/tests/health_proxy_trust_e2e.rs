@@ -16,6 +16,7 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::disallowed_methods)] // tests write diagnostics to their logs
 
+use ah_process_output::ReliableOutput;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
@@ -90,7 +91,7 @@ impl Device {
             .env_remove("AH_REST_BASE_URL")
             .envs(env.iter().copied())
             .stdin(std::process::Stdio::null())
-            .output()
+            .reliable_output()
             .expect("spawn ah");
         log.output(label, &output);
         output

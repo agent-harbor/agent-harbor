@@ -1,0 +1,95 @@
+#+TITLE: The daemon's ACP socket closes every connection when no remote server is configured, so =ah acp server= serves nothing locally
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-12
+  :observed_in: agent-harbor @ 15a6cdbf33 (=agents=). From reading the code; nothing was run.
+  :area: crates/ah-cli/src/acp.rs (run_acp_thin_client, run_inline_acp_for_stream, run_rest_bridge_with_client), crates/ah-cli/src/daemon/serve.rs (handle_acp_connection), crates/ah-cli/src/daemon/runtime.rs (ACP listener), crates/ah-rest-server/src/acp/transport.rs (translate_create_request)
+  :END:
+
+* Observed
+
+  =ah acp server= with its defaults (=--daemonize auto=, default endpoint)
+  ensures the per-user daemon (=run_acp_thin_client=, acp.rs:1119;
+  =ensure_unified_daemon=, :1209, which spawns
+  =ah server start --no-access-point-loop=) and copies stdio to the daemon's
+  =acp_sock= (=forward_uds_with_io=, :1311).
+
+  The daemon handles each connection on that socket in
+  =handle_acp_connection= (daemon/serve.rs:337, registered at
+  daemon/runtime.rs:2936-2953). Its upstream is the daemon's remote server
+  (=resolve_daemon_remote_server=, runtime.rs:434: a configured server with a
+  logged-in session). Without one it calls
+  =run_inline_acp_for_stream= (acp.rs:1413-1419), which drops the stream and
+  returns. Its doc comment says routing a per-connection stream into the
+  inline gateway "requires gateway plumbing that lands in M7+". So on a host
+  with no hub login, every =ah acp server= client sees EOF before
+  =initialize= is answered.
+
+  With an upstream, =handle_daemon_connection= (acp.rs:1374) either tunnels a
+  WebSocket or runs the REST bridge (=run_rest_bridge_with_client=, :1580),
+  which turns =session/new= into a task on the remote server
+  (=build_create_task=, :1814) with the agent fixed to Claude Code
+  (:1857), a =prompt= string required in =session/new= (:1820), and
+  =session/prompt= taking a string, not ACP content blocks (:1913).
+
+  Only =--daemonize=never= with no live daemon reaches the in-process
+  gateway (=run_inline_access_point=, :1422). That gateway too requires a
+  =prompt= string in =session/new= (=translate_create_request=,
+  ah-rest-server/src/acp/transport.rs:3158-3162), fixes the agent to Claude
+  Code (:3198-3208), ignores =cwd= and =_meta= options other than its own,
+  reads =session/prompt= as a string (=handle_session_prompt_stdio=,
+  :2085-2089), and on =session/cancel= stops the whole task
+  (=handle_session_cancel_stdio=, which calls =stop_task=). It runs the
+  agent as a recorded =ah claude= PTY task, not through an ACP adapter.
+
+* Expected
+
+  ACP.md § "Roles and Transports": "=ah server= (launched directly or via
+  =ah acp --daemonize auto=) exposes ACP … It routes sessions to downstream
+  ACP agents (=--acp-agent-cmd= / standard agents) and rewrites model lists
+  with per-agent prefixes"; § "Session Creation & Workspace Preparation":
+  "The server selects the downstream agent (by model prefix or default)";
+  § "Behavioral Guarantees (What to Test)": "Daemonize auto: if the UDS is
+  missing/stale, =ah acp= respawns the server daemon and retries."
+  Auto-Daemonization.md § "Goals": the single per-user daemon "hosts the
+  REST API, the ACP gateway, …"; § "Sockets and ports", on =acp_sock=:
+  "behavior is unchanged from today's ACP.md".
+
+  So =ah acp server= against the auto-spawned daemon serves standard ACP
+  (=initialize=, =session/new= with =cwd= and =mcpServers=,
+  =session/prompt= with content blocks, the =session/cancel= notification)
+  for any configured agent, with or without a remote server.
+
+* Evidence
+
+  Inferred from the code at =agents= 15a6cdbf33; nothing was run.
+
+  - =crates/ah-cli/src/acp.rs= =run_inline_acp_for_stream= is, in full,
+    =drop(stream); Ok(())=.
+  - =milestones/Auto-Daemonization.status.md= M6 F1 ("=ah acp server= from a
+    fresh shell auto-spawns the unified daemon and successfully bridges an
+    ACP session end-to-end") is ticked, but its test,
+    =crates/ah-cli/tests/daemon_acp.rs::acp_thin_client_uses_unified_daemon=,
+    runs the daemon with =--remote-server= pointing at a WebSocket echo
+    server, so the no-upstream path is untested. The M7 the doc comment
+    names is the foreground-recorder aggregation milestone and has no item
+    for this.
+  - =crates/ah-rest-server/src/acp/transport.rs= =translate_create_request=
+    returns "prompt is required for session/new" for an empty prompt and
+    builds an =AgentChoice= with =AgentSoftware::Claude=.
+
+* Suggested direction
+
+  Route a per-connection stream with no upstream into the local ACP server
+  that ACP.md describes (the access-point loop over the configured
+  =--acp-agent-cmd= / standard agents), rather than the task gateway, so the
+  default =ah acp server= is standard ACP. Alternatively, the task gateway
+  could be made standard ACP, which is the larger change. Either way the
+  launched agent needs the account selection the related issue proposes.
+
+* Related
+
+  - issues/2026-11-12-an-acp-server-launch-runs-its-agent-without-account-selection.org
+  - specs/ACP.md, specs/Auto-Daemonization.md, milestones/Auto-Daemonization.status.md (M6)

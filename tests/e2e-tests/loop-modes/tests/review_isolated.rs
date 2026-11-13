@@ -42,6 +42,7 @@
 //! whose reviewer never committed, or committed attached, would otherwise pass
 //! or fail for reasons unrelated to collection.
 
+use ah_process_output::ReliableOutput;
 use loop_modes_e2e::{LoopModeTest, Seam, workspace_root};
 use std::fs::{self, File};
 use std::io::Write as _;
@@ -119,7 +120,7 @@ impl TestLog {
 
 /// `git <args>` in `repo`, returning trimmed stdout, or `None` when git fails.
 fn git(repo: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git").arg("-C").arg(repo).args(args).output().ok()?;
+    let output = Command::new("git").arg("-C").arg(repo).args(args).reliable_output().ok()?;
     output
         .status
         .success()

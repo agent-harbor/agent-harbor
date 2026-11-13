@@ -43,6 +43,7 @@
 //! ah gc --starting-points --known-repos https://github.com/org/repo1.git,https://github.com/org/repo2.git
 //! ```
 
+use ah_process_output::ReliableOutput;
 pub mod agent_home_caches;
 
 use std::collections::{HashMap, HashSet};
@@ -1933,7 +1934,7 @@ fn run_zfs_gc_process(
         .args(args)
         .stdout(stdout)
         .stderr(Stdio::piped())
-        .output()
+        .reliable_output()
         .map_err(|err| format!("failed to invoke {program} {}: {err}", args.join(" ")))?;
     if output.status.success() {
         Ok(output)

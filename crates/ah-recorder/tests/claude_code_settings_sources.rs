@@ -27,6 +27,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -44,7 +45,7 @@ fn claude_image() -> PathBuf {
     let launcher = named.unwrap_or_else(|| {
         let found = Command::new("sh")
             .args(["-c", "command -v claude"])
-            .output()
+            .reliable_output()
             .ok()
             .filter(|out| out.status.success())
             .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -73,7 +74,7 @@ fn claude_image() -> PathBuf {
 fn claude_version() -> String {
     Command::new("claude")
         .arg("--version")
-        .output()
+        .reliable_output()
         .ok()
         .filter(|out| out.status.success())
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())

@@ -50,7 +50,8 @@
 //! (`DATABASE_URL`, the ephemeral cluster the test recipes provide; its
 //! absence fails the test rather than skipping it), so the PostgreSQL
 //! migration and SQL are exercised: tenant-scoped search, append without
-//! double indexing, the backlog query and the excerpt.
+//! double indexing, the backlog query, the excerpt, and a rebuild that
+//! writes only the tokens that changed.
 //!
 //! # Mocks
 //!
@@ -71,6 +72,7 @@
 //! the session bus is absent from its environment, so the loader finds no
 //! Secret Service. All transcripts, keys and credentials are synthetic.
 
+use ah_process_output::ReliableOutput;
 #[path = "common/failure_log.rs"]
 mod failure_log;
 #[path = "common/private_daemon.rs"]
@@ -114,6 +116,7 @@ use reqwest::{Client, StatusCode};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use sqlx::Row;
 use tempfile::TempDir;
 use tokio::{net::TcpListener, task::JoinHandle};
 
@@ -2010,7 +2013,7 @@ impl CliEnv {
         args: &[&str],
         mut command: Command,
     ) -> Output {
-        let output = tokio::task::spawn_blocking(move || command.output())
+        let output = tokio::task::spawn_blocking(move || command.reliable_output())
             .await
             .expect("join")
             .expect("run ah");
@@ -2285,6 +2288,77 @@ async fn postgres_session_index_operations() {
     assert_eq!(
         gone.hits.iter().map(|hit| hit.session_id.as_str()).collect::<Vec<_>>(),
         vec![lister.as_str()]
+    );
+    tx.commit().await.expect("commit");
+
+    // A rebuild (every finalize) writes only the tokens that changed (#676):
+    // the lister's entry, holding events 1-3, is rebuilt without the walrus
+    // and with a heron, and ends with exactly the tokens of the same events
+    // indexed fresh under another session.
+    let rebuilt = |session: &str| SessionIndexDocument {
+        org_id: org_a.clone(),
+        session_id: session.to_string(),
+        metadata: metadata("pg session"),
+        entries: vec![
+            entry(
+                1,
+                IndexedTurnKind::UserMessage,
+                "open the ledger pull request",
+            ),
+            entry(3, IndexedTurnKind::AssistantMessage, "PG-REBUILT-HERON"),
+        ],
+        urls: Vec::new(),
+        source_seq: 4,
+    };
+    let reference = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO sessions (id, org_id, status, started_at) \
+         VALUES ($1, CAST($2 AS uuid), 'completed', '2026-10-03T10:00:00Z')",
+    )
+    .bind(&reference)
+    .bind(&org_a)
+    .execute(db.pool())
+    .await
+    .expect("session row");
+    let mut tx = db.pool().begin().await.expect("tx");
+    store
+        .replace_session_index(tx.as_mut(), &rebuilt(&lister))
+        .await
+        .expect("rebuild");
+    store
+        .replace_session_index(tx.as_mut(), &rebuilt(&reference))
+        .await
+        .expect("reference");
+    let mut tokens = Vec::new();
+    for session in [&lister, &reference] {
+        let rows = sqlx::query(
+            "SELECT token_hmac, token_kind FROM chat_blind_index \
+             WHERE session_id = $1 ORDER BY token_kind, token_hmac",
+        )
+        .bind(session)
+        .fetch_all(&mut *tx)
+        .await
+        .expect("tokens");
+        tokens.push(
+            rows.iter()
+                .map(|row| {
+                    (
+                        row.get::<Vec<u8>, _>("token_hmac"),
+                        row.get::<i64, _>("token_kind"),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    log.note(&format!(
+        "rebuilt: {} tokens, fresh: {} tokens",
+        tokens[0].len(),
+        tokens[1].len()
+    ));
+    assert!(!tokens[1].is_empty());
+    assert_eq!(
+        tokens[0], tokens[1],
+        "the rebuilt entry holds exactly a fresh entry's tokens"
     );
     tx.commit().await.expect("commit");
 }

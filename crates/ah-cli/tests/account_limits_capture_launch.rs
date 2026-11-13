@@ -56,6 +56,8 @@
 //!
 //! @spec specs/Account-Limits-Dashboard.md
 
+#[cfg(target_os = "linux")]
+use ah_process_output::ReliableOutput;
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -667,7 +669,7 @@ fn networked_sandbox_available() -> Result<(), String> {
         .current_dir(scratch.path())
         .env("AH_CACHE_HOME", scratch.path().join("cache"))
         .env("XDG_CACHE_HOME", scratch.path().join("cache"))
-        .output()
+        .reliable_output()
         .map_err(|error| format!("`ah sandbox` cannot be run: {error}"))?;
     if out.status.success() {
         Ok(())

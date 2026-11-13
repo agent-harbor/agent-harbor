@@ -158,7 +158,9 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 19] = [
 /// samples (`20261024000600_cache_gap_samples`), which the cache-warmth
 /// tracker persists only off the real-hosted plane, and the direct sessions'
 /// origins (`20261029000100_direct_sessions`), whose registration route
-/// single-user servers alone serve, and the session handles
+/// single-user servers alone serve. So is the spend ledger
+/// (`20261107000500_spend_ledger`), which no hosted path reads or writes
+/// yet, and the session handles
 /// (`20261107000300_session_handles`), which only SQLite stores claim until
 /// Session-Handles milestone M7, and the recording summaries
 /// (`20261111000100_recording_summaries`), which only a single-user server
@@ -169,7 +171,7 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 19] = [
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 24] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 27] = [
     "agents",
     "runtimes",
     "operations",
@@ -191,6 +193,9 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 24] = [
     "account_limit_device_status",
     "cache_gap_samples",
     "direct_sessions",
+    "spend_ledger_entries",
+    "spend_window_rollups",
+    "spend_budget_overrides",
     "session_handles",
     "recording_summaries",
     "manager_item_evaluations",
@@ -5501,6 +5506,7 @@ impl DefaultServerDependencies {
             // wake-up step when this is `None` so the Runner picks up
             // the change on its next poll instead.
             scheduled_tasks_wakeup_tx: None,
+            practice_resources: Default::default(),
             scheduled_tasks_clock: std::sync::Arc::new(
                 ah_scheduled_tasks_runtime::SystemClock::new(),
             ),

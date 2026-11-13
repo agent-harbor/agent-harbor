@@ -5,6 +5,8 @@
 //! checks below prove the requested open modes, not reproduction of Darwin's
 //! scheduler-dependent kernel defect on another OS.
 
+#[cfg(unix)]
+use ah_process_output::ReliableOutput;
 #[path = "../tests/support/mod.rs"]
 mod support;
 
@@ -328,8 +330,9 @@ fn publisher_lock_unix_fifo_is_rejected_without_blocking() {
     }
     support::logged("publisher_lock_fifo_bounded", |log| {
         let temporary = tempfile::tempdir()?;
-        let output =
-            std::process::Command::new("mkfifo").arg(temporary.path().join(LOCK)).output()?;
+        let output = std::process::Command::new("mkfifo")
+            .arg(temporary.path().join(LOCK))
+            .reliable_output()?;
         log.write_all(&output.stdout)?;
         log.write_all(&output.stderr)?;
         assert!(output.status.success(), "real FIFO fixture creation failed");

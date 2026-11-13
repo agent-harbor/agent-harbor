@@ -72,3 +72,6 @@ tempfile = "3.8"
 
 # Regex for pattern matching verification
 regex = "1.10"
+
+[dev-dependencies]
+ah-process-output = { workspace = true }

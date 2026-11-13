@@ -14,6 +14,7 @@ use agent_matrix_stuck_commands::{
     runner::AgentMatrixRunner,
     verification::{AH_ANTI_HALT_MARKER, FeedbackVerification, VerificationResult},
 };
+use ah_process_output::ReliableOutput;
 use ah_scenario_format::Scenario;
 use anyhow::{Context, Result};
 use std::path::PathBuf;
@@ -35,7 +36,7 @@ fn scenarios_dir() -> PathBuf {
 fn assert_agy_binary_available() {
     let output = std::process::Command::new(AgentType::AntiGravity.binary_name())
         .arg("--version")
-        .output()
+        .reliable_output()
         .with_context(|| {
             format!(
                 "{} must be on PATH for M14 AntiGravity anti-halting coverage",

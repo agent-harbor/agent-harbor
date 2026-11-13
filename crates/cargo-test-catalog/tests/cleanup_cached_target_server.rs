@@ -6,6 +6,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::{ReliableOutput, ReliableWaitWithOutput};
 use anyhow::{Context, Result};
 use std::fs;
 use std::io::Write as _;
@@ -33,7 +34,7 @@ fn worktree_hash(root: &Path) -> Result<String> {
         .context("md5sum stdin was unavailable")?
         .write_all(root.as_os_str().as_encoded_bytes())
         .context("write workspace path to md5sum")?;
-    let output = child.wait_with_output().context("wait for md5sum")?;
+    let output = child.reliable_wait_with_output().context("wait for md5sum")?;
     anyhow::ensure!(output.status.success(), "md5sum failed: {output:?}");
     Ok(String::from_utf8(output.stdout)
         .context("md5sum output is UTF-8")?
@@ -104,7 +105,7 @@ fn run_regression(root: &Path, log_path: &Path) -> Result<()> {
         .env("AH_TEST_TMPDIR", format!("/home/test/.aht-{hash}/run-123"))
         .env("CARGO_TARGET_DIR", &target_root_input)
         .current_dir(root)
-        .output()
+        .reliable_output()
         .context("run cleanup-test-processes dry run")?;
     fs::write(
         log_path,

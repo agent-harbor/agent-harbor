@@ -24,6 +24,15 @@ use crate::binary_resolver::{LaunchResolution, launch_resolution, resolve_launch
 /// path the agent record is written to.
 pub const AGENT_FILE_ENV: &str = "AH_RUNNER_AGENT_FILE";
 
+/// The environment variable that tells a launch its executable is **pinned**
+/// through the agent's launch override (a rollback runs the previous
+/// executable, `specs/Live-Upgrades.md` § Failure and rollback): its value is
+/// what the override held before the pin, empty when it was not set. The
+/// launch then records the pinned file as what runs and the original as the
+/// input a new launch resolves from, so the session's pending-upgrade check
+/// still sees a newer executable than the one it was rolled back to.
+pub const AGENT_PIN_ORIGINAL_ENV: &str = "AH_RUNNER_AGENT_PIN_ORIGINAL";
+
 /// The identity of an executable file: what tells an install that overwrote
 /// the same path (`npm i -g` behind a stable `cli.js`, `cargo install`) from
 /// the file a session started.
@@ -398,7 +407,22 @@ pub fn record_this_launch(agent: AgentSoftware, version: Option<String>) {
         return;
     }
     let record = launch_resolution(agent).and_then(|resolution| {
-        AgentRecord::resolve(agent, ResolutionInputs::of_process(&resolution), version)
+        let mut inputs = ResolutionInputs::of_process(&resolution);
+        match std::env::var_os(AGENT_PIN_ORIGINAL_ENV) {
+            // Pinned: what runs is what the override names; a new launch would
+            // resolve from what the override held before.
+            Some(original) => {
+                let pinned = inputs.override_value.take();
+                inputs.override_value = Some(original).filter(|value| !value.is_empty());
+                AgentRecord::resolve_spawned(
+                    agent,
+                    inputs,
+                    pinned.as_deref().map(Path::new),
+                    version,
+                )
+            }
+            None => AgentRecord::resolve(agent, inputs, version),
+        }
     });
     let bytes = match &record {
         Some(record) => serde_json::to_vec_pretty(record).map_err(std::io::Error::other),
@@ -610,6 +634,48 @@ mod tests {
         assert!(AgentRecord::read(&file).is_err());
         record_this_launch(AgentSoftware::Claude, None);
         assert!(AgentRecord::read(&file).is_err(), "claimed once");
+    }
+
+    /// A rollback pins the previous executable through the launch override and
+    /// names the override it hides: the launch records the pinned file as what
+    /// runs, and the hidden input as what a new launch resolves from, so the
+    /// session still sees a newer executable as pending.
+    #[test]
+    fn a_pinned_launch_records_the_pin_as_what_runs_and_the_original_as_the_input() {
+        use crate::test_support::EnvVarGuard;
+        let dir = tempfile::tempdir().unwrap();
+        let previous = dir.path().join("claude-previous");
+        stub(&previous, "#!/bin/sh\n");
+        let newer = dir.path().join("claude-newer");
+        stub(&newer, "#!/bin/sh\n# newer\n");
+        let file = dir.path().join("s.agent.json");
+        let _pin = EnvVarGuard::set("AH_CLAUDE_BINARY", previous.to_str().unwrap());
+        let _original = EnvVarGuard::set(AGENT_PIN_ORIGINAL_ENV, newer.to_str().unwrap());
+        let _named = EnvVarGuard::set(AGENT_FILE_ENV, file.to_str().unwrap());
+        create_claim(&file).unwrap();
+        record_this_launch(AgentSoftware::Claude, None);
+        let record = AgentRecord::read(&file).expect("the pinned launch recorded itself");
+        assert_eq!(record.executable, previous, "what runs is the pin");
+        assert_eq!(
+            record.resolution.override_value.as_deref(),
+            newer.to_str(),
+            "a new launch resolves from what the pin hid"
+        );
+        assert_eq!(
+            record.new_launch(),
+            NewLaunch::Changed {
+                executable: newer.clone()
+            },
+            "so the newer executable is still pending"
+        );
+
+        // An empty original is a launch override that was not set.
+        let _unset = EnvVarGuard::set(AGENT_PIN_ORIGINAL_ENV, "");
+        create_claim(&file).unwrap();
+        record_this_launch(AgentSoftware::Claude, None);
+        let record = AgentRecord::read(&file).unwrap();
+        assert_eq!(record.executable, previous);
+        assert_eq!(record.resolution.override_value, None);
     }
 
     /// A store deduplicated with hard links keeps a Nix path the same file;

@@ -34,6 +34,7 @@ fn rows() -> Vec<ScheduledTaskRow> {
             next_fire_at: Some("2026-06-11T01:00:00Z".to_string()),
             last_fire_at: Some("2026-06-11T00:00:00Z".to_string()),
             last_run_state: Some("Succeeded".to_string()),
+            managed_by: None,
         },
         ScheduledTaskRow {
             id: "stk-nightly".to_string(),
@@ -42,6 +43,7 @@ fn rows() -> Vec<ScheduledTaskRow> {
             next_fire_at: None,
             last_fire_at: Some("2026-06-10T02:00:00Z".to_string()),
             last_run_state: Some("Succeeded".to_string()),
+            managed_by: None,
         },
     ]
 }
@@ -242,7 +244,65 @@ fn dashboard_set_scheduled_tasks_rows_preserves_selection_when_possible() {
         next_fire_at: None,
         last_fire_at: None,
         last_run_state: None,
+        managed_by: None,
     }];
     vm.set_scheduled_tasks_rows(trimmed);
     assert_eq!(vm.scheduled_tasks_selected_row().unwrap().id, "stk-other");
+}
+
+/// Enabled-Practices EP5: a practice-owned row renders as managed by its
+/// practice, and a refused action (the server refusing to delete an owned
+/// task) is kept as the view's notice until an action succeeds; reopening
+/// the view clears it. The refusal text is what the REST-backed API answers
+/// (`RestScheduledTasksApi`, exercised against a real server by
+/// `e2e_practices_schedule_owned_edit_refusals`).
+#[test]
+fn tui_scheduled_tasks_view_relays_a_refusal_and_marks_managed_rows() {
+    let mut managed = rows();
+    managed[0].managed_by = Some("Fixture practice".to_string());
+    let area = Rect::new(0, 0, 140, 6);
+    let mut buf = Buffer::empty(area);
+    render_list(&managed, 0, area, &mut buf);
+    let dump = dump_buffer(&buf);
+    assert!(
+        dump.contains("managed by practice Fixture practice"),
+        "{dump}"
+    );
+    assert!(
+        !dump
+            .lines()
+            .filter(|l| l.contains("nightly-vacuum"))
+            .any(|l| l.contains("managed")),
+        "a manual row is not marked: {dump}"
+    );
+
+    let mut vm = common::build_view_model();
+    vm.open_scheduled_tasks(managed);
+    let refusal = "this scheduled task is managed by practice Fixture practice (Extension \
+                   'fixture-practice', part 'digest'): it cannot be deleted";
+    assert!(!vm.record_scheduled_task_outcome(Err(refusal.to_string())));
+    assert_eq!(vm.scheduled_tasks_notice.as_deref(), Some(refusal));
+    assert!(
+        vm.record_scheduled_task_outcome(Ok(true)),
+        "a success asks for a refresh"
+    );
+    assert_eq!(
+        vm.scheduled_tasks_notice, None,
+        "a success clears the notice"
+    );
+    vm.record_scheduled_task_outcome(Err(refusal.to_string()));
+    vm.open_scheduled_tasks(rows());
+    assert_eq!(
+        vm.scheduled_tasks_notice, None,
+        "reopening the view clears the notice"
+    );
+
+    let area = Rect::new(0, 0, 140, 5);
+    let mut buf = Buffer::empty(area);
+    ah_tui::scheduled_tasks::render_footer(Some(refusal), area, &mut buf);
+    let dump = dump_buffer(&buf);
+    assert!(
+        dump.contains("refused") && dump.contains("fixture-practice"),
+        "{dump}"
+    );
 }

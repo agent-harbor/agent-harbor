@@ -18,6 +18,7 @@ use ah_fs_snapshots_daemon::client::DaemonClient;
 use ah_fs_snapshots_daemon::types::{
     ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE, ZfsResourceIdentity, ZfsResourcePolicy,
 };
+use ah_process_output::ReliableOutput;
 use anyhow::{Context, Result};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -60,7 +61,7 @@ impl ZfsCommandRunner for SystemZfsCommandRunner {
     fn run(&self, args: &[&str]) -> Result<ZfsCommandOutput> {
         let output = Command::new("zfs")
             .args(args)
-            .output()
+            .reliable_output()
             .with_context(|| format!("failed to invoke zfs {}", args.join(" ")))?;
         Ok(ZfsCommandOutput {
             success: output.status.success(),
@@ -443,7 +444,7 @@ impl ZfsHarnessEnvironment {
         let output = Command::new("df")
             .arg("-B1")
             .arg(mount_point)
-            .output()
+            .reliable_output()
             .context("failed to invoke df")?;
         if !output.status.success() {
             return Ok(0);
@@ -534,7 +535,7 @@ fn zfs_dataset_exists(dataset: &str) -> bool {
 }
 
 fn zfs_list_pools() -> Vec<String> {
-    let output = match Command::new("zpool").args(["list", "-H", "-o", "name"]).output() {
+    let output = match Command::new("zpool").args(["list", "-H", "-o", "name"]).reliable_output() {
         Ok(out) if out.status.success() => out,
         _ => return Vec::new(),
     };
@@ -553,7 +554,7 @@ pub fn get_zfs_test_mount_point() -> Result<PathBuf> {
 
     let output = Command::new("zfs")
         .args(["get", "-H", "-o", "value", "mountpoint", &dataset])
-        .output()
+        .reliable_output()
         .context("failed to query ZFS mountpoint")?;
 
     if !output.status.success() {
@@ -578,7 +579,7 @@ pub fn get_zfs_test_mount_point() -> Result<PathBuf> {
     // Verify the dataset is actually mounted
     let mounted_output = Command::new("zfs")
         .args(["get", "-H", "-o", "value", "mounted", &dataset])
-        .output()
+        .reliable_output()
         .context("failed to query ZFS mounted status")?;
 
     if mounted_output.status.success() {
@@ -1000,7 +1001,7 @@ impl TestZfsChildDataset {
         let output = Command::new("df")
             .arg("-B1")
             .arg(&self.mount_point)
-            .output()
+            .reliable_output()
             .context("failed to invoke df")?;
         if !output.status.success() {
             return Ok(0);
@@ -1143,8 +1144,14 @@ pub fn zfs_is_root() -> bool {
 
 /// Check whether the ZFS tooling is present on the PATH.
 pub fn zfs_available() -> bool {
-    Command::new("which").arg("zfs").output().is_ok_and(|o| o.status.success())
-        && Command::new("which").arg("zpool").output().is_ok_and(|o| o.status.success())
+    Command::new("which")
+        .arg("zfs")
+        .reliable_output()
+        .is_ok_and(|o| o.status.success())
+        && Command::new("which")
+            .arg("zpool")
+            .reliable_output()
+            .is_ok_and(|o| o.status.success())
 }
 
 #[cfg(test)]

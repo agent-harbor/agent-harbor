@@ -10,6 +10,7 @@
 // Each test binary uses a different subset of the fixtures.
 #![allow(dead_code)]
 
+use ah_process_output::ReliableOutput;
 pub use std::net::SocketAddr;
 pub use std::path::{Path, PathBuf};
 pub use std::process::{Child, Command, Stdio};
@@ -745,7 +746,7 @@ impl ProxySetup {
             .args(["serve-remote", "rotate-ca", "--state-dir"])
             .arg(&self.state_dir)
             .args(["--public-name", PUBLIC_NAME])
-            .output()
+            .reliable_output()
             .expect("run rotate-ca");
         log.line(format!(
             "rotate-ca: {} stdout={} stderr={}",

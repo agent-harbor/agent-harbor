@@ -29,6 +29,7 @@
 
 #![cfg(target_os = "linux")]
 
+use ah_process_output::ReliableOutput;
 #[path = "common/host_zfs_isolation.rs"]
 mod host_zfs_isolation;
 
@@ -48,7 +49,7 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         for name in self.clones.iter().chain(&self.snapshots) {
             if exists(name) {
-                let _ = Command::new("zfs").args(["destroy", name]).output();
+                let _ = Command::new("zfs").args(["destroy", name]).reliable_output();
             }
         }
     }
@@ -57,13 +58,13 @@ impl Drop for Fixture {
 fn exists(name: &str) -> bool {
     Command::new("zfs")
         .args(["list", "-H", "-o", "name", "-t", "all", name])
-        .output()
+        .reliable_output()
         .is_ok_and(|output| output.status.success())
 }
 
 /// `zfs` with `args`, failing the test with its stderr.
 fn zfs(args: &[&str], log: &mut std::fs::File) {
-    let output = Command::new("zfs").args(args).output().expect("run zfs");
+    let output = Command::new("zfs").args(args).reliable_output().expect("run zfs");
     let _ = writeln!(log, "zfs {args:?}: {output:?}");
     assert!(
         output.status.success(),
@@ -185,7 +186,7 @@ fn gc_reaps_an_orphaned_ephemeral_origin_and_keeps_every_other_snapshot() {
             "AH_FS_SNAPSHOTS_DAEMON_SOCKET",
             host_zfs_isolation::isolated_snapshots_socket(),
         )
-        .output()
+        .reliable_output()
         .expect("run ah gc zfs-snapshots");
     let _ = writeln!(
         log,

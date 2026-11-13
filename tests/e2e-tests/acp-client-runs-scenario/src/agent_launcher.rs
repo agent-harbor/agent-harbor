@@ -13,6 +13,7 @@ use crate::agent_types::AgentType;
 use crate::config_gen;
 use crate::workspace_binaries;
 use ah_core::agent_paths::{GOOSE_PATH_ROOT_ENV_VAR, goose_isolated_home_env};
+use ah_process_output::ReliableOutput;
 use anyhow::{Context, Result};
 
 /// Minimal `config.toml` for non-interactive Grok synthetic HOME launches (M7).
@@ -1304,7 +1305,7 @@ fn parse_claude_version(output: &str) -> Option<(u32, u32, u32)> {
 }
 
 fn claude_version_at_least(path: &Path, min: (u32, u32, u32)) -> bool {
-    let Ok(output) = std::process::Command::new(path).arg("--version").output() else {
+    let Ok(output) = std::process::Command::new(path).arg("--version").reliable_output() else {
         return false;
     };
     let Ok(s) = std::str::from_utf8(&output.stdout) else {

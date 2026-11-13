@@ -22,6 +22,7 @@
 //! This implementation internally uses WezTerm's terminology (tabs) but exposes
 //! the Multiplexer trait interface (windows), performing the necessary translation.
 
+use ah_process_output::ReliableOutput;
 use std::process::Command;
 
 use crate::utils::{build_env_wrapped_command, sanitize_command_for_logging};
@@ -186,7 +187,7 @@ impl WezTermMultiplexer {
             .arg("cli")
             .arg("--prefer-mux")
             .arg("list")
-            .output()
+            .reliable_output()
             .map_err(|e| MuxError::Other(format!("CLI test failed: {}", e)))?;
 
         if !output.status.success() {
@@ -242,7 +243,7 @@ impl WezTermMultiplexer {
                 .arg("list")
                 .arg("--format")
                 .arg("json")
-                .output()
+                .reliable_output()
                 .map_err(|e| {
                     error!("Failed to execute wezterm cli list command: {}", e);
                     MuxError::Other(format!("Failed to list wezterm entities: {}", e))
@@ -334,7 +335,7 @@ impl WezTermMultiplexer {
             .arg("--window-id")
             .arg(window)
             .arg(title)
-            .output()
+            .reliable_output()
             .map_err(|e| {
                 error!("Failed to set WezTerm window title: {}", e);
                 MuxError::Other(format!("Failed to set wezterm window title: {}", e))
@@ -367,7 +368,7 @@ impl WezTermMultiplexer {
             .arg("--tab-id")
             .arg(&tab_id)
             .arg(title)
-            .output()
+            .reliable_output()
             .map_err(|e| {
                 error!("Failed to set WezTerm tab title: {}", e);
                 MuxError::Other(format!("Failed to set wezterm tab title: {}", e))
@@ -392,7 +393,7 @@ impl WezTermMultiplexer {
             .arg("kill-pane")
             .arg("--pane-id")
             .arg(pane)
-            .output()
+            .reliable_output()
             .map_err(|e| {
                 error!("Failed to kill WezTerm pane: {}", e);
                 MuxError::Other(format!("Failed to kill wezterm pane: {}", e))
@@ -433,7 +434,7 @@ impl WezTermMultiplexer {
             .arg("activate-tab")
             .arg("--tab-id")
             .arg(&tab_id)
-            .output()
+            .reliable_output()
             .map_err(|e| {
                 error!(
                     "Failed to activate WezTerm tab '{}' for pane '{}': {}",
@@ -534,7 +535,7 @@ impl WezTermMultiplexer {
         }
 
         debug!("Executing: {}", sanitize_command_for_logging(&cmd));
-        let output = cmd.output().map_err(|e| {
+        let output = cmd.reliable_output().map_err(|e| {
             error!("Failed to spawn WezTerm tab: {}", e);
             MuxError::Other(format!("Failed to spawn wezterm tab: {}", e))
         })?;
@@ -725,7 +726,7 @@ impl Multiplexer for WezTermMultiplexer {
         cmd.arg("--").arg("bash").arg("-lc").arg(shell_command);
 
         debug!("Executing: {}", sanitize_command_for_logging(&cmd));
-        let output = cmd.output().map_err(|e| {
+        let output = cmd.reliable_output().map_err(|e| {
             error!("Failed to split WezTerm pane: {}", e);
             MuxError::Other(format!("Failed to split wezterm pane: {}", e))
         })?;
@@ -770,7 +771,7 @@ impl Multiplexer for WezTermMultiplexer {
             .arg(cmd);
 
         debug!("Sending command text: {:?}", command);
-        let output = command.output().map_err(|e| {
+        let output = command.reliable_output().map_err(|e| {
             error!("Failed to send command to WezTerm pane '{}': {}", pane, e);
             MuxError::Other(format!("Failed to send command to wezterm: {}", e))
         })?;
@@ -794,7 +795,7 @@ impl Multiplexer for WezTermMultiplexer {
             .arg(pane)
             .arg("\r");
 
-        let enter_output = enter_command.output().map_err(|e| {
+        let enter_output = enter_command.reliable_output().map_err(|e| {
             error!(
                 "Failed to send carriage return to WezTerm pane '{}': {}",
                 pane, e
@@ -831,7 +832,7 @@ impl Multiplexer for WezTermMultiplexer {
             .arg(text);
 
         debug!("Executing: {}", sanitize_command_for_logging(&command));
-        let output = command.output().map_err(|e| {
+        let output = command.reliable_output().map_err(|e| {
             error!("Failed to send text to WezTerm pane '{}': {}", pane, e);
             MuxError::Other(format!("Failed to send text to wezterm: {}", e))
         })?;
@@ -867,7 +868,7 @@ impl Multiplexer for WezTermMultiplexer {
             .arg("activate-pane")
             .arg("--pane-id")
             .arg(pane)
-            .output()
+            .reliable_output()
             .map_err(|e| {
                 error!("Failed to activate WezTerm pane '{}': {}", pane, e);
                 MuxError::Other(format!("Failed to activate wezterm pane: {}", e))
@@ -1020,7 +1021,7 @@ impl TestMultiplexer for WezTermMultiplexer {
         let already_running = server_may_be_running
             && wezterm_command()
                 .args(["cli", "--prefer-mux", "list"])
-                .output()
+                .reliable_output()
                 .ok()
                 .is_some_and(|o| o.status.success());
 
@@ -1058,7 +1059,7 @@ impl TestMultiplexer for WezTermMultiplexer {
             let mut ready = false;
             while std::time::Instant::now() < deadline {
                 let list_check =
-                    wezterm_command().args(["cli", "--prefer-mux", "list"]).output().ok();
+                    wezterm_command().args(["cli", "--prefer-mux", "list"]).reliable_output().ok();
                 if list_check.is_some_and(|o| o.status.success()) {
                     ready = true;
                     break;
@@ -1077,7 +1078,7 @@ impl TestMultiplexer for WezTermMultiplexer {
         // mux-server and propagate it as an environment variable.
         let pane_id_output = wezterm_command()
             .args(["cli", "--prefer-mux", "list", "--format", "json"])
-            .output()
+            .reliable_output()
             .ok();
 
         let mut env_vars = Vec::new();
@@ -1102,7 +1103,7 @@ impl TestMultiplexer for WezTermMultiplexer {
         // Try to list all panes and kill them
         if let Ok(output) = wezterm_command()
             .args(["cli", "--prefer-mux", "list", "--format", "json"])
-            .output()
+            .reliable_output()
         {
             if let Ok(json_str) = String::from_utf8(output.stdout) {
                 if let Ok(json) = serde_json::from_str::<serde_json::Value>(&json_str) {
@@ -1123,7 +1124,7 @@ impl TestMultiplexer for WezTermMultiplexer {
                                                 "--window-id",
                                                 &window_id.to_string(),
                                             ])
-                                            .output();
+                                            .reliable_output();
                                     }
                                 }
                             }
@@ -1416,8 +1417,10 @@ mod tests {
                     break;
                 }
                 if std::path::Path::new(&socket_path).exists() {
-                    let probe =
-                        wezterm_command().args(["cli", "--prefer-mux", "list"]).output().ok();
+                    let probe = wezterm_command()
+                        .args(["cli", "--prefer-mux", "list"])
+                        .reliable_output()
+                        .ok();
                     if probe.is_some_and(|o| o.status.success()) {
                         ready = true;
                         break;
@@ -1455,7 +1458,7 @@ mod tests {
         if !crate::detection::is_in_wezterm() {
             let pane_id = wezterm_command()
                 .args(["cli", "list", "--format", "json"])
-                .output()
+                .reliable_output()
                 .ok()
                 .and_then(|output| {
                     if output.status.success() {
@@ -1520,7 +1523,7 @@ mod tests {
             if Path::new(socket).exists() {
                 let mut probe = Command::new("wezterm");
                 configure_wezterm_child_environment(&mut probe, Some(socket), Some(runtime_dir));
-                match probe.args(["cli", "--prefer-mux", "list"]).output() {
+                match probe.args(["cli", "--prefer-mux", "list"]).reliable_output() {
                     Ok(output) if output.status.success() => {
                         let _ = writeln!(log, "ready: socket={socket} runtime={runtime_dir}");
                         return true;
@@ -1567,16 +1570,15 @@ mod tests {
             "starting concurrent WezTerm runtime isolation regression"
         )
         .expect("write regression log header");
-        let version =
-            Command::new("wezterm-mux-server")
-                .arg("--version")
-                .output()
-                .unwrap_or_else(|err| {
-                    panic!(
-                        "wezterm-mux-server must be available: {err}; log={}",
-                        log_path.display()
-                    )
-                });
+        let version = Command::new("wezterm-mux-server")
+            .arg("--version")
+            .reliable_output()
+            .unwrap_or_else(|err| {
+                panic!(
+                    "wezterm-mux-server must be available: {err}; log={}",
+                    log_path.display()
+                )
+            });
         assert!(
             version.status.success(),
             "wezterm-mux-server --version failed with {}; log={}",

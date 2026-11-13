@@ -15,6 +15,7 @@ name = "loop-driver-poc"
 path = "src/main.rs"
 
 [dependencies]
+ah-process-output = { workspace = true }
 
 # AH dependencies
 ah-agents = { workspace = true }

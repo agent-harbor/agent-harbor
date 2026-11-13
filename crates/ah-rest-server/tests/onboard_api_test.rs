@@ -515,6 +515,9 @@ mod mock_vault_relay;
 #[path = "common/mod.rs"]
 mod common;
 
+// Most helpers and imports serve only the unix-only sign-in status test;
+// gating each would split the shared import list.
+#[cfg_attr(not(unix), allow(dead_code, unused_imports))]
 mod vault_sync {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;

@@ -37,6 +37,7 @@
 #![cfg(all(unix, debug_assertions))]
 #![allow(clippy::disallowed_methods)] // tests write diagnostics to their logs
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -103,7 +104,7 @@ impl Sandbox {
         if let Some(path) = script {
             command.env("AH_TEST_HEALTH_FAKE_GRANTS", path);
         }
-        command.output().expect("spawn ah")
+        command.reliable_output().expect("spawn ah")
     }
 }
 

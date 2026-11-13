@@ -3,6 +3,7 @@
 
 //! Shared data types for the onboarding flow.
 
+use ah_process_output::ReliableOutput;
 use serde::{Deserialize, Serialize};
 
 /// A terminal multiplexer detected on the local system.
@@ -188,7 +189,7 @@ impl OnboardingState {
 
         let fskit_activated = std::process::Command::new("pluginkit")
             .args(["-m", "-p", "com.apple.fskit.fsmodule"])
-            .output()
+            .reliable_output()
             .map(|out| {
                 String::from_utf8_lossy(&out.stdout)
                     .contains("com.agentharbor.AgentHarbor.AgentHarborFS")

@@ -31,6 +31,9 @@
 
 #![allow(clippy::print_stderr)]
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write as _;
@@ -1015,6 +1018,7 @@ impl<T: Ord> TapSort for Vec<T> {
 /// releases org B's lease, registry entry, presence row and session route,
 /// and leaves org A's connected, renewed and routed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn two_orgs_share_one_executor_id_on_one_hosted_gateway() {
     let mut log = TestLog::new("two-orgs-one-gateway");
     let ca = generate_test_ca();
@@ -1269,6 +1273,7 @@ async fn two_orgs_share_one_executor_id_on_one_hosted_gateway() {
 /// the gateway replaces org A's rows only. A later heartbeat with the new
 /// hash is quiet. Org B's inventory is untouched throughout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn hosted_heartbeat_diff_and_reannounce_touch_only_their_own_org() {
     let mut log = TestLog::new("hosted-heartbeat-features");
     let ca = generate_test_ca();
@@ -1434,6 +1439,7 @@ async fn local_database() -> (Arc<Database>, tempfile::TempDir) {
 /// feature's health in place, the gateway recomputes the hash, and nothing is
 /// re-announced.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::parallel(env)]
 async fn feature_health_diff_in_place() {
     let mut log = TestLog::new("feature-health-diff-in-place");
     let ca = generate_test_ca();
@@ -1492,6 +1498,7 @@ async fn feature_health_diff_in_place() {
 /// stored inventory's is answered with a `FeaturesReannounceRequest`, the
 /// executor's reply replaces the inventory, and subsequent heartbeats match.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::parallel(env)]
 async fn heartbeat_hash_mismatch_triggers_reannounce() {
     let mut log = TestLog::new("heartbeat-hash-mismatch-triggers-reannounce");
     let ca = generate_test_ca();
@@ -1530,6 +1537,7 @@ async fn heartbeat_hash_mismatch_triggers_reannounce() {
 /// it holds the lease while the executor is connected, renews it, and
 /// releases it on disconnect.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::parallel(env)]
 async fn local_gateway_leases_by_the_fleet_tenant_and_releases_on_disconnect() {
     let mut log = TestLog::new("local-lease");
     let ca = generate_test_ca();
@@ -1595,6 +1603,7 @@ async fn local_gateway_leases_by_the_fleet_tenant_and_releases_on_disconnect() {
 /// the serial the executor presented is revoked, the gateway closes the
 /// connection within one periodic re-check, without waiting for a reconnect.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::parallel(env)]
 async fn a_local_gateway_closes_a_revoked_svids_live_connection() {
     let mut log = TestLog::new("local-revoked-live-connection");
     let ca = generate_test_ca();
@@ -1665,6 +1674,7 @@ async fn ask(connection: &quinn::Connection, message: &ControlMessage) -> Option
 /// token; the workstation access point applies the same scope as a hosted
 /// gateway.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::parallel(env)]
 async fn a_session_scoped_identity_gets_tokens_only_for_its_own_session() {
     use ah_connectivity::control_messages::{IssueRecordingUploadToken, IssueSessionImportToken};
     let mut log = TestLog::new("session-scoped-tokens");
@@ -1806,10 +1816,31 @@ impl ah_cli::server::enrollment_pool::Connector for IdentityDirConnector {
     }
 }
 
+/// Run a [`LocalDaemon`] test on a runtime of its own, shut down before the
+/// environment is put back: the pool's connection tasks resolve the daemon
+/// database from `AH_DAEMON_DB_PATH` for as long as they run, and one still
+/// running once the environment was restored opened the developer's.
+fn run_local_daemon_test(body: impl std::future::Future<Output = ()>) {
+    let _env = env_snapshot::EnvSnapshot::take();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("the test's runtime");
+    runtime.block_on(body);
+    runtime.shutdown_timeout(Duration::from_secs(10));
+}
+
 /// A workstation hub (SQLite) with the production local gateway and its
 /// enrollment endpoint, and the production enrollment pool running one
 /// bootstrap-redeemed enrollment against it: a personal or BYO executor, as
 /// its daemon runs it. SVIDs the hub issues live `svid_ttl_secs`.
+///
+/// The pool keeps its executor-local durable state (the epoch fence and
+/// command journal) in the daemon database it resolves itself, which
+/// [`LocalDaemon::start`] points into the state directory with
+/// `AH_DAEMON_DB_PATH`: a test that starts one is `serial(env)` and runs
+/// through [`run_local_daemon_test`].
 struct LocalDaemon {
     gateway: Gateway,
     database: Arc<Database>,
@@ -1925,6 +1956,8 @@ impl LocalDaemon {
             .await
             .expect("the enrollment response");
         let state_dir = tempfile::tempdir().expect("the daemon's state directory");
+        // Without it the pool opened the developer's own daemon database.
+        std::env::set_var("AH_DAEMON_DB_PATH", state_dir.path().join("daemon.sqlite"));
         let daemon_dir = state_dir.path().join("enrollment-daemon");
         let identity_dir = daemon_dir.join("local");
         std::fs::create_dir_all(&identity_dir).expect("the identity directory");
@@ -1993,8 +2026,15 @@ impl LocalDaemon {
 /// issues SVIDs living 12 seconds. Over more than three lifetimes the daemon
 /// renews by itself, the gateway adopts each renewed serial, and the one
 /// connection it dialled stays up: no reconnect, no closed handler.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_local_daemon_renews_its_svid_and_stays_connected_past_its_lifetime() {
+#[test]
+#[serial_test::serial(env)]
+fn a_local_daemon_renews_its_svid_and_stays_connected_past_its_lifetime() {
+    run_local_daemon_test(
+        a_local_daemon_renews_its_svid_and_stays_connected_past_its_lifetime_body(),
+    );
+}
+
+async fn a_local_daemon_renews_its_svid_and_stays_connected_past_its_lifetime_body() {
     const SVID_TTL_SECS: i64 = 12;
     const RUN_FOR: Duration = Duration::from_secs(40);
     let mut log = TestLog::new("local-daemon-renews");
@@ -2113,8 +2153,15 @@ async fn a_local_daemon_renews_its_svid_and_stays_connected_past_its_lifetime() 
 /// sessions as can become root, and the production gateway persists the label
 /// with the rest of the executor's feature inventory, which is what the
 /// executor listing reads. The label is this host's own probe's answer.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_daemons_hello_reports_whether_its_session_account_can_become_root() {
+#[test]
+#[serial_test::serial(env)]
+fn a_daemons_hello_reports_whether_its_session_account_can_become_root() {
+    run_local_daemon_test(
+        a_daemons_hello_reports_whether_its_session_account_can_become_root_body(),
+    );
+}
+
+async fn a_daemons_hello_reports_whether_its_session_account_can_become_root_body() {
     use ah_domain_types::executor_features::session_root::{FEATURE, SessionRootReport};
 
     let mut log = TestLog::new("hello-session-root");

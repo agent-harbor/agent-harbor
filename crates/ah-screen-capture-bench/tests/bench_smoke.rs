@@ -36,6 +36,7 @@
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use ah_process_output::ReliableOutput;
     use std::collections::BTreeSet;
     use std::io::Read as _;
     use std::path::Path;
@@ -65,7 +66,7 @@ mod linux {
         for tool in ["guiassert", "Xvfb", "ffmpeg", "python3"] {
             let found = Command::new("sh")
                 .args(["-c", &format!("command -v {tool}")])
-                .output()
+                .reliable_output()
                 .map(|o| o.status.success())
                 .unwrap_or(false);
             if !found {
@@ -77,7 +78,7 @@ mod linux {
                 "-c",
                 "import gi; gi.require_version('Gtk', '4.0'); from gi.repository import Gtk",
             ])
-            .output()
+            .reliable_output()
             .map(|o| o.status.success())
             .unwrap_or(false);
         (!gtk).then(|| "python3 has no GTK 4 bindings (enter the Nix dev shell)".to_string())
@@ -250,13 +251,14 @@ mod linux {
 #[cfg(not(target_os = "linux"))]
 #[test]
 fn bench_screen_capture_reports_pending_on_unmeasured_platforms() {
+    use ah_process_output::ReliableOutput;
     use ah_screen_capture_bench::report::{Outcome, Report};
 
     let dir = tempfile::tempdir().unwrap();
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_ah-screen-capture-bench"))
         .args(["--duration", "2s", "--out-dir"])
         .arg(dir.path())
-        .output()
+        .reliable_output()
         .expect("run the benchmark");
     assert!(
         output.status.success(),

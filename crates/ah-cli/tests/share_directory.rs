@@ -33,6 +33,7 @@
 
 #![allow(clippy::disallowed_methods)] // Tests print diagnostics.
 
+use ah_process_output::ReliableOutput;
 use std::collections::BTreeMap;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -201,7 +202,7 @@ fn run_ah(ah_home: &std::path::Path, passphrase: &str, args: &[&str]) -> (bool, 
         .env_remove("AH_REST_BASE_URL")
         .env_remove("AH_DAEMON_DB_PATH")
         .env("AH_VAULT_PASSPHRASE", passphrase)
-        .output()
+        .reliable_output()
         .expect("spawn ah");
     (
         output.status.success(),

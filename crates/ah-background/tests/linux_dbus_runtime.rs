@@ -11,6 +11,7 @@
 
 #![cfg(target_os = "linux")]
 
+use ah_process_output::ReliableOutput;
 use std::path::Path;
 use std::process::Command;
 
@@ -21,7 +22,7 @@ fn test_linux_preview_drives_real_dbus_watcher_without_runtime_panic() {
     let output = Command::new("python3")
         .arg(fixture)
         .arg(env!("CARGO_BIN_EXE_ah-background"))
-        .output()
+        .reliable_output()
         .expect("run the real private-desktop fixture through the dev shell");
     assert!(
         output.status.success(),

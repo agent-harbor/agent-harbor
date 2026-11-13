@@ -42,6 +42,7 @@
 
 #![allow(clippy::disallowed_methods)] // Tests print diagnostics.
 
+use ah_process_output::ReliableOutput;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -143,7 +144,7 @@ fn run_bootstrap(
     for (k, v) in string_envs {
         cmd.env(k, v);
     }
-    cmd.output().expect("spawn `ah server bootstrap-from-carrier`")
+    cmd.reliable_output().expect("spawn `ah server bootstrap-from-carrier`")
 }
 
 // ---------------------------------------------------------------------------
@@ -239,7 +240,11 @@ fn install_imds_firewall_script_check_syntax() {
     // install on stdout, which the test scrapes.
     let script = install_imds_firewall_script();
     assert!(script.exists(), "script missing: {}", script.display());
-    let out = Command::new("bash").arg(&script).arg("--check-syntax").output().expect("spawn");
+    let out = Command::new("bash")
+        .arg(&script)
+        .arg("--check-syntax")
+        .reliable_output()
+        .expect("spawn");
     assert_eq!(
         out.status.code(),
         Some(2),
@@ -280,7 +285,11 @@ fn install_imds_firewall_script_check_syntax() {
     );
 
     // Validate bash parses the file too (defense-in-depth).
-    let parse = Command::new("bash").arg("-n").arg(&script).output().expect("spawn bash -n");
+    let parse = Command::new("bash")
+        .arg("-n")
+        .arg(&script)
+        .reliable_output()
+        .expect("spawn bash -n");
     assert!(
         parse.status.success(),
         "bash -n rejected {}: {}",
@@ -293,7 +302,11 @@ fn install_imds_firewall_script_check_syntax() {
 fn scrub_azure_userdata_script_check_syntax() {
     let script = scrub_azure_userdata_script();
     assert!(script.exists(), "script missing: {}", script.display());
-    let out = Command::new("bash").arg(&script).arg("--check-syntax").output().expect("spawn");
+    let out = Command::new("bash")
+        .arg(&script)
+        .arg("--check-syntax")
+        .reliable_output()
+        .expect("spawn");
     assert_eq!(out.status.code(), Some(2), "expected --check-syntax exit 2");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(

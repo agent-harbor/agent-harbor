@@ -9,7 +9,8 @@ fixture `cargo metadata` documents: which packages a staged path selects, when
 the whole workspace is selected instead, and what selects nothing.
 `NonMemberPathDependencyTests` pin how a source of a crate outside the
 workspace selects the members that compile against it, through the working
-tree's `Cargo.lock`. `PromotionTests` pin the share of the lintable members at
+tree's `Cargo.lock`. `DevDependencyClosureTests` pin that a dev-dependency
+selects its user and the closure stops there. `PromotionTests` pin the share of the lintable members at
 which a narrow selection becomes the whole workspace. `HookConfigTests` pin
 that both clippy hooks see a change under `vendor/`. `LockChangeTests` pin how a staged `Cargo.lock` narrows the selection, on
 fixture lock texts and on git fixtures. `ClippyHookTests` run the real `clippy` hook from .pre-commit-config.yaml
@@ -65,9 +66,11 @@ SPARES: dict[str, dict[str, object]] = {f"spare{i}": {"dir": f"crates/spare{i}"}
 def fixture_metadata(root: Path, packages: dict[str, dict[str, object]]) -> dict[str, object]:
     """A `cargo metadata --no-deps` document for ``packages``.
 
-    Each value has ``dir`` (repository-relative), optional ``deps`` (names of
-    other members, depended on by path), optional ``registry_deps`` and optional
-    ``targets`` (repository-relative source paths; default ``<dir>/src/lib.rs``).
+    Each value has ``dir`` (repository-relative), optional ``deps``,
+    ``dev_deps`` and ``build_deps`` (names of other members, depended on by
+    path as a normal, dev- or build-dependency), optional ``registry_deps``
+    and optional ``targets`` (repository-relative source paths; default
+    ``<dir>/src/lib.rs``).
     """
 
     dirs = {name: str(spec["dir"]) for name, spec in packages.items()}
@@ -75,7 +78,9 @@ def fixture_metadata(root: Path, packages: dict[str, dict[str, object]]) -> dict
     for name, spec in packages.items():
         home = root / dirs[name]
         dependencies = [
-            {"name": dep, "kind": None, "path": str(root / dirs[dep])} for dep in spec.get("deps", [])
+            {"name": dep, "kind": kind, "path": str(root / dirs[dep])}
+            for field, kind in (("deps", None), ("dev_deps", "dev"), ("build_deps", "build"))
+            for dep in spec.get(field, [])
         ]
         dependencies += [
             {"name": dep, "kind": None, "source": "registry+https://github.com/rust-lang/crates.io-index"}
@@ -784,6 +789,61 @@ class PromotionTests(unittest.TestCase):
         selection = self.select("a", "l1", "l7", excludes=("l7", "l8"))
         self.assertEqual(selection.mode, "packages", selection)
         self.assertEqual(set(selection.packages), {"a", "b", "l1"})
+
+
+class DevDependencyClosureTests(unittest.TestCase):
+    """A dev-dependency selects its user, and the selection stops there.
+
+    A member's tests, examples and benches compile its dev-dependencies; its
+    library does not, so a change reaching a member only through one leaves
+    the library its own dependents compile unchanged. Following those edges
+    on, as the closure once did, tied the repository's core crates into one
+    cycle: a change to any of them selected the same 106 of 279 members
+    (issue #688).
+    """
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="clippy-scope-dev-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        # core <- lib <- app; harness dev-depends on lib and is depended on by
+        # suite; both depends on core and dev-depends on it; gen build-depends
+        # on core and is depended on by uses_gen; cli dev-depends on server,
+        # which dev-depends on cli (the shape of ah-cli and ah-rest-server).
+        specs: dict[str, dict[str, object]] = {
+            "core": {"dir": "crates/core"},
+            "lib": {"dir": "crates/lib", "deps": ["core"]},
+            "app": {"dir": "crates/app", "deps": ["lib"]},
+            "harness": {"dir": "crates/harness", "dev_deps": ["lib"]},
+            "suite": {"dir": "crates/suite", "deps": ["harness"]},
+            "both": {"dir": "crates/both", "deps": ["core"], "dev_deps": ["core"]},
+            "gen": {"dir": "crates/gen", "build_deps": ["core"]},
+            "uses_gen": {"dir": "crates/uses_gen", "deps": ["gen"]},
+            "cli": {"dir": "crates/cli", "dev_deps": ["server"]},
+            "server": {"dir": "crates/server", "dev_deps": ["cli"]},
+            "front": {"dir": "crates/front", "deps": ["cli"]},
+        }
+        specs.update({f"l{i}": {"dir": f"crates/l{i}"} for i in range(1, 13)})
+        self.packages = clippy_scope.packages_from_metadata(fixture_metadata(self.tmp, specs))
+
+    def closure(self, *seeds: str) -> set[str]:
+        return clippy_scope.reverse_closure(set(seeds), self.packages)
+
+    def test_a_dev_dependency_user_is_selected_and_its_dependents_are_not(self) -> None:
+        self.assertEqual(self.closure("lib"), {"lib", "app", "harness"})
+
+    def test_normal_and_build_dependents_propagate_and_dev_users_end_the_chain(self) -> None:
+        self.assertEqual(
+            self.closure("core"), {"core", "lib", "app", "harness", "both", "gen", "uses_gen"}
+        )
+
+    def test_a_dev_dependency_cycle_does_not_reach_the_dependents_of_its_members(self) -> None:
+        self.assertEqual(self.closure("server"), {"server", "cli"})
+        self.assertEqual(self.closure("cli"), {"cli", "server", "front"})
+
+    def test_the_selection_of_a_changed_source_follows_the_same_closure(self) -> None:
+        selection = clippy_scope.select(["crates/lib/src/lib.rs"], self.packages, (), self.tmp)
+        self.assertEqual(selection.mode, "packages", selection)
+        self.assertEqual(set(selection.packages), {"lib", "app", "harness"})
 
 
 class HookConfigTests(unittest.TestCase):

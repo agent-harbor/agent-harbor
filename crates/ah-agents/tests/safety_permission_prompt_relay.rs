@@ -29,6 +29,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableWaitWithOutput;
 use std::io::{BufReader, Write as _};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
@@ -191,7 +192,7 @@ fn over_the_relay(
         // Closing stdin is how Claude Code ends an MCP session, and it is what
         // makes the relay's own copy loop finish.
     }
-    let output = child.wait_with_output().expect("wait for the relay");
+    let output = child.reliable_wait_with_output().expect("wait for the relay");
     stop.store(true, Ordering::Relaxed);
     // Unblock `accept` for a host nobody connected to, then let the thread go.
     let _ = std::os::unix::net::UnixStream::connect(socket);

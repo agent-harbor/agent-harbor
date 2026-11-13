@@ -12,6 +12,7 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
+ah-process-output = { workspace = true }
 ah-server = { workspace = true, features = ["test-support"] }
 ah-test-paths = { workspace = true }
 anyhow = { workspace = true }

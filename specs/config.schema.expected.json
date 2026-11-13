@@ -1457,6 +1457,44 @@
         "null"
       ]
     },
+    "milestones": {
+      "additionalProperties": false,
+      "default": null,
+      "description": "`[milestones]` — how milestone properties drive execution.",
+      "properties": {
+        "complexity-tiers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "`:complexity:` value ⇒ tier name, as the operator defines it.\n\nKeys are matched case-insensitively (`Large` and `large` are the same annotation); values are passed through verbatim, because the tier vocabulary belongs to whoever wrote `agents[]` and this file has no business knowing which names are legal. A tier this maps to but the task does not declare is refused at spawn — see `ah_rest_server::placement`.",
+          "type": "object"
+        },
+        "spec-approval": {
+          "default": "required",
+          "description": "Per-entry specification approval policy (required when absent).",
+          "oneOf": [
+            {
+              "description": "Every non-editorial entry must record an operator approval.",
+              "enum": [
+                "required"
+              ],
+              "type": "string"
+            },
+            {
+              "description": "Report pending entries while permitting completion.",
+              "enum": [
+                "advisory"
+              ],
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "plugin-host": {
       "additionalProperties": false,
       "default": null,

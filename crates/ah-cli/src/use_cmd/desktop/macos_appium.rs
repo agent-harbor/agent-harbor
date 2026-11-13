@@ -939,6 +939,7 @@ pub async fn start_server(
     restart_count: u32,
     log_path: &std::path::Path,
 ) -> Result<AppiumServerRecord> {
+    use ah_process_output::ReliableOutput;
     use std::os::unix::process::CommandExt;
 
     let client = Mac2Client::new(endpoint);
@@ -981,7 +982,7 @@ pub async fn start_server(
     command.process_group(0);
 
     let launcher = command
-        .output()
+        .reliable_output()
         .with_context(|| format!("spawn Appium server from {}", appium.display()))?;
     if !launcher.status.success() {
         bail!(

@@ -203,6 +203,24 @@ impl ClaudeRegistration {
         found
     }
 
+    /// Every entry of a live process this host can check in `config_dir`'s
+    /// registry, as `(pid, session id)`, reading at most `limit` directory
+    /// entries: the session map of rule 3 of `specs/AHR-Event-Fusion.md`
+    /// § "Native Session Ownership Invariant", which asks which process runs
+    /// each new session.
+    #[must_use]
+    pub fn live_entries(config_dir: &Path, limit: usize) -> Vec<(u32, String)> {
+        let Ok(entries) = std::fs::read_dir(config_dir.join("sessions")) else {
+            return Vec::new();
+        };
+        entries
+            .map_while(Result::ok)
+            .take(limit)
+            .filter_map(|entry| Self::read(&entry.path()))
+            .map(|(registration, session_id)| (registration.pid, session_id))
+            .collect()
+    }
+
     /// The session the registered process runs now: `None` once its entry is
     /// gone, names another process, or its process is no longer live.
     #[must_use]
@@ -553,16 +571,59 @@ fn codex_writer_lock_owner(codex_home: &Path, thread_id: &str) -> Option<NativeS
 
 /// Rule 3: a process holding `transcript` open (Linux only).
 fn open_descriptor_owner(transcript: &Path) -> Option<u32> {
+    open_descriptor_holders_until(transcript, None, true).into_iter().next()
+}
+
+/// Every process this user may inspect that holds `path` open (Linux only;
+/// empty elsewhere).
+#[must_use]
+pub fn open_descriptor_holders(path: &Path) -> Vec<u32> {
+    open_descriptor_holders_until(path, None, false)
+}
+
+/// The processes among `pids` that hold `path` open (Linux only; empty
+/// elsewhere): the session map of an agent that keeps its session file open
+/// while it runs, asked of the agent's own processes only
+/// (`crate::session_watchers::session_attribution`), so that only their
+/// descriptors are read.
+#[must_use]
+pub fn open_descriptor_holders_among(
+    path: &Path,
+    pids: &std::collections::HashSet<u32>,
+) -> Vec<u32> {
+    open_descriptor_holders_until(path, Some(pids), false)
+}
+
+/// The processes holding `transcript` open, among `among` when given,
+/// stopping at the first one when `first_only`.
+fn open_descriptor_holders_until(
+    transcript: &Path,
+    among: Option<&std::collections::HashSet<u32>>,
+    first_only: bool,
+) -> Vec<u32> {
+    // Filled only where `/proc` lists descriptors.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut holders = Vec::new();
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::MetadataExt;
-        let target = std::fs::canonicalize(transcript).ok()?;
-        let identity = std::fs::metadata(&target).ok()?;
-        for process in std::fs::read_dir("/proc").ok()?.map_while(Result::ok) {
+        let Ok(target) = std::fs::canonicalize(transcript) else {
+            return holders;
+        };
+        let Ok(identity) = std::fs::metadata(&target) else {
+            return holders;
+        };
+        let Ok(processes) = std::fs::read_dir("/proc") else {
+            return holders;
+        };
+        'processes: for process in processes.map_while(Result::ok) {
             let Some(pid) = process.file_name().to_str().and_then(|name| name.parse::<u32>().ok())
             else {
                 continue;
             };
+            if among.is_some_and(|among| !among.contains(&pid)) {
+                continue;
+            }
             // Another account's descriptors are not readable; skipped.
             let Ok(descriptors) = std::fs::read_dir(process.path().join("fd")) else {
                 continue;
@@ -576,17 +637,20 @@ fn open_descriptor_owner(transcript: &Path) -> Option<u32> {
                 if std::fs::metadata(descriptor.path())
                     .is_ok_and(|open| open.dev() == identity.dev() && open.ino() == identity.ino())
                 {
-                    return Some(pid);
+                    holders.push(pid);
+                    if first_only {
+                        break 'processes;
+                    }
+                    continue 'processes;
                 }
             }
         }
-        None
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = transcript;
-        None
+        let _ = (transcript, among, first_only);
     }
+    holders
 }
 
 /// Rule 4: how long ago `transcript` was written, when that is less than
