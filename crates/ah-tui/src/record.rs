@@ -21473,7 +21473,21 @@ mod passthrough_otel_tests {
 
         let telemetry_emitter = emitter(&receiver);
         let mut args = super::session_metadata_tests::minimal_record_args();
-        args.command = "/bin/sh".to_string();
+        // The recorded command has to be one the command-trace shim can be
+        // injected into: the recorder refuses the injection into an image dyld
+        // would kill under an inserted library, and an agent started without
+        // the injection is handed no bridge socket at all. `/bin/sh` is such
+        // an image on macOS -- arm64e, run with pointer authentication
+        // (`exec_image_compat::injection_verdict`) -- so ask for the shell the
+        // session itself would be routed onto rather than naming one. Off
+        // macOS the routing answers `/bin/sh` unchanged, which is what keeps
+        // this test's Linux run exactly what it was.
+        let routing = ah_recorder::agent_shell::route_agent_shell(
+            std::path::Path::new("/bin/sh"),
+            std::env::var_os("PATH").as_deref(),
+        )
+        .expect("this host must have a shell the command-trace shim runs inside");
+        args.command = routing.shell.to_string_lossy().into_owned();
         args.args = vec!["-c".to_string(), script];
         args.headless = true;
         args.passthrough = true;
