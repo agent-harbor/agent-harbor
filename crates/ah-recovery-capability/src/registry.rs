@@ -20,11 +20,11 @@ use ah_domain_types::{AgentSoftware, AhrImportMode, WakeBehavior};
 use serde::Serialize;
 
 use crate::capability::{
-    ActiveExecutionProof, CompletionPredicate, CompletionProofKind, Containment, DanglingToolCalls,
-    Declared, DiscoveryMethod, DurableIdentity, IdentityKind, IncompatibilityPolicy,
-    InterruptedSubAgentResumeBehaviorData as Dangling, LiveUpgradeDeclaration, Materialization,
-    Operation, Operations, ProbeSpec, PromptTransport, RecoveryCapability, RequestHistory,
-    StateAuthority, TestDisposition,
+    ActiveExecutionProof, AhrImportDeclaration, CompletionPredicate, CompletionProofKind,
+    Containment, DanglingToolCalls, Declared, DiscoveryMethod, DurableIdentity, IdentityKind,
+    IncompatibilityPolicy, InterruptedSubAgentResumeBehaviorData as Dangling,
+    LiveUpgradeDeclaration, Materialization, Operation, Operations, ProbeSpec, PromptTransport,
+    RecoveryCapability, RequestHistory, StateAuthority, TestDisposition,
 };
 use crate::key::{Backend, CapabilityKey, VersionRange};
 use crate::recipe::{
@@ -525,6 +525,19 @@ fn dangling(software: AgentSoftware) -> DanglingToolCalls {
     DanglingToolCalls { behavior, evidence }
 }
 
+/// Declare the AHR import of a native entry (§7.3) and the target's own
+/// compaction behaviour, and bump the entry's revision by one: the revision
+/// before it recorded only the import mode (M2 P3, 2026-11-13). Call it after
+/// any other revision assignment of the entry.
+fn set_ahr_import(
+    entry: &mut RecoveryCapability,
+    mode: AhrImportMode,
+    target_compaction: Declared<String>,
+) {
+    entry.ahr_import = Some(AhrImportDeclaration::new(mode, target_compaction));
+    entry.revision += 1;
+}
+
 /// The conservative skeleton every entry starts from: nothing declared, the
 /// supervised launch refused, the disposition unproven.
 fn base(software: AgentSoftware, backend: Backend, identity: IdentityKind) -> RecoveryCapability {
@@ -720,6 +733,7 @@ fn claude_native() -> RecoveryCapability {
     let mut entry = base(software, Backend::NativeCli, IdentityKind::LocalSession);
     // r2 (2026-11-13, NI-M5): the live-upgrade declaration's sub-agent report
     // is the task ledger, no longer the PreToolUse / SubagentStop hooks.
+    // `set_ahr_import` below bumps it to r3 (2026-11-13, M2 P3).
     entry.revision = 2;
     entry.key.versions = VersionRange::tested("2.1.312", "2.1.312");
     entry.identity = DurableIdentity {
@@ -807,7 +821,13 @@ fn claude_native() -> RecoveryCapability {
         tested_versions: declared("2.1.312 (lab measurements); no automated test yet"),
     };
     entry.probe = version_probe("claude");
-    entry.ahr_import = Some(AhrImportMode::Native);
+    set_ahr_import(
+        &mut entry,
+        AhrImportMode::Native,
+        declared(
+            "auto-compacts when its context window fills: the PreCompact/PostCompact `auto` trigger (specs/3rd-Party-Agents/Claude-Code-Hooks.md § PreCompact)",
+        ),
+    );
     entry.sources = vec![
         s("ah-core session_forker.rs AgentLaunchConfig::to_cli_args (ClaudeCode)"),
         s("ah-cli session_resume_archived.rs resume_argv"),
@@ -894,7 +914,13 @@ fn codex_native() -> RecoveryCapability {
         tested_versions: declared("codex-cli 0.165.0 (lab)"),
     };
     entry.probe = version_probe("codex");
-    entry.ahr_import = Some(AhrImportMode::Native);
+    set_ahr_import(
+        &mut entry,
+        AhrImportMode::Native,
+        declared(
+            "compacts automatically as well as on /compact: compact_prompt applies to every local compaction, manual and automatic (specs/Persistent-Agents.md § Bounding an Accumulating Agent: Compaction)",
+        ),
+    );
     entry.sources = vec![
         s("ah-core session_forker.rs AgentLaunchConfig::to_cli_args (Codex: `resume <id>`)"),
         s(
@@ -1006,7 +1032,13 @@ fn gemini_native() -> RecoveryCapability {
     entry.prompt_transport = PromptTransport::TerminalInput;
     entry.credentials = declared("GEMINI_API_KEY/GOOGLE_API_KEY (llm_credentials.rs gemini role)");
     entry.probe = version_probe("gemini");
-    entry.ahr_import = Some(AhrImportMode::StructuredContext);
+    set_ahr_import(
+        &mut entry,
+        AhrImportMode::StructuredContext,
+        declared(
+            "compresses automatically: PreCompress fires with trigger `auto` before each automatic compression check (specs/3rd-Party-Agents/Gemini-CLI.md § Support for custom hooks)",
+        ),
+    );
     entry.sources = vec![
         s("ah-core session_forker.rs AgentLaunchConfig::to_cli_args (Gemini: `--resume <id>`)"),
         s("ah-agents gemini.rs launcher (--model, --approval-mode)"),
@@ -1080,7 +1112,11 @@ fn opencode_native() -> RecoveryCapability {
         tested_versions: declared("1.19.4 (lab)"),
     };
     entry.probe = version_probe("opencode");
-    entry.ahr_import = Some(AhrImportMode::StructuredContext);
+    set_ahr_import(
+        &mut entry,
+        AhrImportMode::StructuredContext,
+        Declared::undeclared("specs/3rd-Party-Agents/OpenCode.md states no compaction behaviour"),
+    );
     entry.sources = vec![
         s("ah-core session_forker.rs AgentLaunchConfig::to_cli_args (OpenCode: `--session <id>`)"),
         s("ah-agents opencode.rs launcher (--model; TUI prompt via --prompt)"),
@@ -1118,7 +1154,11 @@ fn qwen_native() -> RecoveryCapability {
     };
     entry.prompt_transport = PromptTransport::TerminalInput;
     entry.probe = version_probe("qwen");
-    entry.ahr_import = Some(AhrImportMode::StructuredContext);
+    set_ahr_import(
+        &mut entry,
+        AhrImportMode::StructuredContext,
+        Declared::undeclared("no Qwen Code spec states its compaction behaviour"),
+    );
     entry.sources = vec![
         s("ah-core session_forker.rs AgentLaunchConfig::to_cli_args (Qwen: `-r <id>`)"),
         s("ah-cli resume_launch.rs RESUME_OPTION (`--resume <id>`)"),
@@ -1208,7 +1248,11 @@ fn goose_native() -> RecoveryCapability {
     };
     entry.prompt_transport = PromptTransport::TerminalInput;
     entry.probe = version_probe("goose");
-    entry.ahr_import = Some(AhrImportMode::StructuredContext);
+    set_ahr_import(
+        &mut entry,
+        AhrImportMode::StructuredContext,
+        Declared::undeclared("specs/3rd-Party-Agents/Goose.md states no compaction behaviour"),
+    );
     entry.sources = vec![
         s(
             "ah-core session_forker.rs AgentLaunchConfig::to_cli_args (Goose: `--resume \
@@ -1281,7 +1325,13 @@ fn grok_native() -> RecoveryCapability {
     };
     entry.probe = version_probe("grok");
     // ah-agents ahr_import.rs offers it only with the `grok-build` feature.
-    entry.ahr_import = Some(AhrImportMode::StructuredContext);
+    set_ahr_import(
+        &mut entry,
+        AhrImportMode::StructuredContext,
+        declared(
+            "compacts manually and automatically: /compact, with compaction_checkpoints/ (specs/3rd-Party-Agents/Grok-Build.md § Checkpointing)",
+        ),
+    );
     entry.sources = vec![
         s("ah-core session_forker.rs AgentLaunchConfig::to_cli_args (Grok: `--resume <id>`)"),
         s("ah-agents grok.rs launcher (-m, --always-approve)"),
