@@ -1452,6 +1452,112 @@ impl NotificationStore {
         Ok(())
     }
 
+    /// Move an open notification to [`NotificationState::Expired`]; a
+    /// notification already in a terminal state is left as it is (a
+    /// response that won the race keeps its `Completed`). Returns whether
+    /// this call expired it.
+    pub async fn expire_if_open(
+        &self,
+        org_id: &str,
+        id: NotificationId,
+    ) -> Result<bool, StoreError> {
+        let done = sqlx::query(
+            "UPDATE notifications \
+             SET state = 'expired', completed_at = COALESCE(completed_at, ?) \
+             WHERE id = ? AND org_id = ? \
+             AND state NOT IN ('completed','failed','expired','retracted')",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(id.to_string())
+        .bind(org_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Move an open notification to [`NotificationState::Retracted`] (its
+    /// source withdrew it: the requester was cancelled or died); a terminal
+    /// notification is left as it is. Returns whether this call retracted it.
+    pub async fn retract_if_open(
+        &self,
+        org_id: &str,
+        id: NotificationId,
+    ) -> Result<bool, StoreError> {
+        let done = sqlx::query(
+            "UPDATE notifications \
+             SET state = 'retracted', completed_at = COALESCE(completed_at, ?) \
+             WHERE id = ? AND org_id = ? \
+             AND state NOT IN ('completed','failed','expired','retracted')",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(id.to_string())
+        .bind(org_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Set one key of a notification's `payload.extras` to `value`, whatever
+    /// the notification's state.
+    ///
+    /// Unlike [`Self::update_notification_payload`] (the level-triggered
+    /// in-place update, which never touches a terminal row), this is an
+    /// annotation the source keeps current through and after the
+    /// notification's life: the browser handoff measurements of
+    /// `specs/Browser-Automation/README.md` § "Handoff measurements" are
+    /// written while the person works and again once the flow's outcome is
+    /// known, after the response completed the notification. Title, body
+    /// and every other extras key are left untouched. The read-modify-write
+    /// runs in one immediate transaction so two writers of different keys
+    /// never lose each other's update.
+    pub async fn set_payload_extra(
+        &self,
+        org_id: &str,
+        id: NotificationId,
+        key: &str,
+        value: serde_json::Value,
+    ) -> Result<(), StoreError> {
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let result: Result<(), StoreError> = async {
+            let row = sqlx::query("SELECT payload FROM notifications WHERE id = ? AND org_id = ?")
+                .bind(id.to_string())
+                .bind(org_id)
+                .fetch_optional(&mut *conn)
+                .await?
+                .ok_or(StoreError::NotificationNotFound(id))?;
+            let blob: Vec<u8> = row.try_get("payload")?;
+            let mut payload: NotificationPayload = serde_json::from_slice(&blob)
+                .map_err(|e| StoreError::Blob(format!("payload: {e}")))?;
+            if !payload.extras.is_object() {
+                payload.extras = serde_json::Value::Object(serde_json::Map::new());
+            }
+            if let Some(extras) = payload.extras.as_object_mut() {
+                extras.insert(key.to_string(), value);
+            }
+            let blob = serde_json::to_vec(&payload)
+                .map_err(|e| StoreError::Blob(format!("payload: {e}")))?;
+            sqlx::query("UPDATE notifications SET payload = ? WHERE id = ? AND org_id = ?")
+                .bind(&blob)
+                .bind(id.to_string())
+                .bind(org_id)
+                .execute(&mut *conn)
+                .await?;
+            Ok(())
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                Ok(())
+            }
+            Err(error) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                Err(error)
+            }
+        }
+    }
+
     /// Transition a notification to [`NotificationState::Retracted`],
     /// stamping `completed_at`.  Used by the source-initiated
     /// `retract_by_correlation` path; the caller is responsible for

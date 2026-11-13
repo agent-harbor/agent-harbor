@@ -13,9 +13,17 @@
 //!   revision, the exact coverage of the AHR (covered sequence, the event
 //!   types left out) and the digest of the file it wrote, which the
 //!   production reader parses. The preflight a continuation runs refuses,
-//!   before anything is written, an agent that is no target and every import
-//!   the default context policy does not admit: a lossy one (no approval
-//!   input exists) and one whose target's context limit is undeclared.
+//!   before anything is written, an agent that is no target and every
+//!   `structured_context` import the default context policy does not admit:
+//!   a lossy one (no approval input exists) and one whose target's context
+//!   limit is undeclared. A `native` import is admitted and its losses are
+//!   only reported.
+//! * `test_session_supervision_archived_native_resume_passes_the_preflight`:
+//!   the archived resume of a Claude Code and a Codex session (FSA7) still
+//!   works with the preflight in front of it: the preflight admits the
+//!   import, lossy or not, and the real `ah session resume-ahr` installs a
+//!   native session in the agent's own store that the production reader
+//!   parses back to the recorded conversation.
 //! * `test_session_supervision_ahr_continuation_checkpoint_round_trip`: an
 //!   immutable checkpoint binds a read-only AHR prefix (its content digest
 //!   and covered sequence) to a real git snapshot of the session's working
@@ -59,6 +67,7 @@ use ah_cli::session_file_cmd::SessionFileAgent;
 use ah_cli::session_resume_archived::preflight_continuation_import;
 use ah_core::AgentType;
 use ah_domain_types::canonical_json;
+use ah_domain_types::session_supervision::AhrImportMode;
 use ah_domain_types::session_supervision::{AhrContinuationCheckpoint, Initiator, InitiatorKind};
 use ah_process_output::ReliableOutput;
 use ah_recorder::format::{RecAgentEvent, session_event_kind_tag};
@@ -567,10 +576,11 @@ fn test_session_supervision_ahr_import_capability_registry() {
         }
     }
 
-    // Fail closed, before anything is written: no target is admitted under
-    // the default context policy today. A lossy import is refused for want
-    // of an approval; a lossless one because no target's context limit is
-    // declared.
+    // The default context policy, before anything is written (§7.3): a
+    // `native` import is admitted, lossy or not, and its losses are only
+    // reported in the coverage above. A `structured_context` import is
+    // refused when lossy, for want of an approval, and otherwise because no
+    // target's context limit is declared.
     // Both kinds of import occur: one target loses nothing of the fixture.
     assert!(
         imported_lossless.values().any(|lossless| *lossless)
@@ -580,6 +590,15 @@ fn test_session_supervision_ahr_import_capability_registry() {
     let before = env.written_files();
     for (name, (agent, _)) in &table {
         let target = session_file_agent(name);
+        let mode = ahr_import_capability(agent).expect("a target").mode;
+        if mode == AhrImportMode::Native {
+            for source in [&ahr, &lossy_ahr] {
+                preflight_continuation_import(source, target)
+                    .unwrap_or_else(|err| panic!("{name}: a native import is admitted: {err:#}"));
+            }
+            continue;
+        }
+        assert_eq!(mode, AhrImportMode::StructuredContext, "{name}");
         match preflight_continuation_import(&lossy_ahr, target)
             .expect_err("a lossy import is refused")
             .downcast::<AhrImportRefusal>()
@@ -590,7 +609,7 @@ fn test_session_supervision_ahr_import_capability_registry() {
             other => panic!("{name}: lossy: {other:?}"),
         }
         let refusal = preflight_continuation_import(&ahr, target)
-            .expect_err("no target declares a context limit")
+            .expect_err("no structured_context target declares a context limit")
             .downcast::<AhrImportRefusal>()
             .expect("a refusal");
         if imported_lossless[name.as_str()] {
@@ -620,8 +639,80 @@ fn test_session_supervision_ahr_import_capability_registry() {
     assert_eq!(
         env.written_files(),
         before,
-        "a refused preflight writes nothing"
+        "a preflight, admitted or refused, writes nothing"
     );
+}
+
+// ---------------------------------------------------------------------------
+// test_session_supervision_archived_native_resume_passes_the_preflight
+// ---------------------------------------------------------------------------
+
+/// The FSA7 archived resume of Claude Code and Codex must not regress behind
+/// the continuation preflight: §7.3 asks for an approval only for
+/// `structured_context` and `replay` results, so the preflight admits a
+/// `native` import even when the writer loses part of the recording (both
+/// writers drop thinking), and the import then installs a session the agent
+/// resumes by id.
+#[test]
+fn test_session_supervision_archived_native_resume_passes_the_preflight() {
+    let env = Env::new();
+    let mut log = FailureLog::new(SUITE, "archived-native-resume");
+    let table = target_table();
+    let (ahr, _) = import_fixture(&env, &mut log);
+    let lossy_ahr = env.root.join("fixtures").join("lossy.ahr");
+    with_status_event(&ahr, &lossy_ahr);
+
+    for (name, store) in [
+        ("claude-code", &env.claude_config),
+        ("codex", &env.codex_home),
+    ] {
+        let (agent, version) = &table[name];
+        let capability = ahr_import_capability(agent).expect("a native target");
+        assert_eq!(capability.mode, AhrImportMode::Native, "{name}");
+        assert!(
+            !capability.writer_losses.is_empty(),
+            "{name}: the writer loses something, so this proves a lossy native import is admitted"
+        );
+        for (label, source) in [("imported", &ahr), ("lossy", &lossy_ahr)] {
+            preflight_continuation_import(source, session_file_agent(name)).unwrap_or_else(|err| {
+                panic!("{name}/{label}: the preflight admits a native import: {err:#}")
+            });
+            let result = import_into(
+                &env,
+                &mut log,
+                source,
+                name,
+                *version,
+                &env.root.join("unused"),
+            );
+            assert_eq!(result["mode"], "native", "{name}/{label}");
+            assert_eq!(
+                result["lossless"], false,
+                "{name}/{label}: losses are reported"
+            );
+            let path = PathBuf::from(result["path"].as_str().expect("path"));
+            assert!(
+                path.starts_with(store),
+                "{name}/{label}: installed in the agent's own store: {}",
+                path.display()
+            );
+            let parsed = parse_back(&env, &mut log, name, &path);
+            let (markers, _) = conversation_of(&parsed);
+            assert_eq!(
+                markers.first(),
+                Some(&FIRST_MARKER),
+                "{name}/{label}: {markers:?}"
+            );
+            assert!(
+                markers.contains(&LAST_MARKER),
+                "{name}/{label}: {markers:?}"
+            );
+            assert!(
+                markers.contains(&TOOL_MARKER),
+                "{name}/{label}: {markers:?}"
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

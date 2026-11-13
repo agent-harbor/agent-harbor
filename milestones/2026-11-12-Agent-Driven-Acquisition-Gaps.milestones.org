@@ -327,10 +327,10 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
   hosting provider's public server auction; per site pass, challenge or block.
   The site list and flows come from user configuration, not the repository;
   the operator supplies the pilot's list.
-- [ ] =ah.requestHumanAttention= (deferred in AH-Browser M11) raising an inbox
+- [X] =ah.requestHumanAttention= (deferred in AH-Browser M11) raising an inbox
   request that opens the live page through remote view, and the agent
   resuming on the same page.
-- [ ] Handoff measurements per site: challenge to takeover, person's minutes,
+- [X] Handoff measurements per site: challenge to takeover, person's minutes,
   completion; visible in the request and exportable.
 - [ ] A pluggable captcha-solver provider interface with a monthly spend cap
   and audit, used only when the session holds the captcha capability (AQ2);
@@ -341,10 +341,12 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
 *** Verification
 - test_name: e2e_login_handoff_via_cdp_screencast
   description: The pending AH-Browser M11 test passes.
-  status: pending
+  file: crates/ah-cli/tests/browser_handoff.rs
+  status: passing 2026-11-13; just test-rust-package-focused ah-cli -E 'binary(browser_handoff)': 3 passed, 0 failed (real Electron host, loopback fixtures)
 - test_name: browser_challenge_handoff_records_timings
   description: On a fixture challenge page, the handoff request opens, a scripted "person" completes it, the agent resumes on the same page, and the three timings are recorded.
-  status: pending
+  file: crates/ah-cli/tests/browser_handoff.rs
+  status: passing 2026-11-13; same run
 - test_name: captcha_solver_used_only_with_capability
   description: On a fixture captcha page, a session without the capability hands off to the person; with it, a fake solver provider is called once and its cost counted against the cap; past the cap it hands off.
   status: pending
@@ -355,6 +357,23 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
 - test_name: just browser-real-sites
   description: The live suite runs on m3 and writes a per-site report; a blocked site is reported without retries beyond the configured one.
   status: pending
+
+*** Notes
+- The handoff (2026-11-13): the script's =ah.requestHumanAttention= makes the
+  Electron host serve a loopback CDP-screencast view and send =ah browser= a
+  JSON-RPC request over their stdio link; =ah browser= publishes the request
+  into the local daemon's notification store (=AH_DAEMON_DB_PATH=), pauses
+  the instance's idle reaper, and waits for the answer in the store (the
+  inbox's =/respond= or the view's Done/Decline). Measurements live in the
+  request, =payload.extras.handoff=; =ah browser handoffs list|export= reads
+  them. Spec: Browser-Command.md § Handing the page to a person.
+- A third test ships: =browser_handoff_timeout_and_decline_are_recorded=
+  (same file): a handoff that expires and one the person declines reject
+  with =HANDOFF_TIMEOUT= / =HANDOFF_DECLINED= and are recorded as not
+  completed.
+- Not done: reaching the view from another machine (the daemon's proxy), and
+  showing the measurements in the WebUI inbox card (they are in the
+  notification's extras the inbox reads).
 
 ** AQ7: macOS desktop control from tmux (DMI-AREQ1)
 :PROPERTIES:

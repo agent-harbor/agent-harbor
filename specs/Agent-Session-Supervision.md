@@ -725,11 +725,18 @@ The preflight of a continuation import is
 `preflight_continuation_import` (`crates/ah-cli/src/session_resume_archived.rs`).
 It refuses an agent that is no target before the AHR is read, then reads the
 AHR and applies the default context policy. It writes nothing, so a refusal
-leaves no trace. No request can carry the approval of a lossy or `replay`
-result yet, so every lossy import is refused. An import is also refused
-while the target's context limit is undeclared, because the target may then
-compact the history it is given. Until a context limit is declared, the
-preflight therefore admits no import.
+leaves no trace. The policy asks for an approval only where the paragraph
+above does, for `structured_context` and `replay` results:
+
+- a `native` import (Claude Code, Codex) is admitted. What it loses is
+  reported in its coverage, not refused, so the archived resume of those
+  sessions works with the preflight in front of it;
+- a `replay` result, and a lossy `structured_context` result, are refused,
+  because no request can carry an approval yet;
+- a lossless `structured_context` import is refused while the target's
+  context limit is undeclared, because the target may then compact the
+  history it is given. No limit is declared yet, so no `structured_context`
+  import is admitted today.
 
 The consumer is `ah session resume <id> --agent claude-code|codex` and its
 local form `ah session resume-ahr`

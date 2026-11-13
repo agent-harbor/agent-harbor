@@ -150,6 +150,10 @@ pub enum BrowserCommands {
     /// Capture page network activity
     Network(NetworkArgs),
 
+    /// Handoffs of live pages to a person (`ah.requestHumanAttention`) and
+    /// their measurements
+    Handoffs(HandoffsArgs),
+
     /// Hidden lifecycle host process used by `instance new`.
     #[command(name = "internal-host", hide = true)]
     Host(HostArgs),
@@ -203,11 +207,148 @@ impl BrowserArgs {
                 args.json |= global_json;
                 args.run().await
             }
+            BrowserCommands::Handoffs(args) => args.run(global_json).await,
             BrowserCommands::Host(args) => args.run().await,
             BrowserCommands::ElectronProbe => Ok(()),
             BrowserCommands::CanaryProbe { profile_root } => {
                 let chromium_dir = profile_root.join("browsers").join("chromium");
                 ensure_readable_dir(&chromium_dir)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct HandoffsArgs {
+    #[command(subcommand)]
+    pub command: HandoffsCommands,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum HandoffsCommands {
+    /// List recorded handoffs, newest first, with their timings
+    List(HandoffsListArgs),
+    /// Export recorded handoffs as JSON or CSV
+    Export(HandoffsExportArgs),
+}
+
+/// Filters shared by `ah browser handoffs list` and `export`.
+#[derive(Debug, Clone, Args)]
+pub struct HandoffsFilterArgs {
+    /// Only handoffs on this site (host name)
+    #[arg(long, value_name = "HOST")]
+    pub site: Option<String>,
+    /// Only handoffs raised at or after this time (RFC 3339)
+    #[arg(long, value_name = "TIME", value_parser = parse_rfc3339)]
+    pub since: Option<chrono::DateTime<Utc>>,
+    /// At most this many of the most recent requests are read
+    #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u32).range(1..=100_000))]
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct HandoffsListArgs {
+    #[command(flatten)]
+    pub filter: HandoffsFilterArgs,
+    /// Print the records as a JSON array
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum HandoffsExportFormat {
+    Json,
+    Csv,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct HandoffsExportArgs {
+    #[command(flatten)]
+    pub filter: HandoffsFilterArgs,
+    /// Output format
+    #[arg(long, value_enum, default_value = "json")]
+    pub format: HandoffsExportFormat,
+    /// Write to this file instead of stdout
+    #[arg(long, value_name = "PATH")]
+    pub output: Option<PathBuf>,
+}
+
+fn parse_rfc3339(raw: &str) -> std::result::Result<chrono::DateTime<Utc>, String> {
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .map(|at| at.with_timezone(&Utc))
+        .map_err(|error| format!("{raw:?} is not an RFC 3339 time: {error}"))
+}
+
+impl HandoffsFilterArgs {
+    async fn load(&self) -> Result<Vec<crate::browser_handoff::HandoffRecord>> {
+        let database = crate::browser_handoff::handoff_database_path()?;
+        crate::browser_handoff::load_handoffs(
+            &database,
+            &crate::browser_handoff::handoff_org_id(),
+            &crate::browser_handoff::HandoffQuery {
+                site: self.site.clone(),
+                since: self.since,
+                limit: self.limit,
+            },
+        )
+        .await
+    }
+}
+
+impl HandoffsArgs {
+    async fn run(self, global_json: bool) -> Result<()> {
+        match self.command {
+            HandoffsCommands::List(args) => {
+                let records = args.filter.load().await?;
+                if args.json || global_json {
+                    let rows: Vec<Value> = records.iter().map(|r| r.to_json()).collect();
+                    write_browser_stdout_line(&serde_json::to_string_pretty(&rows)?)?;
+                    return Ok(());
+                }
+                if records.is_empty() {
+                    eprintln!("No handoffs recorded.");
+                }
+                let secs = |value: Option<f64>| {
+                    value.map(|v| format!("{v:.0}s")).unwrap_or_else(|| "-".to_string())
+                };
+                for record in &records {
+                    write_browser_stdout_line(&format!(
+                        "{}  {:<24} {:<13} {:<9} takeover {:>6}  person {:>6}  completed {}",
+                        record.challenge_raised_at.format("%Y-%m-%d %H:%M:%S"),
+                        record.site,
+                        record.kind,
+                        serde_json::to_value(record.outcome)?.as_str().unwrap_or_default(),
+                        secs(record.challenge_to_takeover_secs),
+                        secs(record.person_secs),
+                        record.completed.map(|c| if c { "yes" } else { "no" }).unwrap_or("-"),
+                    ))?;
+                }
+                Ok(())
+            }
+            HandoffsCommands::Export(args) => {
+                let records = args.filter.load().await?;
+                let body = match args.format {
+                    HandoffsExportFormat::Csv => crate::browser_handoff::handoffs_csv(&records),
+                    HandoffsExportFormat::Json => {
+                        let mut text = serde_json::to_string_pretty(&json!({
+                            "exported_at": Utc::now().to_rfc3339(),
+                            "sites": crate::browser_handoff::site_summaries(&records),
+                            "handoffs": records.iter().map(|r| r.to_json()).collect::<Vec<_>>(),
+                        }))?;
+                        text.push('\n');
+                        text
+                    }
+                };
+                match args.output {
+                    Some(path) => fs::write(&path, body)
+                        .with_context(|| format!("writing {}", path.display()))?,
+                    None => {
+                        let mut stdout = std::io::stdout().lock();
+                        stdout.write_all(body.as_bytes())?;
+                        stdout.flush()?;
+                    }
+                }
+                Ok(())
             }
         }
     }
@@ -1501,7 +1642,9 @@ impl HostArgs {
                 None => break,
             };
 
-            if self.idle_timeout > 0 {
+            // A script waiting on a person (`ah.requestHumanAttention`)
+            // pauses the reaper for as long as it waits.
+            if self.idle_timeout > 0 && !registry.idle_paused(&self.id).unwrap_or(false) {
                 let idle_for = Utc::now()
                     .signed_duration_since(entity.last_active_at)
                     .to_std()
@@ -1618,6 +1761,9 @@ struct ElectronBrowserScriptRequest {
     /// Show the window (`--headed`) instead of rendering offscreen.
     headed: bool,
     options: BrowserScriptOptions,
+    /// Answers the script's `ah.requestHumanAttention` calls; `None` when
+    /// handoffs cannot be raised (the script's call then fails at once).
+    handoffs: Option<std::sync::Arc<crate::browser_handoff::HandoffBroker>>,
 }
 
 impl Default for BrowserScriptOptions {
@@ -2156,6 +2302,17 @@ async fn execute_browser_script_electron(
     script: &str,
     options: BrowserScriptOptions,
 ) -> Result<BrowserScriptExecution> {
+    let handoffs =
+        match crate::browser_handoff::HandoffContext::from_env(&run.instance.id, &run.profile.name)
+        {
+            Ok(context) => Some(std::sync::Arc::new(
+                crate::browser_handoff::HandoffBroker::new(context),
+            )),
+            Err(error) => {
+                tracing::warn!(%error, "browser handoffs are unavailable for this run");
+                None
+            }
+        };
     let request = ElectronBrowserScriptRequest {
         profile_name: run.profile.name.clone(),
         profile_path: run.profile.path.clone(),
@@ -2165,8 +2322,27 @@ async fn execute_browser_script_electron(
         viewport: run.viewport,
         headed: run.headed,
         options,
+        handoffs: handoffs.clone(),
     };
-    execute_browser_script_electron_with_timeout(request)
+    let mut execution = execute_browser_script_electron_with_timeout(request);
+    if let Some(broker) = handoffs {
+        // Withdraw what the person never finished and record each handoff's
+        // outcome, whatever way the run ended (also on a timeout, when the
+        // worker thread may still be unwinding). On a thread of its own: the
+        // broker blocks on its runtime, which must not happen on this one.
+        let run_succeeded = matches!(&execution, Ok(e) if e.error.is_none());
+        let records = std::thread::spawn(move || broker.finalize(run_succeeded))
+            .join()
+            .unwrap_or_default();
+        if let Ok(execution) = execution.as_mut() {
+            execution.events.extend(records.iter().map(|record| {
+                let mut event = record.to_json();
+                event["type"] = json!("handoff");
+                event
+            }));
+        }
+    }
+    execution
 }
 
 fn execute_browser_script_electron_with_timeout(
@@ -2281,6 +2457,10 @@ fn execute_browser_script_electron_blocking(
         // listening during the worker's existing grace period so Electron can
         // return the typed error produced at that deadline.
         request.timeout + ELECTRON_WORKER_TIMEOUT_GRACE,
+        request
+            .handoffs
+            .as_deref()
+            .map(|broker| broker as &dyn crate::cloud_coding::HostCallHandler),
     );
     let shutdown_result = client.shutdown();
     if let Err(err) = shutdown_result {
