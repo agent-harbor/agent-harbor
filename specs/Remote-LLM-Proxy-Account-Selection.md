@@ -852,7 +852,8 @@ resolved <time> by <recheck|verification> after <duration>`.
 - Metrics ([Remote-LLM-Proxy.md § Metrics](Remote-LLM-Proxy.md#metrics)):
   `account_health_cause{agent,account,cause}` (1 for the current unhealthy
   cause), `account_refused_since_timestamp_seconds{agent,account}`,
-  `account_refusal_last_recheck_timestamp_seconds{agent,account}`,
+  `account_refusal_last_recheck_timestamp_seconds{agent,account,outcome}`
+  (the outcome of the latest re-check, one series per refused account),
   `account_refusal_rechecks_total{agent,account,outcome}` and
   `account_refusal_resolved_timestamp_seconds{agent,account,cause}` (for
   the 30 days the ended record is kept).
