@@ -2954,6 +2954,47 @@ impl FsCore {
         Ok(())
     }
 
+    /// [`Self::ensure_overlay_copy_up`] for a branch that need not be the one
+    /// `pid` is bound to. The branch-explicit metadata ops
+    /// (`set_mode_in_branch`, `set_owner_in_branch`) — the path the WinFsp
+    /// adapter and `/branches/<id>/` access take — must copy a lower-only
+    /// file up into the *operated* branch before mutating it, exactly as the
+    /// process-branch `set_mode` / `set_owner` do through
+    /// `ensure_overlay_copy_up`. Without it those ops resolve no branch node
+    /// for a not-yet-copied-up lower file and fail `NotFound` (ENOENT), so a
+    /// `chmod` / `chown` (or a Windows read-only-attribute change) on a
+    /// pristine workspace file errors "No such file or directory". `pid` only
+    /// supplies the user the copy is owned by, as in
+    /// [`Self::copy_up_from_lower_in_branch`].
+    fn ensure_overlay_copy_up_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+    ) -> FsResult<()> {
+        if !self.is_overlay_enabled() {
+            return Ok(());
+        }
+        // Already materialised in the operated branch — nothing to do.
+        let user_opt = self.user_for_process(pid);
+        match self.resolve_path_impl(branch, path, user_opt) {
+            Ok(_) => return Ok(()),
+            // An entry present but inaccessible in the upper layer must not be
+            // overwritten by a copy-up from lower.
+            Err(FsError::AccessDenied) => return Err(FsError::AccessDenied),
+            Err(FsError::OperationNotPermitted) => return Err(FsError::OperationNotPermitted),
+            Err(_) => {} // NotFound, etc. — may need copy-up
+        }
+        if self.lower_visible_in_branch(branch, path) {
+            if let Some(lower_fs) = &self.lower_fs {
+                if lower_fs.stat(path).is_ok() {
+                    return self.copy_up_from_lower_in_branch(branch, pid, path);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Collect all upper layer files for a given branch root
     /// Returns a list of (upper_file_path, overlay_path) pairs
     fn collect_upper_layer_files(
@@ -18254,6 +18295,9 @@ impl FsCore {
         uid: u32,
         gid: u32,
     ) -> FsResult<()> {
+        // Overlay: copy a lower-only file up into this branch before mutating
+        // its metadata, as the process-branch `set_owner` does.
+        self.ensure_overlay_copy_up_in_branch(branch, pid, path)?;
         let user_opt = self.user_for_process(pid);
         let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
 
@@ -18288,6 +18332,9 @@ impl FsCore {
         path: &Path,
         mode: u32,
     ) -> FsResult<()> {
+        // Overlay: copy a lower-only file up into this branch before mutating
+        // its metadata, as the process-branch `set_mode` does.
+        self.ensure_overlay_copy_up_in_branch(branch, pid, path)?;
         let user_opt = self.user_for_process(pid);
         let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
         let mut nodes = self.nodes.lock().unwrap();
