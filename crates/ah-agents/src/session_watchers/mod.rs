@@ -98,6 +98,7 @@ pub mod opencode_index;
 pub mod qwen;
 pub mod recorder_ingest;
 pub mod rendered;
+pub mod session_attribution;
 pub mod store_layout;
 pub mod store_records;
 pub mod zed;

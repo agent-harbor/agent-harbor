@@ -3365,20 +3365,31 @@ impl FsCore {
         nodes.get(nscope, &node_id).cloned().ok_or(FsError::NotFound)
     }
 
+    /// Check that `pid`'s user may write the directory `dir_id`, and the sticky
+    /// rule for `child`.
+    ///
+    /// `scope` is the branch the *caller resolved `dir_id` in*, and the node is
+    /// looked up there. A branch-explicit caller (`*_in_branch`) passes its
+    /// operated `branch`; a plain caller passes `self.branch_for_process(pid)`.
+    /// This must not be re-derived from `pid`: a FUSE client serving
+    /// `/branches/<id>/` is registered against the mount's default branch, so a
+    /// node that exists only in the operated branch (e.g. a copied-up
+    /// subdirectory) would be looked up in the wrong branch and answer
+    /// `NotFound`, failing the operation with a spurious `ENOENT`.
     fn check_dir_permissions(
         &self,
+        scope: impl Into<crate::node_tables::Scope> + Copy,
         pid: &PID,
         dir_id: NodeId,
         child: Option<&Node>,
     ) -> FsResult<()> {
-        let nscope = self.branch_for_process(pid);
         if !self.config.security.enforce_posix_permissions {
             return Ok(());
         }
         let Some(user) = self.user_for_process(pid) else {
             return Ok(());
         };
-        let dir_node = self.get_node_clone(nscope, dir_id)?;
+        let dir_node = self.get_node_clone(scope, dir_id)?;
         if !self.allowed_for_user(&dir_node, &user, false, true, true) {
             return Err(FsError::AccessDenied);
         }
@@ -12855,7 +12866,12 @@ impl FsCore {
                     _ => return Err(FsError::NotADirectory),
                 }
 
-                self.check_dir_permissions(pid, parent_id, Some(&node))?;
+                self.check_dir_permissions(
+                    self.branch_for_process(pid),
+                    pid,
+                    parent_id,
+                    Some(&node),
+                )?;
 
                 Ok((
                     expanded.clone(),
@@ -14469,7 +14485,12 @@ impl FsCore {
                 if let NodeKind::Directory { .. } = &node.kind {
                     return Err(FsError::IsADirectory);
                 }
-                self.check_dir_permissions(pid, parent_id, Some(&node))?;
+                self.check_dir_permissions(
+                    self.branch_for_process(pid),
+                    pid,
+                    parent_id,
+                    Some(&node),
+                )?;
                 self.remove_interpose_upper_file(path)?;
 
                 let mut handles = self.handles.lock().unwrap();
@@ -16701,7 +16722,12 @@ impl FsCore {
             self.check_rename_onto_lower_object(branch, src_is_dir, new)?;
         }
 
-        self.check_dir_permissions(pid, src_parent_id, Some(&src_node))?;
+        self.check_dir_permissions(
+            self.branch_for_process(pid),
+            pid,
+            src_parent_id,
+            Some(&src_node),
+        )?;
         if dst_parent_id != src_parent_id {
             if let NodeKind::Directory { .. } = src_node.kind {
                 if let Some(user) = self.user_for_process(pid) {
@@ -16728,7 +16754,12 @@ impl FsCore {
             }
         }
         if dst_parent_id != src_parent_id || dest_node.is_some() {
-            self.check_dir_permissions(pid, dst_parent_id, dest_node.as_ref())?;
+            self.check_dir_permissions(
+                self.branch_for_process(pid),
+                pid,
+                dst_parent_id,
+                dest_node.as_ref(),
+            )?;
         }
 
         // A directory takes everything its view holds: what it still reads
@@ -17557,7 +17588,7 @@ impl FsCore {
             _ => return Err(FsError::NotADirectory),
         }
 
-        self.check_dir_permissions(pid, parent_id, Some(&node))?;
+        self.check_dir_permissions(branch, pid, parent_id, Some(&node))?;
         Ok((node_id, parent_id, name))
     }
 
@@ -17595,7 +17626,7 @@ impl FsCore {
         if let NodeKind::Directory { .. } = &node.kind {
             return Err(FsError::IsADirectory);
         }
-        self.check_dir_permissions(pid, parent_id, Some(&node))?;
+        self.check_dir_permissions(branch, pid, parent_id, Some(&node))?;
 
         let has_open_handles = self.mark_handles_deleted(node_id);
         let remaining_links = self.decrement_link_count(branch, node_id);
@@ -17767,8 +17798,8 @@ impl FsCore {
         )?;
 
         // Permission checks
-        self.check_dir_permissions(pid, old_parent_id, None)?;
-        self.check_dir_permissions(pid, new_parent_id, None)?;
+        self.check_dir_permissions(branch, pid, old_parent_id, None)?;
+        self.check_dir_permissions(branch, pid, new_parent_id, None)?;
 
         let old_is_dir = matches!(
             self.nodes.lock().unwrap().get(branch, &old_node_id).map(|n| &n.kind),
@@ -17895,7 +17926,7 @@ impl FsCore {
 
         let parent_id =
             self.resolve_dir_for_new_name_in_branch(branch, pid, parent_path, user_opt.clone())?;
-        self.check_dir_permissions(pid, parent_id, None)?;
+        self.check_dir_permissions(branch, pid, parent_id, None)?;
 
         let node_id = self.allocate_node_id();
         let (now_sec, now_nsec) = Self::current_time_components();
@@ -18283,7 +18314,7 @@ impl FsCore {
 
         let new_parent_id =
             self.resolve_dir_for_new_name_in_branch(branch, pid, new_parent_path, user_opt)?;
-        self.check_dir_permissions(pid, new_parent_id, None)?;
+        self.check_dir_permissions(branch, pid, new_parent_id, None)?;
         self.link_child_into_parent(branch, new_parent_id, new_name, old_node_id)?;
         self.increment_link_count(branch, old_node_id);
 

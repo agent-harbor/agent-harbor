@@ -717,6 +717,19 @@ pub struct ServerConfig {
     /// Empty by default: a server with no Manager LLM evaluates nothing.
     pub manager_evaluation: crate::evaluation_scheduler::ManagerEvaluationSlot,
 
+    /// What the server's configuration resolved `manager.agent` and
+    /// `manager.model` to (`specs/Configuration.md` → `[manager]` Section),
+    /// or why it has no Manager agent. `None` when the server resolved none:
+    /// the standalone server and tests. Reported by
+    /// `GET /api/v1/manager/status` while no Manager is installed
+    /// ([`crate::evaluation_scheduler::evaluation_status`]).
+    pub manager_agent: Option<
+        Result<
+            ah_core::agent_selection::ManagerAgentChoice,
+            crate::evaluation_scheduler::ManagerAgentUnresolved,
+        >,
+    >,
+
     /// The Managers' claims on inbox items (`specs/Manager-Agent.md` § The
     /// evaluation scheduler, "No double decisions"): taken through
     /// `POST /api/v1/inbox/items/{itemId}/claim` and by the evaluation
@@ -1363,6 +1376,7 @@ impl Default for ServerConfig {
             account_limits_hub: None,
             fleet_upstream: Default::default(),
             manager_evaluation: Default::default(),
+            manager_agent: None,
             inbox_claims: Default::default(),
             breakage_reports: None,
             rendezvous_url: None,

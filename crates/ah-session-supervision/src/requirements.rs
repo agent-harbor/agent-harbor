@@ -69,8 +69,26 @@ macro_rules! planned {
     };
 }
 
+/// Same mapping as [`planned!`] for an owner whose milestone verification entry
+/// is `passing`: `validate_requirement_manifest` requires the manifest status
+/// to equal the registry status, so a promoted entry is promoted here too.
+macro_rules! passing {
+    ($id:literal, $path:literal, $section:literal, $ordinal:literal, $test:literal) => {
+        RequirementTestMapping {
+            requirement_id: $id,
+            specification_path: $path,
+            section: $section,
+            invariant_ordinal: $ordinal,
+            owner: RequirementOwner {
+                test_name: $test,
+                status: RequirementOwnerStatus::Passing,
+            },
+        }
+    };
+}
+
 pub const REQUIREMENT_TEST_MANIFEST: &[RequirementTestMapping] = &[
-    planned!(
+    passing!(
         "ASS-14.1",
         "specs/Agent-Session-Supervision.md",
         "14",
@@ -140,7 +158,7 @@ pub const REQUIREMENT_TEST_MANIFEST: &[RequirementTestMapping] = &[
         10,
         "test_session_supervision_prerequisite_local_vm_devcontainer_order"
     ),
-    planned!(
+    passing!(
         "ASS-14.11",
         "specs/Agent-Session-Supervision.md",
         "14",
@@ -154,7 +172,7 @@ pub const REQUIREMENT_TEST_MANIFEST: &[RequirementTestMapping] = &[
         12,
         "test_session_supervision_continuation_crash_boundary_campaign"
     ),
-    planned!(
+    passing!(
         "ASS-14.13",
         "specs/Agent-Session-Supervision.md",
         "14",

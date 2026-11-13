@@ -1473,7 +1473,7 @@ impl DaemonState {
     /// one failure never prevents the other transport from being cleaned up.
     pub async fn shutdown_agentharborfs_transports(&self) -> Result<()> {
         let (fuse_result, interpose_result) = tokio::join!(
-            self.fuse_manager.unmount(),
+            self.fuse_manager.unmount(b""),
             self.interpose_manager.unmount()
         );
         let mut errors = Vec::new();
@@ -1935,8 +1935,12 @@ impl DaemonState {
             Request::MountAgentHarborFsFuse(req) => {
                 self.handle_mount_agentharborfs_fuse(req, &session_id).await
             }
-            Request::UnmountAgentHarborFsFuse(_) => self.handle_unmount_agentharborfs_fuse().await,
-            Request::StatusAgentHarborFsFuse(_) => self.handle_status_agentharborfs_fuse().await,
+            Request::UnmountAgentHarborFsFuse(mount_point) => {
+                self.handle_unmount_agentharborfs_fuse(&mount_point).await
+            }
+            Request::StatusAgentHarborFsFuse(mount_point) => {
+                self.handle_status_agentharborfs_fuse(&mount_point).await
+            }
             Request::MountAgentHarborFsInterpose(req) => {
                 self.do_mount_agentharborfs_interpose(
                     req,
@@ -2133,12 +2137,12 @@ impl DaemonState {
         handle_mount_agentharborfs_fuse(self.fuse_manager(), request, session_id).await
     }
 
-    async fn handle_unmount_agentharborfs_fuse(&self) -> Response {
-        handle_unmount_agentharborfs_fuse(self.fuse_manager()).await
+    async fn handle_unmount_agentharborfs_fuse(&self, mount_point: &[u8]) -> Response {
+        handle_unmount_agentharborfs_fuse(self.fuse_manager(), mount_point).await
     }
 
-    async fn handle_status_agentharborfs_fuse(&self) -> Response {
-        handle_status_agentharborfs_fuse(self.fuse_manager()).await
+    async fn handle_status_agentharborfs_fuse(&self, mount_point: &[u8]) -> Response {
+        handle_status_agentharborfs_fuse(self.fuse_manager(), mount_point).await
     }
 
     async fn do_mount_agentharborfs_interpose(

@@ -1470,6 +1470,7 @@ dependencies = [
  "ah-voice",
  "ah-workflows",
  "ah-workspace-delta",
+ "ah-workspace-template",
  "anti-halting-recorded-harness",
  "anyhow",
  "assert_cmd",
@@ -2836,11 +2837,13 @@ dependencies = [
  "ah-account-limits",
  "ah-credentials",
  "ah-domain-types",
+ "ah-local-db",
  "chrono",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "toml 0.8.2",
@@ -2880,6 +2883,7 @@ dependencies = [
  "ah-db-migrations",
  "ah-domain-types",
  "ah-foreign-sqlite",
+ "ah-llm-cost",
  "ah-process-output",
  "ah-recorder",
  "ah-rest-api-contract",
@@ -3913,6 +3917,7 @@ dependencies = [
  "ah-voice",
  "ah-workflows",
  "ah-workspace-delta",
+ "ah-workspace-template",
  "anyhow",
  "argon2",
  "async-trait",
@@ -4961,6 +4966,24 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "ah-workspace-template"
+version = "0.6.17"
+dependencies = [
+ "ah-config-types",
+ "ah-core",
+ "ah-extensions",
+ "ah-org-context",
+ "ah-vault",
+ "anyhow",
+ "config-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml 0.8.2",
+ "toml_edit 0.20.2",
 ]
 
 [[package]]
@@ -18867,8 +18890,7 @@ dependencies = [
 [[package]]
 name = "tokio"
 version = "1.52.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fc7f01b389ac15039e4dc9531aa973a135d7a4135281b12d7c1bc79fd57fffe"
+source = "git+https://github.com/blocksense-network/tokio?rev=15756c882a7b9ab8e0a7bb51972e708a45e5afb1#15756c882a7b9ab8e0a7bb51972e708a45e5afb1"
 dependencies = [
  "bytes",
  "libc",

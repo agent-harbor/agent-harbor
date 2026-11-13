@@ -7196,8 +7196,9 @@ mod tests {
 
     /// The rigid `--dry-run` output includes the `Delivery:` line.
     #[tokio::test]
-    #[serial_test::parallel(env)]
+    #[serial_test::serial(env)]
     async fn test_rigid_dry_run_shows_delivery() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
         let project_dir = seed_refine_project(tmp.path());
@@ -7214,7 +7215,9 @@ mod tests {
             .expect("empty CLI config should deserialize");
         // Capture stdout by re-rendering the delivery line directly (the dry-run
         // path prints it via `delivery_dry_run_line`); the run itself must not
-        // dispatch or commit.
+        // dispatch or commit. Its reviewer discovery runs every agent CLI on
+        // `PATH` (see `test_rigid_dry_run_no_dispatch`).
+        let _profile = crate::test_env::TestUserProfile::enter_with_home();
         args.run_rigid_round(&empty_config, &project_dir, &ledger_path).await.unwrap();
         assert_eq!(args.delivery_dry_run_line(), "Delivery: no-commit");
     }
@@ -7891,8 +7894,9 @@ write-off transition.\n";
     // any reviewer. A query closure that panics if ever called proves no
     // browser/agent work happened; the ledger stays empty (no rounds recorded).
     #[tokio::test]
-    #[serial_test::parallel(env)]
+    #[serial_test::serial(env)]
     async fn test_rigid_dry_run_no_dispatch() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
         let project_dir = seed_refine_project(tmp.path());
@@ -7912,6 +7916,9 @@ write-off transition.\n";
             .expect("empty CLI config should deserialize");
         // Rigid dry-run must return Ok WITHOUT dispatching. `run_rigid_round`
         // takes the dry-run branch before any query/commit is constructed.
+        // Its reviewer discovery runs every agent CLI on `PATH`, and each keeps
+        // state under the home and per-user directories: this test's own.
+        let _profile = crate::test_env::TestUserProfile::enter_with_home();
         args.run_rigid_round(&empty_config, &project_dir, &ledger_path).await.unwrap();
 
         // No round was recorded: the ledger is byte-identical to bootstrap.

@@ -468,6 +468,9 @@ fn notify_stopping() {
 /// Parse `--idle-exit-after`: whole seconds, or a whole number with an `s`,
 /// `m`/`min` or `h` suffix (`600`, `600s`, `10m`, `10min`, `1h`). Zero is
 /// refused, because it would exit before the first client could connect.
+///
+/// Only the unix `Args` parser calls it; tests keep it on every platform.
+#[cfg(any(unix, test))]
 fn parse_idle_period(value: &str) -> std::result::Result<std::time::Duration, String> {
     let value = value.trim();
     let split = value.find(|c: char| !c.is_ascii_digit()).unwrap_or(value.len());

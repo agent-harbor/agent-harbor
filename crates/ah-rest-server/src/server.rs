@@ -2179,6 +2179,10 @@ impl Server {
                 get(handlers::workspaces::get_workspace_org_chart),
             )
             .route(
+                "/workspaces/:id/template",
+                post(handlers::workspaces::apply_workspace_template),
+            )
+            .route(
                 "/workspaces/:id/enrollment",
                 put(handlers::workspaces::enroll_workspace)
                     .delete(handlers::workspaces::unenroll_workspace),

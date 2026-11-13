@@ -40,6 +40,7 @@ pub const SPAWN_PID_FILE_ENV: &str = "AH_DAEMON_SPAWN_PID_FILE";
 /// How long a recorder may take to start a daemon. It does not wait for the
 /// daemon to be ready (the asking client polls the PID file for that), so
 /// this covers only a fork and exec on a loaded host.
+#[cfg(unix)]
 const SPAWN_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Make the calling recorder the daemon spawner of its session tree, unless

@@ -70,6 +70,8 @@ use std::sync::OnceLock;
 /// Deadline-bounded child waits, shared with the per-OS sandbox suites.
 #[path = "common/bounded_command.rs"]
 mod bounded_command;
+#[path = "common/user_profile.rs"]
+mod user_profile;
 
 // ===== Cross-platform fixtures =====
 
@@ -321,7 +323,11 @@ fn skip_if_provider_unavailable(name: &str) -> bool {
 
 fn probe_provider_availability() -> Result<(), String> {
     let workspace = fresh_workspace();
+    // The AgentHarborFS host the probe's sandbox starts takes its spawn lock
+    // and session backstore under `%LOCALAPPDATA%\AgentHarbor`: the probe's own.
+    let profile = tempfile::tempdir().expect("profile tempdir");
     let probe = Command::new(ah_binary())
+        .envs(user_profile::user_profile_env(profile.path()))
         .arg("sandbox")
         .arg("--fs-snapshots")
         .arg(canonical_provider())

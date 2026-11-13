@@ -14409,6 +14409,7 @@ async fn test_launch_dirty_cross_environment_source_only_delta_fails_closed_with
 }
 
 /// What a stop or cancel after a restart must release.
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug)]
 enum WorkspaceRelease {
     Stop,
@@ -14418,6 +14419,7 @@ enum WorkspaceRelease {
 /// The Git worktrees `cache_root` still holds, and how many worktrees `repo`
 /// registers (`git worktree list --porcelain`): the main one counts, so a
 /// repository whose session worktree was removed registers exactly one.
+#[cfg(unix)]
 fn git_worktree_footprint(cache_root: &Path, repo: &Path) -> anyhow::Result<(Vec<PathBuf>, usize)> {
     let left = std::fs::read_dir(cache_root.join("ah").join("git-worktrees"))
         .map(|entries| entries.filter_map(|entry| entry.ok().map(|entry| entry.path())).collect())
@@ -14949,6 +14951,7 @@ async fn launched_child_environment(
 /// `start_pipeline`, as every `ah` process does at startup) and export one
 /// span named `span` through it, flushed. A process whose environment carries
 /// no table installs nothing and exports nothing.
+#[cfg(unix)]
 async fn export_a_span_as_a_session_process(
     child: &HashMap<String, String>,
     span: &str,

@@ -26,6 +26,9 @@ use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "common/user_profile.rs"]
+mod user_profile;
+
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -670,7 +673,9 @@ fn design_help_documents_the_campaign_knobs() {
 fn exec_names_the_build_step_when_a_workflow_is_missing() {
     // A missing `ah-lib/dist` is the most common `ah exec` failure; the error
     // must say how to fix it instead of reporting a bare spawn failure.
+    let profile = tempfile::tempdir().expect("tempdir");
     let out = Command::new(ah_bin())
+        .envs(user_profile::user_profile_env(profile.path()))
         .args(["exec", "no-such-workflow-xyz"])
         .current_dir(repo_root())
         .reliable_output()

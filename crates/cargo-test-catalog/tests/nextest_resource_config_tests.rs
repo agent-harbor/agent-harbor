@@ -959,6 +959,15 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         ],
     },
     CoveredPtySource {
+        // `ah agent record --headless` types its initial input into a stand-in
+        // agent on the recorder's real PTY.
+        path: "crates/ah-cli/tests/recorder_initial_input_waits_for_the_prompt.rs",
+        filter_fragments: &[
+            "package(ah-cli)",
+            "binary(recorder_initial_input_waits_for_the_prompt)",
+        ],
+    },
+    CoveredPtySource {
         // `run_ah_on_pty` drives the held-login prompts on an openpty pair.
         path: "crates/ah-cli/tests/held_login_custody_e2e.rs",
         filter_fragments: &[
@@ -1042,6 +1051,20 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         // LU-M6 prepare-upgrade: `--passthrough` plus its own `openpty` pair.
         path: "crates/ah-cli/tests/runner_prepare_upgrade_lu_m6.rs",
         filter_fragments: &["package(ah-cli) & binary(runner_prepare_upgrade_lu_m6)"],
+    },
+    CoveredPtySource {
+        // The attach-viewer helper opens an `openpty` pair and runs the real
+        // `ah session attach` on it; its two users are the binaries below.
+        path: "crates/ah-cli/tests/common/attached_viewer.rs",
+        filter_fragments: &[
+            "package(ah-cli) & binary(runner_upgrade_resume_lu_m6)",
+            "package(ah-cli) & binary(viewer_runner_replacing_lu_m6)",
+        ],
+    },
+    CoveredPtySource {
+        // NI-M7: a headless `--passthrough` recorder, which allocates the PTY.
+        path: "crates/ah-cli/tests/daemon_recording.rs",
+        filter_fragments: &["package(ah-cli) & binary(daemon_recording)"],
     },
     CoveredPtySource {
         // LU-M6 resume: `--passthrough`.

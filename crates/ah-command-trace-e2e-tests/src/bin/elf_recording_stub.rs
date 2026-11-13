@@ -25,10 +25,13 @@
 //! `/proc/self/exe` is the fallback for an `argv[0]` that names nothing.
 
 /// Mirrors `ah_safety_harness::STUB_EXIT_CODE`.
+#[cfg(unix)]
 const STUB_EXIT_CODE: i32 = 97;
 /// Mirrors `ah_safety_harness::stubs::STUB_RECORD_TAG`.
+#[cfg(unix)]
 const STUB_RECORD_TAG: &[u8] = b"AH-SAFETY-STUB";
 /// Mirrors `ah_safety_harness::STUB_STDERR_PREFIX`.
+#[cfg(unix)]
 const STUB_STDERR_PREFIX: &str = "[AH-SAFETY-STUB]";
 
 #[cfg(not(unix))]

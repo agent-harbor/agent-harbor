@@ -1,0 +1,29 @@
+#+TITLE: The Email Channel drops replies from counterparties an agent wrote to, and an agent cannot start a thread with a new address
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-12
+  :observed_in: agent-harbor @ f03bd1a99ec
+  :area: specs/Communication-Channels.md (EML-AREQ1, EML-AREQ2), specs/External-Conversation-Routing.md § Conversation dispatch, milestones/Email-Channel.milestones.org M2
+  :END:
+
+* Observed
+
+  The production email dispatcher drops every message from a sender without a
+  binding, silently (Email-Channel M2, test =email_unbound_sender_dropped_silently=),
+  and its inner dispatcher is not constructed, so email has no agent dispatch
+  (External-Conversation-Routing.md, end of § Conversation dispatch). An agent
+  that writes to a seller or a hosting provider therefore never sees the
+  answer, and there is no way for an agent to send a first message to an
+  address that has no binding.
+
+* Expected
+
+  EML-AREQ1 and EML-AREQ2: a reply to a thread an agent started (matched by
+  =In-Reply-To= / =References=, through the authentication gate) reaches the
+  owning agent through the conversation dispatch path; an agent can send a
+  first message to a new address from the organization's own mailbox, gated
+  by an approval request (APR-AREQ1) unless the session holds the capability
+  (APR-AREQ4).
+  Unrelated mail from unbound senders is still dropped.

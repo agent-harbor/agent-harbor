@@ -11503,8 +11503,12 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial_test::parallel(env)]
+    #[serial_test::serial(env)]
     async fn execute_agent_nonzero_exit_returns_captured_pty_tail() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        // A session given no working directory gets a scratch workspace under
+        // the user's Agent Harbor data directory: this test's own.
+        let _profile = crate::test_env::TestUserProfile::enter();
         let log_path = create_test_log("execute-agent-nonzero-pty-tail");
         let script_dir = tempfile::tempdir().expect("temp dir should be created");
         let script = script_dir.path().join("failing-agent.sh");
@@ -14359,8 +14363,12 @@ diff --git a/y b/y
     /// isn't running, but the no-daemon contract is what `execute_agent`
     /// relies on.
     #[test]
-    #[serial_test::parallel(env)]
+    #[serial_test::serial(env)]
     fn sc31_prepare_agentharborfs_session_falls_back_when_daemon_absent() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        // The provider takes the AgentHarborFS spawn lock beside the per-user
+        // mount point (`%LOCALAPPDATA%\AgentHarbor`): this test's own.
+        let _profile = crate::test_env::TestUserProfile::enter();
         let tmp = tempfile::tempdir().expect("tempdir");
         // Force a clean env: nothing in env should make the provider
         // accidentally see a daemon. On a host where the developer

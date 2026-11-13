@@ -720,12 +720,16 @@ impl Request {
         Self::MountAgentHarborFsFuse(request)
     }
 
-    pub fn unmount_agentharborfs_fuse() -> Self {
-        Self::UnmountAgentHarborFsFuse(vec![])
+    /// `mount_point` selects the host to act on; an empty vector means every
+    /// host (daemon shutdown / legacy callers that name no mount point).
+    pub fn unmount_agentharborfs_fuse(mount_point: Vec<u8>) -> Self {
+        Self::UnmountAgentHarborFsFuse(mount_point)
     }
 
-    pub fn status_agentharborfs_fuse() -> Self {
-        Self::StatusAgentHarborFsFuse(vec![])
+    /// `mount_point` selects the host to report; an empty vector reports a
+    /// representative live host, if any (legacy callers, `ah health`).
+    pub fn status_agentharborfs_fuse(mount_point: Vec<u8>) -> Self {
+        Self::StatusAgentHarborFsFuse(mount_point)
     }
 
     pub fn mount_agentharborfs_interpose(request: AgentHarborFsInterposeMountRequest) -> Self {
