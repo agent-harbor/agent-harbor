@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: open -- part 1 (the sandbox EPERM) is resolved; remaining: part 2 (the event monitor) and MACSB-AREQ1 under the chroot approach of =ah sandbox= (see * What remains)
   :recorded: 2026-10-22
   :observed_in: agent-harbor @ 07c2485f07, live on the operator's macOS workstation (Apple silicon), installed app build
   :area: crates/ah-cli direct launchers (default --sandbox-type local on macOS); the agent event monitor's session lookup against the daemon
@@ -63,160 +63,67 @@
     not appear verbatim in =crates/=, so the message is a rendering of a
     different error string. Both points need tracing.
 
-** Update 2026-11-03: the EPERM is the capture wrapper's notification-socket bind
+** Resolved: part 1, the default sandboxed launch on macOS (2026-11-03 to 2026-11-13)
 
-  Reproduced on macOS 26 (m3, Apple silicon) at agent-harbor f54d688f2c with
-  a debug build and a stand-in Claude (=AH_CLAUDE_BINARY=, an =sh= script),
-  no stored account:
+  Traced on m3 (macOS 26): the bare =EPERM= was the capture wrapper's
+  =bind(2)= of its notification socket under the profile's
+  =(deny network*)= (=deny(1) network-bind= in the kernel's sandbox log).
+  Behind it the same profile refused, in turn, executing the agent behind
+  Agent Harbor's wrappers, writing temporary files outside =/tmp= and
+  =/var/folders=, the wrapper's loopback MITM listener, and any connection to
+  the model. The operator settled each step (2026-11-11 and 2026-11-12) and
+  each is implemented:
 
-  #+begin_src sh
-  ah claude --no-record --non-interactive --working-copy in-place --cwd <repo> "report"
-  #+end_src
+  - *Exec of the agent:* the profile grants exec of the resolved agent
+    executable's directory and of the running =ah='s
+    (=crate::sandbox::agent_exec_dirs=).
+  - *Temporary directory:* MACSB-AREQ1
+    (=specs/Sandboxing/Local-Sandboxing-on-macOS.md=): a private =0700=
+    directory per launch, removed when the launch ends; =ah <agent>= runs the
+    agent as its child under the profile.
+  - *Notification socket:* LRC-AREQ6 (=specs/LLM-Request-Capture.md=): under
+    Seatbelt the wrapper binds no socket and delivers to the recorder's sink.
+  - *Loopback listener and model egress:* MACSB-AREQ2 ("Mirror Linux"):
+    the network-denied profile admits no bind (Seatbelt cannot confine one
+    to loopback: =localhost= also matches the wildcard address), so =ah=
+    binds the wrapper's listener and hands it down; and outbound TCP only to
+    named loopback ports (that listener; loopback model endpoints; and a host-side =CONNECT= relay that
+    tunnels only to the agent's remote model endpoint(s)). Seatbelt cannot
+    name a remote host ("host must be * or localhost in network address"), so
+    the relay, outside the profile, is what admits the model host by name;
+    the remaining differences from Linux are listed in MACSB-AREQ2.
+  - *Supervisor endpoint (M6):* ANC-AREQ1
+    (=specs/Agent-Notification-Channel.md=): the macOS arm binds the
+    append-only endpoint and removes the ledger coordinates from the agent's
+    environment, as the Linux arm does.
+  - *Fixtures:* ANC-AREQ2: the stand-ins of
+    =launched_sub_session_notifications= and =monitor_bootstrap_harness=
+    record into their workspace (=.fixture-records=), which every sandbox
+    posture grants, rather than beside it; the profile was not widened.
 
-  exits 1 with only =Error: Os { code: 1, kind: PermissionDenied, ... }=,
-  right after =llm_api_proxy: Starting raw MITM launch notification socket
-  at "<TMPDIR>/ahrc-<pid>-agentsta.sock"=. The kernel's sandbox report for
-  the same second names the step:
+  With these, on m3: =agent_launch_developer_caches=
+  =a_sandboxed_isolated_launch_keeps_the_developers_cache_dirs=, the three
+  sandboxed =launched_sub_session_notifications= cells and
+  =monitor_bootstrap_harness= =test_one_shot_claude_launch_gets_no_follow_up_turn=
+  pass under the default sandbox, and =macos_sandbox_network= pins the
+  network carve-outs.
 
-  #+begin_example
-  kernel ... Sandbox: llm-api-proxy(98523) deny(1) network-bind <TMPDIR>/ahrc-98523-agentsta.sock
-  #+end_example
+* What remains
 
-  (=log show --predicate 'eventMessage CONTAINS "llm-api-proxy"'=). So the
-  failing process is the transparent request-capture wrapper
-  (=llm-api-proxy raw-tls-mitm-launch=), which =launch_in_sandbox= execs
-  INSIDE the Seatbelt profile, and the failing call is its =bind(2)= of the
-  =--notification-socket= the launcher chose
-  (=wrap_command_with_transparent_request_capture_backend=,
-  =crates/ah-cli/src/agent_launchers.rs=). The profile has =(deny network*)=
-  (network not allowed for this launch) and no bind allowance at all; the
-  AF_UNIX allowances =configure_macos_launcher= adds are connect-only and are
-  overridden by the later deny anyway
-  (=issues/2026-10-26-seatbelt-unix-socket-allowances-are-overridden-by-the-later-network-deny.org=).
-  The same profile would also deny the wrapper's loopback TCP MITM listener.
-  Changing =TMPDIR= does not help (the bind moves, the deny stays), and it
-  is not a host setting: no TCC or system change on the Mac is involved.
-
-  The Linux arm already handles the equivalent problem: there the wrapper
-  is told it runs inside the local sandbox (=inside_local_sandbox=), binds
-  its own socket in the sandbox's private temp directory and delivers to
-  the recorder's sink. On macOS =inside_local_sandbox= is always false.
-
-  Test impact: =ah-cli --test agent_launch_developer_caches=
-  =a_sandboxed_isolated_launch_keeps_the_developers_cache_dirs= fails on
-  macOS with exactly this error, and so does every other macOS test that
-  makes a default sandboxed, captured =ah <agent>= launch.
-
-** Update 2026-11-08: the Seatbelt profile also denies executing the agent and writing beside it
-
-  At agent-harbor 405632a1a1 on m3 the sandboxed launches of five =ah-cli=
-  tests fail one step earlier than the bind above, with =EPERM= from
-  =execv= or from the shell running the agent:
-
-  #+begin_example
-  ah-claude-stdin-prompt: <TMPDIR>/fake-claude: /bin/sh: bad interpreter: Operation not permitted
-  Error: Failed to launch agent in sandbox
-  Caused by: execv returned unexpectedly with rc=-1 (Operation not permitted (os error 1))
-  <TMPDIR>/llm-api-proxy-front: line 2: <TMPDIR>/llm-api-proxy.argv: Operation not permitted
-  <TMPDIR>/llm-api-proxy-front: line 3: <cargo-target>/debug/llm-api-proxy: Operation not permitted
-  #+end_example
-
-  The kernel names the rule (=log show --predicate 'eventMessage CONTAINS "deny"'=):
-
-  #+begin_example
-  Sandbox: bash(81512) deny(1) process-exec* /Users/Shared/.aht-4c082e2b/run-51126/.tmpKagfm1/fake-claude
-  #+end_example
-
-  =configure_macos_launcher= (=crates/ah-cli/src/sandbox.rs=) allows exec
-  only under =/bin=, =/usr/bin=, =/usr/local/bin=, =/usr/lib=,
-  =/System/Library=, =/nix/store=, the working directory and the directory
-  of the launched PROGRAM, and writes only under =/tmp=, =/var/folders=, the
-  working directory and the paths it is given. The launched program here is
-  the prompt-stdin wrapper (=sh=, in =/bin=); the agent it then runs, named
-  by =AH_CLAUDE_BINARY= or found on =PATH=, is not added, and neither is the
-  process's =TMPDIR= when it is not under =/var/folders=. On m3 the test
-  suite's =TMPDIR= is =/Users/Shared/.aht-<hash>/run-<pid>=
-  (=scripts/run-test-suite.sh= picks =/Users/Shared= on macOS for the
-  =sockaddr_un= limit), where the stand-in agents and the capture front
-  script live. The same rule refuses a real agent installed outside those
-  roots, e.g. Claude Code's native installer under =~/.local/=.
-
-  Tests: =agent_launch_developer_caches=
-  =a_sandboxed_isolated_launch_keeps_the_developers_cache_dirs=;
-  =launched_sub_session_notifications= =a_sandboxed_reviewer_reaches_…=,
-  =a_sandboxed_sub_session_reaches_…=, =a_sandboxed_sub_session_retracts_…=;
-  =monitor_bootstrap_harness= =test_one_shot_claude_launch_gets_no_follow_up_turn=.
-
-  Directions: allow exec of the resolved agent executable's directory (the
-  agent path the launcher resolved, as for the program today), and treat the
-  process's =TMPDIR= as the temp root the profile already grants for
-  =/var/folders=. Either is a sandbox-policy change for the spec owner.
-
-** Decision needed (2026-11-08)
-
-  The five tests need three separate changes to the macOS default sandbox
-  before a captured, stand-in or natively installed agent can run in it.
-  Checked against =specs/CLI/direct-launchers.md= (responsibility 3),
-  =specs/Sandboxing/Local-Sandboxing-on-macOS.md= §5.1/§7 and
-  =specs/LLM-Request-Capture.md= § "The notification sink":
-
-  1. *Exec of the agent behind Agent Harbor's own wrappers* — settled in
-     intent, not in mechanism. Responsibility 3 says the default sandbox is
-     "meant to let the agent run", and =configure_macos_launcher= already
-     grants exec to the launched program's directory for exactly that reason
-     ("custom agent binaries"). With the prompt-stdin wrapper (=sh=) or the
-     capture wrapper (=llm-api-proxy=) as the launched program, the agent
-     itself is not covered. What needs choosing is how the launcher learns the
-     agent's path: (a) the macOS arm of =ah agent start= passes the agent
-     executable it resolved (before wrapping) into =extra_exec_allowlist=,
-     canonicalized, plus the capture proxy's directory; or (b)
-     =configure_macos_launcher= grants every absolute, executable argv
-     element's directory. (a) is precise and needs
-     =prepare_agent_command_with_optional_request_capture= to return the
-     unwrapped program; (b) is generic but widens exec to whatever a wrapper
-     names.
-  2. *The process's temporary directory* — not settled. §5.1 lists the
-     workspace, tool caches and configured paths as writable; the profile
-     additionally grants =/tmp=, =/private/tmp= and all of =/var/folders=
-     (the system temp roots), but not =$TMPDIR= when it is elsewhere (the
-     suite's =/Users/Shared/.aht-<hash>/run-<pid>=, chosen in
-     =scripts/run-test-suite.sh= for the =sockaddr_un= limit and because
-     AgentHarborFS routes the conventional temp roots outside its workspace).
-     Options: (a) grant the launching process's canonical =$TMPDIR= as a temp
-     root (widens to whatever a user's =TMPDIR= is); (b) give each sandboxed
-     launch a private temp directory and point =TMPDIR= / =TMP= / =TEMP= at
-     it, as Linux (private =/tmp=, Local-Sandboxing-on-Linux.md) and Windows
-     (=.ah-tmp-<pid>=, Local-Sandboxing-on-Windows.md) do — the stand-ins and
-     the capture front script would then have to live outside it; (c) keep
-     the profile and move the suite's macOS =TMPDIR= under =/private/tmp=,
-     which the profile grants, accepting the AgentHarborFS temp-root
-     routing the suite currently avoids.
-  3. *The capture wrapper's notification socket* — not settled for macOS.
-     The sink protocol of LLM-Request-Capture.md is specified for the Linux
-     local sandbox only. Under Seatbelt the wrapper's =bind(2)= is denied by
-     =(deny network*)=, and the profile's AF_UNIX allowances are connect-only
-     and overridden by that deny anyway
-     (=2026-10-26-seatbelt-unix-socket-allowances-are-overridden-by-the-later-network-deny.org=).
-     Options: (a) extend the sink to macOS (=inside_local_sandbox= true on
-     the macOS sandbox arm): the wrapper binds in a directory only the
-     sandbox may bind in (needs an =(allow network-bind (local unix-socket
-     (subpath …)))= rule after the deny) and connects to the recorder's sink
-     (needs the 10-26 ordering fix); (b) start the capture wrapper outside
-     Seatbelt and have it apply the profile to the agent only (the wrapper
-     becomes the process that calls =sandbox_init= before =exec=); (c) allow
-     AF_UNIX bind under the temp root generally, which lets a sandboxed
-     process put a listener where an unsandboxed client connects — the case
-     Local-Sandboxing-on-Linux.md §5.4.1 forbids.
-
-  Until 2 and 3 are decided the five tests keep failing on macOS; 1 alone
-  moves them from the =process-exec*= deny to the write and bind denies.
+  - *Part 2, the event monitor:* not investigated here; see the Suggested
+    direction below.
+  - *The chroot approach of =ah sandbox=* (approach 1, the root daemon)
+    still uses =.ah-tmp-<pid>= in the working directory, so MACSB-AREQ1 is
+    not met there.
+  - The network carve-outs (MACSB-AREQ2) and the supervisor endpoint
+    (ANC-AREQ1) apply to =ah <agent>=; =ah sandbox= keeps the plain
+    =(deny network*)=, which is what its spec asks.
+  - Not verified live: a real Claude subscription launch under the default
+    sandbox (the operator's original command). The tests above use stand-in
+    agents and make no request to a provider.
 
 * Suggested direction
 
-  - EPERM: log the failing syscall and path at the sandbox setup boundary
-    and turn it into a named error. Then decide whether the macOS default
-    should fall back with a warning, or refuse with a remedy. Each choice
-    trades safety against usability differently.
   - Monitor: compare the organization the launch registers the session
     under with the organization the monitor's request is authorized for
     (auth mode "none" on the default tenant). One of them may be taking a
