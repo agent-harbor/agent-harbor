@@ -4693,6 +4693,19 @@ test-release-shell-tools:
 test-collect-windows-artifacts:
     @"{{root-dir}}/tests/collect-windows-artifacts-test"
 
+# Validate that Nix bundler packages never reach the APT/YUM input and that a
+# repository is only built from the release's own package files.
+test-release-linux-repo-packages:
+    @"{{root-dir}}/tests/release-linux-repo-packages-test"
+
+# Validate that the install script refuses an Intel Mac and requests the arm64 DMG on Apple Silicon.
+test-install-script-intel-macos:
+    @"{{root-dir}}/tests/install-script-intel-macos-test"
+
+# Validate that the Homebrew cask is staged for Apple Silicon from the arm64 DMG alone.
+test-stage-homebrew-cask:
+    @"{{root-dir}}/tests/stage-homebrew-tap-release-assets-test"
+
 # Validate Windows CLI staging, including a relocated Cargo target directory.
 test-stage-windows-cli:
     @python3 "{{root-dir}}/tests/stage_windows_cli_test.py"
@@ -4738,6 +4751,16 @@ test-linux-background-artifacts package appimage deb rpm:
 # Validate that CI collects Nix store garbage only when the runner is short of space.
 test-ci-reclaim-nix-store:
     @"{{root-dir}}/tests/ci-reclaim-nix-store-test"
+
+# Validate the public release channel probe against recorded channel responses.
+test-check-public-channels:
+    @"{{root-dir}}/tests/check-public-channels-test"
+
+# Report the version each public release channel serves (default: latest tag).
+# Probes the live channels anonymously; exits non-zero if any lags or is unreadable.
+[positional-arguments]
+check-public-channels *args:
+    @"{{root-dir}}/scripts/check-public-channels.sh" "$@"
 
 # Validate that every Windows ah.exe build compiles whisper.cpp's ggml portably.
 test-windows-ggml-portable:

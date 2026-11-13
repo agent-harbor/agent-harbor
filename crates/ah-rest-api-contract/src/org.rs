@@ -702,6 +702,54 @@ pub struct WorkspaceTemplateCatalogResponse {
     pub problems: Vec<String>,
 }
 
+/// Body of `POST /api/v1/workspaces/{id}/template`: the server-side counterpart
+/// of `ah workspace init --template <NAME> [--set K=V]... [--with C]...
+/// [--dry-run]` (`specs/Workspace-Templates.md` §"Server-Side Template Apply").
+///
+/// The request names no path: the workspace is the `{id}` in the URL and the
+/// server resolves its checkout itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApplyWorkspaceTemplateRequest {
+    /// The template Extension name (`--template`).
+    pub template: String,
+    /// Option overrides by key (`--set key=value`). A key is a declared option
+    /// or `<practice>.<option>`; it must not contain `=`.
+    #[serde(default)]
+    pub overrides: std::collections::BTreeMap<String, String>,
+    /// Connector Extensions to enable (`--with`), in order.
+    #[serde(default)]
+    pub connectors: Vec<String>,
+    /// Compute and return the plan without writing anything (`--dry-run`).
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Answer of `POST /api/v1/workspaces/{id}/template`: the document
+/// `ah workspace init --template ... --json` prints, with the server's host
+/// paths made workspace-relative.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyWorkspaceTemplateResponse {
+    /// Whether nothing was written because the request asked for a dry run.
+    pub dry_run: bool,
+    /// The `WorkspaceTemplatePlan` of `ah workspace init --json` (snake_case
+    /// keys, exactly as the CLI prints them): the `.ah-workspace` action, every
+    /// managed configuration key marked add / update / unchanged, roles,
+    /// escalation, schedules, triggers, directories, connectors and setup
+    /// hints. `root` is `.` and `configuration.path` is
+    /// `.agents/workspace.toml`; no host path is returned.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Object))]
+    pub plan: serde_json::Value,
+    /// What the apply did (`marker_written`, `configuration_changed`,
+    /// `directories_created`, `readmes_created`, as the CLI's `applied`);
+    /// `null` for a dry run.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<Object>))]
+    pub applied: Option<serde_json::Value>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1097,5 +1145,71 @@ mod tests {
         );
         assert_eq!(parsed.extensions[0].options[0].option_type, "int");
         assert_eq!(serde_json::to_value(&parsed).expect("serializes"), wire);
+    }
+
+    /// The server-side template apply (`POST /api/v1/workspaces/{id}/template`)
+    /// request and response keep their documented wire shape: camelCase fields,
+    /// optional `overrides` / `connectors` / `dryRun`, unknown fields (a `path`)
+    /// refused, and the response's `plan` / `applied` carried verbatim.
+    #[test]
+    fn apply_workspace_template_wire_shape_round_trips_and_refuses_paths() {
+        let minimal: ApplyWorkspaceTemplateRequest =
+            serde_json::from_value(serde_json::json!({ "template": "solo-full-company" }))
+                .expect("a template name alone is a request");
+        assert!(minimal.overrides.is_empty() && minimal.connectors.is_empty() && !minimal.dry_run);
+
+        let full = serde_json::json!({
+            "template": "finance-and-legal",
+            "overrides": { "monthly_spend_cap_usd": "1000" },
+            "connectors": ["stripe-finance"],
+            "dryRun": true
+        });
+        let parsed: ApplyWorkspaceTemplateRequest =
+            serde_json::from_value(full.clone()).expect("parses");
+        assert_eq!(parsed.overrides["monthly_spend_cap_usd"], "1000");
+        assert!(parsed.dry_run);
+        assert_eq!(serde_json::to_value(&parsed).expect("serializes"), full);
+
+        // The request cannot name a path: unknown fields are refused.
+        for field in ["path", "root", "workspace"] {
+            let mut with_path = full.clone();
+            with_path[field] = serde_json::json!("/etc");
+            assert!(
+                serde_json::from_value::<ApplyWorkspaceTemplateRequest>(with_path).is_err(),
+                "{field} must be refused"
+            );
+        }
+
+        let wire = serde_json::json!({
+            "dryRun": false,
+            "plan": { "root": ".", "hints": [] },
+            "applied": { "configuration_changed": true }
+        });
+        let response: ApplyWorkspaceTemplateResponse =
+            serde_json::from_value(wire.clone()).expect("parses");
+        assert_eq!(response.plan["root"], ".");
+        assert_eq!(serde_json::to_value(&response).expect("serializes"), wire);
+        let dry: ApplyWorkspaceTemplateResponse = serde_json::from_value(
+            serde_json::json!({ "dryRun": true, "plan": {}, "applied": null }),
+        )
+        .expect("a dry run has no applied report");
+        assert!(dry.applied.is_none());
+    }
+
+    /// The apply types are published in the generated OpenAPI schema.
+    #[cfg(feature = "utoipa")]
+    #[test]
+    fn apply_workspace_template_types_are_in_the_generated_openapi_schema() {
+        let schema = crate::openapi_schema();
+        let components = schema.components.expect("components");
+        for name in [
+            "ApplyWorkspaceTemplateRequest",
+            "ApplyWorkspaceTemplateResponse",
+        ] {
+            assert!(
+                components.schemas.contains_key(name),
+                "{name} missing from the OpenAPI schema"
+            );
+        }
     }
 }

@@ -43,7 +43,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ah_local_db::chat_history::session_index::{
-    SESSION_INDEX_MAX_TEXT_BYTES, extract_urls, truncate_for_index,
+    SESSION_INDEX_MAX_TEXT_BYTES, SESSION_INDEX_WRITE_BATCH_ROWS, extract_urls, truncate_for_index,
 };
 use ah_local_db::{
     ChatHistoryError, DatabaseBackend, EncryptedChatHistoryStore, ImportedSessionRecord,
@@ -73,6 +73,9 @@ const THINKING_REASONING: &[u8] = b"session-file:thinking";
 /// backlog is indexed in the background.
 pub const CATCH_UP_BUDGET: usize = 32;
 
+/// Entry rebuilds that run at once on a server (§4 "How a rebuild writes").
+const MAX_CONCURRENT_REBUILDS: usize = 1;
+
 /// Sessions one background catch-up pass reads per batch.
 const BACKGROUND_BATCH: usize = 64;
 
@@ -84,13 +87,38 @@ const OPEN_RETRY_AFTER: Duration = Duration::from_secs(60);
 /// The longest title taken from a message.
 const TITLE_CHARS: usize = 120;
 
-/// The session index's state on one server: the store, opened once, and the
-/// tenants whose backlog is being indexed in the background.
-#[derive(Default)]
+/// The session index's state on one server: the store, opened once, the
+/// tenants whose backlog is being indexed in the background, and the turn to
+/// rebuild an entry.
 pub struct SessionIndexService {
     store: tokio::sync::Mutex<Option<Arc<EncryptedChatHistoryStore>>>,
     open_failed_at: Mutex<Option<Instant>>,
     background: Mutex<HashSet<String>>,
+    /// The one rebuild that may run at a time ([`Self::rebuild_turn`]).
+    rebuilds: tokio::sync::Semaphore,
+}
+
+impl Default for SessionIndexService {
+    fn default() -> Self {
+        Self {
+            store: tokio::sync::Mutex::default(),
+            open_failed_at: Mutex::default(),
+            background: Mutex::default(),
+            rebuilds: tokio::sync::Semaphore::new(MAX_CONCURRENT_REBUILDS),
+        }
+    }
+}
+
+impl SessionIndexService {
+    /// Wait for this server's turn to rebuild an entry
+    /// (Fleet-Session-Archive.md §4 "How a rebuild writes"): rebuilds take
+    /// turns instead of competing for SQLite's one writer, and at most one
+    /// rendered entry is held in memory at a time. A finalize waits for its
+    /// turn before it answers, which is the server's admission limit on
+    /// imports. `None` only if the semaphore was closed, which nothing does.
+    async fn rebuild_turn(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        self.rebuilds.acquire().await.ok()
+    }
 }
 
 impl std::fmt::Debug for SessionIndexService {
@@ -566,7 +594,7 @@ pub enum EventsLock<'a> {
 /// entry stale, so the next search tries again.
 pub async fn index_session_full(
     state: &AppState,
-    store: &EncryptedChatHistoryStore,
+    store: &Arc<EncryptedChatHistoryStore>,
     org_id: &str,
     session_id: &str,
     has_session_row: bool,
@@ -596,6 +624,11 @@ pub async fn index_session_full(
     if let Some(guard) = guard {
         guard.flush();
     }
+    // One rebuild at a time on this server (§4 "How a rebuild writes"), taken
+    // after the events lock: a rebuild waits for its turn holding its own
+    // session's lock and nothing else, so no rebuild holding the turn ever
+    // waits for a lock a waiting one holds.
+    let _turn = state.session_index.rebuild_turn().await;
     let source_seq = RecordingsIndexStore::new(state.db.pool())
         .get(session_id)
         .await?
@@ -633,13 +666,20 @@ pub async fn index_session_full(
         urls: std::mem::take(&mut acc.urls),
         source_seq,
     };
-    let mut tx = state.db.begin_tenant_tx(org_id).await?;
-    store.replace_session_index(tx.as_mut(), &doc).await?;
-    tx.commit().await.map_err(ah_local_db::Error::from)?;
+    // Rendering, sealing and tokenizing an entry takes CPU seconds for a
+    // large session: on the blocking pool, never on an async worker.
+    let prepare_store = Arc::clone(store);
+    let prepared = tokio::task::spawn_blocking(move || prepare_store.prepare_session_index(&doc))
+        .await
+        .map_err(|e| SessionIndexError::Other(anyhow::anyhow!("preparing the entry: {e}")))??;
+    store
+        .replace_session_index_in_batches(&state.db, &prepared, SESSION_INDEX_WRITE_BATCH_ROWS)
+        .await?;
     drop(taken);
     debug!(
         session_id,
-        entries = doc.entries.len(),
+        turns = prepared.turn_count(),
+        tokens = prepared.token_count(),
         "session index: rebuilt an entry"
     );
     Ok(())
@@ -856,7 +896,7 @@ fn spawn_background_catch_up(
 /// As [`index_session_full`].
 pub async fn refresh_session(
     state: &AppState,
-    store: &EncryptedChatHistoryStore,
+    store: &Arc<EncryptedChatHistoryStore>,
     org_id: &str,
     session_id: &str,
     has_session_row: bool,

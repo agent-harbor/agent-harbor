@@ -1,0 +1,13 @@
+HTTP/1.1 200 Connection Established
+
+HTTP/2 200 
+date: Thu, 12 Nov 2026 22:09:21 GMT
+content-type: application/gzip
+content-length: 1382
+cache-control: no-store, max-age=0, must-revalidate
+etag: "fd97954fa7c3a8fe85f64d5cff825d2a"
+last-modified: Sun, 08 Nov 2026 13:43:35 GMT
+accept-ranges: bytes
+server: cloudflare
+cf-cache-status: BYPASS
+

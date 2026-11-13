@@ -3169,6 +3169,14 @@ pub struct AppState {
     /// Runner to drive both from an injected clock.
     pub scheduled_tasks_clock: std::sync::Arc<dyn ah_scheduled_tasks_runtime::Clock>,
 
+    /// Practice-owned server resources (Enabled-Practices EP5): the
+    /// reconciler that materializes and retires the schedules practices own,
+    /// its part-kind registry and the request channel into its worker
+    /// ([`crate::practice_resources`]). Configuration writes and reloads and
+    /// Extension changes ask it to reconcile; the scheduler asks it at fire
+    /// time whether an owned task's owner is still effective.
+    pub practice_resources: crate::practice_resources::PracticeResources,
+
     /// Scheduled Tasks subsystem (Phase S.4): shutdown channel into
     /// the background [`ah_scheduled_tasks_runtime::Runner`].  When
     /// the server's [`crate::server::Server::shutdown`] method is

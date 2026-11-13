@@ -1602,6 +1602,20 @@ filter = 'package(ah-cli) & binary(runner_upgrade_resume_lu_m6)'
 test-group = 'host-interactive-e2e'
 
 [[profile.default.overrides]]
+# The viewer-gap reproductions run the real `ah session attach` on an
+# `openpty` pair (tests/common/attached_viewer.rs) against a fake runner.
+filter = 'package(ah-cli) & binary(viewer_runner_replacing_lu_m6)'
+test-group = 'host-interactive-e2e'
+
+[[profile.default.overrides]]
+# NI-M7's recorder cases start a headless `--passthrough` recorder, which
+# allocates the recorder PTY. This entry precedes the broad `ah-cli` daemon
+# override below because nextest takes the first match per setting; the
+# timeout still comes from that override.
+filter = 'package(ah-cli) & binary(daemon_recording)'
+test-group = 'host-interactive-e2e'
+
+[[profile.default.overrides]]
 # The recorder's handover cases start a real `PassthroughRecorder`, which is
 # what allocates the recorder PTY.
 filter = 'package(ah-recorder) & binary(handover_lu_m6)'
@@ -2471,6 +2485,15 @@ slow-timeout = { period = "90s", terminate-after = 5, grace-period = "10s" }
 filter = 'package(=ah-cli) & binary(=session_search_server) & test(=the_cli_reads_the_local_daemons_session_search_with_a_ui_token)'
 test-group = 'daemon-spawn-heavy'
 slow-timeout = { period = "90s", terminate-after = 5, grace-period = "10s" }
+
+# Fleet-Session-Archive FSA13: the import load test runs a real `ah session
+# import --upload` at the importer's default limits (about 28 MB at 4 MiB/s)
+# against an in-process server while it probes token introspection. It runs
+# alone, so other tests' CPU load does not stretch its latency bound.
+[[profile.default.overrides]]
+filter = 'package(=ah-cli) & binary(=session_import_load)'
+threads-required = "num-test-threads"
+slow-timeout = { period = "120s", terminate-after = 5, grace-period = "10s" }
 
 # Self-Hosted-Fleet M13: each case runs a real daemon in process against an OSS
 # hub — one a real `ah server start` process with a daemon-enrolled executor

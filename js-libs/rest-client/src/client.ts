@@ -75,6 +75,8 @@ import type {
   CatalogWorkspace,
   WorkspaceOrgChartResponse,
   WorkspaceTemplateCatalogResponse,
+  ApplyWorkspaceTemplateRequest,
+  ApplyWorkspaceTemplateResponse,
   EnrollWorkspaceRequest,
   ExecutionProfilePreview,
   ExecutionProfilePreviewRequest,
@@ -3457,6 +3459,29 @@ export class ApiClient {
    */
   async listWorkspaceTemplates(): Promise<WorkspaceTemplateCatalogResponse> {
     return this.request('/extensions?category=workspace-template');
+  }
+
+  /**
+   * Applies a Workspace Template to a workspace the server hosts, or previews
+   * the application with `dryRun`
+   * (`POST /api/v1/workspaces/{id}/template`): the server-side
+   * `ah workspace init --template`. Requires workspace-administration
+   * permission on the workspace's team. A server that does not host the
+   * workspace's checkout answers 409, and a refused template or override 422;
+   * both throw and nothing was written.
+   *
+   * @param id - The workspace identity (`ws_<ULID>`)
+   * @param data - The template, overrides, connectors and dry-run flag
+   * @returns The plan and, unless a dry run, what was applied
+   */
+  async applyWorkspaceTemplate(
+    id: string,
+    data: ApplyWorkspaceTemplateRequest,
+  ): Promise<ApplyWorkspaceTemplateResponse> {
+    return this.request(`/workspaces/${encodeURIComponent(id)}/template`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
   }
 
   /**

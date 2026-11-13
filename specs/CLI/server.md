@@ -937,10 +937,7 @@ OPTIONS
 ```
 
 `ah executors` is an alias of `ah executor`; both spellings reach this command.
-See `Executor-Enrollment.md` §2.3 for how the minted token is redeemed. A host
-that should mint its own token with an API key, with no catalog entry, uses
-the unattended `ah login --server <URL> --api-key-file <PATH>` instead
-([login.md § Unattended enrollment and enrollment management](login.md#unattended-enrollment-and-enrollment-management)).
+See `Executor-Enrollment.md` §2.3 for how the minted token is redeemed.
 
 ### ah servers proxy
 

@@ -43,6 +43,7 @@ pub mod monitor_bootstrap;
 pub mod multi_os;
 pub mod notification_notice;
 pub mod notification_readers;
+pub mod practice_owner;
 pub mod proxy_note;
 pub mod remote_view;
 pub mod repository;

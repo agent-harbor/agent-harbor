@@ -410,6 +410,7 @@ fn test_a_replan_inside_the_reach_margin_keeps_the_judged_deadline() {
         request_id: None,
         status: ah_rest_api_contract::SessionStatus::Running,
         warmth: Some(warmth(state)),
+        manager_role: None,
     };
     let mut entry = Tracked::new(
         item(WarmthState::Warm),

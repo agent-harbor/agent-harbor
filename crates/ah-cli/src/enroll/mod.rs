@@ -285,89 +285,28 @@ pub enum InstallOutcome {
     AlreadyEnrolled,
 }
 
-/// How long `--api-key-file` waits for the server to mint a token. The
-/// registry lock is held across the mint, so it must not wait forever.
-const API_KEY_MINT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// `--api-key-file`: mint a fresh bootstrap token for this host at
-/// `remote_server` (Self-Hosted-Fleet.md §3.2).
-///
-/// The key is sent only as `Authorization: ApiKey <key>` and the returned
-/// token only goes on to [`write_bootstrap_source`]; error messages name the
-/// server and the server's reason, never either secret.
-async fn mint_with_api_key_file(
-    remote_server: &str,
-    key_file: &std::path::Path,
-) -> Result<crate::executor::mint_token::MintResponse> {
-    use crate::executor::mint_token::{default_executor_id, mint_bootstrap_token};
-
-    let key = read_secret_file(key_file, "--api-key-file")?;
-    let auth = ah_rest_client::AuthConfig {
-        method: ah_rest_client::AuthMethod::api_key(key),
-        ..ah_rest_client::AuthConfig::default()
-    };
-    let target = crate::rest_cli::RestTarget::from_base_url(remote_server, auth)?;
-    let executor_id = default_executor_id();
-    let minted = tokio::time::timeout(
-        API_KEY_MINT_TIMEOUT,
-        mint_bootstrap_token(&target, &executor_id, None, None),
-    )
-    .await
-    .unwrap_or_else(|_| {
-        Err(anyhow::anyhow!(
-            "no answer within {} s",
-            API_KEY_MINT_TIMEOUT.as_secs()
-        ))
-    })
-    .with_context(|| {
-        format!(
-            "mint an executor bootstrap token for '{executor_id}' against {remote_server} \
-             with --api-key-file"
-        )
-    })?;
-    Ok(minted)
-}
-
 /// Write (or promote) the operator enrollment `name` for `remote_server`,
 /// signal the daemons that own the row before and after, and print what
 /// happened.
 ///
 /// The implementation of the unattended form of `ah login`
-/// (`--bootstrap-token[-file]`, `--api-key-file`, the identity-provider
-/// options, `--fleet-url`, `--unless-enrolled`; CLI/login.md § Unattended
-/// enrollment and enrollment management), so a declarative deployment that
-/// moved to it from `ah enroll install` writes the same row.
-///
-/// `api_key_file` is `--api-key-file`: when given, the bootstrap token is
-/// minted against `remote_server` with that key (Self-Hosted-Fleet.md §3.2)
-/// instead of being read from `args`. It is a parameter rather than a field of
-/// [`OperatorEnrollmentArgs`] because `ah login` already owns a
-/// `--api-key-file` flag (the OSS sign-in) and passes the same value here in
-/// its unattended form. It must not be combined with a bootstrap token; both
-/// commands refuse that at parse time, and this function refuses it again.
+/// (`--bootstrap-token[-file]`, the identity-provider options, `--fleet-url`,
+/// `--unless-enrolled`; CLI/login.md § Unattended enrollment and enrollment
+/// management), so a declarative deployment that moved to it from
+/// `ah enroll install` writes the same row.
 pub(crate) async fn install_operator_enrollment(
     paths: &paths::EnrollmentPaths,
     name: &str,
     remote_server: &str,
     make_default: bool,
     args: &OperatorEnrollmentArgs,
-    api_key_file: Option<&std::path::Path>,
 ) -> Result<InstallOutcome> {
     let name = name.to_string();
-    if api_key_file.is_some()
-        && (args.bootstrap_token.is_some() || args.bootstrap_token_file.is_some())
-    {
-        bail!("use only one of --api-key-file, --bootstrap-token and --bootstrap-token-file");
-    }
     let has_token_arg = args.bootstrap_token.is_some()
         || args.bootstrap_token_file.is_some()
-        || api_key_file.is_some()
         || bootstrap_token_from_env().is_some();
     if has_token_arg && !matches!(args.provider(), CliIdentityProvider::Spiffe) {
-        bail!(
-            "--bootstrap-token, --bootstrap-token-file and --api-key-file require \
-             --identity-provider spiffe"
-        );
+        bail!("--bootstrap-token and --bootstrap-token-file require --identity-provider spiffe");
     }
     // Fleet Connect M2: hold the registry lock across the whole
     // read-modify-write. The daemon's reconciliation pass takes the same lock,
@@ -380,9 +319,8 @@ pub(crate) async fn install_operator_enrollment(
 
     // Self-Hosted-Fleet M3: a declarative re-run (every boot) must not replace
     // a live identity with a token that was already redeemed. Checked before
-    // the token is read (or, with --api-key-file, minted), so a token file that
-    // was removed after enrollment does not fail the boot either, and an
-    // enrolled host spends no mint.
+    // the token is read, so a token file that was removed after enrollment does
+    // not fail the boot either.
     if args.unless_enrolled
         && registry.get(&name).is_some()
         && crate::fleet::has_identity_material(paths, &name)
@@ -400,21 +338,12 @@ pub(crate) async fn install_operator_enrollment(
     // token's executor id, while the connector, finding an SVID on disk, would
     // never redeem the token: the `Hello` would then name an executor the SVID
     // was not issued to, and the hub would refuse the promoted enrollment.
-    // For the same reason `--api-key-file` mints nothing then: the token would
-    // be spent on a host that cannot use it.
     let keeps_auto_identity = registry.get(&name).is_some_and(|row| row.is_daemon_owned())
         && crate::fleet::has_identity_material(paths, &name);
-    // Self-Hosted-Fleet.md §3.2: with --api-key-file the token is minted here,
-    // after the --unless-enrolled guard, and its `fleet_url` stands in for an
-    // absent --fleet-url.
-    let (bootstrap_token, minted_fleet_url) = match (keeps_auto_identity, api_key_file) {
-        (true, _) => (None, None),
-        (false, Some(key_file)) => {
-            let minted = mint_with_api_key_file(remote_server, key_file).await?;
-            let fleet_url = Some(minted.fleet_url).filter(|url| !url.trim().is_empty());
-            (Some(minted.bootstrap_token), fleet_url)
-        }
-        (false, None) => (resolve_bootstrap_token(args)?, None),
+    let bootstrap_token = if keeps_auto_identity {
+        None
+    } else {
+        resolve_bootstrap_token(args)?
     };
     let token_unused = keeps_auto_identity && has_token_arg;
     let bootstrap_source = bootstrap_token
@@ -451,7 +380,6 @@ pub(crate) async fn install_operator_enrollment(
         fleet_url: args
             .fleet_url
             .clone()
-            .or(minted_fleet_url)
             .or_else(|| inherited.as_ref().and_then(|row| row.fleet_url.clone())),
         identity_provider: args.provider().into(),
         identity_spiffe_socket: args.identity_spiffe_socket.clone(),
@@ -519,14 +447,9 @@ pub(crate) async fn install_operator_enrollment(
         name, action, remote_server
     ));
     if token_unused {
-        // With --api-key-file nothing was minted, so name what was skipped.
-        let skipped = if api_key_file.is_some() {
-            "no bootstrap token was minted"
-        } else {
-            "the bootstrap token was not used"
-        };
         println_line(&format!(
-            "enrollment '{name}' kept the identity it already holds; {skipped}"
+            "enrollment '{name}' kept the identity it already holds; the bootstrap token was \
+             not used"
         ));
     }
     Ok(outcome)
@@ -2006,61 +1929,24 @@ mod tests {
         assert!(!super::dialed_address(&entry).contains("pw"));
     }
 
-    /// Self-Hosted-Fleet.md §3.2: `--api-key-file` is an alternative to a
-    /// staged token, never a companion to one, and an empty key file is
-    /// refused without echoing anything.
+    /// `--bootstrap-token-file` is read trimmed, and an empty file is refused
+    /// without echoing anything.
     #[test]
     #[serial_test::parallel(env)]
-    fn api_key_file_is_exclusive_with_token_flags_and_refuses_an_empty_file() {
-        let mut log =
-            TestLog::new("api_key_file_is_exclusive_with_token_flags_and_refuses_an_empty_file");
+    fn bootstrap_token_file_is_trimmed_and_refused_when_empty() {
+        let mut log = TestLog::new("bootstrap_token_file_is_trimmed_and_refused_when_empty");
         let dir = tempfile::tempdir().unwrap();
-        let key_file = dir.path().join("api-key");
-        std::fs::write(&key_file, "\n  ahk_example_key \n").unwrap();
-        let key_arg = key_file.to_str().unwrap();
-
-        let cli = parse_login(&[
-            "--server",
-            "https://hub.example.test",
-            "--api-key-file",
-            key_arg,
-            "--unless-enrolled",
-        ])
-        .unwrap();
-        assert_eq!(cli.api_key_file.as_deref(), Some(key_file.as_path()));
+        let token_file = dir.path().join("token");
+        std::fs::write(&token_file, "\n  example-token \n").unwrap();
         assert_eq!(
-            super::read_secret_file(&key_file, "--api-key-file").unwrap(),
-            "ahk_example_key"
+            super::read_secret_file(&token_file, "--bootstrap-token-file").unwrap(),
+            "example-token"
         );
-
-        for other in [
-            ["--bootstrap-token", "t"],
-            ["--bootstrap-token-file", key_arg],
-        ] {
-            let parsed = parse_login(&[
-                "--server",
-                "https://hub.example.test",
-                "--api-key-file",
-                key_arg,
-                other[0],
-                other[1],
-            ]);
-            log.record(format!(
-                "{} with --api-key-file: ok={}",
-                other[0],
-                parsed.is_ok()
-            ));
-            assert!(
-                parsed.is_err(),
-                "--api-key-file and {} are mutually exclusive",
-                other[0]
-            );
-        }
 
         let empty = dir.path().join("empty");
         std::fs::write(&empty, " \n").unwrap();
-        let error = super::read_secret_file(&empty, "--api-key-file").unwrap_err();
-        log.record(format!("empty key file: {error:#}"));
+        let error = super::read_secret_file(&empty, "--bootstrap-token-file").unwrap_err();
+        log.record(format!("empty token file: {error:#}"));
         assert!(format!("{error:#}").contains("is empty"));
     }
 }

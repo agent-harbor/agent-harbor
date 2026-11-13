@@ -293,6 +293,12 @@ auto_install() {
 main() {
   parse_args "$@"
 
+  # An Intel Mac has nothing to install: stop before any check, prompt or
+  # download. The native and Nix backends also refuse it, but they run under
+  # `if` (errexit is off there), so this gate is the one that stops the script
+  # (PKG-AREQ4, specs/Packaging.md).
+  require_apple_silicon_on_macos
+
   # Check if already installed (skips install if true)
   check_existing_installation || return 0
 

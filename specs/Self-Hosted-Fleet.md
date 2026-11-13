@@ -109,11 +109,8 @@ The unattended `ah login --server <url> --bootstrap-token <T> [--fleet-url <url>
 is documented in [CLI/login.md](CLI/login.md#unattended-enrollment-and-enrollment-management)
 and Executor-Enrollment §2.3. The NixOS
 enrollment-daemon module accepts the token from a file so that headless hosts
-enroll declaratively. Because a token expires within 15 minutes, a host whose
-secrets arrive with a later deployment instead holds a long-lived, revocable API
-key (`enrollments.<name>.apiKeyFile`): while it is not enrolled, each start runs
-`ah login --server … --api-key-file … --unless-enrolled`, which mints a fresh token
-and redeems it; once enrolled, no further mint is made.
+enroll declaratively. A headless host that keeps a long-lived API key instead
+enrolls through the standard per-user daemon (§3.2.1, to be written).
 
 ### 3.3 Durable OSS hub identity
 
@@ -188,10 +185,9 @@ and listener binding, and an API key read from a file.
   `maxSessionLifetime`: the session-instance deadline of
   [Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains),
   `AH_MAX_SESSION_LIFETIME_SECS`, 24 hours by default, at most 366 days) and
-  `services.agent-harbor.enrollment-daemon.enrollments.<name>.bootstrapTokenFile`
-  or `.apiKeyFile` (exactly one), which runs
-  `ah login --server … --bootstrap-token-file … --unless-enrolled` (or
-  `--api-key-file …`, minting the token first) before the daemon starts (§3.2).
+  `services.agent-harbor.enrollment-daemon.enrollments.<name>.bootstrapTokenFile`,
+  which runs `ah login --server … --bootstrap-token-file … --unless-enrolled`
+  before the daemon starts (§3.2).
 
 ### 3.3.1 HTTPS for the hub
 

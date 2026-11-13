@@ -4128,18 +4128,27 @@ async fn run_raw_tls_mitm_launch(
 
     // The launcher waits for this process in the agent's place, so a stop
     // addressed to it must reach the agent, and the agent must not outlive
-    // it. On Linux the agent runs as this process's stand-in: termination
-    // signals are passed on, the agent dies with this process, and the exit
-    // code is the agent's (`ah_proc_contain::forward_signals`).
+    // it. On Linux and macOS the agent runs as this process's stand-in:
+    // termination signals are passed on, the agent dies with this process,
+    // and the exit code is the agent's (`ah_proc_contain::forward_signals`).
+    // The command supervisor's tree-wide stop, which the agent is sent too,
+    // is not passed on: on macOS the launcher names that supervisor in
+    // `AH_TREE_SIGNAL_SENDER`, which this process reads and the agent, whose
+    // own launches run under no such supervisor, does not inherit.
     // The agent draws on the terminal this process shares with it: while it
     // runs, nothing of this process's goes to stderr (its log is a file,
     // `LogDestination`; ah-logging's own notices and a panic's message wait).
     // When this process exits because of a stop received meanwhile, the
     // notices kept until then go to the log file instead; a stop it outlives
     // leaves them for stderr (`llm_api_proxy::terminal_reservation`).
+    // The supervisor this process runs under is not the agent's: it reads
+    // the name, the agent does not inherit it (see
+    // `ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV`).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    child.env_remove(ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV);
     let stderr_reservation = inherit_child_stdio.then(ah_logging::reserve_stderr);
     spawn_test_panic_trigger();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let exit_code = {
         let mut agent = child.into_std();
         tokio::task::spawn_blocking(move || {
@@ -4151,9 +4160,8 @@ async fn run_raw_tls_mitm_launch(
         .await
         .map_err(std::io::Error::other)??
     };
-    // Elsewhere a stop is not passed on and ends this process at once
-    // (issue 2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent).
-    #[cfg(not(target_os = "linux"))]
+    // Elsewhere a stop is not passed on and ends this process at once.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let exit_code = {
         #[cfg(unix)]
         let kept_notices_on_stop =
