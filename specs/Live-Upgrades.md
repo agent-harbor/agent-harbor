@@ -1568,8 +1568,12 @@ from, to }`. From this frame on, viewers draw the placeholder
    - **What is removed from the argv.** The launch is parsed with the `ah
 <agent>` command's own definition: its positional prompt and
      `--prompt-file <path>` are removed; every argument after `--` stays; the
-     resume option and the native session id are appended after the `--`
-     (`-- --resume <id>`), after any `--` arguments the launch already had,
+     agent's own resume of the native session id, rendered from its entry in
+     the recovery capability registry
+     ([Agent-Session-Supervision.md §6](Agent-Session-Supervision.md#6-versioned-recovery-capability-contract);
+     the `resume` of its declaration, § Per-agent declarations), is appended after the `--`
+     (`-- --resume <id>` for Claude Code, `-- resume <id>` for Codex), after
+     any `--` arguments the launch already had,
      except an earlier selection of a conversation among them: the launch of
      a runner that a hand-over started carries a `--resume`, and it is replaced,
      not repeated. _Amendment (review fixes, approved by the manager agent-upgrades on 2026-11-11, under the operator's delegation):_

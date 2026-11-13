@@ -25,6 +25,7 @@ pub mod followers;
 pub mod fs;
 pub mod fuzzy_select;
 pub mod issue;
+pub mod launch_credentials;
 /// How `ah agent start` waits for an agent it spawned instead of `exec`ing:
 /// signal forwarding, exit status and the adopted row's settlement.
 pub(crate) mod launch_wait;
@@ -34,6 +35,9 @@ pub(crate) mod launch_worktree;
 pub mod limit_rollover;
 pub mod managed_home_env;
 pub mod models;
+// MACSB-AREQ2: only the macOS sandbox arm uses it; its tests run everywhere.
+#[cfg(any(target_os = "macos", test))]
+pub mod model_egress;
 pub mod monitor;
 pub mod notification_hook;
 pub mod status_line;

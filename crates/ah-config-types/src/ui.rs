@@ -119,6 +119,11 @@ pub struct StatusBarConfig {
     /// The spending rate's trailing window, 1 to 5 minutes (default `5m`;
     /// `specs/LLM-Request-Capture.md` LRC-AREQ2 "Spending rate").
     pub cost_rate_window: Option<CostRateWindow>,
+    /// The blank columns at the two ends of the native views' status row:
+    /// `"auto"` (the default) measures them from the third-party agent's own
+    /// screen (SVSB-AREQ5); `<n>` sets both ends, `[<left>, <right>]` each,
+    /// 0 to 4.
+    pub gutter: Option<crate::status_bar_gutter::StatusBarGutter>,
 }
 
 /// `tui.status-bar.cost`.

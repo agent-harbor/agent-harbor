@@ -684,6 +684,9 @@ impl SwitchableSession {
         activity
             .session_usage_mut()
             .set_cost_rate_window(settings.status_bar_cost_rate_window_minutes());
+        // The native views' gutter is measured or configured
+        // (`tui.status-bar.gutter`, SVSB-AREQ5).
+        native.set_status_row_gutter_setting(settings.status_bar_gutter());
         let mut session = Self {
             active,
             native,
@@ -970,8 +973,9 @@ impl SwitchableSession {
         self.activity.set_fs_snapshot_mode(mode);
     }
 
-    /// Set the session's third-party agent, whose row inset the native views'
-    /// status row matches at both ends (`specs/Session-Viewer-Status-Bar.md`
+    /// Set the session's third-party agent, whose inset in the gutter table
+    /// the native views' status row keeps at both ends until a gutter has
+    /// been measured from the agent's screen (`specs/Session-Viewer-Status-Bar.md`
     /// SVSB-AREQ5, § Gutters). The Agent Activity view keeps the default
     /// gutter. `None` (unknown) gives the default too.
     pub fn set_status_row_agent(&mut self, agent: Option<ah_domain_types::AgentSoftware>) {

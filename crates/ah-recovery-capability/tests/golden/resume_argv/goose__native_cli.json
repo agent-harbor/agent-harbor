@@ -155,7 +155,7 @@
   },
   "key": "goose/native_cli@undeclared",
   "program": "goose",
-  "revision_id": "goose/native_cli@undeclared#r1+sha256:b799b774f87ed163cf0f650b50979bad544910a8db077d8a622d1d6f997b5432",
+  "revision_id": "goose/native_cli@undeclared#r1+sha256:80b13175d49be077c0738bca89c39c8fa5af5c34651128177ddf2c2501e6c57c",
   "version_boundaries": {
     "any": {
       "refused": {

@@ -1311,7 +1311,7 @@ fn canonical_workspace(path: &Path) -> io::Result<PathBuf> {
 fn native_session_lease_dir() -> io::Result<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        Ok(darwin_user_temp_dir()?.join("ah-native-session-leases"))
+        Ok(ah_core::launch_temp_dir::darwin_user_temp_dir()?.join("ah-native-session-leases"))
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -1332,45 +1332,6 @@ fn native_session_lease_dir() -> io::Result<PathBuf> {
                 )
             })
     }
-}
-
-/// This user's temporary directory as `confstr(_CS_DARWIN_USER_TEMP_DIR)`
-/// reports it, which ignores `TMPDIR`.
-///
-/// <https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/confstr.3.html>
-#[cfg(target_os = "macos")]
-fn darwin_user_temp_dir() -> io::Result<PathBuf> {
-    use std::os::unix::ffi::OsStringExt as _;
-
-    let unavailable = || {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "confstr(_CS_DARWIN_USER_TEMP_DIR) gave no directory: {}",
-                io::Error::last_os_error()
-            ),
-        )
-    };
-    // SAFETY: a null buffer of length 0 only asks for the size the value
-    // needs, terminating NUL included.
-    let needed = unsafe { libc::confstr(libc::_CS_DARWIN_USER_TEMP_DIR, std::ptr::null_mut(), 0) };
-    if needed <= 1 {
-        return Err(unavailable());
-    }
-    let mut buffer = vec![0_u8; needed];
-    // SAFETY: `buffer` is writable for `buffer.len()` bytes.
-    let written = unsafe {
-        libc::confstr(
-            libc::_CS_DARWIN_USER_TEMP_DIR,
-            buffer.as_mut_ptr().cast(),
-            buffer.len(),
-        )
-    };
-    if written <= 1 || written > buffer.len() {
-        return Err(unavailable());
-    }
-    buffer.truncate(written - 1);
-    Ok(PathBuf::from(std::ffi::OsString::from_vec(buffer)))
 }
 
 /// Create the lease directory `dir` if needed, and refuse one this user does

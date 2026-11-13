@@ -1070,7 +1070,7 @@ fn test_session_supervision_current_behavior_characterizations() {
 fn test_session_supervision_capability_output_is_generated() {
     let log = unique_log("test_session_supervision_capability_output_is_generated");
     let output = render_capability_report_markdown();
-    assert!(output.contains("Generated from `ah_session_supervision::AGENT_RECOVERY_INVENTORY`"));
+    assert!(output.contains("Generated from `ah_recovery_capability::registry()`"));
     assert_eq!(
         output.lines().filter(|line| line.starts_with("| ")).count(),
         AgentSoftware::all().len() + 1

@@ -7,6 +7,69 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 [status:proposed]
 
+<!-- cspell:ignore ANC MACSB -->
+
+## Authoritative Requirements
+
+Namespace `ANC`.
+
+### ANC-AREQ1: The macOS default sandbox binds the supervisor endpoint `[status:approved]`
+
+✓ Implemented. Operator decision of 2026-11-12 ("Port M6 + fix fixtures"),
+recorded in
+`issues/2026-10-22-on-macos-a-default-sandboxed-ah-claude-fails-with-eperm-and-the-event-monitor-cannot-read-its-session.org`.
+
+A sub-session launched under the macOS default sandbox reaches its supervisor
+the way one launched under the Linux local sandbox does (§ "A sandboxed
+sub-session cannot be handed a path, so it is handed a capability"): the
+launching `ah`, outside the profile, binds the append-only endpoint for the
+launch and names it to the agent as `AH_SUPERVISOR_NOTIFY_SOCKET`, and the
+agent receives none of the supervisor's ledger coordinates
+(`AH_SUPERVISOR_DAEMON_DB_PATH`, `AH_HOME`, `AH_DAEMON_DB_PATH`).
+
+Rationale: the macOS arm handed the agent the launcher's whole environment
+and bound no endpoint, so a sandboxed agent there held a read-write handle to
+the supervisor's ledger and, since the profile grants no writes to the
+ledger's directory, still no working route to its supervisor.
+
+Observed when it holds: in a default sandboxed sub-session on macOS the agent
+sees `AH_SUPERVISOR_NOTIFY_SOCKET` and none of the three coordinates, and
+`ah agent issue confirmed` and `withdrawn` publish to the supervisor "through
+the append-only notification endpoint"
+(`tests/launched_sub_session_notifications.rs`, its three sandboxed cells,
+which run on macOS and Linux).
+
+How it is implemented: the macOS arm of `ah agent start` calls the same
+`bind_supervisor_notify_endpoint` as the Linux arm, before it removes the
+coordinates from the environment the agent inherits; the profile allows
+connecting to exactly the endpoint's socket (as given and canonical,
+`allow_unix_socket`); `ah`, which waits for the agent as its stand-in
+(Local-Sandboxing-on-macOS.md, MACSB-AREQ1), holds the endpoint until the
+agent ends.
+
+### ANC-AREQ2: Sandboxed test fixtures write only where the sandbox already grants `[status:approved]`
+
+✓ Implemented. Operator decision of 2026-11-12 ("Port M6 + fix fixtures").
+
+A test that launches a stand-in agent under a local sandbox has the stand-in
+(and any wrapper front it installs) write what it records into the launch's
+workspace, the launch's own temporary directory, or a directory the launch
+explicitly grants, never beside them in the test's temporary root. The
+sandbox profile is not widened to let a fixture write.
+
+Rationale: the Linux sandbox's default mode keeps the host view writable, so
+fixtures writing into the test's root passed there and failed under the
+macOS profile, which grants the workspace, the launch's temporary directory
+and Agent Harbor's own paths only. Widening the profile for a test would make
+the tests assert a weaker sandbox than users get.
+
+Observed when it holds: `launched_sub_session_notifications` (its sandboxed
+cells), `monitor_bootstrap_harness`'s
+`test_one_shot_claude_launch_gets_no_follow_up_turn` and
+`agent_launch_developer_caches` record into `<workspace>/.fixture-records`
+(or the workspace itself) and pass under the macOS default profile, with
+their assertions unchanged.
+
 ## Summary
 
 `ah agent monitor` is a long-running command that streams Agent Harbor
@@ -1661,16 +1724,19 @@ the endpoint is built out of it, so it remains the carrier _inside the
 substrate's own launch chain_ — launcher, recorder, the process that builds the
 sandbox — and the allowlist keeps it from the agent.
 
-The boundary is the **Linux local sandbox's**, and it is worth stating that
-precisely rather than by configuration flag. An agent launched through that
-sandbox never receives the path. An agent launched any other way on Linux
-inherits it and is also unsandboxed, so it could open the supervisor's database
-by name regardless and the inheritance widens nothing. An agent launched
-through the macOS or Windows sandbox inherits it **while sandboxed**, because
-neither of those arms filters the child's environment and neither binds an
-endpoint; that is a gap rather than a design, it is recorded as one, and a
-sandboxed agent on those platforms consequently holds a handle this section says
-it should not.
+The boundary is the **local sandbox's**, on Linux and macOS, and it is worth
+stating that precisely rather than by configuration flag. An agent launched
+through the Linux local sandbox or the macOS default (Seatbelt) sandbox never
+receives the path: the Linux arm builds the agent's environment from its
+allowlist, and the macOS arm removes the ledger coordinates from the
+environment the agent inherits and binds the endpoint itself (ANC-AREQ1). An
+agent launched any other way inherits it and is also unsandboxed, so it could
+open the supervisor's database by name regardless and the inheritance widens
+nothing. An agent launched through the Windows sandbox inherits it **while
+sandboxed**, because that arm neither filters the child's environment nor
+binds an endpoint; that is a gap rather than a design, it is recorded as one,
+and a sandboxed agent there consequently holds a handle this section says it
+should not.
 
 **An endpoint belongs to the launch that bound it.** An inherited one names a
 socket scoped to a different sub-session, and since `ah agent issue` prefers an

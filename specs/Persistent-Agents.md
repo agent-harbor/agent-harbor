@@ -121,7 +121,17 @@ prompt cache is read rather than rewritten. Per agent, in order of preference:
    native session file ending at the fork point and launches the agent over it,
    without restoring a filesystem snapshot. It covers agents that keep one
    native session file per session ID — Claude Code, Gemini CLI and Qwen Code.
-3. Driving a fork through an agent's terminal UI is not used.
+3. ☐ **A fork in TUI mode**
+   ([Manager Agent, FM-AREQ33](Manager-Agent.md#fm-areq33-manager-forks-can-run-in-an-agents-terminal-ui)).
+   Where the parent runs in its terminal UI, the fork runs in one too, so that
+   the multiplexer shows the TUI behind each fork. It is a new TUI process
+   started on the forked session, through the agent's own fork entry point: Claude
+   Code `claude --resume <id> --fork-session`, Codex `codex fork <id>`, agy
+   `ForkConversation` on its language server then `agy --conversation <new id>`.
+   Typing a fork command into the parent's own TUI is not used, since it
+   would change what the parent shows. Which of these reproduce the parent's
+   prefix is measured as for the other mechanisms
+   ([Manager Agent → How a Manager Session Is Made](Manager-Agent.md#how-a-manager-session-is-made-candidates-under-evaluation)).
 
 When the parent's running agent cannot fork in place — an ACP agent that
 neither advertises nor serves `session/fork` — the fallback depends on the agent
@@ -147,6 +157,11 @@ attributed to it. Which mechanism actually preserves the prefix for each agent i
 an empirical question settled by tests against real agent binaries, and recorded in
 [Prompt Caching](3rd-Party-Agents/Prompt-Caching.md); the known prefix-breakers are
 listed there.
+
+☐ The Manager's per-event sessions use these mechanisms and others: a fresh
+spawn from the journal, an agy language-server fork, and a running baseline
+whose journal turns the proxy answers itself. They are candidates under
+evaluation in [Manager Agent → How a Manager Session Is Made](Manager-Agent.md#how-a-manager-session-is-made-candidates-under-evaluation).
 
 ### Seeding a session
 

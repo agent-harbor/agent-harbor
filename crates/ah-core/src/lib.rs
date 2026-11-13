@@ -35,6 +35,7 @@ pub mod expected_events;
 pub mod expected_events_client;
 pub mod filtered_snapshot_policy;
 pub mod heartbeat;
+pub mod launch_temp_dir;
 pub mod local_branches_enumerator;
 pub mod local_repositories_enumerator;
 pub mod local_task_manager;
@@ -273,9 +274,9 @@ pub use filtered_snapshot_policy::{
 /// and preparing launch configurations.
 pub use session_forker::{
     AgentLaunchConfig, AgentRestoreSupport, ForkAccountAffinityRequest, ForkChildPolicy, ForkError,
-    ForkedSession, InPlaceForkTarget, ReconstructedFork, RestoreMethod, SessionForker,
-    agent_restore_support, in_place_fork_unsupported_reason, prepare_gemini_session_path,
-    replay_turns, resolve_fork_account_affinity,
+    ForkedSession, InPlaceForkTarget, ReconstructedFork, RestoreMethod, ResumeArgsError,
+    SessionForker, agent_restore_support, in_place_fork_unsupported_reason,
+    prepare_gemini_session_path, replay_turns, resolve_fork_account_affinity, resume_recipe,
 };
 
 /// Audit management for sandbox filesystem access logging.
@@ -334,8 +335,8 @@ pub use server_lifecycle::{
 /// [`NodejsCommand`]: nodejs_interpreter::NodejsCommand
 pub use nodejs_interpreter::{
     ElectronLaunchConfig, NodejsCommand, NodejsInterpreterError, find_electron_binary,
-    find_electron_for_automation, find_nodejs_interpreter, find_system_node,
-    validate_interpreter_path,
+    find_electron_for_automation, find_nodejs_interpreter, find_nodejs_interpreter_async,
+    find_system_node, validate_interpreter_path,
 };
 
 /// Task executor abstraction for native and agent-harbor execution modes.

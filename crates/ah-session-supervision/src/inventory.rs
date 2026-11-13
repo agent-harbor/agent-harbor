@@ -542,39 +542,11 @@ pub fn validate_agent_inventory(entries: &[AgentRecoveryInventoryEntry]) -> Resu
     Ok(())
 }
 
-/// Generate the developer-facing report directly from executable admission
-/// evidence; no hand-maintained support table participates.
+/// Generate the developer-facing report from the versioned recovery
+/// capability registry (`crate::recovery_registry_report`); no
+/// hand-maintained support table participates.
 pub fn render_capability_report_markdown() -> String {
-    let mut report = String::from(
-        "# Agent Session Supervision Recovery Capabilities\n\n\
-         Generated from `ah_session_supervision::AGENT_RECOVERY_INVENTORY`.\n\n\
-         | Agent | Canonical key | Admission evidence | Recovery capability |\n\
-         |---|---|---|---|\n",
-    );
-    for software in AgentSoftware::all() {
-        let entry = AGENT_RECOVERY_INVENTORY
-            .iter()
-            .find(|entry| entry.software == *software)
-            .expect("validated inventory contains every AgentSoftware");
-        let (evidence, capability) = match entry.evidence {
-            CapabilityEvidence::Supported {
-                capability_key,
-                evidence_test,
-            } => (
-                format!("supported by `{evidence_test}`"),
-                format!("`{capability_key}`"),
-            ),
-            CapabilityEvidence::Unproven => ("unproven".to_string(), "—".to_string()),
-        };
-        report.push_str(&format!(
-            "| {} | `{}` | {} | {} |\n",
-            software.display_name(),
-            software.cli_arg(),
-            evidence,
-            capability
-        ));
-    }
-    report
+    crate::recovery_registry_report::render_registry_capability_report_markdown()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -342,6 +342,15 @@ determined while the firewall is active, egress is NOT opened to a fallback wide
 network — the launcher logs a warning and the agent surfaces the reachability
 failure honestly.
 
+<!-- cspell:ignore MACSB -->
+
+The macOS default sandbox mirrors this allowance (MACSB-AREQ2 in
+[Local-Sandboxing-on-macOS.md](Local-Sandboxing-on-macOS.md)), from the same
+endpoint sources in the same order. Seatbelt cannot name a remote host, so a
+loopback endpoint is admitted by its port in the profile and a remote one
+through a host-side `CONNECT` relay that tunnels only to the endpoint's host,
+resolved on the host for each tunnel.
+
 ## Installing the firewall under the production non-root uid_map (EG4)
 
 The deny-by-default firewall is installed from the sandbox grandchild (which owns

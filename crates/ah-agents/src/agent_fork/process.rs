@@ -93,7 +93,12 @@ pub struct ProcessForkOutcome {
 
 impl ProcessForkSpec {
     /// The command line, minus the program.
-    pub fn args(&self) -> Vec<String> {
+    ///
+    /// # Errors
+    ///
+    /// Claude Code's resume of the parent (the recovery capability
+    /// registry's recipe) refuses the parent's id.
+    pub fn args(&self) -> Result<Vec<String>> {
         let mut args = Vec::new();
         match &self.kind {
             ProcessForkKind::ClaudeCode { resume_session_at } => {
@@ -103,9 +108,9 @@ impl ProcessForkSpec {
                     "json".to_string(),
                 ]);
                 args.extend(self.agent_args.iter().cloned());
+                // The parent's resume, then the switch that forks it.
+                args.extend(claude_resume_of(&self.parent_native_session_id)?);
                 args.extend([
-                    "--resume".to_string(),
-                    self.parent_native_session_id.clone(),
                     "--fork-session".to_string(),
                     "--no-session-persistence".to_string(),
                 ]);
@@ -125,14 +130,14 @@ impl ProcessForkSpec {
                 args.push("-".to_string());
             }
         }
-        args
+        Ok(args)
     }
 
     /// Run the fork to completion: it answers, the answer is returned, and
     /// the process has exited (its whole process group is killed on timeout).
     pub async fn run(&self) -> Result<ProcessForkOutcome> {
         let mut command = Command::new(&self.program);
-        command.args(self.args());
+        command.args(self.args()?);
         for key in &self.env_remove {
             command.env_remove(key);
         }
@@ -295,6 +300,17 @@ fn parse_codex_exec_jsonl(stdout: &str) -> Result<(String, Option<String>)> {
     Ok((answer, thread))
 }
 
+/// `--resume <parent>`: Claude Code's resume of `parent`, rendered by the
+/// recovery capability registry, which refuses an id that is not a session
+/// UUID.
+fn claude_resume_of(parent: &str) -> Result<Vec<String>> {
+    ah_recovery_capability::registry()
+        .native_resume(ah_domain_types::AgentSoftware::Claude)
+        .map_err(|refusal| anyhow::anyhow!("{refusal}"))?
+        .passthrough_args(parent)
+        .with_context(|| format!("Claude Code cannot resume the fork's parent {parent:?}"))
+}
+
 fn kill_group(pid: Option<u32>) {
     #[cfg(unix)]
     if let Some(pid) = pid.and_then(|pid| libc::pid_t::try_from(pid).ok()) {
@@ -311,6 +327,9 @@ fn kill_group(pid: Option<u32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Claude Code session id: the registry's identity format is a UUID.
+    const CLAUDE_PARENT: &str = "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b";
 
     fn spec(kind: ProcessForkKind) -> ProcessForkSpec {
         ProcessForkSpec {
@@ -330,17 +349,18 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn claude_fork_resumes_forks_and_persists_nothing() {
-        let args = spec(ProcessForkKind::ClaudeCode {
+        let mut claude = spec(ProcessForkKind::ClaudeCode {
             resume_session_at: Some("entry-7".into()),
-        })
-        .args();
+        });
+        claude.parent_native_session_id = CLAUDE_PARENT.into();
+        let args = claude.args().expect("a session UUID renders");
         assert_eq!(&args[..3], ["-p", "--output-format", "json"]);
         let tail = &args[args.len() - 5..];
         assert_eq!(
             tail,
             [
                 "--resume",
-                "parent-1",
+                CLAUDE_PARENT,
                 "--fork-session",
                 "--no-session-persistence",
                 "--resume-session-at=entry-7"
@@ -350,12 +370,20 @@ mod tests {
             !args.iter().any(|arg| arg == "-not-a-flag"),
             "the question goes on stdin"
         );
+        // A parent id that is not a session UUID is refused, not passed on.
+        assert!(
+            spec(ProcessForkKind::ClaudeCode {
+                resume_session_at: None
+            })
+            .args()
+            .is_err()
+        );
     }
 
     #[test]
     #[serial_test::parallel(env)]
     fn codex_fork_reads_the_question_from_stdin() {
-        let ephemeral = spec(ProcessForkKind::Codex { ephemeral: true }).args();
+        let ephemeral = spec(ProcessForkKind::Codex { ephemeral: true }).args().expect("codex");
         assert_eq!(
             ephemeral,
             [
@@ -369,7 +397,7 @@ mod tests {
                 "-"
             ]
         );
-        let durable = spec(ProcessForkKind::Codex { ephemeral: false }).args();
+        let durable = spec(ProcessForkKind::Codex { ephemeral: false }).args().expect("codex");
         assert!(!durable.iter().any(|arg| arg == "--ephemeral"));
         assert!(ensure_codex_parent_idle(true).is_err());
         assert!(ensure_codex_parent_idle(false).is_ok());

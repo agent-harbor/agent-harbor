@@ -16598,6 +16598,128 @@ async fn host_home_projection_reimports_refreshes_and_reclaims_abandoned_homes()
     assert!(!home.exists(), "an abandoned home is removed");
 }
 
+/// The ACP client selects an account like every other mode (`specs/ACP.md`
+/// § "Credentials", approved 2026-11-12 by Zahary Karadjov). `--agent acp`
+/// bridged to Claude's adapter chooses among Claude's stored accounts without
+/// a prompt (host HOME) or as `ah claude` does (isolated HOME), stays the ACP
+/// client, and its bridged adapter gets the account's access token in
+/// `ANTHROPIC_AUTH_TOKEN`: the caller's exported key and every other spelling
+/// are blanked, the projected credential file is not named, and the refresh
+/// token is nowhere in the environment. A bridged command that names no agent
+/// Agent Harbor knows keeps its own login.
+///
+/// Fixtures, not mocks: the registry, the projection and the launch
+/// configuration are the real ones, in a temporary HOME and `AH_HOME`; the
+/// one stored account is invented and its token never expires, so nothing is
+/// refreshed over the network.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn the_acp_client_selects_an_account_of_its_bridged_agent() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    use super::super::account_resolution::ResolvedCredentials;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+
+    let _log = create_test_log("acp-client-bridged-account");
+    let accounts = hl5_accounts()
+        .into_iter()
+        .filter(|(name, _, _)| *name == "hl5-claude-oauth")
+        .collect();
+    let fixture = Hl5Fixture::with_accounts(accounts, &[]).await;
+    let _ambient = EnvVarGuard::set("ANTHROPIC_API_KEY", HL5_AMBIENT);
+    let _bridge = EnvVarGuard::remove("AH_ACP_AGENT_CMD");
+    let parse = |bridged: &str, isolation: &str| {
+        Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "acp",
+            "--acp-agent-cmd",
+            bridged,
+            "--home-isolation",
+            isolation,
+            "--working-copy",
+            "in-place",
+            "--cwd",
+            fixture.work.path().to_str().expect("utf-8 cwd"),
+            "--prompt",
+            "hello",
+        ])
+    };
+
+    for isolation in ["host", "isolated"] {
+        let wrapper = parse("/opt/adapters/claude-agent-acp", isolation);
+        assert_eq!(wrapper.args.credential_agent(), AgentSoftware::Claude);
+        let resolved =
+            wrapper.args.resolve_credentials(None).await.unwrap_or_else(|error| {
+                panic!("{isolation}: resolves without a prompt: {error:#}")
+            });
+        let ResolvedCredentials::Account(chosen) = &resolved else {
+            panic!("{isolation}: the ACP client chooses its bridged agent's stored account");
+        };
+        assert_eq!(chosen.name, "hl5-claude-oauth", "{isolation}");
+        let (config, projected) = wrapper
+            .args
+            .build_agent_config_projecting(AgentSoftware::Acp, &resolved)
+            .await
+            .unwrap_or_else(|error| panic!("{isolation}: the account is projected: {error:#}"));
+        assert_eq!(
+            projected.as_deref(),
+            Some("hl5-claude-oauth"),
+            "{isolation}"
+        );
+        let config = wrapper
+            .args
+            .hand_selected_account_to_bridged_adapter(config)
+            .await
+            .unwrap_or_else(|error| panic!("{isolation}: the adapter gets the account: {error:#}"));
+        let env: HashMap<&str, &str> = config
+            .env_vars
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect();
+        assert_eq!(
+            env.get("ANTHROPIC_AUTH_TOKEN"),
+            Some(&HL5_CLAUDE_OAUTH_TOKEN),
+            "{isolation}: the bridged adapter carries the selected account's token: {env:?}"
+        );
+        for blanked in [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_API_KEY_FILE",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ] {
+            assert_eq!(
+                env.get(blanked),
+                Some(&""),
+                "{isolation}: {blanked} is blanked so the caller's cannot displace the account"
+            );
+        }
+        assert!(
+            !env.contains_key("AH_CLAUDE_CREDENTIALS_JSON_FILE"),
+            "{isolation}: the adapter is not pointed at a credential file it does not read"
+        );
+        assert!(
+            config.env_vars.iter().all(|(_, value)| !value.contains("hl5-account-refresh")),
+            "{isolation}: the refresh token never reaches the adapter"
+        );
+        AgentStartArgs::release_host_home_projections_of_this_process().await;
+    }
+
+    // A bridged command that names no agent: nothing to choose among, and the
+    // bridged agent keeps its own login, as before.
+    let wrapper = parse("/opt/adapters/mystery-acp", "host");
+    assert_eq!(wrapper.args.credential_agent(), AgentSoftware::Acp);
+    let resolved = wrapper.args.resolve_credentials(None).await.expect("resolves");
+    assert!(
+        matches!(resolved, ResolvedCredentials::EnvironmentFallback),
+        "an unknown bridged agent keeps its own login"
+    );
+    drop(fixture);
+}
+
 /// HL5 (operator decision): a host-home launch without `--account` that has
 /// active stored accounts for the agent picks one by the Multi-Account
 /// Selection Policy without prompting (even when interactive), projects it

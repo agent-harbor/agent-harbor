@@ -1,0 +1,51 @@
+#+TITLE: Three ah-rest-server tests that assert an exact child environment see the command-trace shim's variables (LD_PRELOAD, AH_CMDTRACE_SOCKET, POSIX_SPAWN_USEVFORK)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ a7e8e49fab2 (clean =origin/agents=), Linux x86_64, run from an agent session whose own environment carries the command-trace shim
+  :area: crates/ah-rest-server/tests/gw_script_action_wait.rs, tests/workspace_feed_credentials.rs, tests/complete_rest_m19_sdk.rs
+  :END:
+
+* Observed
+
+  Run by name on a clean worktree of =origin/agents=
+  (=just test-rust-package-focused ah-rest-server -E '<name>'=); each fails:
+
+  - =gw_script_action_wait e2e_gw_script_action_and_wait_recovery=:
+    "the script saw variables it was never given: ["LD_PRELOAD",
+    "AH_CMDTRACE_SOCKET", "POSIX_SPAWN_USEVFORK"]" (=gw_script_action_wait.rs:1539=).
+  - =workspace_feed_credentials a_multi_tenant_sweeps_git_processes_carry_no_ambient_credentials=:
+    "unexpected variable AH_CMDTRACE_SOCKET in [\"-C\", ...]"
+    (=workspace_feed_credentials.rs:484=).
+  - =complete_rest_m19_sdk e2e_complete_rest_m19_sdk_token_inside_manager_agent=:
+    =ahEnvKeys= is =[AH_CMDTRACE_SOCKET, AH_SDK_BASE_URL, AH_SDK_TOKEN]= where
+    the test expects =[AH_SDK_BASE_URL, AH_SDK_TOKEN]= (=complete_rest_m19_sdk.rs:994=).
+
+  The shell that ran them had =LD_PRELOAD= and =AH_CMDTRACE_SOCKET= set
+  (=env | grep -c 'LD_PRELOAD\|AH_CMDTRACE'= prints 3). That the shim is the
+  source is inferred from the variable names; a run in an environment without
+  it was not made.
+
+* Expected
+
+  Not specified by a spec beyond the tests' own intent: each asserts that a
+  child process gets only the variables the runner gave it. Proposed: the tests
+  either clear the harness's tracing variables from the server process they
+  start, or accept the shim's variables explicitly, so that they still catch a
+  variable the runner forgot to scrub without failing in every traced session.
+  If the manager-agent environment really inherits =AH_CMDTRACE_SOCKET= from the
+  server (third test), that is a product leak and the fix belongs in the
+  executor's environment scrub, not in the test.
+
+* Evidence
+
+  Found while checking an ah-rest-server change for regressions: the full
+  package run on the changed tree and the by-name run on clean =origin/agents=
+  fail the same 52 tests, these three among them.
+
+* Related
+
+  - =issues/2026-10-18-gw-script-env-allowlist-test-fails-on-macos-over-cf-user-text-encoding.org=
+    (same assertion, a different platform-added variable).

@@ -789,20 +789,16 @@ impl MaterializedBranchSnapshotProvider {
     }
 }
 
+/// The agent type a branched session's history is forked for: the canonical
+/// agent type of `choice`'s software ([`CoreAgentType::from_software`]), when
+/// the production forker has a session writer for it
+/// (`ah_agents::register_production_session_writers`). Whether the child then
+/// resumes or replays is the recovery capability registry's answer
+/// (`ah_core::agent_restore_support`): `agy`, for one, has a writer for its
+/// transcript and is restored by prompt replay.
 pub(crate) fn native_fork_agent_type(choice: &AgentChoice) -> Option<CoreAgentType> {
-    match choice.agent.software {
-        AgentSoftware::Claude => Some(CoreAgentType::ClaudeCode),
-        AgentSoftware::Codex => Some(CoreAgentType::Codex),
-        AgentSoftware::Goose => Some(CoreAgentType::Goose),
-        AgentSoftware::Opencode => Some(CoreAgentType::OpenCode),
-        AgentSoftware::Grok => Some(CoreAgentType::Grok),
-        AgentSoftware::Gemini => Some(CoreAgentType::Gemini),
-        AgentSoftware::Qwen => Some(CoreAgentType::Qwen),
-        // `agy` cannot resume a fork; the forker writes its transcript and
-        // restores it by prompt replay (`ah_core::agent_restore_support`).
-        AgentSoftware::AntiGravity => Some(CoreAgentType::AntiGravity),
-        _ => None,
-    }
+    CoreAgentType::from_software(choice.agent.software)
+        .filter(ah_agents::session_writer_registry::has_production_session_writer)
 }
 
 /// The native session the forker seeded for a branched session.
@@ -1420,6 +1416,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::Participant(_) => "participant",
         SessionEvent::ContextInjection(_) => "context_injection",
         SessionEvent::LoginRequired(_) => "login_required",
+        SessionEvent::ApprovalRequired(_) => "approval_required",
         SessionEvent::LinkSpans(_) => "link_spans",
         SessionEvent::SessionWaitingForRateLimitReset(_) => "session_waiting_for_rate_limit_reset",
         SessionEvent::SessionRateLimitWaitCompleted(_) => "session_rate_limit_wait_completed",
@@ -1574,6 +1571,10 @@ fn event_label(event: &SessionEvent) -> String {
         SessionEvent::LoginRequired(event) => {
             let provider = String::from_utf8_lossy(&event.provider);
             format!("Login required: sign in to {}", provider.trim())
+        }
+        SessionEvent::ApprovalRequired(event) => {
+            let summary = String::from_utf8_lossy(&event.summary);
+            format!("Approval required: {}", summary.trim())
         }
         SessionEvent::LinkSpans(event) => {
             format!("Link spans: {} span(s)", event.spans.len())
@@ -1889,6 +1890,10 @@ impl LegacySessionEventSummary {
             SessionEvent::LoginRequired(login) => {
                 self.activity.awaiting_input_source =
                     Some(String::from_utf8_lossy(&login.request).into_owned());
+            }
+            SessionEvent::ApprovalRequired(approval) => {
+                self.activity.awaiting_input_source =
+                    Some(String::from_utf8_lossy(&approval.request).into_owned());
             }
             SessionEvent::SessionActivityObservation(observation)
                 if observation.name.as_slice() == ah_agent_activity::STATE_EVENT.as_bytes()

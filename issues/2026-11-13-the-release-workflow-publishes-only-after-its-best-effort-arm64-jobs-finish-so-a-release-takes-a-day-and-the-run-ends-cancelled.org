@@ -27,8 +27,9 @@
   Linux jobs failed within minutes; =Build Windows installers (x64)= failed after 7 h 38
   min (exit 1); =Build Docker image (amd64)= was killed (exit 137);
   =Build and upload package repositories= (09:08 to 10:12) failed because its own
-  installation check installed the stale 1.0 =agent-harbor= package (see
-  [[file:2026-11-12-apt-and-yum-carry-stale-1-0-agent-harbor-packages-that-outrank-the-release.org]]):
+  installation check installed the stale 1.0 =agent-harbor= package (the Nix
+  bundler's placeholder-version 1.0 packages; resolved 2026-11-13, see
+  specs/Public/Packaging.md "Causes and repository fixes"):
   =dpkg-deb= decompression error on =agent-harbor_1.0_amd64.deb= (1.6 GB). So =publish= was
   *skipped* (=needs.build-and-upload-repos.result == 'success'= was false). Attempt 2
   reran the failed jobs: =Build Windows installers (x64)= 12:03 to 19:25 (success),
@@ -88,3 +89,12 @@
   specs/Public/Packaging.md (PKG-AREQ3).
   [[file:2026-10-08-linux-arm64-release-builds-fail-in-yarns-fetch-step.org]].
   Campaign milestones: public-release-channels PRC2, PRC3.
+
+* Status (2026-11-13)
+
+  Open; no fix has landed. Owner: the release-policy decision of the operator (every
+  option under "Suggested direction" changes which jobs gate a release). The
+  =republish_tag= dispatch added for the stale-package fix is the only related change: it
+  republishes the repositories and the Homebrew staging of an existing release without
+  any build (used for v0.6.17 on 2026-11-13, run 43430295696, two jobs, both successful,
+  in about 25 minutes). It does not change how long a normal release takes.
