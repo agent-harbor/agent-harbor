@@ -1232,6 +1232,7 @@ name = "ah-billing"
 version = "0.0.1"
 dependencies = [
  "ah-db-migrations",
+ "ah-process-output",
  "async-trait",
  "axum 0.7.9",
  "base64 0.22.1",
@@ -3335,6 +3336,7 @@ dependencies = [
  "ah-local-db",
  "ah-mcp-egress",
  "ah-platform-api",
+ "ah-process-output",
  "ah-third-party-sinks",
  "ah-transparency-log",
  "ah-vault-sync",
