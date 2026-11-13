@@ -170,6 +170,21 @@ impl Fixture {
         let set = |path: &Path| Some(path.as_os_str().to_os_string());
         vec![
             ("HOME", set(self.root.path())),
+            // The password-database home, which `ah-agents` consults where
+            // `HOME` may have been rewritten for an agent
+            // (`common/scratch_home.rs`). A `--home-isolation host` launch
+            // resolves its home through `ah_core::resolve_real_user_home()`,
+            // which reads the passwd entry and deliberately not `HOME`, then
+            // creates the agent's native session root under it. Setting only
+            // `HOME` left the three host-home cells below writing into
+            // whatever the developer's own passwd home was -- the pollution
+            // that resolver's own comment warns about -- and on a runner
+            // whose account has `/var/empty` for a home they failed before
+            // the agent was spawned: "create native session root
+            // /var/empty/.claude/projects: Operation not permitted", on the
+            // launch's discarded stderr, surfacing only as "the fake agent
+            // never started".
+            ("_AH_TEST_HOME", set(self.root.path())),
             ("AH_HOME", set(&self.ah_home)),
             // The build under test, not whatever `ah` the environment names:
             // `AH_BIN` picks the binary a launch starts as the daemon
