@@ -171,54 +171,42 @@ as follows:
   Apple Silicon in its text (a link target such as `...-arm64.dmg` is not
   wording).
 
-### Observed state (2026-11-12)
+### Observed state (2026-11-13)
 
-What was true when this section was written, from the repository and by anonymous
-requests to the live URLs. The contract above is the target; this list is the evidence
-the later milestones start from, and it is replaced as the findings are fixed.
+What was true on 2026-11-13, after v0.6.17 was republished through the repositories and
+the Homebrew tap, from anonymous requests to the live URLs (`scripts/check-public-channels.sh 0.6.17`).
+The contract above is the target; this list is replaced as the findings change.
 
-- Release v0.6.17 (2026-11-08) is the latest tag. Channel 3, channels 4 to 7 (all `0.6.17` for `agent-harbor-cli`, `agent-harbor-ai-tools`)
-  and the Homebrew formula (`RELEASE_VERSION = "0.6.17"`, republished 2026-11-12) serve it.
-  The nixpkgs fork package is at `0.6.16`.
-- **No download page exists at `agent-harbor.com/download`.** That host is the hosted
-  WebUI behind the front-door Worker; every path (including `/download`) returns the same
-  960-byte client-side shell with HTTP 200, and that shell contains no download data. The
-  marketing site is `get.agent-harbor.com` (`/download` answers 404 there). It renders
-  no version and no per-platform downloads, only the install one-liner and links to
-  `releasesUrl`.
-- `releasesUrl` points at `github.com/agent-harbor/agent-harbor/releases/latest`, the
-  internal repository, which answers 404 to an anonymous visitor. The releases
-  are in `agent-harbor/agent-harbor-public`, which `release.yml` calls the public release
-  repository but whose GitHub visibility is `internal`: its `releases/latest` also
-  answers 404 anonymously. The site's download links are therefore dead for the people
-  the primary channel is for. There is no anonymous Windows download (the DMG does,
-  through `downloads.agent-harbor.com`).
-- The website says "Linux and macOS" without saying Apple Silicon only
-  (PKG-AREQ4).
-- `install.sh` maps an Intel Mac to `AgentHarbor-latest-x86_64.dmg`, which answers 404,
-  and to the `x86_64-darwin` Nix platform.
-- The Homebrew cask is not in the tap (`Casks/` does not exist):
-  `stage-homebrew-tap-release-assets.sh` stages it only when both the arm64 and the
-  x86_64 DMG hashes are present, and no x86_64 DMG has been released since v0.4.0. The
-  cask template (`packaging/homebrew/agent-harbor.rb.cask`) still declares an Intel
-  checksum and `x86_64` URL.
-- APT carries `agent-harbor` and `agent-harbor-fs` only at version `1.0` (no `0.6.17`
-  build of either), and YUM carries each of them at both `1.0` and `0.6.17`. Because `1.0`
-  sorts above `0.6.17`, `apt install agent-harbor` installs the stale `1.0` package.
-- The Arch and Alpine repositories have only `x86_64` indexes, and the public key
-  files that the documentation points at (`arch.agent-harbor.com/gpg-key.asc`,
-  `apk.agent-harbor.com/keys/agent-harbor.rsa.pub`) answer 404; the release workflow
-  builds both repositories unsigned (`just build-arch-repo-unsigned`,
-  `just build-alpine-repo-unsigned`).
+- Release v0.6.17 (2026-11-08) is the latest tag. The website (channel 1), the downloads
+  host (channel 3), APT, YUM, Arch and APK (channels 4 to 7), the tap's release, formula
+  and cask (channel 8) all serve `0.6.17`.
+- The website at `get.agent-harbor.com` links the anonymous `latest` aliases on
+  `downloads.agent-harbor.com` (the macOS Apple Silicon DMG and the Linux portable
+  archive) and says "Apple Silicon only" for macOS. It has no download page of its own;
+  `agent-harbor.com` is the hosted WebUI.
+- APT and YUM carry `agent-harbor` only at `0.6.17`. The stale `1.0` packages are gone:
+  the `1.0` `.deb` answers 404.
+- The Homebrew cask is in the tap (`Casks/agent-harbor.rb`, `0.6.17`, Apple Silicon only).
+- **The install script still sends an Intel Mac to an `x86_64` DMG that does not exist**
+  (the probe reports `MACOS`). The fix is in the repository and goes live with the next
+  release, v0.6.18 (decision 2026-11-13: postponed from v0.6.17).
+- **The nixpkgs fork package is at `0.6.16`** (`LAGS`).
+- The GitHub release repository `agent-harbor/agent-harbor-public` is internal: its
+  `releases/latest` answers 404 anonymously and there is no anonymous Windows download
+  (informational row; making it public is a human decision).
+- The Arch and Alpine repositories have only `x86_64` indexes and are unsigned; the
+  public key files that the documentation points at
+  (`arch.agent-harbor.com/gpg-key.asc`, `apk.agent-harbor.com/keys/agent-harbor.rsa.pub`)
+  answer 404.
 - The website is published by promotion to `live-marketing-website`, outside the
   release workflow, so a release can finish while the website lags.
 
 ### Causes and repository fixes (2026-11-13)
 
-The causes behind the observed state, as found in the release workflow runs and
-the code, and the fix for each. The list above stays as measured on 2026-11-12;
-a channel changes only when the fix is published (a release or a republish of
-v0.6.17 with `republish_tag`).
+The causes behind the state first measured on 2026-11-12, as found in the release
+workflow runs and the code, and the fix for each. A channel changes only when the fix is
+published (a release or a republish of v0.6.17 with `republish_tag`); each item says
+whether that has happened.
 
 - **APT and YUM, stale `1.0`.** `NixOS/bundlers` names its packages
   `agent-harbor_1.0_amd64.deb` and `agent-harbor-1.0-1.x86_64.rpm` (placeholder
@@ -228,10 +216,12 @@ v0.6.17 with `republish_tag`).
   `rclone sync` made the buckets match. Fixed: the bundler outputs are renamed
   `<package>-nix...`, the repository artifact excludes them, and
   `scripts/check-repo-package-versions.sh` fails the repository job on any package
-  file that is not the release version, before a repository is built.
+  file that is not the release version, before a repository is built. Published
+  2026-11-13 by the v0.6.17 republish; the stale files are gone.
 - **Website.** The links pointed at the internal repository. Fixed: they are the
   anonymous `latest` aliases on channel 3, the text says Apple Silicon, and the
-  Windows installer claim is gone (see the next item).
+  Windows installer claim is gone (see the next item). Live on
+  2026-11-13.
 - **Windows installers and the release repository.** The Windows installers and the
   distro package files exist only in the GitHub releases of
   `agent-harbor/agent-harbor` and `agent-harbor/agent-harbor-public`, both
@@ -242,11 +232,12 @@ v0.6.17 with `republish_tag`).
   the installers are also published on channel 3. That is a human decision.
 - **Homebrew cask.** The staging script required an x86_64 DMG hash. Fixed: it stages
   an Apple Silicon cask from the arm64 DMG and fails without one. The tap's
-  `publish-release-assets.yml` still copies only the formula to `main`, so the staged
-  cask never reaches the tap until that workflow also installs it (a change in
-  `agent-harbor/homebrew-tap`).
-- **Install script.** Fixed: an Intel Mac gets one message and a non-zero exit before
-  any download or Nix step; Apple Silicon under Rosetta 2 is still Apple Silicon.
+  `publish-release-assets.yml` also copied only the formula to `main`; the tap now
+  installs the staged cask too (a change in `agent-harbor/homebrew-tap`). Live on
+  2026-11-13.
+- **Install script.** Fixed in the repository, not yet live (it goes live with
+  v0.6.18): an Intel Mac gets one message and a non-zero exit before any
+  download or Nix step; Apple Silicon under Rosetta 2 is still Apple Silicon.
 
 ## Related Hot-Upgrade Specs
 
@@ -800,7 +791,7 @@ the entire Nix closure — all dependencies are bundled from `/nix/store`.
   placeholder version `1.0`). They are release assets only and are never input to
   the APT, YUM, Arch or Alpine repositories: a placeholder `1.0` outranks every
   `0.x` release, so one stray file there makes `apt install agent-harbor` install the
-  bundle ([Observed state](#observed-state-2026-11-12), APT and YUM).
+  bundle ([Observed state](#observed-state-2026-11-13), APT and YUM).
 - Pro: zero external dependencies — works on any Linux regardless of system packages
 - Con: large (~77 MB) because the full Nix closure is embedded
 - AppImage variant uses squashfs for faster startup vs extraction
@@ -874,7 +865,7 @@ The root URL of the Arch and Alpine repositories is not a page and answers 404; 
 files that clients and probes read are listed in
 [Public Release Channels](#public-release-channels). Packages are GPG-signed. Alpine uses
 RSA keys (not GPG) per apk conventions. The release workflow currently builds the Arch and
-Alpine repositories unsigned (see [Observed state](#observed-state-2026-11-12)).
+Alpine repositories unsigned (see [Observed state](#observed-state-2026-11-13)).
 
 ### Linux Hot-Upgrade Requirements
 

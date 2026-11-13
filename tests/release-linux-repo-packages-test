@@ -7,7 +7,7 @@
 # `agent-harbor` and `agent-harbor-fs` at version 1.0, which outranks every
 # 0.x release, so `apt install agent-harbor` installed a 2 GB Nix closure
 # bundle instead of the release (specs/Packaging.md, PKG-AREQ1, channels 4 and
-# 5; issues/2026-11-12-apt-and-yum-carry-stale-1-0-agent-harbor-packages-*.org).
+# 5; the bundler's placeholder-version 1.0 packages used to outrank the release).
 #
 # Cause, from release run 42434308640 (job "Build and upload package
 # repositories"): NixOS/bundlers names its packages `<name>_1.0_amd64.deb` and

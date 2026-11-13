@@ -74,5 +74,6 @@
 * Related
 
   specs/Public/Packaging.md (PKG-AREQ1, PKG-AREQ2, Public Release Channels row 2).
-  [[file:2026-11-12-the-website-download-links-point-at-the-internal-repository-and-do-not-say-apple-silicon-only.org]].
+  The website's own download links, which used to point at this repository, were fixed and
+  verified live on 2026-11-13 (resolved; see specs/Public/Packaging.md).
   Campaign milestones: public-release-channels PRC2.
