@@ -24,11 +24,13 @@
 #   <channel> | <version found> | <source URL> | <STATUS>[: <detail>]
 #
 # STATUS is OK, LAGS (another version, or the expected one is missing),
-# UNREADABLE (not readable anonymously) or MACOS (version right, but the
-# macOS entry names Intel or the website does not say Apple Silicon).
+# UNREADABLE (not readable anonymously), MACOS (version right, but the
+# macOS entry names Intel or the website does not say Apple Silicon) or INFO
+# (informational: the GitHub release repository, which is not a public channel
+# while it is internal; INFO never affects the exit status).
 #
 # Exit status:
-#   0  every channel is OK
+#   0  every channel is OK (INFO rows are ignored)
 #   1  a channel lags, cannot be read or violates PKG-AREQ4
 #   2  usage error, or the expected version cannot be determined
 #
@@ -64,7 +66,7 @@ format_record() {
 }
 
 main() {
-  local expected="" scratch records count not_ok reason
+  local expected="" scratch records count info not_ok reason
 
   case "${1:-}" in
   -h | --help)
@@ -102,14 +104,17 @@ main() {
 
   printf '%s\n' "$records" | format_record
 
-  count="$(printf '%s\n' "$records" | grep -c .)"
-  not_ok="$(printf '%s\n' "$records" | awk -F'\t' '$4 != "OK"' | wc -l | tr -d ' ')"
+  # INFO rows are reported but are not public channels: they are neither
+  # counted nor able to fail the run.
+  info="$(printf '%s\n' "$records" | awk -F'\t' '$4 == "INFO"' | wc -l | tr -d ' ')"
+  count="$(printf '%s\n' "$records" | awk -F'\t' '$4 != "INFO"' | grep -c .)"
+  not_ok="$(printf '%s\n' "$records" | awk -F'\t' '$4 != "OK" && $4 != "INFO"' | wc -l | tr -d ' ')"
   if [ "$not_ok" -ne 0 ]; then
-    reason="$(printf '%s\n' "$records" | awk -F'\t' '$4 != "OK" { printf "%s%s(%s)", sep, $1, $4; sep = " " }')"
+    reason="$(printf '%s\n' "$records" | awk -F'\t' '$4 != "OK" && $4 != "INFO" { printf "%s%s(%s)", sep, $1, $4; sep = " " }')"
     echo "# ${not_ok} of ${count} channels not current: ${reason}" >&2
     return 1
   fi
-  echo "# all ${count} channels serve v${expected}" >&2
+  echo "# all ${count} channels serve v${expected} (${info} informational row(s) not counted)" >&2
   return 0
 }
 

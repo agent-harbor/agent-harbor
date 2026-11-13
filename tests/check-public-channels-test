@@ -221,12 +221,13 @@ if [ "$(printf '%s\n' "$out" | awk -F' [|] ' '{ printf "%s ", $1 }' | sed 's/ $/
   fail "[$CASE] channel order: $(printf '%s\n' "$out" | awk -F' [|] ' '{ printf "%s ", $1 }')"
 else pass; fi
 # every line has the documented shape
-if printf '%s\n' "$out" | grep -qvE '^[a-z0-9-]+ \| [^|]+ \| https://[^ |]+ \| (OK|LAGS|UNREADABLE|MACOS)(: .+)?$'; then
+if printf '%s\n' "$out" | grep -qvE '^[a-z0-9-]+ \| [^|]+ \| https://[^ |]+ \| (OK|LAGS|UNREADABLE|MACOS|INFO)(: .+)?$'; then
   fail "[$CASE] a line does not match '<channel> | <version> | <url> | <STATUS>[: detail]'"
 else pass; fi
 expect website UNREADABLE "not found" "HTTP 404 anonymously"
 expect website UNREADABLE "" "PKG-AREQ4: the page does not say Apple Silicon"
-expect github-release-repo UNREADABLE "not found" "HTTP 404"
+expect github-release-repo INFO "not found" "not a public channel while agent-harbor-public is internal"
+expect github-release-repo INFO "not found" "HTTP 404"
 expect downloads-macos-tarball OK 0.6.17
 expect downloads-macos-dmg OK 0.6.17
 expect downloads-linux-portable OK 0.6.17
@@ -239,7 +240,10 @@ expect homebrew-formula OK 0.6.17
 expect homebrew-cask UNREADABLE "not found" "HTTP 404"
 expect install-script MACOS 0.6.17 "PKG-AREQ4"
 expect nixpkgs-fork LAGS 0.6.16 "serves 0.6.16"
-if ! grep -q 'not current: website(UNREADABLE) github-release-repo(UNREADABLE) apt(LAGS) yum(LAGS) homebrew-cask(UNREADABLE) install-script(MACOS) nixpkgs-fork(LAGS)' <<<"$err"; then
+if grep -q 'github-release-repo' <<<"$err"; then
+  fail "[$CASE] the internal release repository must not appear in the failure summary: $err"
+else pass; fi
+if ! grep -q 'not current: website(UNREADABLE) apt(LAGS) yum(LAGS) homebrew-cask(UNREADABLE) install-script(MACOS) nixpkgs-fork(LAGS)' <<<"$err"; then
   fail "[$CASE] the summary on stderr must name every channel that is not current: $err"
 else pass; fi
 # the same bytes against the next version: every readable channel lags
@@ -264,6 +268,78 @@ if [ "$(printf '%s\n' "$out" | head -n 1 | cut -d' ' -f1)" != website ]; then fa
 # the version argument may be given with or without "v"
 run_probe v0.6.17
 if [ "$rc" -ne 0 ]; then fail "[$CASE] 'v0.6.17' must be accepted: rc=$rc"; else pass; fi
+
+# --- 2b. the website as PRC2 publishes it: anonymous download links ---------
+# The recorded page is the markup apps/agent-harbor.com renders for the two
+# sections that carry the links (its own test pins that they are equal). Its
+# links are `latest` aliases on downloads.agent-harbor.com, so the website is
+# current exactly when those aliases are the released files (PKG-AREQ2), and the
+# page says Apple Silicon (PKG-AREQ4).
+WEBSITE_RENDERED="${root}/tests/fixtures/public-channels/website-downloads-rendered.html"
+site_scenario() { # site_scenario NAME: the repaired state, with the rendered page as the website
+  scenario "$1"
+  cp "$WEBSITE_RENDERED" "${W}/${WEBSITE_BODY}"
+}
+
+site_scenario site-current
+CASE="site-current"
+run_probe 0.6.17
+if [ "$rc" -ne 0 ]; then fail "[$CASE] want exit 0, got $rc: $out"; else pass; fi
+for c in $CHANNELS; do expect "$c" OK; done
+expect website OK 0.6.17
+# both download links are the website's entry points
+case "$(field website 3)" in
+"${PC_DOWNLOADS_URL}/"*/latest/*) pass ;;
+*) fail "[$CASE] the website's source URL must be a downloads latest alias: $(field website 3)" ;;
+esac
+
+site_scenario site-lag-linux
+CASE="site-lag-linux"
+sub "$HEAD_ALIAS_LINUX" 's/^etag: .*$//I;s/^content-length: .*/content-length: 1/I'
+sub "$HEAD_VER_LINUX" 's/^etag: .*$//I'
+run_probe 0.6.17
+expect website LAGS "" "agent-harbor-portable-latest-x86_64-linux.tar.gz: latest alias is not v0.6.17"
+expect downloads-linux-portable LAGS
+expect downloads-macos-dmg OK
+expect arch OK
+
+site_scenario site-lag-dmg
+CASE="site-lag-dmg"
+sub "$HEAD_ALIAS_DMG" 's/^etag: "/etag: "stale-/I'
+run_probe 0.6.17
+expect website LAGS "" "AgentHarbor-latest-arm64.dmg: latest alias is not v0.6.17"
+
+site_scenario site-unpublished
+CASE="site-unpublished"
+sub "$HEAD_VER_DMG" 's|^HTTP/2 200|HTTP/2 404|'
+run_probe 0.6.17
+expect website LAGS "" "v0.6.17 is not published"
+
+site_scenario site-alias-404
+CASE="site-alias-404"
+sub "$HEAD_ALIAS_DMG" 's|^HTTP/2 200|HTTP/2 404|'
+run_probe 0.6.17
+expect website UNREADABLE "" "alias answers HTTP 404"
+
+site_scenario site-intel-text
+CASE="site-intel-text"
+printf '<p>Also for Intel Macs.</p>\n' >>"${W}/${WEBSITE_BODY}"
+run_probe 0.6.17
+expect website MACOS 0.6.17 "the page names Intel"
+
+site_scenario site-intel-link
+CASE="site-intel-link"
+printf '<a href="https://downloads.agent-harbor.com/macos/latest/AgentHarbor-latest-x86_64.dmg">Download</a>\n' >>"${W}/${WEBSITE_BODY}"
+run_probe 0.6.17
+expect website MACOS "" "links an Intel macOS download"
+
+# "arm64" in a link target is not wording: a page whose visible text never says
+# Apple Silicon fails PKG-AREQ4 even though every link names arm64.
+site_scenario site-no-wording
+CASE="site-no-wording"
+sub "$WEBSITE_BODY" 's/Apple Silicon//g'
+run_probe 0.6.17
+expect website MACOS 0.6.17 "the page does not say Apple Silicon"
 
 # --- 3. lagging, one channel at a time ---------------------------------------
 
@@ -359,19 +435,64 @@ unreadable_case website "no fixture body for GET"
 
 scenario un-website-nolinks
 printf '<html><body>Apple Silicon. No downloads here.</body></html>\n' >"${W}/${WEBSITE_BODY}"
-unreadable_case website "no releases/latest download entry point"
+unreadable_case website "no download entry point"
 
 scenario un-website-404
 sub "$WEBSITE_LINK_HEAD" 's|^HTTP/2 302|HTTP/2 404|'
 unreadable_case website "HTTP 404 anonymously"
 
-scenario un-repo-nolocation
-printf 'HTTP/2 302 \nlocation: https://github.com/login\n' >"${W}/${REPO_HEAD}"
-unreadable_case github-release-repo "names no release tag"
+# Channel 2 (the internal GitHub release repository) is informational: an
+# unreadable answer is reported as INFO and must neither fail the run nor hide
+# a real failure elsewhere (specs/Packaging.md, "Not a public channel").
+info_case() { # info_case CHANNEL DETAIL-SUBSTRING (every other channel OK, exit 0)
+  CASE="info $1"
+  run_probe 0.6.17
+  expect "$1" INFO "" "$2"
+  local c
+  for c in $CHANNELS; do
+    [ "$c" = "$1" ] && continue
+    expect "$c" OK
+  done
+  if [ "$rc" -ne 0 ]; then fail "[$CASE] an INFO row must not fail the run, got exit $rc: $out"; else pass; fi
+  if ! grep -q 'all 13 channels serve v0.6.17 (1 informational row' <<<"$err"; then
+    fail "[$CASE] the summary must count 13 public channels and 1 informational row: $err"
+  else pass; fi
+}
 
-scenario un-repo-503
+scenario info-repo-404
+printf 'HTTP/2 404 \n' >"${W}/${REPO_HEAD}"
+info_case github-release-repo "HTTP 404"
+
+scenario info-repo-nolocation
+printf 'HTTP/2 302 \nlocation: https://github.com/login\n' >"${W}/${REPO_HEAD}"
+info_case github-release-repo "names no release tag"
+
+scenario info-repo-503
 printf 'HTTP/2 503 \n' >"${W}/${REPO_HEAD}"
-unreadable_case github-release-repo "HTTP 503"
+info_case github-release-repo "HTTP 503"
+
+scenario info-repo-no-fixture
+drop "$REPO_HEAD"
+info_case github-release-repo "no fixture for HEAD"
+
+# An INFO row hides nothing: a lagging public channel still fails the run, and
+# the summary does not name the internal repository.
+scenario info-repo-plus-lag
+printf 'HTTP/2 404 \n' >"${W}/${REPO_HEAD}"
+sub "$APT_BODY" 's/^Version: 0:0\.6\.17-1$/Version: 0:0.6.16-1/'
+CASE="info row does not hide a lagging channel"
+run_probe 0.6.17
+expect github-release-repo INFO
+expect apt LAGS
+if [ "$rc" -ne 1 ]; then fail "[$CASE] want exit 1, got $rc"; else pass; fi
+if ! grep -q 'not current: apt(LAGS)$' <<<"$err"; then fail "[$CASE] summary: $err"; else pass; fi
+
+# Once the repository is public its page is readable and is held to the standard
+# of a public channel: current is OK, another version LAGS (scenario lag-repo).
+scenario info-repo-public-current
+CASE="release repository readable and current"
+run_probe 0.6.17
+expect github-release-repo OK 0.6.17
 
 scenario un-tarball-nohead
 drop "$HEAD_ALIAS_MAC_TAR"
@@ -599,6 +720,20 @@ check "version parsers on the recorded formula, nix expression" bash -c '
 check "pc_parse_release_links on the recorded website" bash -c '
   source "$1"
   [ "$(pc_parse_release_links "$2")" = "https://github.com/agent-harbor/agent-harbor/releases/latest" ]' _ "${root}/scripts/lib/public-channels.sh" "${recorded}/${WEBSITE_BODY}"
+check "pc_parse_download_links on the rendered website" bash -c '
+  source "$1"
+  got="$(pc_parse_download_links "$2" | tr "\n" " ")"
+  [ "$got" = "https://downloads.agent-harbor.com/linux/latest/agent-harbor-portable-latest-x86_64-linux.tar.gz https://downloads.agent-harbor.com/macos/latest/AgentHarbor-latest-arm64.dmg " ]' _ "${root}/scripts/lib/public-channels.sh" "$WEBSITE_RENDERED"
+check "pc_parse_download_links ignores the recorded old website and pinned versions" bash -c '
+  source "$1"
+  [ -z "$(pc_parse_download_links "$2")" ] || exit 1
+  printf "<a href=\"https://downloads.agent-harbor.com/macos/v0.6.17/AgentHarbor-0.6.17-arm64.dmg\">x</a>" >"$3"
+  [ -z "$(pc_parse_download_links "$3")" ]' _ "${root}/scripts/lib/public-channels.sh" "${recorded}/${WEBSITE_BODY}" "${work}/pinned.html"
+check "pc_versioned_download_url maps each latest alias to its versioned file" bash -c '
+  source "$1"
+  [ "$(pc_versioned_download_url https://downloads.agent-harbor.com/macos/latest/AgentHarbor-latest-arm64.dmg 0.6.17)" = https://downloads.agent-harbor.com/macos/v0.6.17/AgentHarbor-0.6.17-arm64.dmg ] &&
+  [ "$(pc_versioned_download_url https://downloads.agent-harbor.com/macos/latest/ah-macos-arm64.tar.gz 0.6.17)" = https://downloads.agent-harbor.com/macos/v0.6.17/ah-macos-arm64.tar.gz ] &&
+  [ "$(pc_versioned_download_url https://downloads.agent-harbor.com/linux/latest/agent-harbor-portable-latest-x86_64-linux.tar.gz 0.6.17)" = https://downloads.agent-harbor.com/linux/v0.6.17/agent-harbor-portable-0.6.17-x86_64-linux.tar.gz ]' _ "${root}/scripts/lib/public-channels.sh"
 check "pc_parse_release_redirect on the recorded redirect and the recorded 404" bash -c '
   source "$1"
   h="$(pc_last_header_block <"$2")"
