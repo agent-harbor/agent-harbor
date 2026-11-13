@@ -51,3 +51,19 @@
 * Related
 
   specs/Public/Packaging.md (Authoritative Requirements PKG-AREQ1..4, Public Release Channels). Campaign milestones: public-release-channels PRC2 (bring lagging channels current).
+
+* Fix prepared (2026-11-13, PRC2)
+
+  =apps/agent-harbor.com/app/lib/constants.ts= no longer has =releasesUrl=. The Hero and
+  CTA link the anonymous =latest= aliases on =downloads.agent-harbor.com= (=macosDmgUrl=,
+  =linuxPortableUrl=) and the docs install page, say "Linux x86_64 and macOS (Apple
+  Silicon only)", and no longer mention a Windows installer (it has no anonymous source;
+  see [[file:2026-11-13-the-github-release-repository-is-internal-so-channel-2-and-the-windows-installers-have-no-anonymous-source.org]]).
+  The probe reads those links (=probe_website=). Tests:
+  =apps/agent-harbor.com/test/release-messaging.test.tsx= (links, wording, a recorded
+  page identical to the render) and =tests/check-public-channels-test=.
+
+  Not a "download page": the site has none and still has none (the links are on the
+  front page). The live site changes only when =dev= is promoted to
+  =live-marketing-website= (fast-forward push, =deploy-sites.yml=). Resolve (delete this
+  file) after that promotion shows the probe's =website= line OK.

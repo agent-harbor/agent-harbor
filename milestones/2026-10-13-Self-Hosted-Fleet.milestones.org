@@ -139,10 +139,10 @@
     - [X] The OSS server takes a persistent SVID CA and token-signing key from configured paths, generating them on first start, so enrollments survive restarts and upgrades.
     - [X] The NixOS fleet-hub module exposes the CA and key paths, BYO executors, the gateway URL, the listener binding and an API-key file as options.
     - [X] The NixOS enrollment-daemon module accepts a bootstrap token from a file, so headless hosts enroll declaratively (Self-Hosted-Fleet.md §3.2).
-      Follow-up (residual closed): a bootstrap token is single-use and expires within 15 minutes, so a token kept in a
-      secrets manager had always expired by the time a later deploy started the unit. enrollments.<name>.apiKeyFile is
-      the alternative: ah enroll install --api-key-file mints a fresh token with the host's named API key only when the
-      host is not yet enrolled, then redeems it (c87fdb093; test enroll_install_api_key, nix-shell-tests/enrollment-daemon-module.nix).
+      Follow-up: a bootstrap token is single-use and expires within 15 minutes, so a token kept in a secrets manager
+      has expired by the time a later deploy starts the unit. The enrollments.<name>.apiKeyFile path added for this
+      (c87fdb093) was removed: per the product owner's single-service rule, a headless host that keeps a long-lived API
+      key enrolls through the standard per-user daemon (Self-Hosted-Fleet.md §3.2), not a parallel module path.
     - [X] The hub's certificate covers the address in AH_EXECUTOR_GATEWAY_URL when listening on 0.0.0.0, so executors can enroll by IP.
     - [X] The OSS server accepts multiple named API keys so each client can have its own.
 
@@ -245,7 +245,7 @@
     - crates/ah-cli/src/daemon/runtime.rs - API-key sources, derived session secret, persistent bootstrap-token issuer
     - crates/ah-cli/src/enroll/mod.rs - --bootstrap-token-file, --unless-enrolled
     - nix/nixos-modules/ah-fleet-hub.nix - services.agent-harbor.fleet-hub
-    - nix/nixos-modules/ah-enrollment-daemon.nix - enrollments.<name>.bootstrapTokenFile, enrollments.<name>.apiKeyFile
+    - nix/nixos-modules/ah-enrollment-daemon.nix - enrollments.<name>.bootstrapTokenFile
     - nix/nixos-modules/tests/ah-fleet-hub-test.nix - two-node VM test (flake check ah-fleet-hub-test; just test-nixos-fleet-hub)
 
 

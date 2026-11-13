@@ -28,4 +28,22 @@ export const docsUrl = 'https://docs.agent-harbor.com';
 export const installScriptUrl = 'https://install.agent-harbor.com';
 export const installCommand = `curl -fsSL ${installScriptUrl} | sh`;
 
-export const releasesUrl = 'https://github.com/agent-harbor/agent-harbor/releases/latest';
+/**
+ * Download entry points. They point at `downloads.agent-harbor.com`, which is
+ * readable without an account, and at its `latest` aliases, which each release
+ * replaces, so the site never names a version and cannot lag a release.
+ *
+ * They deliberately do not point at a GitHub releases page: the repository the
+ * releases are cut in is internal, and `.../releases/latest` answers 404 to a
+ * visitor. `scripts/check-public-channels.sh` reads these links to check the
+ * website (specs/Packaging.md, "Public Release Channels", channel 1).
+ *
+ * macOS is Apple Silicon only, and the page says so (PKG-AREQ4): releases carry
+ * no build for Intel Macs. The Linux archive is for x86_64.
+ */
+export const downloadsUrl = 'https://downloads.agent-harbor.com';
+export const macosDmgUrl = `${downloadsUrl}/macos/latest/AgentHarbor-latest-arm64.dmg`;
+export const linuxPortableUrl = `${downloadsUrl}/linux/latest/agent-harbor-portable-latest-x86_64-linux.tar.gz`;
+
+/** Distro packages (APT, YUM, Arch, Alpine) and Homebrew are explained here. */
+export const installDocsUrl = `${docsUrl}/getting-started/installation`;

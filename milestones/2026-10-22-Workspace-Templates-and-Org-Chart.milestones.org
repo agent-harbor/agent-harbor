@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: M8 (planned): the live org-chart sources - persistent-session and trigger-binding state, Run Now for event triggers, the Extension-Owned Schedules owner key, held approval proposals and the oracle fork and vendor tally - once Enabled-Practices EP5, EP11 and EP13 and Graph-Workflows-and-Triggers GW8 and GW9 deliver the stores it consumes. M4, M5 and M6 were closed as delivered, narrowed to what is on origin/agents, and M7 (server-side template apply) was added, all decided 2026-11-08 by operator (relayed by fm-mgr). What they listed as deferred is now named elsewhere: the spend-ledger enforcement and alert are Spend-Circuit-Breakers M6 and M7 and the spend figures on the chart are its M8 (plan-only additions to that plan, status planned; its driver implements them). M7 awaits human approval of its spec changes (Workspace-Templates.md "Server-Side Template Apply", REST-Service/API.md), and the open question it records: a registry mapping catalog workspaces to hosted checkouts on a multi-tenant host, which the endpoint answers with 409 until one is specified. The agent-proposed amendments of M2 to M7 await human review. Open: the practice names the templates use are still not defined by Enabled-Practices.md (see issues/2026-11-04-workspace-templates-name-practices-the-standard-practice-set-does-not-define.org), so no practice is enabled by ah workspace init until that is aligned.
-  :last_updated: 2026-11-12
+  :last_updated: 2026-11-13
   :current_milestone: M8
   :executive_summary: Workspace Templates (ah workspace init --template) with 4 Department-Owner and 2 Zero-Human built-in templates in ah-lib, parameter overrides, dry-run preview, the WebUI Org-Chart & Heartbeat view rendered from [org.roles], [org.escalation], [org.spend], and scheduled tasks, and server-side template apply for the WebUI picker; live sources are planned as M8.
   :status: active
@@ -942,7 +942,7 @@
 
 ** M7: Server-Side Template Apply
    :PROPERTIES:
-   :status: completed
+   :status: partially_completed
    :depends_on: M3, M6
    :complexity: large
    :END:
@@ -960,6 +960,7 @@
     - [X] Implement the endpoint in =crates/ah-rest-server/= (=handlers/workspaces.rs= and =handlers/workspace_template_apply.rs=): tenant scoping first, then the hosting check, then the shared planner with the pins of the workspace's resolved database configuration; refusals never name a host path; an audit event is logged.
     - [X] Add =ApplyWorkspaceTemplateRequest= / =ApplyWorkspaceTemplateResponse= to =crates/ah-rest-api-contract/src/org.rs=, register them in the OpenAPI schema and regenerate the published =public-repo/api/openapi.json= golden (additions only).
     - [X] Add =applyWorkspaceTemplate= and its types to =js-libs/rest-client= and wire the WebUI =WorkspaceTemplatePicker= to apply through it on submit (=viewmodel/workspace-template-submit.ts=), falling back to the CLI command with the server's reason when the server cannot apply.
+    - [X] Close the check-then-write window recorded by the 2026-11-12 security review: specify "Write confinement" in =specs/Workspace-Templates.md= and make every write of =ah-workspace-template= descriptor-relative (=confined.rs=: the root opened once, =cap-std= handle-relative confined resolution, =O_EXCL= README and marker creation, temporary file plus =renameat= inside the held directory handle for the workspace file), shared by =ah workspace init --template= and the endpoint, with tests that swap =.agents=, a template directory and =.ah-workspace= for symlinks after the checks.
 
 *** Spec Changes
     - spec: specs/Workspace-Templates.md
@@ -972,6 +973,12 @@
       sections: Workspaces (new entry POST /api/v1/workspaces/{id}/template)
       summary: Documents the endpoint, its request and response, its permission and status codes, and that it returns no host path.
       commits: 0bdcf92681f
+      approval: pending
+
+    - spec: specs/Workspace-Templates.md
+      sections: Server-Side Template Apply (new subsection "Write confinement", replacing the open decision on check-then-write symlink refusals); Materialization Details (Directories and READMEs)
+      summary: Specifies that the template apply performs every write descriptor-relative and confined to the workspace root (root opened once; handle-relative resolution that refuses a symlink leaving the workspace at the moment of use; O_EXCL README and marker; temporary file plus renameat in the held directory for the workspace file, compare-and-swap by re-read), for the CLI and the endpoint alike, and records the one trade (an edit landing between the final re-read and the rename is lost; no kernel atomic exchange exists in the handle-relative API). Closes the previously open decision.
+      commits: 764fe189919
       approval: pending
 
 *** Verification
@@ -1055,6 +1062,31 @@
       description: Verifies the shared plan_and_apply entry point - a dry run writes nothing and plans what the real run applies, and re-running converges
       status: passed
 
+    - test_name: swapping_agents_for_a_symlink_after_the_checks_writes_nothing_outside
+      file: crates/ah-workspace-template/src/lib.rs
+      description: Security test (race). Uses a test-only hook to swap .agents for a symlink to a directory outside the workspace after every check passed and before the first write; verifies the apply is refused with the symlink text, the error names no host path and nothing is written outside the root
+      status: passed
+
+    - test_name: swapping_a_template_directory_for_a_symlink_after_the_checks_writes_nothing_outside
+      file: crates/ah-workspace-template/src/lib.rs
+      description: Security test (race). Verifies that a template directory that was a real directory when checked and is a symlink out of the workspace when written is refused and nothing lands outside
+      status: passed
+
+    - test_name: a_marker_symlink_planted_after_the_checks_is_not_written_through
+      file: crates/ah-workspace-template/src/lib.rs
+      description: Security test (race). Verifies that a .ah-workspace symlink planted after the checks is treated as existing by the O_EXCL marker write and nothing is written through it
+      status: passed
+
+    - test_name: swapping_agents_while_the_file_is_staged_publishes_into_the_held_directory
+      file: crates/ah-workspace-template/src/lib.rs
+      description: Security test (race). Verifies that renaming the open .agents directory away and putting a symlink out of the workspace in its place while the merged file is staged does not redirect the publish; it lands in the directory that was opened and nothing is written outside
+      status: passed
+
+    - test_name: an_edit_made_while_the_file_is_staged_is_kept
+      file: crates/ah-workspace-template/src/lib.rs
+      description: Verifies that an edit made to the workspace file between the read and the publish is merged rather than overwritten and that no temporary file is left behind
+      status: passed
+
     - test_name: a_marker_symlinked_out_of_the_workspace_is_refused_not_read
       file: crates/ah-workspace-template/src/lib.rs
       description: Verifies that read_marker_identity refuses a .ah-workspace symlinked out of the workspace instead of reading an identity through it
@@ -1106,10 +1138,10 @@
     Security review (2026-11-12): the endpoint's authorization (=AdministerWorkspaces=
     for dry runs too), tenant-first 404, 409 for hosting, no caller path, no host path
     in refusals and atomic configuration write were checked against the code and are as
-    specified. One residual is recorded as an open human decision in the spec ("Server-Side
-    Template Apply"): the symlink refusals are check-then-write, so a process that can
+    specified. One residual was recorded as an open decision: the symlink refusals were check-then-write, so a process that can
     modify the hosted checkout could swap =.agents= for a symlink between the last check
-    and the write; closing it needs descriptor-relative writes that also change the CLI.
+    and the write. It is closed (2026-11-13) by descriptor-relative writes in the shared
+    crate; see "Write confinement" in the spec and the Verification entries above.
 
     Review runs (2026-11-12, command-trace variables unset, =platform= symlinked to the
     sibling checkout and restored empty): =just test-rust-package= for
@@ -1148,6 +1180,21 @@
     =openapi_schema()= and pretty-printing as =ah server --dump-openapi=) and merged
     into the old file so key order is kept.
 
+    Write confinement (2026-11-13): =crates/ah-workspace-template/src/confined.rs=
+    holds the workspace root as a =cap-std= =Dir= and does every write relative to
+    handles: =ensure_dir= (open, else create and reopen), =create_new= (README and
+    =.ah-workspace=, =O_EXCL=), and =merge_file= (resolve an in-workspace symlink to its
+    target, stage a temporary sibling =O_EXCL=, re-read, =renameat= within the directory
+    handle; an edit seen at the re-read is merged by re-applying the patch, five times at
+    most). =apply_plan= keeps its pre-write path checks (they refuse a whole plan before
+    the first write and keep the reviewed error text) but they are no longer what
+    confines the writes. =config_core::writer::commit_patch_cas= is no longer used by
+    the template apply: it is path-based. Its kernel atomic exchange has no handle-relative
+    form, so the window between the final re-read and the rename can lose a concurrent edit
+    of the file's own content (recorded in the spec). =ah_core::workspace::render_workspace_config=
+    was split out of =write_workspace_config= so the marker is byte-identical. Non-Unix
+    platforms use the same crate's handle-relative calls.
+
     Verification runs (command-trace shim variables unset; the =platform= directory
     temporarily symlinked to the sibling checkout and restored empty afterwards):
     =just test-rust-package ah-workspace-template= (4 passed),
@@ -1170,6 +1217,7 @@
 
 *** Key Source Files
     - crates/ah-workspace-template/src/lib.rs - the shared planner and materializer (moved from ah-cli), =plan_and_apply=, =read_marker_identity=
+    - crates/ah-workspace-template/src/confined.rs - descriptor-relative, root-confined writes (and the race-test hooks)
     - crates/ah-cli/src/workspace_template.rs - re-export of the shared crate
     - crates/ah-cli/src/workspace_cmd.rs - =ah workspace init= now calling =plan_and_apply=
     - crates/ah-rest-server/src/handlers/workspace_template_apply.rs - hosting and path-trust rules, redaction, the call into the planner
@@ -1180,6 +1228,9 @@
     - webui/app/src/viewmodel/workspace-template-submit.ts - create-then-apply submission
     - webui/app/src/components/layout/WorkspaceTemplatePicker.tsx - result panel (CLI fallback only when not applied)
     - webui/app/src/components/layout/WorkspaceTemplatePicker.stories.tsx - AppliedByServer and NotHostedFallsBackToCli stories
+
+*** Outstanding Tasks
+    - [ ] Operator approval of the pending M7 spec entries: specs/Workspace-Templates.md "Server-Side Template Apply", specs/REST-Service/API.md =POST /api/v1/workspaces/{id}/template=, and specs/Workspace-Templates.md "Write confinement" (descriptor-relative writes). An agent cannot approve them; each entry's =approval:= must name the approving person before the milestone is =completed=.
 
 ** M8: Live Org-Chart Sources - Persistent Sessions, Trigger Bindings and Oracle Consensus
    :PROPERTIES:

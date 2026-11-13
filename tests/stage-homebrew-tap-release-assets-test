@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# cspell:words fakeroot
+
+# Regression test for scripts/stage-homebrew-tap-release-assets.sh and the cask
+# template (specs/Packaging.md, PKG-AREQ1 and PKG-AREQ4;
+# issues/2026-11-12-the-homebrew-cask-is-never-staged-because-it-requires-an-intel-dmg-hash.org).
+#
+# The script staged the Homebrew cask only when an arm64 AND an x86_64 DMG hash
+# were both present. No release has carried an x86_64 DMG since v0.4.0, so it
+# printed "Skipping cask staging" on every release and the tap never had a cask.
+# Now macOS is Apple Silicon only: the cask carries the arm64 DMG's checksum and
+# no Intel branch, and a release without the arm64 DMG fails instead of leaving
+# the cask out.
+#
+# No mock: the script runs unchanged against a real local bare git repository
+# used as the tap remote, and the staged branch is read back with git. (Only the
+# tarball and DMG are fixtures, small files with known checksums.)
+
+set -uo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+script="${root}/scripts/stage-homebrew-tap-release-assets.sh"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log="$(mktemp "${log_dir}/stage-homebrew-tap-release-assets.XXXXXX.log")"
+work="$(mktemp -d)"
+trap 'rm -rf "${work:?}"' EXIT
+
+failures=0
+checks=0
+fail() {
+  printf 'FAIL %s\n' "$1" >>"$log"
+  failures=$((failures + 1))
+}
+pass() { checks=$((checks + 1)); }
+
+sha256_of() { sha256sum "$1" | cut -d' ' -f1; }
+
+# A tap with a main branch holding a formula, as the real tap has.
+make_tap() {
+  local bare="$1" seed="${work}/seed"
+  rm -rf "$bare" "$seed"
+  git init -q --bare -b main "$bare"
+  git init -q -b main "$seed"
+  mkdir -p "${seed}/Formula"
+  printf 'class AgentHarbor < Formula\nend\n' >"${seed}/Formula/agent-harbor.rb"
+  git -C "$seed" add -A
+  git -C "$seed" -c user.name=test -c user.email=test@example.invalid commit -q -m seed
+  git -C "$seed" push -q "$bare" main
+}
+
+dist="${work}/dist"
+mkdir -p "$dist"
+printf 'arm64 tarball bytes\n' >"${dist}/ah-macos-arm64.tar.gz"
+printf 'arm64 dmg bytes\n' >"${dist}/AgentHarbor-9.8.7-arm64.dmg"
+dmg_sha="$(sha256_of "${dist}/AgentHarbor-9.8.7-arm64.dmg")"
+
+run_stage() { # run_stage TAP DIST: sets rc
+  HOME="${work}/home" bash "$script" --version v9.8.7 --tarball-dir "$2" --dmg-dir "$2" --tap-repo "$1" >>"$log" 2>&1
+  rc=$?
+}
+mkdir -p "${work}/home"
+
+# 1. arm64 tarball + arm64 DMG: the cask is staged, Apple Silicon only.
+tap="${work}/tap1.git"
+make_tap "$tap"
+run_stage "$tap" "$dist"
+if [ "$rc" -ne 0 ]; then fail "[arm64] staging failed (exit $rc)"; else pass; fi
+branch=release-assets/v9.8.7
+cask="$(git -C "$tap" show "${branch}:Casks/agent-harbor.rb" 2>>"$log" || true)"
+if [ -z "$cask" ]; then fail "[arm64] no Casks/agent-harbor.rb on ${branch}"; else pass; fi
+check_line() { # check_line DESCRIPTION REGEX: the cask has such a line
+  if printf '%s\n' "$cask" | grep -Eq "$2"; then pass; else fail "[arm64] cask: $1 (no line matching $2)"; fi
+}
+check_line "version is the release" '^[[:space:]]*version "9\.8\.7"$'
+check_line "sha256 is the arm64 DMG's" "^[[:space:]]*sha256 \"${dmg_sha}\"\$"
+check_line "url is the arm64 DMG on downloads.agent-harbor.com" '^[[:space:]]*url "https://downloads\.agent-harbor\.com/macos/v#\{version\}/AgentHarbor-#\{version\}-arm64\.dmg"$'
+check_line "requires Apple Silicon" '^[[:space:]]*depends_on arch: :arm64$'
+if printf '%s\n' "$cask" | grep -Eiq 'intel|x86_64|0{64}'; then
+  fail "[arm64] the cask still names Intel/x86_64 or keeps a placeholder checksum"
+else
+  pass
+fi
+# The DMG checksum is also in the release metadata, without an Intel field.
+env="$(git -C "$tap" show "${branch}:.release-staging/release.env" 2>>"$log" || true)"
+case "$env" in
+*"DMG_ARM64_SHA256=${dmg_sha}"*) pass ;;
+*) fail "[arm64] release.env lacks the arm64 DMG checksum: $env" ;;
+esac
+case "$env" in
+*DMG_X86_64*) fail "[arm64] release.env still has an Intel DMG field: $env" ;;
+*) pass ;;
+esac
+# Ruby syntax check when Ruby is installed (the cask is Ruby).
+if command -v ruby >/dev/null 2>&1; then
+  printf '%s\n' "$cask" >"${work}/cask.rb"
+  if ruby -c "${work}/cask.rb" >>"$log" 2>&1; then pass; else fail "[arm64] the staged cask is not valid Ruby"; fi
+fi
+
+# 2. An Intel DMG next to the arm64 one is ignored: nothing Intel is offered.
+tap="${work}/tap2.git"
+make_tap "$tap"
+dist2="${work}/dist2"
+cp -R "$dist" "$dist2"
+printf 'intel dmg bytes\n' >"${dist2}/AgentHarbor-9.8.7-x86_64.dmg"
+run_stage "$tap" "$dist2"
+cask="$(git -C "$tap" show "${branch}:Casks/agent-harbor.rb" 2>>"$log" || true)"
+if [ "$rc" -eq 0 ] && [ -n "$cask" ] && ! printf '%s\n' "$cask" | grep -Eiq 'intel|x86_64'; then pass; else fail "[with an Intel DMG] the cask must stay arm64-only (exit $rc)"; fi
+
+# 3. No arm64 DMG: the release fails, naming the file, and pushes nothing. It
+#    must not silently leave the cask out.
+tap="${work}/tap3.git"
+make_tap "$tap"
+dist3="${work}/dist3"
+mkdir -p "$dist3"
+cp "${dist}/ah-macos-arm64.tar.gz" "$dist3/"
+run_stage "$tap" "$dist3"
+if [ "$rc" -eq 0 ]; then fail "[no DMG] staging without the arm64 DMG must fail"; else pass; fi
+if grep -q "Missing required arm64 DMG for the Homebrew cask" "$log"; then pass; else fail "[no DMG] the error does not name the missing DMG"; fi
+if git -C "$tap" rev-parse --verify -q "refs/heads/${branch}" >/dev/null; then fail "[no DMG] a branch was pushed anyway"; else pass; fi
+
+# 4. A template that no longer has the placeholders must fail, not stage the template.
+tap="${work}/tap4.git"
+make_tap "$tap"
+fake_root="${work}/fakeroot"
+mkdir -p "${fake_root}/scripts" "${fake_root}/packaging/homebrew"
+cp "$script" "${fake_root}/scripts/"
+printf 'cask "agent-harbor" do\n  version "1.2.3"\n  sha256 "abc"\nend\n' >"${fake_root}/packaging/homebrew/agent-harbor.rb.cask"
+HOME="${work}/home" bash "${fake_root}/scripts/stage-homebrew-tap-release-assets.sh" --version v9.8.7 \
+  --tarball-dir "$dist" --dmg-dir "$dist" --tap-repo "$tap" >>"$log" 2>&1
+rc=$?
+if [ "$rc" -ne 0 ] && grep -q "did not take the version and checksum" "$log"; then pass; else fail "[stale template] must fail (exit $rc)"; fi
+
+if [ "$failures" -ne 0 ]; then
+  printf 'stage-homebrew-tap-release-assets: %s of %s checks failed; log: %s (%s bytes)\n' \
+    "$failures" "$((checks + failures))" "$log" "$(wc -c <"$log")" >&2
+  exit 1
+fi
+printf 'ok: %s checks: the cask is staged for Apple Silicon from the arm64 DMG alone, and a release without that DMG fails\n' "$checks"

@@ -182,6 +182,15 @@ jobs:
       - name: Verify Windows installer collection needs only pwsh
         run: just test-collect-windows-artifacts
 
+      - name: Verify repository packages are the release, never a Nix bundle
+        run: just test-release-linux-repo-packages
+
+      - name: Verify the install script refuses an Intel Mac
+        run: just test-install-script-intel-macos
+
+      - name: Verify the Homebrew cask is staged for Apple Silicon
+        run: just test-stage-homebrew-cask
+
       - name: Verify CI collects Nix garbage only when short of space
         run: just test-ci-reclaim-nix-store
 

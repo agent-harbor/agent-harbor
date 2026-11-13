@@ -1,0 +1,90 @@
+#+TITLE: The release workflow publishes only after its best-effort arm64 jobs finish, so a release takes a day and the run ends cancelled
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ 5c54b713099 (agents); release runs 39737446693 (v0.6.16) and 42434308640 (v0.6.17), read with =gh api repos/agent-harbor/agent-harbor/actions/runs/<id>/attempts/<n>/jobs= and the job logs
+  :area: .github/workflows/release.yml (jobs =build-and-upload-repos=, =publish=, =verify-linux-packages=, =build-electron-linux-arm64=, =build-portable-linux-aarch64=, =build-docker-arm64=, =build-windows-arm64=, =build-docker-amd64=); runner pools =eph-linux-arm64=, =eph-win-arm64=
+  :END:
+
+* Observed
+
+  Both runs finished =cancelled=. The release did publish each time (the publishing
+  jobs succeeded), but late, and the run's conclusion never said "done".
+
+  *v0.6.16, run 39737446693* (tag pushed 2026-10-22T06:59Z). In attempt 1 the three
+  best-effort Linux arm64 jobs (=Build Electron Linux (arm64)=, =Build portable Linux
+  binaries (aarch64)=, =Build Docker image (arm64)=) were queued for exactly 24 hours
+  (2026-10-22T06:59:38Z to 2026-10-23T06:59:38Z, conclusion =cancelled=) because
+  nothing serves the =eph-linux-arm64= label. =Build and upload package repositories=
+  started at 2026-10-23T06:59:41Z, three seconds after that, and =Publish GitHub
+  Release= ran 07:41 to 08:47 on 10-23: about 25.7 hours after the tag. Attempt 2
+  (reran the failed jobs) ended =cancelled= at 2026-10-23T09:58:25Z when =Verify Linux
+  packages in containers= hit its 60-minute limit.
+
+  *v0.6.17, run 42434308640* (tag pushed 2026-11-08T01:27Z). Attempt 1: the arm64
+  Linux jobs failed within minutes; =Build Windows installers (x64)= failed after 7 h 38
+  min (exit 1); =Build Docker image (amd64)= was killed (exit 137);
+  =Build and upload package repositories= (09:08 to 10:12) failed because its own
+  installation check installed the stale 1.0 =agent-harbor= package (see
+  [[file:2026-11-12-apt-and-yum-carry-stale-1-0-agent-harbor-packages-that-outrank-the-release.org]]):
+  =dpkg-deb= decompression error on =agent-harbor_1.0_amd64.deb= (1.6 GB). So =publish= was
+  *skipped* (=needs.build-and-upload-repos.result == 'success'= was false). Attempt 2
+  reran the failed jobs: =Build Windows installers (x64)= 12:03 to 19:25 (success),
+  the repositories job 12:04 to 13:43 (success), =Publish GitHub Release= 19:25 to
+  20:41 (success, release published 20:37). The attempt ended =cancelled= because
+  =Build Windows installers (arm64)= ran 12:07 to 18:08 (6 h, the default job limit; it
+  has no =timeout-minutes=), =Build Docker image (amd64)= ran 10:14 to 13:17 (180
+  min, its =timeout-minutes=) and =Verify Linux packages in containers= ran 10:14 to
+  11:14 (60 min, its =timeout-minutes=), each ended as =cancelled=.
+
+  Causes:
+
+  1. =build-and-upload-repos= and =publish= list the best-effort arm64 jobs in =needs=.
+     =always()= only decides what to do once every needed job has finished, so a job
+     that waits for a runner nobody provides holds the publication for the whole
+     queue limit. GitHub documents a 24-hour limit on the time a job may wait for a
+     self-hosted runner (not re-verified here), which matches the 24-hour gap above. The arm64 jobs are best-effort by
+     the workflow's own comment, so they must not decide when the release is published.
+  2. =Verify Linux packages in containers= spent its whole 60 minutes in =actions/download-artifact=
+     (step started 10:15:04, cancelled 11:14:43 in job 128700177704) downloading the
+     =linux-packages= artifact, which is =dist/*=: the Nix bundler packages of several
+     gigabytes, the portable bundles and more, to verify one 5 MB package and an AppImage.
+  3. The Windows x64 (exit 1 after 7 h 38 min) and Docker amd64 (exit 137) failures of
+     attempt 1 are separate defects that were not diagnosed here.
+
+* Expected
+
+  specs/Packaging.md PKG-AREQ3: a release is not finished, and not reported finished,
+  while a channel lags; a lagging channel fails the release visibly. Not specified:
+  how long a release may take, or whether best-effort jobs may delay it. Proposed: the
+  publishing jobs must not wait on a job the release does not require.
+
+* Evidence
+
+  =gh run view 39737446693 -R agent-harbor/agent-harbor --json jobs=; =gh api
+  repos/agent-harbor/agent-harbor/actions/runs/39737446693/attempts/1/jobs= (job names,
+  =started_at=, =completed_at=, =conclusion=: the three arm64 jobs 06:59:38Z to
+  06:59:38Z the next day, the repositories job started 06:59:41Z); the same for run
+  42434308640 (attempt 1 and attempt 2); job log 128685215484 (attempt 1 repositories
+  job, the =dpkg-deb= error at 10:12:40Z); job log 128700177704 (the verify job's download).
+
+* Suggested direction
+
+  Not changed by PRC2, because every option moves release policy:
+
+  - Remove the best-effort arm64 jobs from the =needs= of =build-and-upload-repos= and
+    =publish=, and learn their outcome without waiting for them (for example a
+    republish step, now available as the =republish_tag= dispatch, that adds the arm64
+    files later), or stop scheduling the arm64 jobs while no runner serves their labels
+    (a repository variable that gates them, default off).
+  - Give =verify-linux-packages= only what it verifies (=agent-harbor-fs= .deb and .rpm,
+    the AppImage) in its own small artifact.
+  - Give =build-windows-arm64= a =timeout-minutes=.
+
+* Related
+
+  specs/Public/Packaging.md (PKG-AREQ3).
+  [[file:2026-10-08-linux-arm64-release-builds-fail-in-yarns-fetch-step.org]].
+  Campaign milestones: public-release-channels PRC2, PRC3.

@@ -38,3 +38,29 @@
 * Related
 
   specs/Public/Packaging.md (Authoritative Requirements PKG-AREQ1..4, Public Release Channels). Campaign milestones: public-release-channels PRC2 (bring lagging channels current).
+
+* Cause and fix prepared (2026-11-13, PRC2)
+
+  Cause: the =1.0= packages are the Nix bundler's output. =NixOS/bundlers= names a
+  package =<name>_1.0_amd64.deb= / =<name>-1.0-1.x86_64.rpm= (placeholder version);
+  =scripts/collect-linux-artifacts.sh= copied them into =dist/= next to the lightweight
+  packages of the same names, the =linux-repo-packages= artifact took every =dist/*.deb=
+  and =dist/*.rpm=, and =rclone sync= (=scripts/upload-repo-cloudflare.sh=) published the
+  result. Release run 42434308640, job "Build and upload package repositories" (attempt
+  2), lists in =dist/packages=: =agent-harbor_1.0_amd64.deb= (2.2 GB),
+  =agent-harbor-1.0-1.x86_64.rpm= (3.3 GB), =agent-harbor-fs_1.0_amd64.deb=,
+  =agent-harbor-fs-1.0-1.x86_64.rpm=, and reprepro logged "deleting and forgetting
+  pool/main/a/agent-harbor/agent-harbor_0.6.17-1_amd64.deb" because 1.0 outranks it.
+  (Attempt 1 of the same job died installing the 1.6 GB =agent-harbor_1.0_amd64.deb=
+  in its own APT check.)
+
+  Fix (agent-harbor =prc2-channel-fixes=, not yet published): bundler outputs are
+  renamed =<name>-nix...= by =collect-linux-artifacts.sh=; the =linux-repo-packages=
+  artifact excludes =*-nix_*= and =*-nix-*=; =scripts/check-repo-package-versions.sh=
+  fails the repository job on any package that is not the release version; a new
+  =republish_tag= dispatch of =release.yml= rebuilds and uploads the repositories of an
+  existing release from the release's own package files, and the sync removes the stale
+  =1.0= files. Test: =tests/release-linux-repo-packages-test=.
+
+  Resolve (delete this file, per the Recording-Issues guide) only after the republish of
+  v0.6.17 shows =scripts/check-public-channels.sh 0.6.17= reporting =apt= and =yum= OK.
