@@ -916,7 +916,15 @@ impl DoctorArgs {
         }
 
         if let Some(service) = self.service.as_deref() {
-            checks.push(check_service_entrypoint(service, self.timeout).await);
+            match operator_only_service_site(profile.as_ref(), service) {
+                // The probe is a request from this profile's machine like
+                // any other; an operator-only site is not contacted.
+                Some(site) => checks.push(DoctorCheck::skipped(
+                    "service_entrypoint",
+                    format!("{site} is operator-only in this profile's siteModes; not contacted"),
+                )),
+                None => checks.push(check_service_entrypoint(service, self.timeout).await),
+            }
         } else {
             checks.push(DoctorCheck::skipped(
                 "service_entrypoint",
@@ -1224,6 +1232,7 @@ impl ScreenshotArgs {
                     error = Some(BrowserScriptError {
                         code: "ARTIFACT_INVALID".to_string(),
                         message: err.to_string(),
+                        refusal: None,
                     });
                     (0, 0)
                 }
@@ -1465,6 +1474,8 @@ struct CommandRunOptions {
 struct BrowserCommandRun {
     command: &'static str,
     profile: agent_browser_profiles::DiscoveredProfile,
+    /// The profile's per-site modes, enforced by the Electron host.
+    site_policy: agent_browser_profiles::SitePolicy,
     service: Option<String>,
     instance: Entity,
     instance_created: bool,
@@ -1484,6 +1495,9 @@ struct BrowserScriptOptions {
 struct ElectronBrowserScriptRequest {
     profile_name: String,
     profile_path: PathBuf,
+    /// Normalized site modes for the host to enforce; `None` when the
+    /// profile restricts no site.
+    site_modes: Option<Value>,
     script: String,
     timeout: Duration,
     viewport: BrowserViewport,
@@ -1516,6 +1530,10 @@ struct BrowserRpcArtifact {
 struct BrowserScriptError {
     code: String,
     message: String,
+    /// For `SITE_MODE_REFUSED`: the refused request (`url`, `method`) and the
+    /// mode and rule that refused it (`mode`, `site`, `host`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refusal: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -1578,10 +1596,12 @@ impl BrowserCommandRun {
         let profile_dir = agent_browser_profiles::resolve_profile_dir(Some(&instance.profile))
             .with_context(|| format!("resolving browser profile '{}'", instance.profile))?;
         let profile = validate_profile(&instance.profile, &profile_dir)?;
+        let site_policy = profile_site_policy(&profile)?;
 
         Ok(Self {
             command: options.command,
             profile,
+            site_policy,
             service: options.service,
             instance,
             instance_created,
@@ -1655,6 +1675,7 @@ impl BrowserScriptExecution {
             error: Some(BrowserScriptError {
                 code: "INTERNAL".to_string(),
                 message: error.to_string(),
+                refusal: None,
             }),
         }
     }
@@ -1670,8 +1691,29 @@ impl BrowserScriptExecution {
                     "browser script exceeded {} timeout",
                     format_duration(timeout)
                 ),
+                refusal: None,
             }),
         }
+    }
+}
+
+/// The local and Playwright test backends do not enforce per-site modes
+/// (only the Electron host does), so they refuse a profile that sets any
+/// restriction instead of running unrestricted.
+fn site_modes_unenforced_execution(backend: &str, profile: &str) -> BrowserScriptExecution {
+    BrowserScriptExecution {
+        result: None,
+        artifacts: Vec::new(),
+        events: Vec::new(),
+        error: Some(BrowserScriptError {
+            code: "PROFILE_NOT_READY".to_string(),
+            message: format!(
+                "browser profile '{profile}' restricts sites ({}), which only the Electron \
+                 automation host enforces; the {backend} script backend cannot run it",
+                agent_browser_profiles::SITE_MODES_KEY
+            ),
+            refusal: None,
+        }),
     }
 }
 
@@ -1701,8 +1743,14 @@ async fn execute_browser_script(
     script: &str,
     options: BrowserScriptOptions,
 ) -> Result<BrowserScriptExecution> {
-    match std::env::var("AH_BROWSER_SCRIPT_BACKEND").as_deref() {
-        Ok("local") => {
+    let backend = std::env::var("AH_BROWSER_SCRIPT_BACKEND").ok();
+    if let Some(label @ ("local" | "playwright")) = backend.as_deref() {
+        if !run.site_policy.is_unrestricted() {
+            return Ok(site_modes_unenforced_execution(label, &run.profile.name));
+        }
+    }
+    match backend.as_deref() {
+        Some("local") => {
             return execute_browser_script_node_runtime(
                 "local",
                 LOCAL_SCRIPT_RUNTIME,
@@ -1711,7 +1759,7 @@ async fn execute_browser_script(
                 options,
             );
         }
-        Ok("playwright") => {
+        Some("playwright") => {
             return execute_browser_script_node_runtime(
                 "playwright",
                 PLAYWRIGHT_SCRIPT_RUNTIME,
@@ -1838,6 +1886,7 @@ async fn execute_browser_script_electron(
     let request = ElectronBrowserScriptRequest {
         profile_name: run.profile.name.clone(),
         profile_path: run.profile.path.clone(),
+        site_modes: (!run.site_policy.is_unrestricted()).then(|| run.site_policy.to_wire_json()),
         script: script.to_string(),
         timeout: run.timeout,
         viewport: run.viewport,
@@ -1936,7 +1985,11 @@ fn execute_browser_script_electron_blocking(
     }
     let result = client.call_session_eval_script(
         &request.profile_path,
-        electron_browser_session_options(request.timeout, request.viewport),
+        electron_browser_session_options(
+            request.timeout,
+            request.viewport,
+            request.site_modes.as_ref(),
+        ),
         json!({
             "script": request.script,
             "profile": {
@@ -1969,14 +2022,22 @@ fn execute_browser_script_electron_blocking(
     })
 }
 
-fn electron_browser_session_options(timeout: Duration, viewport: BrowserViewport) -> Value {
-    json!({
+fn electron_browser_session_options(
+    timeout: Duration,
+    viewport: BrowserViewport,
+    site_modes: Option<&Value>,
+) -> Value {
+    let mut options = json!({
         "headless": true,
         "startUrl": "about:blank",
         "timeout": timeout.as_millis() as u64,
         "width": viewport.width,
         "height": viewport.height,
-    })
+    });
+    if let Some(site_modes) = site_modes {
+        options["siteModes"] = site_modes.clone();
+    }
+    options
 }
 
 #[cfg(unix)]
@@ -2742,8 +2803,27 @@ fn validate_profile(
             expected_name
         );
     }
+    profile_site_policy(&profile)?;
     ensure_readable_dir(&profile.path.join("browsers").join("chromium"))?;
     Ok(profile)
+}
+
+/// The profile's per-site modes (BRW-AREQ3). A malformed `siteModes` block
+/// is an error: `ah browser` never drives a profile whose restrictions it
+/// cannot read, so a typo cannot silently lift one.
+fn profile_site_policy(
+    profile: &agent_browser_profiles::DiscoveredProfile,
+) -> Result<agent_browser_profiles::SitePolicy> {
+    profile.metadata.site_policy().map_err(|err| {
+        anyhow!(
+            "browser profile '{}' has an invalid {} block in {}: {err}; `ah browser` will not \
+             drive this profile until it is fixed (see specs/Agent-Browsers/\
+             Agent-Browser-Profiles.md, Site modes)",
+            profile.name,
+            agent_browser_profiles::SITE_MODES_KEY,
+            profile.path.join(agent_browser_profiles::METADATA_FILE_NAME).display()
+        )
+    })
 }
 
 fn ensure_readable_dir(path: &Path) -> Result<()> {
@@ -3316,6 +3396,23 @@ async fn run_electron_session_open_canary(
     }
 }
 
+/// The rule that makes `service`'s entry URL operator-only in the profile's
+/// site modes, if one does.
+fn operator_only_service_site(
+    profile: Option<&agent_browser_profiles::DiscoveredProfile>,
+    service: &str,
+) -> Option<String> {
+    let policy = profile?.metadata.site_policy().ok()?;
+    let url = Url::parse(&service_entry_url(service).ok()?).ok()?;
+    let matched = policy.mode_for_url(&url)?;
+    (matched.mode == agent_browser_profiles::SiteMode::OperatorOnly).then(|| {
+        matched.rule.map_or_else(
+            || url.host_str().unwrap_or_default().to_string(),
+            |rule| rule.site.to_string(),
+        )
+    })
+}
+
 async fn check_service_entrypoint(service: &str, timeout_secs: u64) -> DoctorCheck {
     let url = match service_entry_url(service) {
         Ok(url) => url,
@@ -3496,6 +3593,68 @@ mod tests {
             let size = fs::metadata(&self.path).map(|metadata| metadata.len()).unwrap_or(0);
             format!("log={} size={} bytes", self.path.display(), size)
         }
+    }
+
+    fn profile_with_site_modes(site_modes: Value) -> agent_browser_profiles::DiscoveredProfile {
+        let mut metadata = agent_browser_profiles::ProfileMetadata {
+            profile_name: "p".into(),
+            ..Default::default()
+        };
+        metadata.extra.insert(agent_browser_profiles::SITE_MODES_KEY.into(), site_modes);
+        agent_browser_profiles::DiscoveredProfile {
+            name: "p".into(),
+            path: PathBuf::from("/profiles/p"),
+            metadata,
+        }
+    }
+
+    /// `doctor --service` does not probe a service whose site is
+    /// operator-only, and does probe it under any other mode.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_doctor_skips_operator_only_service_probe() {
+        let mut log = TestLog::new("doctor_skips_operator_only_service_probe");
+        // `--service` also takes a raw entry URL, which keeps the fixture
+        // free of real service names.
+        let shop = "https://www.shop.example/";
+        let portal = "https://portal.example.net/";
+        let operator_only = profile_with_site_modes(json!({
+            "sites": [{ "site": "Shop.Example", "mode": "operator-only" }]
+        }));
+        assert_eq!(
+            operator_only_service_site(Some(&operator_only), shop).as_deref(),
+            Some("shop.example"),
+            "{}",
+            log.failure_context()
+        );
+        assert_eq!(
+            operator_only_service_site(Some(&operator_only), portal),
+            None
+        );
+        let by_default = profile_with_site_modes(json!({ "default": "operator-only" }));
+        assert_eq!(
+            operator_only_service_site(Some(&by_default), portal).as_deref(),
+            Some("portal.example.net")
+        );
+        let read_only = profile_with_site_modes(json!({ "default": "read-only" }));
+        assert_eq!(operator_only_service_site(Some(&read_only), shop), None);
+        assert_eq!(operator_only_service_site(None, shop), None);
+        log.record("operator-only service probe decisions ok");
+    }
+
+    /// The site modes reach the Electron host in `sessionOpen`'s options only
+    /// when the profile restricts something.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_session_options_carry_site_modes_only_when_given() {
+        let viewport = BrowserViewport::default();
+        let plain = electron_browser_session_options(Duration::from_secs(5), viewport, None);
+        assert!(plain.get("siteModes").is_none());
+        let wire =
+            json!({ "default": "agent", "sites": [{ "site": "a.example", "mode": "read-only" }] });
+        let with = electron_browser_session_options(Duration::from_secs(5), viewport, Some(&wire));
+        assert_eq!(with["siteModes"], wire);
+        assert_eq!(with["startUrl"], "about:blank");
     }
 
     #[test]
@@ -3743,6 +3902,7 @@ mod tests {
                 width: 390,
                 height: 844,
             },
+            None,
         );
         log.record(serde_json::to_string(&options).expect("serialize options"));
 

@@ -36,6 +36,9 @@ use thiserror::Error;
 use tracing::warn;
 use url::Url;
 
+pub mod site_modes;
+pub use site_modes::{SITE_MODES_KEY, SiteMode, SiteModesError, SitePolicy};
+
 /// Environment variable that overrides the base directory containing all profiles.
 pub const ENV_BASE_DIR: &str = "AGENT_BROWSER_PROFILES_DIR";
 /// Environment variable that overrides the default profile name.
@@ -380,6 +383,20 @@ impl ProfileMetadata {
         if let Ok(value) = serde_json::to_value(source) {
             self.extra.insert(SOURCE_BROWSER_PROFILE_KEY.to_string(), value);
         }
+    }
+
+    /// The profile's per-site modes (`siteModes`, BRW-AREQ3), validated.
+    ///
+    /// Like [`SourceBrowserProfile`], the block lives in
+    /// [`ProfileMetadata::extra`], so it round-trips verbatim and older code
+    /// that builds [`ProfileMetadata`] literals is unaffected. It is not
+    /// checked by [`ProfileMetadata::validate`]: a malformed block must not
+    /// make the profile unreadable for commands that never drive a page. The
+    /// commands that enforce the modes (`ah browser`) call this and refuse
+    /// the profile when it fails, so a typo never silently lifts a
+    /// restriction.
+    pub fn site_policy(&self) -> Result<SitePolicy, SiteModesError> {
+        SitePolicy::from_config(self.extra.get(SITE_MODES_KEY))
     }
 
     /// Validate the metadata structure against the v1/v2 schema and naming rules.
@@ -1195,6 +1212,67 @@ mod tests {
         assert_eq!(written["schemaVersion"], 3);
         assert_eq!(written["futureField"]["nested"], "ok");
         assert_eq!(written["anotherFutureField"], 42);
+    }
+
+    /// `siteModes` is read from metadata.json, round-trips verbatim, and a
+    /// malformed block leaves the profile readable while `site_policy()`
+    /// reports it (so `ah browser` can fail closed).
+    #[test]
+    fn test_site_modes_read_round_trip_and_malformed_block() {
+        let _log_path = write_log("test_site_modes_read_round_trip_and_malformed_block");
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("metadata.json");
+        let json = r#"{
+  "schemaVersion": 2,
+  "profileName": "acquisition",
+  "createdAt": "2026-11-13T00:00:00Z",
+  "updatedAt": "2026-11-13T00:00:00Z",
+  "createdBy": ["test"],
+  "siteModes": {
+    "default": "agent",
+    "sites": [
+      { "site": "Shop.Example", "mode": "read-only" },
+      { "site": "auction.example.net", "mode": "operator-only", "note": "terms forbid agents" }
+    ]
+  }
+}"#;
+        std::fs::write(&path, json).unwrap();
+        let meta = ProfileMetadata::read_from(&path).unwrap();
+        let policy = meta.site_policy().unwrap();
+        assert_eq!(policy.rules().len(), 2);
+        assert_eq!(policy.rules()[0].site.as_str(), "shop.example");
+        assert_eq!(policy.rules()[1].mode, SiteMode::OperatorOnly);
+
+        let out = temp.path().join("metadata-out.json");
+        meta.write_to(&out).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        // Written verbatim (the operator's spelling and notes), not normalized.
+        assert_eq!(written["siteModes"]["sites"][0]["site"], "Shop.Example");
+        assert_eq!(
+            written["siteModes"]["sites"][1]["note"],
+            "terms forbid agents"
+        );
+
+        let malformed = json.replace("\"read-only\"", "\"readonly\"");
+        std::fs::write(&path, malformed).unwrap();
+        let meta = ProfileMetadata::read_from(&path).expect("profile stays readable");
+        let err = meta.site_policy().unwrap_err();
+        assert!(err.to_string().contains("siteModes.sites[0].mode"), "{err}");
+
+        let v1 = temp.path().join("v1.json");
+        std::fs::write(
+            &v1,
+            r#"{"schemaVersion":1,"profileName":"old","createdAt":"2025-01-01T00:00:00Z","updatedAt":"2025-01-01T00:00:00Z","createdBy":["x"]}"#,
+        )
+        .unwrap();
+        assert!(
+            ProfileMetadata::read_from(&v1)
+                .unwrap()
+                .site_policy()
+                .unwrap()
+                .is_unrestricted()
+        );
     }
 
     /// An `authenticatedOrigins` entry survives a write/read round trip.
