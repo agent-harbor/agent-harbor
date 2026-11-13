@@ -269,7 +269,7 @@ async fn provider_with_limit_headers(dir: &Path) -> (ProviderSim, i64) {
 
 /// Every family `serve-remote` exports (`specs/Remote-LLM-Proxy.md`
 /// § Metrics), without the prefix.
-const SERVE_REMOTE_FAMILIES: [&str; 25] = [
+const SERVE_REMOTE_FAMILIES: [&str; 30] = [
     "requests_total",
     "active_requests",
     "request_duration_seconds",
@@ -277,6 +277,12 @@ const SERVE_REMOTE_FAMILIES: [&str; 25] = [
     "rate_limit_wait_seconds_total",
     "account_healthy",
     "account_health_state",
+    // RLP-AREQ7: an account its organization refuses and the re-checks of it.
+    "account_health_cause",
+    "account_refused_since_timestamp_seconds",
+    "account_refusal_last_recheck_timestamp_seconds",
+    "account_refusal_rechecks_total",
+    "account_refusal_resolved_timestamp_seconds",
     "account_limited",
     "account_window_utilization_ratio",
     "account_window_reset_timestamp_seconds",
