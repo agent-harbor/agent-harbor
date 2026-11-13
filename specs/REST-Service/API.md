@@ -1699,6 +1699,13 @@ accepted as an alias of `balanced`. The choice is per entry, so a task
 with several agents can name several accounts. How the choice binds is
 [Credentials-Management.md § Account Selection in `ah agent start`](../Credentials-Management.md#account-selection-in-ah-agent-start).
 
+A task's agent gets its account from the same selection as every other mode
+(approved 2026-11-12 by Zahary Karadjov;
+[ACP.md § Credentials](../ACP.md#credentials)): the executor starts the agent
+with `ah <agent>` (`ah acp client` for `acp`, `ah agent start` for the
+internal types), which runs the selection, remote or local, before the agent
+process starts and binds the choice to the task's session.
+
 #### Context Breakdown
 
 Approved by the operator on 2026-11-11

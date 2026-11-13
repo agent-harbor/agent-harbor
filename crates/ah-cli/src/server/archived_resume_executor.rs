@@ -599,12 +599,14 @@ mod tests {
         agent: SessionFileAgent,
     ) -> Result<Vec<String>, PullRpcError> {
         let launch = resume_launch(request, agent)?;
+        // A Claude Code session id is a UUID (the registry's identity format).
         Ok(crate::session_resume_archived::resume_argv(
             agent,
             agent_binary(agent).to_string(),
-            "native-1",
+            "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b",
             &launch,
-        ))
+        )
+        .expect("a UUID and a plain prompt render"))
     }
 
     /// Enabled-Practices EP2 (`specs/Enabled-Practices.md` § "Prompt

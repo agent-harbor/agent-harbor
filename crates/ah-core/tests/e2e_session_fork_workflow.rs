@@ -754,7 +754,7 @@ async fn e2e_session_fork_workflow_claude_code_agent() {
     );
 
     // Verify CLI args for Claude Code
-    let cli_args = forked.launch_config.to_cli_args();
+    let cli_args = forked.launch_config.to_cli_args().unwrap();
     assert!(
         cli_args.contains(&"--resume".to_string()),
         "Should have --resume flag"
@@ -807,7 +807,7 @@ async fn e2e_session_fork_workflow_codex_agent() {
     );
 
     // Codex resumes with the `resume <uuid>` subcommand, not a path flag.
-    let cli_args = forked.launch_config.to_cli_args();
+    let cli_args = forked.launch_config.to_cli_args().unwrap();
     assert_eq!(cli_args[..2], ["resume", MOCK_CODEX_THREAD_ID]);
     assert!(
         !cli_args.iter().any(|arg| arg == "--session"),
@@ -855,7 +855,7 @@ async fn e2e_session_fork_workflow_goose_agent() {
 
     // Verify CLI args for Goose: `--resume --session-id <id>` with the ID
     // the writer stored, never `--session` or the store's path.
-    let cli_args = forked.launch_config.to_cli_args();
+    let cli_args = forked.launch_config.to_cli_args().unwrap();
     assert_eq!(
         cli_args.get(..3),
         Some(
@@ -920,7 +920,7 @@ async fn e2e_session_fork_workflow_opencode_agent() {
     // Verify CLI args for OpenCode
     // opencode continues a session by ID (`--session <id>`), never by
     // `--resume` or a path.
-    let cli_args = forked.launch_config.to_cli_args();
+    let cli_args = forked.launch_config.to_cli_args().unwrap();
     let session_pos = cli_args
         .iter()
         .position(|arg| arg == "--session")
@@ -1262,7 +1262,7 @@ async fn e2e_session_fork_workflow_extra_cli_args() {
             .clone()
             .with_extra_args(vec!["--model", "claude-sonnet", "--verbose"]);
 
-    let cli_args = launch_config_with_extras.to_cli_args();
+    let cli_args = launch_config_with_extras.to_cli_args().unwrap();
 
     assert!(
         cli_args.contains(&"--model".to_string()),
@@ -1484,11 +1484,6 @@ fn e2e_session_fork_workflow_cli_args_all_agents() {
         (AgentType::Goose, "--resume", false),
         (AgentType::OpenCode, "--session", false),
         (AgentType::MockAgent, "--resume", false),
-        (
-            AgentType::Unknown("custom-agent".to_string()),
-            "--resume",
-            false,
-        ),
     ];
 
     for (agent_type, expected_flag, _) in test_cases {
@@ -1504,8 +1499,15 @@ fn e2e_session_fork_workflow_cli_args_all_agents() {
         if agent_type == AgentType::Codex {
             config = config.with_resume_identifier(MOCK_CODEX_THREAD_ID);
         }
+        if agent_type == AgentType::ClaudeCode {
+            // Claude Code resumes by its session UUID.
+            config = config.with_resume_identifier("0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b");
+        }
+        if agent_type == AgentType::Goose {
+            config = config.with_resume_identifier("20260101_1");
+        }
 
-        let args = config.to_cli_args();
+        let args = config.to_cli_args().unwrap();
         if agent_type == AgentType::Codex {
             assert_eq!(args[..2], ["resume", MOCK_CODEX_THREAD_ID]);
         }
@@ -1524,6 +1526,22 @@ fn e2e_session_fork_workflow_cli_args_all_agents() {
             agent_type
         );
     }
+
+    // An agent the recovery capability registry does not know has no resume
+    // spelling at all: it fails closed instead of getting a generic
+    // `--resume`.
+    let unknown = AgentLaunchConfig::new_for_fork(
+        AgentType::Unknown("custom-agent".to_string()),
+        PathBuf::from("/workspace"),
+        PathBuf::from("/workspace/session.jsonl"),
+    );
+    assert!(
+        matches!(
+            unknown.to_cli_args(),
+            Err(ah_core::ResumeArgsError::NoRecipe { .. })
+        ),
+        "an unknown agent must not be resumed with a generic --resume"
+    );
 }
 
 /// Test 22: Session forker Debug implementation.

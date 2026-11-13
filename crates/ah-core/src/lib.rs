@@ -273,9 +273,9 @@ pub use filtered_snapshot_policy::{
 /// and preparing launch configurations.
 pub use session_forker::{
     AgentLaunchConfig, AgentRestoreSupport, ForkAccountAffinityRequest, ForkChildPolicy, ForkError,
-    ForkedSession, InPlaceForkTarget, ReconstructedFork, RestoreMethod, SessionForker,
-    agent_restore_support, in_place_fork_unsupported_reason, prepare_gemini_session_path,
-    replay_turns, resolve_fork_account_affinity,
+    ForkedSession, InPlaceForkTarget, ReconstructedFork, RestoreMethod, ResumeArgsError,
+    SessionForker, agent_restore_support, in_place_fork_unsupported_reason,
+    prepare_gemini_session_path, replay_turns, resolve_fork_account_affinity, resume_recipe,
 };
 
 /// Audit management for sandbox filesystem access logging.

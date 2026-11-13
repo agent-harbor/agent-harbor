@@ -309,6 +309,36 @@ pub fn stored_claude_setup_token() -> Option<String> {
     (!token.is_empty()).then_some(token)
 }
 
+/// The access token of the stored claude.ai account a launch selected and
+/// projected for a process that is not Claude Code itself (an ACP adapter such
+/// as `claude-agent-acp`, which runs Claude Code with its own environment and
+/// does not read [`AH_CLAUDE_CREDENTIALS_JSON_FILE_ENV`];
+/// `specs/ACP.md` § "Credentials").
+///
+/// `None` when `config` names no projected credential file in its own
+/// environment. The token is refreshed first when it has expired, as for
+/// Claude Code's own launch. The caller hands it to the process as
+/// `ANTHROPIC_AUTH_TOKEN` and removes every other spelling of the credential
+/// ([`crate::llm_credentials::CLAUDE_API_KEY_ROLE`]), as
+/// [`ClaudeAgent::prepare_launch`] does for a selected account; the refresh
+/// token stays in the projection home and never reaches the process.
+pub async fn selected_account_access_token(
+    config: &AgentLaunchConfig,
+) -> AgentResult<Option<String>> {
+    let selected = config
+        .env_vars
+        .iter()
+        .any(|(key, value)| key == AH_CLAUDE_CREDENTIALS_JSON_FILE_ENV && !value.trim().is_empty());
+    if !selected {
+        return Ok(None);
+    }
+    projected_claude_auth_token(config).await
+}
+
+/// The variable naming a selected account's projected Claude credential file
+/// ([`selected_account_access_token`]).
+pub const PROJECTED_CREDENTIALS_FILE_ENV: &str = AH_CLAUDE_CREDENTIALS_JSON_FILE_ENV;
+
 async fn projected_claude_auth_token(config: &AgentLaunchConfig) -> AgentResult<Option<String>> {
     let Some(path) = launch_env_value(config, AH_CLAUDE_CREDENTIALS_JSON_FILE_ENV) else {
         return Ok(None);

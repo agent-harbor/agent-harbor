@@ -473,7 +473,7 @@ async fn resume_and_check(
     args.push("--resume-session-file".to_string());
     args.push(forked.session_file_path.to_string_lossy().into_owned());
     args.push("--".to_string());
-    let mut native = config.to_cli_args().into_iter();
+    let mut native = config.to_cli_args().expect("the resume renders").into_iter();
     while let Some(arg) = native.next() {
         if arg == "--cwd" {
             let _ = native.next();

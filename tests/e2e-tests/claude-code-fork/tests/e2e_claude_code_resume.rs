@@ -516,7 +516,7 @@ async fn e2e_claude_code_resume_command_generation() {
     );
 
     // Verify CLI args contain --resume
-    let cli_args = forked.launch_config.to_cli_args();
+    let cli_args = forked.launch_config.to_cli_args().expect("the resume renders");
     assert!(
         cli_args.contains(&"--resume".to_string()),
         "CLI args should contain --resume"
@@ -549,7 +549,7 @@ async fn e2e_claude_code_resume_command_generation() {
         .launch_config
         .clone()
         .with_extra_args(vec!["--model", "claude-sonnet-4-20250514"]);
-    let args_with_extra = config_with_extra.to_cli_args();
+    let args_with_extra = config_with_extra.to_cli_args().expect("the resume renders");
     assert!(
         args_with_extra.contains(&"--model".to_string()),
         "Extra args should be included"

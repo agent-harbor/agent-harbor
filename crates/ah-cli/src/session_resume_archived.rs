@@ -390,9 +390,10 @@ pub async fn write_resumable_session(
             let cwd = required_cwd(&identity)?;
             let store = ClaudeSessionStore::from_env()?;
             let path = store.install(cwd, &identity.session_id, &content.bytes)?;
-            let argv = resume_argv(agent, program("claude"), &identity.session_id, launch);
+            let argv = resume_argv(agent, program("claude"), &identity.session_id, launch)?;
             let command =
-                claude_resume_command(cwd, &identity.session_id, launch.prompt.as_deref());
+                claude_resume_command(cwd, &identity.session_id, launch.prompt.as_deref())
+                    .map_err(|error| anyhow!("cannot print the resume command: {error}"))?;
             (path, identity.session_id.clone(), Some(command), Some(argv))
         }
         SessionFileAgent::Codex => {
@@ -403,8 +404,9 @@ pub async fn write_resumable_session(
                 content.native_session_id.clone().unwrap_or_else(|| identity.session_id.clone());
             let store = CodexSessionStore::from_env()?;
             let path = store.install(&thread, Utc::now(), &content.bytes)?;
-            let argv = resume_argv(agent, program("codex"), &thread, launch);
-            let command = codex_resume_command(cwd, &thread, launch.prompt.as_deref());
+            let argv = resume_argv(agent, program("codex"), &thread, launch)?;
+            let command = codex_resume_command(cwd, &thread, launch.prompt.as_deref())
+                .map_err(|error| anyhow!("cannot print the resume command: {error}"))?;
             (path, thread, Some(command), Some(argv))
         }
         _ => {
@@ -441,35 +443,41 @@ pub async fn write_resumable_session(
 }
 
 /// The command line of `agent`'s own resume of its native session
-/// `native_session_id`, run as `program`: `claude [-p] --resume <id> [args]
-/// [prompt]`, or `codex [exec] resume [args] <thread> [prompt]` (`-p` and
-/// `exec` for one non-interactive turn). Only the two `native` agents resume.
+/// `native_session_id`, run as `program`: `program`, the one-turn mode when
+/// `launch.non_interactive` (`-p` for Claude Code, `exec` for Codex), the
+/// caller's `launch.agent_args`, then the recovery capability registry's
+/// direct resume (`claude --resume <id> -- [prompt]`, `codex resume <thread>
+/// [prompt]`; `ah_recovery_capability::LaunchRecipe::direct_argv`). The
+/// agent's options go before the registry's words, where its recipe places
+/// options.
+///
+/// # Errors
+///
+/// `agent` has no native resume recipe in the registry, or the recipe
+/// refuses the id or the prompt (a non-UUID Claude Code id, a NUL byte).
 pub fn resume_argv(
     agent: SessionFileAgent,
     program: String,
     native_session_id: &str,
     launch: &LaunchOptions,
-) -> Vec<String> {
+) -> Result<Vec<String>> {
+    let recipe = ah_core::resume_recipe(&agent.to_agent_type())
+        .map_err(|reason| anyhow!("{} cannot be resumed: {reason}", agent.as_str()))?;
     let mut argv = vec![program];
-    match agent {
-        SessionFileAgent::Codex => {
-            if launch.non_interactive {
-                argv.push("exec".to_string());
-            }
-            argv.push("resume".to_string());
-            argv.extend(launch.agent_args.iter().cloned());
-            argv.push(native_session_id.to_string());
-        }
-        _ => {
-            if launch.non_interactive {
-                argv.push("-p".to_string());
-            }
-            argv.extend(["--resume".to_string(), native_session_id.to_string()]);
-            argv.extend(launch.agent_args.iter().cloned());
-        }
+    if launch.non_interactive {
+        // The one-turn mode of the two `native` agents.
+        argv.push(match agent {
+            SessionFileAgent::Codex => "exec".to_string(),
+            _ => "-p".to_string(),
+        });
     }
-    argv.extend(launch.prompt.iter().cloned());
-    argv
+    argv.extend(launch.agent_args.iter().cloned());
+    argv.extend(
+        recipe
+            .direct_argv(native_session_id, launch.prompt.as_deref())
+            .map_err(|error| anyhow!("cannot resume {}: {error}", agent.as_str()))?,
+    );
+    Ok(argv)
 }
 
 /// The working directory a resume of `ahr` in `agent` runs in:
