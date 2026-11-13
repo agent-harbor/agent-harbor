@@ -328,6 +328,24 @@ pub enum CredentialCommands {
         #[arg(long, default_value_t = 1800)]
         timeout_seconds: u64,
     },
+    /// Store a short note on an account of this host's registry (typically
+    /// why the provider refuses it and who resolves it), or remove it with
+    /// `--clear`. `ah credentials status` shows it. At most 500 characters;
+    /// never put a secret in it.
+    Note {
+        /// Account: `<agent>:<name>`, a registry name or an alias
+        account: String,
+        /// The note: one line of at most 500 characters. A new note replaces
+        /// the old one.
+        #[arg(required_unless_present = "clear", conflicts_with = "clear")]
+        text: Option<String>,
+        /// Remove the account's note
+        #[arg(long)]
+        clear: bool,
+        /// Emit JSON instead of human output
+        #[arg(long)]
+        json: bool,
+    },
     /// Refresh the usage limits of every account (or one) now: an alias of
     /// `ah credentials status --refresh [ACCOUNT]`.
     #[command(name = "refresh-usage")]
@@ -1491,6 +1509,20 @@ impl CredentialsArgs {
                     method,
                     &browser_profile,
                     timeout_seconds,
+                    self.json || json,
+                )
+                .await
+            }
+            CredentialCommands::Note {
+                account,
+                text,
+                clear,
+                json,
+            } => {
+                note_account(
+                    &credentials_config,
+                    &account,
+                    if clear { None } else { text.as_deref() },
                     self.json || json,
                 )
                 .await
@@ -4542,6 +4574,72 @@ pub(crate) async fn account_for_credential_command(
         "no credential of this device matches `{identifier}` (`ah credentials list` shows each \
          account's credentials by label)"
     )
+}
+
+/// `ah credentials note <ACCOUNT> <TEXT>` / `--clear` (RLP-AREQ7,
+/// `specs/CLI/credentials.md` § `ah credentials note`): set, replace or
+/// remove the operator's note on one account of this host's registry. The
+/// registry holds it (not the proxy's health file, which the proxy alone
+/// writes), stamped with the time it was written.
+async fn note_account(
+    config: &CredentialsConfig,
+    identifier: &str,
+    text: Option<&str>,
+    json: bool,
+) -> Result<()> {
+    let registry = AccountRegistry::new(config.clone());
+    registry.load().await?;
+    let account = account_for_note(&registry, identifier).await?;
+    let at_ms = chrono::Utc::now().timestamp_millis();
+    registry.set_note(&account.name, &account.agent, text, at_ms).await?;
+    registry.save().await?;
+    let id = format!("{}:{}", account.agent.cli_arg(), account.name);
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "account": id,
+                "note": text.map(str::trim),
+                "note_at_ms": text.map(|_| at_ms),
+            })
+        );
+    } else if text.is_some() {
+        println!("Noted {id}");
+    } else {
+        println!("Cleared the note of {id}");
+    }
+    Ok(())
+}
+
+/// The one registry account `ah credentials note` acts on for `identifier`:
+/// `<agent>:<name>`, a name or an alias. A note belongs to an account, so a
+/// credential selector is refused, and a name several agents share asks for
+/// the `<agent>:` prefix.
+async fn account_for_note(
+    registry: &AccountRegistry,
+    identifier: &str,
+) -> Result<ah_credentials::Account> {
+    use ah_credentials::vault_account::Selector;
+    let selector = Selector::parse(identifier)?;
+    if selector.is_credential() {
+        anyhow::bail!(
+            "`{identifier}` names a credential; a note belongs to an account \
+             (`<agent>:<name>`)"
+        );
+    }
+    let mut matching: Vec<ah_credentials::Account> = registry
+        .all_accounts()
+        .await
+        .into_iter()
+        .filter(|account| selector.matches_account(account))
+        .collect();
+    match matching.len() {
+        1 => Ok(matching.remove(0)),
+        0 => anyhow::bail!("Account '{identifier}' not found"),
+        count => anyhow::bail!(
+            "`{identifier}` names {count} accounts; name the agent (`<agent>:<name>`)"
+        ),
+    }
 }
 
 async fn verify_account(
