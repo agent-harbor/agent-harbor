@@ -2422,6 +2422,124 @@ prefix matches, the share of input read from cache, the latency, and why any
 failure happened. It ends with a recommended `ManagerSessionHost` mechanism
 per agent, for the operator to decide.
 
+### Results (2026-11-13)
+
+The mock results are the Manager fork rows in
+[Prompt-Caching.md](3rd-Party-Agents/Prompt-Caching.md#manager-fork-rows-2026-11-13).
+The live results below come from `scripts/measure_manager_fork_live.py` against
+the real provider.
+
+**Method, and how it departs from the plan above.**
+
+- **Workload.** One Manager journal for every option: 12 seed entries (about
+  4,500 tokens), then 4 events, with 2 new entries before each event after
+  the first. Each event asks one question about the journal.
+- **Agents.** Claude Code 2.1.322 on `claude-sonnet-5-5`; Codex 0.167.1 on its
+  default model.
+- **Paths.** A and B ran through the fleet proxy, as
+  `ah <agent> --home-isolation host --no-sandbox -- …`. A, B and E also ran on a locally run proxy
+  (`llm-api-proxy raw-tls-mitm-launch`) with Claude Code's own login. E
+  needs the test-only `manager-feed-poc` build of the proxy, which answers fed
+  turns itself and forwards everything else.
+- **Two departures from the plan:**
+  - Token figures are the agent's own per-request report of the provider's
+    usage (Claude Code's `usage.iterations`, Codex's `turn.completed`), not the
+    proxy's usage feed. The hub received an `llm_usage` record for only 5 of 44
+    fleet launches
+    (issues/2026-11-13-most-short-remote-proxy-launches-deliver-no-llm-usage-record-to-the-hub.org).
+    Where a record exists, it equals the agent's figure.
+  - Latency is each call's wall time, from process start to exit, not the time
+    to first token.
+- **Cost.** The input-token-equivalent column prices Claude's tokens at the
+  multipliers in
+  [Prompt-Caching.md](3rd-Party-Agents/Prompt-Caching.md): uncached input 1×,
+  1-hour cache write 2× (Claude Code writes `ephemeral_1h`), and read 0.05× on
+  Sonnet 5.5.
+- **Sample size.** Each cell is one run.
+
+**Claude Code 2.1.322.** Per run of 4 events: the forks' or spawns' tokens,
+the baseline's upkeep (seed, feeds and warm calls), and the total.
+
+| Option                             | Path  | Events: read / written | Read share | Upkeep: read / written        | Equivalent, events | Equivalent, total | Wall per event |
+| ---------------------------------- | ----- | ---------------------- | ---------- | ----------------------------- | ------------------ | ----------------- | -------------- |
+| A, spawn per event                 | fleet | 45,564 / 41,231        | 52%        | none                          | 84,748             | 84,748            | 9.7 s          |
+| A, spawn per event                 | local | 49,733 / 48,214        | 51%        | none                          | 98,923             | 98,923            | 3.8 s          |
+| B, native fork, account per launch | fleet | 45,564 / 42,129        | 52%        | 90,242 / 63,040               | 86,552             | 217,166           | 9.9 s          |
+| B, native fork, one account        | fleet | 80,936 / 4,432         | 95%        | 132,902 / 15,171              | 12,925             | 49,936            | 11.0 s         |
+| B, native fork                     | local | 90,534 / 7,590         | 92%        | 155,700 / 15,042              | 19,721             | 57,614            | 3.3 s          |
+| E, feeds answered by the proxy     | local | 83,707 / 16,787        | 83%        | none upstream                 | 37,773             | 37,773            | 3.0 s          |
+| E, with `max_tokens: 1` warming    | local | 93,289 / 8,878         | 91%        | 161,942 / 16,210 (warm calls) | 22,436             | 62,972            | 3.5 s          |
+
+What the rows show:
+
+- **A rewrites the journal on every event.** Each spawn reads only the
+  system prompt and tools, about 11,000 tokens that every session shares. It
+  writes the whole journal again, and that write grows with the journal. This
+  is hazard A of option A, measured.
+- **B works only on one account.** Without `--account`, the fleet proxy chose
+  an account per launch. Anthropic's cache is per account, so each launch read
+  only the system prompt, and B cost more than A, its feeds included. With one
+  account, a fork writes about 40 tokens.
+  The Manager host must pin the baseline and all its forks to one account,
+  which RAR-AREQ6 intends but does not do for a passthrough `--resume`
+  (issues/2026-11-13-a-launch-that-resumes-a-native-agent-session-gets-a-fresh-account-and-loses-its-prompt-cache.org).
+- **The first fork of a baseline writes the seed again**: 3,600 tokens in
+  the fleet run and 7,400 locally. Claude Code 2.1.322 ends a session's first
+  request with a `system`-role `# Environment` message, which later requests
+  do not have, so they diverge from it once. This happens with B and with E.
+- **E costs nothing per feed upstream.** Each fork then writes what was fed
+  since the previous fork, about 1,200 tokens for two entries and their replies.
+  That makes E the cheapest in total at this cadence: 37,773 against B's
+  49,936.
+- **Warming makes forks cheaper but costs more in total.** Each warm call
+  reads the whole prefix and writes its entry once. At two feeds per event,
+  that costs more than it saves. Its use is to keep a fork within Anthropic's
+  20-block lookback when many feeds pass between forks (hazard E). It is not
+  worth running on every feed.
+- **Latency.** An `ah` launch through the fleet adds about 7 seconds per call
+  (9.7–11.0 s against 3.0–3.8 s locally). The provider call itself takes
+  2–3 s. Locally, E's feeds return in 1.0–1.5 s, the agent's own start-up,
+  against 2.4–2.7 s for B's real feed turns.
+
+**Codex 0.167.1, through the fleet.** Codex reports a resumed or forked
+thread's usage cumulatively. The figures are each call's own share. OpenAI
+charges no cache write.
+
+| Option                                   | Events: cached / uncached input | Read share | Upkeep: cached / uncached | Wall per event |
+| ---------------------------------------- | ------------------------------- | ---------- | ------------------------- | -------------- |
+| A, spawn per event (`exec --ephemeral`)  | 49,152 / 18,169                 | 73%        | none                      | 13.0 s         |
+| B, native fork (`exec fork --ephemeral`) | 62,592 / 9,679                  | 87%        | 113,664 / 6,702           | 13.2 s         |
+
+- Forks 0 to 2 read 94% of their prompt from cache. Codex 0.167.1 keeps the
+  parent's cache key on an ephemeral fork, which 0.154.0 did not.
+- Fork 3 read only the 12,288-token system prefix. This matches the account
+  rotation seen with Claude Code, but its account was not recorded.
+- E was not run for Codex. The test stage answers only the Anthropic Messages
+  wire.
+
+**Not measured live.**
+
+- **agy, option D.** agy 1.5.5 on this host has no login, and agy is a
+  direct (unserved) agent of the fleet proxy. The mock shows that a fork's
+  system instruction names the fork's own conversation, so no fork can read
+  the parent's cache. The live run waits for an agy login.
+- **The ACP agents.** goose (not installed), opencode and claude-code-acp
+  have mock rows only.
+- **Option C** (session-file reconstruction) was not run live.
+
+**Recommended `ManagerSessionHost` mechanism per agent, for the operator to
+decide.**
+
+| Agent                            | Recommendation                                                                                                                                                                                      | Fallback                                                                                                                                |
+| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| Claude Code                      | **E**: a baseline whose feeds the proxy answers, forked with `--resume --fork-session`, on one account. Warm a feed only when the feeds since the last fork approach Anthropic's 20-block lookback. | **B** on one account, if the proxy stage is not built. Never A as the steady state: its events cost 5–7× B's and grow with the journal. |
+| Codex                            | **B**: `exec fork --ephemeral` from a fed baseline, on one account.                                                                                                                                 | A. E's extra saving over B is only the feed calls, since OpenAI charges no cache write.                                                 |
+| agy                              | **A** until a live run measures D's rewind mode (`RevertToCascadeStep`). A `ForkConversation` fork cannot read the parent's cache.                                                                  | —                                                                                                                                       |
+| goose, opencode, claude-code-acp | B over ACP `session/fork` (prefix verified on the mock), pending a live run.                                                                                                                        | A                                                                                                                                       |
+
+Every mechanism that reuses a cache needs the account to stay fixed across the
+baseline and its forks.
+
 ## Comparison with OpenClaw
 
 The OpenClaw project pioneered the idea of AI agents maintaining persistent knowledge through markdown files (`CLAUDE.md`, memory banks). The Manager Agent takes this further:
