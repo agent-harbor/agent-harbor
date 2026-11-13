@@ -860,12 +860,6 @@ async fn ranked_inbox(
             .waiting(&session.id, load)
             .await
             .filter(|waiting| !status_ends_wait(waiting.kind, &session.status))
-            // A Manager evaluation fork's ended turn is its reply, which the
-            // scheduler reads; it is not an item (`manager_session`).
-            .filter(|waiting| {
-                waiting.kind != ah_inbox::InboxItemKind::EndedTurn
-                    || !crate::manager_session::is_evaluation_fork(&session.task.labels)
-            })
         else {
             continue;
         };

@@ -4234,9 +4234,9 @@ of:
 - `manager_agent_not_installed`: `manager.agent` names an agent whose CLI is
   not installed on this host (`agent` names it);
 - ☐ Proposed, for the operator: `manager_session_unavailable`: the agent resolves (`agent` names it), but
-  the server starts no Manager session for it, or the server was started
-  without a Manager configuration (the standalone server). Until the
-  Manager session is wired
+  the server spawns no Manager session for it, or the server was started
+  without a Manager configuration (the standalone server). Until spawning
+  Manager sessions is wired
   ([Manager-Agent.md → The evaluation scheduler](../Manager-Agent.md#the-evaluation-scheduler),
   "What it decides with"), this is what a server whose `manager.agent`
   resolves reports.

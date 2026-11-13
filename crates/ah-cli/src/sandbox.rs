@@ -3288,47 +3288,42 @@ impl SandboxRunArgs {
                 set_temp_dir_env(&local_tmp_value);
                 launch_locally(fallback_launcher_config, outlives_command).await
             } else {
-                // The macOS daemon can occasionally misbehave (e.g., stale EAGAIN on non-blocking sockets)
-                // causing the request to hang. Guard the daemon path with a short timeout so tests remain
-                // responsive and we still exercise the local launcher when the daemon is unhealthy.
-                let daemon_result = {
-                    use std::sync::mpsc;
-                    use std::time::Duration;
-
-                    let session_server = SessionServer::start()?;
-                    let session_socket_path = session_server.socket_path.clone();
-                    let request = build_macos_launch_request(
-                        &command_for_daemon,
-                        &env_vars,
-                        chroot_workdir.as_deref(),
-                        daemon_chroot_root_clone.as_deref(),
-                        &launcher_config,
-                        Some(&session_socket_path),
-                    );
-
-                    request.and_then(|req| {
-                        let (tx, rx) = mpsc::channel();
-                        std::thread::spawn(move || {
-                            // `.context(…)` rather than `anyhow!("… {err}")`:
-                            // rebuilding the error from its own `Display`
-                            // discards `err` as a source AND flattens whatever
-                            // chain `launch_via_daemon` had already attached,
-                            // so the fallback warning below could only ever
-                            // report the outermost layer. See [`ErrorChain`].
-                            let res = launch_via_daemon(req, session_server)
-                                .context("daemon launch failed");
-                            let _ = tx.send(res);
-                        });
-
-                        rx.recv_timeout(Duration::from_secs(5))
-                            .unwrap_or_else(|_| Err(anyhow::anyhow!("daemon launch timed out")))
-                    })
-                };
-
-                match daemon_result {
-                    Ok(()) => Ok(()),
-                    Err(err) => {
-                        tracing::warn!(error = %ErrorChain(&err), "Daemon launch unavailable; falling back to local launcher");
+                // The daemon answers the launch request once it has spawned
+                // the workload, and reports the exit status over the session
+                // socket when the workload ends. Only the answer is bounded
+                // (`DAEMON_LAUNCH_ACCEPT_BOUND`), and the local launcher runs
+                // the command only when the daemon provably started nothing
+                // (`DaemonLaunchOutcome`): a workload that runs longer than
+                // any bound must not be started a second time.
+                let session_server = SessionServer::start()?;
+                let session_socket_path = session_server.socket_path.clone();
+                let request = build_macos_launch_request(
+                    &command_for_daemon,
+                    &env_vars,
+                    chroot_workdir.as_deref(),
+                    daemon_chroot_root_clone.as_deref(),
+                    &launcher_config,
+                    Some(&session_socket_path),
+                );
+                match request {
+                    Ok(request) => {
+                        let client =
+                            DaemonClient::new().with_io_timeout(DAEMON_LAUNCH_ACCEPT_BOUND);
+                        let local_tmp_value = &local_tmp_value;
+                        run_daemon_launch_or_fall_back(
+                            move || launch_via_daemon(&client, request, session_server),
+                            move || async move {
+                                set_temp_dir_env(local_tmp_value);
+                                launch_locally(fallback_launcher_config, outlives_command).await
+                            },
+                        )
+                        .await
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %ErrorChain(&error),
+                            "Daemon launch request could not be built; falling back to local launcher"
+                        );
                         set_temp_dir_env(&local_tmp_value);
                         launch_locally(fallback_launcher_config, outlives_command).await
                     }
@@ -6108,12 +6103,38 @@ fn common_prefix_path(a: &Path, b: &Path) -> PathBuf {
 struct SessionServer {
     _tmpdir: tempfile::TempDir,
     socket_path: PathBuf,
-    exit_rx: std::sync::mpsc::Receiver<i32>,
+    /// What the daemon's side of the session reports: that it attached, the
+    /// workload's exit status, or that it went away without one.
+    events_rx: std::sync::mpsc::Receiver<SessionEvent>,
+    /// The accept loop. Never joined: it serves followers for as long as
+    /// this process lives, so joining it would block forever.
     handle: std::thread::JoinHandle<()>,
     tx: std::sync::mpsc::Sender<ah_core::task_manager_wire::TaskManagerMessage>,
     followers: std::sync::Arc<std::sync::Mutex<Vec<std::os::unix::net::UnixStream>>>,
     backlog: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
 }
+
+/// What the session socket learns about a daemon-launched workload
+/// (`specs/Sandboxing/Local-Sandboxing-on-macOS.md` §15, step 8: the daemon
+/// reports the exit status over the session socket, not in its reply to the
+/// launch request).
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionEvent {
+    /// The daemon connected (the first connection is always the daemon's).
+    DaemonAttached,
+    /// The workload exited with this status (`ExitStatus` frame).
+    Exited(i32),
+    /// The daemon's connection closed before it sent an `ExitStatus` frame.
+    DaemonDetached,
+}
+
+/// How long the daemon has, after accepting a launch, to attach to the
+/// session socket. The daemon connects right after it spawned the workload
+/// and kills the workload when it cannot, so this bounds only a daemon that
+/// accepted and then vanished. It never bounds the workload's run.
+#[cfg(target_os = "macos")]
+const DAEMON_SESSION_ATTACH_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[cfg(target_os = "macos")]
 #[derive(Clone)]
@@ -6308,7 +6329,7 @@ impl SessionServer {
         let tmpdir = tempfile::tempdir().context("session socket tempdir")?;
         let socket_path = tmpdir.path().join("session.sock");
         let listener = UnixListener::bind(&socket_path).context("bind session socket")?;
-        let (tx, rx) = std::sync::mpsc::channel::<i32>();
+        let (tx, rx) = std::sync::mpsc::channel::<SessionEvent>();
         let (msg_tx, msg_rx) =
             std::sync::mpsc::channel::<ah_core::task_manager_wire::TaskManagerMessage>();
         let followers = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -6328,6 +6349,7 @@ impl SessionServer {
                 if daemon_writer.is_none() {
                     // Treat first connector as daemon.
                     is_daemon = true;
+                    let _ = tx.send(SessionEvent::DaemonAttached);
                     daemon_writer = stream.try_clone().ok();
                     if let (Some(mut writer_stream), Some(rx_inner)) = (
                         daemon_writer.as_ref().and_then(|w| w.try_clone().ok()),
@@ -6391,7 +6413,7 @@ impl SessionServer {
                                 }
                             }
                             Ok(ah_core::task_manager_wire::TaskManagerMessage::ExitStatus(code)) => {
-                                let _ = tx_exit.send(code as i32);
+                                let _ = tx_exit.send(SessionEvent::Exited(code as i32));
                                 let mut followers_guard = followers_ref.lock().unwrap();
                                 for f in followers_guard.iter_mut() {
                                     let _ = f.write_all(
@@ -6413,7 +6435,14 @@ impl SessionServer {
                                     let _ = f.write_all(&framed);
                                 }
                             }
-                            Err(_) => break,
+                            Err(_) => {
+                                // The daemon went away without reporting an
+                                // exit status. A follower leaving is not news.
+                                if is_daemon {
+                                    let _ = tx_exit.send(SessionEvent::DaemonDetached);
+                                }
+                                break;
+                            }
                         }
                     }
                 });
@@ -6423,7 +6452,7 @@ impl SessionServer {
         Ok(Self {
             _tmpdir: tmpdir,
             socket_path,
-            exit_rx: rx,
+            events_rx: rx,
             handle,
             tx: msg_tx,
             followers: followers_for_return,
@@ -6431,11 +6460,39 @@ impl SessionServer {
         })
     }
 
-    fn wait_exit(self, fallback: i32) -> i32 {
-        use std::time::Duration;
-        let status = self.exit_rx.recv_timeout(Duration::from_secs(20)).unwrap_or(fallback);
-        let _ = self.handle.join();
-        status
+    /// Wait for the daemon-launched workload to exit and return its status.
+    ///
+    /// Only the daemon's attaching is bounded (`attach_bound`); once it has
+    /// attached, this waits as long as the workload runs, which is the
+    /// workload's business, not the launcher's. It fails when the daemon never
+    /// attaches or detaches without reporting a status, and never invents a
+    /// status: the caller must not mistake a lost workload for a finished one.
+    fn wait_exit(&self, attach_bound: std::time::Duration) -> Result<i32> {
+        use std::sync::mpsc::RecvTimeoutError;
+        match self.events_rx.recv_timeout(attach_bound) {
+            Ok(SessionEvent::DaemonAttached) => {}
+            Ok(SessionEvent::Exited(code)) => return Ok(code),
+            Ok(SessionEvent::DaemonDetached) => {
+                anyhow::bail!("the daemon left the session before reporting an exit status")
+            }
+            Err(RecvTimeoutError::Timeout) => anyhow::bail!(
+                "the daemon accepted the launch but did not attach to the session socket \
+                 within {attach_bound:?}"
+            ),
+            Err(RecvTimeoutError::Disconnected) => {
+                anyhow::bail!("the session socket's accept loop stopped")
+            }
+        }
+        match self.events_rx.recv() {
+            Ok(SessionEvent::Exited(code)) => Ok(code),
+            Ok(SessionEvent::DaemonDetached) => {
+                anyhow::bail!("the daemon left the session before reporting an exit status")
+            }
+            Ok(SessionEvent::DaemonAttached) => {
+                anyhow::bail!("a second daemon connection on the session socket")
+            }
+            Err(_) => anyhow::bail!("the session socket's accept loop stopped"),
+        }
     }
 
     fn clone_for_send(&self) -> SessionSender {
@@ -6765,8 +6822,79 @@ fn external_pty_relay_recorder_config(
     }
 }
 
+/// What became of a launch the privileged daemon was asked to run (approach
+/// 1 of `ah sandbox`, `specs/Sandboxing/Local-Sandboxing-on-macOS.md` §15).
+///
+/// The three cases are distinct because only one of them permits running the
+/// command with the local launcher instead: a command must never run twice.
 #[cfg(target_os = "macos")]
-fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer) -> Result<()> {
+#[derive(Debug)]
+enum DaemonLaunchOutcome {
+    /// The daemon provably started nothing: it was unreachable or refused the
+    /// launch. The local launcher may run the command.
+    NotStarted(anyhow::Error),
+    /// The daemon ran the workload, which exited with this status.
+    Exited(i32),
+    /// The daemon may have started the workload, but its exit status could
+    /// not be learned. The command must not be run again.
+    Lost(anyhow::Error),
+}
+
+/// How long the daemon has to answer a launch request. The daemon answers
+/// once it has spawned the workload (or refused to), so this bounds the
+/// acceptance alone — never the workload's run, which may take as long as
+/// it takes. A daemon that misses it may still be starting the workload, so
+/// its silence is a [`DaemonLaunchOutcome::Lost`], not a fallback.
+#[cfg(target_os = "macos")]
+const DAEMON_LAUNCH_ACCEPT_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Run approach 1's launch: hand the command to the privileged daemon, and
+/// run it with `local_launch` only when the daemon started nothing.
+///
+/// `daemon_launch` blocks until the daemon-run workload has exited (it runs
+/// on the blocking pool, unbounded: the workload's duration is not this
+/// launcher's to cut short). Its exit status becomes the result: `Ok` for
+/// zero, an error naming the status otherwise — the same way the local
+/// launcher reports a failed command.
+#[cfg(target_os = "macos")]
+async fn run_daemon_launch_or_fall_back<D, L, Fut>(daemon_launch: D, local_launch: L) -> Result<()>
+where
+    D: FnOnce() -> DaemonLaunchOutcome + Send + 'static,
+    L: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let outcome = tokio::task::spawn_blocking(daemon_launch).await.unwrap_or_else(|join_error| {
+        DaemonLaunchOutcome::Lost(
+            anyhow::Error::new(join_error).context("the daemon launch thread failed"),
+        )
+    });
+    match outcome {
+        DaemonLaunchOutcome::Exited(0) => Ok(()),
+        DaemonLaunchOutcome::Exited(status) => Err(anyhow::anyhow!(
+            "daemon-launched process exited with status {status}"
+        )),
+        DaemonLaunchOutcome::NotStarted(error) => {
+            tracing::warn!(
+                error = %ErrorChain(&error),
+                "Daemon launch unavailable; falling back to local launcher"
+            );
+            local_launch().await
+        }
+        DaemonLaunchOutcome::Lost(error) => Err(error.context(
+            "daemon launch failed after the request was sent; not running the command \
+             locally, because the daemon may be running it",
+        )),
+    }
+}
+
+/// Ask the privileged daemon (`client`) to run `request`, relay the
+/// workload's terminal I/O, and wait for its exit status on `session_server`.
+#[cfg(target_os = "macos")]
+fn launch_via_daemon(
+    client: &DaemonClient,
+    request: MacosLaunchRequest,
+    session_server: SessionServer,
+) -> DaemonLaunchOutcome {
     use std::io::Read;
     use std::io::Write;
     use std::os::unix::io::AsRawFd;
@@ -6787,7 +6915,6 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
     let resize_session = session_server.clone_for_send();
     spawn_resize_forwarder(resize_session);
 
-    let client = DaemonClient::new();
     let stdio_mode = request.stdio_mode;
 
     // For PTY mode (stdio_mode == 3), we create the PTY pair and set up I/O relay.
@@ -6828,11 +6955,15 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
     // - Live output streaming to CLI terminal via self-follower
     // - Backlog preservation for late-joining followers
     // - Bidirectional communication (input injection, signals, resize)
+    //
+    // The value is the recorder and follower threads, and the recorder's
+    // session socket, which the stdin forwarder connects to once the daemon
+    // has accepted the launch.
     #[allow(clippy::type_complexity)]
     let relay_handles: Option<(
         std::thread::JoinHandle<()>,
         std::thread::JoinHandle<()>,
-        std::thread::JoinHandle<()>,
+        PathBuf,
     )> = if let Some(ref pty_pair) = pty_pair_opt {
         use ah_recorder::passthrough_recorder::PassthroughRecorder;
         use ah_recorder::pty_utils::PtyMasterHandle;
@@ -6919,72 +7050,11 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
             })
         });
 
-        // Spawn stdin forwarding thread
-        // Reads from stdin and sends InjectInput messages to session socket
-        let session_socket_path_stdin = session_socket_path.clone();
-        let stdin_handle = std::thread::spawn(move || {
-            use std::io::Read;
-            use std::os::unix::net::UnixStream;
-
-            // Wait for session socket to be created
-            let socket_ready = std::time::Instant::now();
-            while !session_socket_path_stdin.exists() {
-                if socket_ready.elapsed() > std::time::Duration::from_secs(5) {
-                    tracing::error!(
-                        target: "ah_cli::sandbox",
-                        "Session socket not created for stdin forwarding"
-                    );
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-
-            // Connect to session socket for sending input
-            match UnixStream::connect(&session_socket_path_stdin) {
-                Ok(mut stream) => {
-                    tracing::debug!(
-                        target: "ah_cli::sandbox",
-                        "Connected to session socket for stdin forwarding"
-                    );
-
-                    let mut stdin = std::io::stdin();
-                    let mut buf = [0u8; 4096];
-                    loop {
-                        match stdin.read(&mut buf) {
-                            Ok(0) => break, // EOF
-                            Ok(n) => {
-                                // Create InjectInput message
-                                let msg =
-                                    ah_core::task_manager_wire::TaskManagerMessage::InjectInput(
-                                        buf[..n].to_vec(),
-                                    );
-                                let framed = msg.to_length_prefixed_bytes();
-
-                                // Send to session socket
-                                use std::io::Write;
-                                if stream.write_all(&framed).is_err() {
-                                    break;
-                                }
-                            }
-                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                            Err(_) => break,
-                        }
-                    }
-
-                    tracing::debug!(
-                        target: "ah_cli::sandbox",
-                        "Stdin forwarding closed"
-                    );
-                }
-                Err(e) => {
-                    tracing::error!(
-                        target: "ah_cli::sandbox",
-                        error = %ErrorChain(&e),
-                        "Failed to connect to session socket for stdin"
-                    );
-                }
-            }
-        });
+        // The stdin forwarder starts only once the daemon has accepted the
+        // launch (`spawn_pty_stdin_forwarder`, below): started earlier, it
+        // would sit in a `read` of this process's standard input while the
+        // local launcher runs the command instead, and steal its input.
+        let stdin_socket_path = session_socket_path.clone();
 
         // Spawn follower thread to relay output to stdout
         // This connects to our own session socket to display output in real-time
@@ -7128,78 +7198,238 @@ fn launch_via_daemon(request: MacosLaunchRequest, session_server: SessionServer)
             let _ = std::fs::remove_file(&session_socket_path);
         });
 
-        // Return handles for all three threads
-        // We'll wait for all of them to complete before exiting
-        Some((recorder_handle, follower_handle, stdin_handle))
+        Some((recorder_handle, follower_handle, stdin_socket_path))
     } else {
-        // Non-PTY mode: forward stdin via TaskManagerMessage
-        let input_session = session_server.clone_for_send();
-        std::thread::spawn(move || {
-            let mut stdin = std::io::stdin();
-            let mut buf = [0u8; 4096];
-            while let Ok(n) = stdin.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                input_session.send(ah_core::task_manager_wire::TaskManagerMessage::InjectInput(
-                    buf[..n].to_vec(),
-                ));
-            }
-        });
         None
     };
 
-    let result = if let Some(ref pty_pair) = pty_pair_opt {
+    // The launch request is answered as soon as the daemon has spawned the
+    // workload (or has refused to); the workload's exit status arrives later,
+    // over the session socket. Only this exchange is what a failure may fall
+    // back from, and only when the daemon provably started nothing.
+    let accepted = if let Some(ref pty_pair) = pty_pair_opt {
         // stdio_mode == 3: Send the slave FD to the daemon
         let slave_fd = pty_pair.slave.as_raw_fd();
-        client.launch_agentharborfs_sandbox_with_fds(request, &[slave_fd])?
+        client.launch_agentharborfs_sandbox_with_fds(request, &[slave_fd])
     } else if stdio_mode == 1 {
         let fds: [std::os::unix::io::RawFd; 3] = [
             unsafe { libc::dup(std::io::stdin().as_raw_fd()) },
             unsafe { libc::dup(std::io::stdout().as_raw_fd()) },
             unsafe { libc::dup(std::io::stderr().as_raw_fd()) },
         ];
-        client.launch_agentharborfs_sandbox_with_fds(request, &fds)?
+        let accepted = client.launch_agentharborfs_sandbox_with_fds(request, &fds);
+        // `SCM_RIGHTS` gave the daemon its own copies; ours were only the
+        // vehicle.
+        for fd in fds {
+            if fd >= 0 {
+                // SAFETY: each descriptor is a `dup` this function owns.
+                unsafe { libc::close(fd) };
+            }
+        }
+        accepted
     } else {
         // stdio_mode == 2: Daemon creates PTY locally
-        client.launch_agentharborfs_sandbox(request)?
+        client.launch_agentharborfs_sandbox(request)
     };
+
+    // Our copy of the PTY slave must close whether or not the daemon took
+    // the launch: the daemon holds its own (received over `SCM_RIGHTS`), and
+    // the recorder sees the master's end-of-file only once every copy of the
+    // slave is closed — the workload's exit, or at once when nothing started.
+    let output_relayed_through_pty = pty_pair_opt.is_some();
+    drop(pty_pair_opt);
+
+    let result = match accepted {
+        Ok(result) => result,
+        Err(error) => return daemon_launch_error_outcome(error),
+    };
+
+    // The workload exists now, so this process's standard input is its
+    // input. The forwarder is never joined: it blocks reading the terminal,
+    // which may never end, and dies with this process.
+    match &relay_handles {
+        Some((_, _, recorder_socket)) => spawn_pty_stdin_forwarder(recorder_socket.clone()),
+        None => {
+            // Non-PTY mode: forward stdin via TaskManagerMessage
+            let input_session = session_server.clone_for_send();
+            std::thread::spawn(move || {
+                let mut stdin = std::io::stdin();
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = stdin.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    input_session.send(
+                        ah_core::task_manager_wire::TaskManagerMessage::InjectInput(
+                            buf[..n].to_vec(),
+                        ),
+                    );
+                }
+            });
+        }
+    }
 
     // For PTY mode, stdout/stderr are relayed through the PTY master, not via result.
     // For other modes, write the captured output.
-    if pty_pair_opt.is_none() {
-        std::io::stdout().write_all(&result.stdout)?;
-        std::io::stderr().write_all(&result.stderr)?;
+    if !output_relayed_through_pty {
+        let _ = std::io::stdout().write_all(&result.stdout);
+        let _ = std::io::stderr().write_all(&result.stderr);
     }
 
-    let fallback_status: i32 = if result.status == u32::MAX {
-        -1
-    } else {
-        result.status as i32
+    // From here on the workload exists, so nothing below may report it as
+    // not started: a failure to learn its status is `Lost`, never a reason
+    // to run the command a second time.
+    let outcome = match session_server.wait_exit(DAEMON_SESSION_ATTACH_BOUND) {
+        Ok(code) => DaemonLaunchOutcome::Exited(code),
+        Err(error) => DaemonLaunchOutcome::Lost(
+            error.context("the daemon started the command but its exit status was lost"),
+        ),
     };
 
-    let status_code = session_server.wait_exit(fallback_status);
-
-    // Wait for I/O relay threads to finish
-    if let Some((recorder_handle, follower_handle, stdin_handle)) = relay_handles {
-        // Wait for recorder to complete (it processes all PTY events)
-        let _ = recorder_handle.join();
-        // Wait for follower to complete (it reads from session socket)
-        let _ = follower_handle.join();
-        // Wait for stdin forwarding to complete (it forwards user input)
-        let _ = stdin_handle.join();
+    // Let the output relay drain what the workload wrote before it exited.
+    // The recorder ends at the PTY master's end-of-file, which a process the
+    // workload left behind holding the slave can postpone indefinitely, so
+    // it alone is bounded. Once it has ended, the follower has a finite
+    // backlog and ends after writing it, however slowly this process's
+    // standard output is consumed (`| less`), so it is waited for in full:
+    // bounding it would cut off output the workload did produce.
+    if let Some((recorder_handle, follower_handle, _)) = relay_handles {
+        if join_within(recorder_handle, DAEMON_RELAY_DRAIN_BOUND) {
+            let _ = follower_handle.join();
+        } else {
+            tracing::warn!(
+                target: "ah_cli::sandbox",
+                bound = ?DAEMON_RELAY_DRAIN_BOUND,
+                "the PTY stayed open after the workload exited; not waiting for its output relay"
+            );
+        }
     }
 
-    // Drop the PTY pair explicitly to close the FDs after the child exits
-    drop(pty_pair_opt);
+    outcome
+}
 
-    if status_code == 0 {
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!(format!(
-            "daemon-launched process exited with status {status}",
-            status = status_code
-        )))
+/// Forward this process's standard input to the PTY recorder's session
+/// socket at `recorder_socket`, as `InjectInput` frames, on a detached thread
+/// (approach 1 of `ah sandbox`, PTY mode).
+#[cfg(target_os = "macos")]
+fn spawn_pty_stdin_forwarder(recorder_socket: PathBuf) {
+    std::thread::spawn(move || {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+
+        // Wait for session socket to be created
+        let socket_ready = std::time::Instant::now();
+        while !recorder_socket.exists() {
+            if socket_ready.elapsed() > std::time::Duration::from_secs(5) {
+                tracing::error!(
+                    target: "ah_cli::sandbox",
+                    "Session socket not created for stdin forwarding"
+                );
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        // Connect to session socket for sending input
+        match UnixStream::connect(&recorder_socket) {
+            Ok(mut stream) => {
+                tracing::debug!(
+                    target: "ah_cli::sandbox",
+                    "Connected to session socket for stdin forwarding"
+                );
+
+                let mut stdin = std::io::stdin();
+                let mut buf = [0u8; 4096];
+                loop {
+                    match stdin.read(&mut buf) {
+                        Ok(0) => break, // EOF
+                        Ok(n) => {
+                            // Create InjectInput message
+                            let msg = ah_core::task_manager_wire::TaskManagerMessage::InjectInput(
+                                buf[..n].to_vec(),
+                            );
+                            let framed = msg.to_length_prefixed_bytes();
+
+                            // Send to session socket
+                            use std::io::Write;
+                            if stream.write_all(&framed).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+
+                tracing::debug!(
+                    target: "ah_cli::sandbox",
+                    "Stdin forwarding closed"
+                );
+            }
+            Err(e) => {
+                tracing::error!(
+                    target: "ah_cli::sandbox",
+                    error = %ErrorChain(&e),
+                    "Failed to connect to session socket for stdin"
+                );
+            }
+        }
+    });
+}
+
+/// How long the PTY recorder has, after the workload's exit status arrived,
+/// to read the output still buffered in the PTY and reach the master's
+/// end-of-file. Only a process the workload left holding the PTY slave keeps
+/// it from doing so.
+#[cfg(target_os = "macos")]
+const DAEMON_RELAY_DRAIN_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Join `handle` if it finishes within `bound`; otherwise leave it detached.
+/// Returns whether it finished.
+#[cfg(target_os = "macos")]
+fn join_within(handle: std::thread::JoinHandle<()>, bound: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + bound;
+    while !handle.is_finished() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let _ = handle.join();
+    true
+}
+
+/// Classify a failed launch request by whether the daemon can have started
+/// the workload.
+///
+/// The daemon answers a launch request only after it has spawned the
+/// workload or decided not to (`Response::Error` is returned only before or
+/// instead of a successful spawn), so:
+///
+/// - **not started** — the socket could not be reached (`ConnectionError`:
+///   nothing was sent), the daemon answered with a refusal (`DaemonError`),
+///   or the request was refused before sending (`RefusedUnderTest`). The
+///   local launcher may run the command instead.
+/// - **lost** — the request went out but no well-formed answer came back
+///   (`CommunicationError`, which includes the acceptance bound expiring,
+///   and `ProtocolError`). The daemon may already be running the workload,
+///   so running it locally could run it twice.
+#[cfg(target_os = "macos")]
+fn daemon_launch_error_outcome(
+    error: ah_fs_snapshots_daemon::client::DaemonError,
+) -> DaemonLaunchOutcome {
+    use ah_fs_snapshots_daemon::client::DaemonError;
+    match error {
+        DaemonError::ConnectionError(_)
+        | DaemonError::DaemonError(_)
+        | DaemonError::RefusedUnderTest(_) => DaemonLaunchOutcome::NotStarted(
+            anyhow::Error::new(error).context("the daemon did not start the command"),
+        ),
+        DaemonError::CommunicationError(_) | DaemonError::ProtocolError(_) => {
+            DaemonLaunchOutcome::Lost(anyhow::Error::new(error).context(
+                "the daemon did not answer the launch request; it may have started the command",
+            ))
+        }
     }
 }
 
@@ -10277,6 +10507,402 @@ mod tests {
         match second {
             TaskManagerMessage::Signal(sig) => assert_eq!(sig as i32, libc::SIGTERM),
             other => panic!("unexpected second frame {:?}", other),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    mod daemon_launch {
+        //! Approach 1 of `ah sandbox` on macOS: the daemon launch and its
+        //! fallback to the local launcher, tested against a **stand-in
+        //! daemon**.
+        //!
+        //! Why a stand-in: the real `ah-fs-snapshots-daemon` runs the launch
+        //! as root (`chroot(2)` + `setuid(2)`), and a host without its root
+        //! LaunchDaemon (every developer laptop and CI runner that is not
+        //! provisioned for it) cannot run it. The stand-in speaks the real
+        //! wire protocol over a real Unix socket — the SSZ `Request` /
+        //! `Response` frames the client sends and decodes, and the
+        //! `TaskManagerMessage` frames on the session socket — and does only
+        //! what the real daemon does on the wire
+        //! (`ah_fs_snapshots_daemon::server`, `handle_launch_agentharborfs_sandbox`):
+        //! it answers the launch request as soon as the "workload" is
+        //! started, connects to the session socket, and sends `ExitStatus`
+        //! when the workload ends. Everything on the CLI side — the client,
+        //! the session server, `launch_via_daemon` and the fallback decision —
+        //! is the production code. The local launcher is replaced by a
+        //! counter, because what is under test is whether it is invoked at
+        //! all; running a real Seatbelt launch would only add a second
+        //! process to tell apart from the first.
+        use super::*;
+        use ah_fs_snapshots_daemon::types::{MacosLaunchResult, Request, Response};
+        use ssz::Encode as _;
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        /// What the stand-in daemon does with the one launch request it gets.
+        #[derive(Clone, Copy, Debug)]
+        enum StandIn {
+            /// Accept, run for the duration, then report the status.
+            Run(Duration, u32),
+            /// Refuse before starting anything (`Response::Error`).
+            Refuse,
+            /// Accept, attach to the session, then leave without a status.
+            Vanish,
+            /// Spawn the workload but answer only after the delay — a daemon
+            /// slower than the client's acceptance bound — then try to attach
+            /// to the session as the real daemon would.
+            AcceptLate(Duration),
+        }
+
+        fn test_log(name: &str) -> PathBuf {
+            std::env::temp_dir().join(format!(
+                "ah-sandbox-daemon-launch-{name}-{}-{}.log",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ))
+        }
+
+        /// Serve one launch request on `socket` as `behaviour` says, and
+        /// return the request's session socket path and whether the
+        /// stand-in could attach to it after answering.
+        fn spawn_stand_in_daemon(
+            socket: PathBuf,
+            behaviour: StandIn,
+        ) -> std::thread::JoinHandle<(String, bool)> {
+            let listener = UnixListener::bind(&socket).expect("bind stand-in daemon socket");
+            std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept launch request");
+                let mut length = [0_u8; 4];
+                stream.read_exact(&mut length).expect("read request length");
+                let mut bytes = vec![0_u8; u32::from_be_bytes(length) as usize];
+                stream.read_exact(&mut bytes).expect("read request body");
+                let Request::LaunchAgentHarborFsSandbox(request) =
+                    Request::from_ssz_bytes(&bytes).expect("decode launch request")
+                else {
+                    panic!("the stand-in daemon expected a launch request");
+                };
+                let session = String::from_utf8(request.session_socket).expect("session path");
+                let reply = match behaviour {
+                    StandIn::Refuse => Response::error("refused before spawning".to_string()),
+                    StandIn::Run(..) | StandIn::Vanish | StandIn::AcceptLate(_) => {
+                        Response::AgentHarborFsLaunchResult(MacosLaunchResult {
+                            status: 0,
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                            stdio_mode: request.stdio_mode,
+                        })
+                    }
+                };
+                let reply = reply.as_ssz_bytes();
+                if let StandIn::AcceptLate(delay) = behaviour {
+                    // The client may have given up and closed the connection
+                    // by now, so the late answer is allowed to fail.
+                    std::thread::sleep(delay);
+                    let _ = stream.write_all(&(reply.len() as u32).to_be_bytes());
+                    let _ = stream.write_all(&reply);
+                } else {
+                    stream.write_all(&(reply.len() as u32).to_be_bytes()).expect("reply length");
+                    stream.write_all(&reply).expect("reply body");
+                }
+                drop(stream);
+                let mut attached = false;
+                match behaviour {
+                    StandIn::Refuse => {}
+                    StandIn::AcceptLate(_) => {
+                        // The real daemon kills its workload when this fails.
+                        attached = UnixStream::connect(&session).is_ok();
+                    }
+                    StandIn::Vanish => {
+                        drop(UnixStream::connect(&session).expect("attach to session"));
+                        attached = true;
+                    }
+                    StandIn::Run(duration, status) => {
+                        let mut relay = UnixStream::connect(&session).expect("attach to session");
+                        std::thread::sleep(duration);
+                        relay
+                            .write_all(
+                                &ah_core::task_manager_wire::TaskManagerMessage::ExitStatus(status)
+                                    .to_length_prefixed_bytes(),
+                            )
+                            .expect("send exit status");
+                        attached = true;
+                    }
+                }
+                (session, attached)
+            })
+        }
+
+        /// A launch request of the shape `build_macos_launch_request` makes,
+        /// in the mode that passes no descriptors (the stand-in has no use
+        /// for them).
+        fn stand_in_request(session_socket: &Path) -> MacosLaunchRequest {
+            MacosLaunchRequest {
+                argv: vec![b"/bin/true".to_vec()],
+                env: Vec::new(),
+                workdir: b"/".to_vec(),
+                chroot: Vec::new(),
+                uid: unsafe { libc::geteuid() },
+                gid: unsafe { libc::getegid() },
+                allow_read: Vec::new(),
+                allow_write: Vec::new(),
+                allow_exec: Vec::new(),
+                deny_read: Vec::new(),
+                allow_unix_sockets: Vec::new(),
+                allow_network: false,
+                allow_file_map: false,
+                mmap_exec_policy: 0,
+                mmap_exec_allowlist: Vec::new(),
+                harden_process: false,
+                apply_seatbelt: false,
+                session_socket: session_socket.to_string_lossy().into_owned().into_bytes(),
+                stdio_mode: 2,
+                fd_count: 0,
+                apply_chroot: false,
+            }
+        }
+
+        /// Run approach 1's launch against `daemon_socket` with a counting
+        /// local launcher; return the result, the local launcher's
+        /// invocation count and the time taken.
+        async fn launch(daemon_socket: &Path) -> (Result<()>, usize, Duration) {
+            launch_with_accept_bound(daemon_socket, DAEMON_LAUNCH_ACCEPT_BOUND).await
+        }
+
+        /// [`launch`] with a client whose acceptance bound is `accept_bound`
+        /// instead of the production one, so a test of what happens when it
+        /// expires need not wait for the production bound.
+        async fn launch_with_accept_bound(
+            daemon_socket: &Path,
+            accept_bound: Duration,
+        ) -> (Result<()>, usize, Duration) {
+            let local_runs = Arc::new(AtomicUsize::new(0));
+            let session_server = SessionServer::start().expect("session server");
+            let request = stand_in_request(&session_server.socket_path);
+            let client = DaemonClient::for_fake_daemon(daemon_socket).with_io_timeout(accept_bound);
+            let counter = Arc::clone(&local_runs);
+            let started = Instant::now();
+            let result = run_daemon_launch_or_fall_back(
+                move || launch_via_daemon(&client, request, session_server),
+                move || async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await;
+            (result, local_runs.load(Ordering::SeqCst), started.elapsed())
+        }
+
+        /// A daemon-run command that outlives every launch bound runs once,
+        /// and its exit status is the launch's.
+        ///
+        /// Regression: the launch waited 5 s for the whole daemon run and
+        /// fell back to the local launcher when that expired, so a command
+        /// that ran longer was run a second time by the local launcher while
+        /// the daemon's copy was still running.
+        ///
+        /// Ablation: put a `recv_timeout(DAEMON_LAUNCH_ACCEPT_BOUND)` around
+        /// the daemon launch in `run_daemon_launch_or_fall_back` that maps
+        /// expiry to `NotStarted`, and this fails with one local run.
+        ///
+        /// @tag sandbox
+        /// @spec specs/Sandboxing/Local-Sandboxing-on-macOS.md
+        #[tokio::test]
+        #[serial_test::parallel(env)]
+        async fn a_daemon_run_outliving_the_acceptance_bound_runs_once_with_its_status() {
+            let log = test_log("outlives-bound");
+            let _failure_log = FailureLog(log.clone());
+            let run_for = DAEMON_LAUNCH_ACCEPT_BOUND + Duration::from_secs(1);
+            let temp = tempfile::tempdir().expect("daemon socket dir");
+            let socket = temp.path().join("daemon.sock");
+            let daemon = spawn_stand_in_daemon(socket.clone(), StandIn::Run(run_for, 7));
+
+            let (result, local_runs, elapsed) = launch(&socket).await;
+            let (session, _) = daemon.join().expect("stand-in daemon");
+            std::fs::write(
+                &log,
+                format!(
+                    "session={session}\nresult={:?}\nlocal_runs={local_runs}\nelapsed={elapsed:?}\n",
+                    result.as_ref().map_err(|e| format!("{e:#}"))
+                ),
+            )
+            .expect("write test log");
+
+            assert_eq!(
+                local_runs,
+                0,
+                "the local launcher ran the command again; log={}",
+                log.display()
+            );
+            let error = result.expect_err("a status of 7 is a failed launch");
+            assert!(
+                format!("{error:#}").contains("exited with status 7"),
+                "the daemon-run workload's status was not reported: {error:#}; log={}",
+                log.display()
+            );
+            assert!(
+                elapsed >= run_for,
+                "returned before the workload ended; log={}",
+                log.display()
+            );
+        }
+
+        /// A daemon-run command that exits 0 is a successful launch, and the
+        /// local launcher does not run.
+        ///
+        /// @tag sandbox
+        /// @spec specs/Sandboxing/Local-Sandboxing-on-macOS.md
+        #[tokio::test]
+        #[serial_test::parallel(env)]
+        async fn a_daemon_run_that_succeeds_is_the_launch_result() {
+            let log = test_log("succeeds");
+            let _failure_log = FailureLog(log.clone());
+            let temp = tempfile::tempdir().expect("daemon socket dir");
+            let socket = temp.path().join("daemon.sock");
+            let daemon =
+                spawn_stand_in_daemon(socket.clone(), StandIn::Run(Duration::from_millis(100), 0));
+
+            let (result, local_runs, _) = launch(&socket).await;
+            daemon.join().expect("stand-in daemon");
+            std::fs::write(
+                &log,
+                format!("result={result:?}\nlocal_runs={local_runs}\n"),
+            )
+            .expect("write test log");
+
+            assert_eq!(local_runs, 0, "log={}", log.display());
+            assert!(result.is_ok(), "log={}", log.display());
+        }
+
+        /// A daemon that refuses the launch, or that cannot be reached,
+        /// started nothing, so the local launcher runs the command — once.
+        ///
+        /// @tag sandbox
+        /// @spec specs/Sandboxing/Local-Sandboxing-on-macOS.md
+        #[tokio::test]
+        #[serial_test::parallel(env)]
+        async fn a_daemon_that_started_nothing_falls_back_to_the_local_launcher_once() {
+            let log = test_log("falls-back");
+            let _failure_log = FailureLog(log.clone());
+            let temp = tempfile::tempdir().expect("daemon socket dir");
+
+            let refusing = temp.path().join("refusing.sock");
+            let daemon = spawn_stand_in_daemon(refusing.clone(), StandIn::Refuse);
+            let (refused, refused_local_runs, _) = launch(&refusing).await;
+            daemon.join().expect("stand-in daemon");
+
+            let (unreachable, unreachable_local_runs, _) =
+                launch(&temp.path().join("absent.sock")).await;
+            std::fs::write(
+                &log,
+                format!(
+                    "refused={refused:?} local_runs={refused_local_runs}\n\
+                     unreachable={unreachable:?} local_runs={unreachable_local_runs}\n"
+                ),
+            )
+            .expect("write test log");
+
+            assert_eq!(
+                (refused_local_runs, unreachable_local_runs),
+                (1, 1),
+                "log={}",
+                log.display()
+            );
+            assert!(
+                refused.is_ok() && unreachable.is_ok(),
+                "log={}",
+                log.display()
+            );
+        }
+
+        /// A daemon that accepted the launch and then left without an exit
+        /// status may have run the command: the launch fails, and the local
+        /// launcher does not run it again.
+        ///
+        /// @tag sandbox
+        /// @spec specs/Sandboxing/Local-Sandboxing-on-macOS.md
+        #[tokio::test]
+        #[serial_test::parallel(env)]
+        async fn a_daemon_that_loses_an_accepted_launch_does_not_fall_back() {
+            let log = test_log("lost");
+            let _failure_log = FailureLog(log.clone());
+            let temp = tempfile::tempdir().expect("daemon socket dir");
+            let socket = temp.path().join("daemon.sock");
+            let daemon = spawn_stand_in_daemon(socket.clone(), StandIn::Vanish);
+
+            let (result, local_runs, _) = launch(&socket).await;
+            daemon.join().expect("stand-in daemon");
+            std::fs::write(
+                &log,
+                format!(
+                    "result={:?}\nlocal_runs={local_runs}\n",
+                    result.as_ref().map_err(|e| format!("{e:#}"))
+                ),
+            )
+            .expect("write test log");
+
+            assert_eq!(local_runs, 0, "log={}", log.display());
+            let error = result.expect_err("a lost workload is a failed launch");
+            assert!(
+                format!("{error:#}").contains("before reporting an exit status"),
+                "{error:#}; log={}",
+                log.display()
+            );
+        }
+
+        /// A daemon that answers only after the acceptance bound expired may
+        /// already have spawned the workload: the launch fails, the local
+        /// launcher does not run the command, and the daemon can no longer
+        /// attach to the session (the real daemon kills its workload when it
+        /// cannot), so the command runs at most once.
+        ///
+        /// Regression guard for the classification: a request that went out
+        /// and timed out waiting for its answer must never fall back.
+        ///
+        /// @tag sandbox
+        /// @spec specs/Sandboxing/Local-Sandboxing-on-macOS.md
+        #[tokio::test]
+        #[serial_test::parallel(env)]
+        async fn a_daemon_that_accepts_after_the_bound_does_not_fall_back() {
+            let log = test_log("accepts-late");
+            let _failure_log = FailureLog(log.clone());
+            let temp = tempfile::tempdir().expect("daemon socket dir");
+            let socket = temp.path().join("daemon.sock");
+            let accept_bound = Duration::from_millis(300);
+            let daemon = spawn_stand_in_daemon(
+                socket.clone(),
+                StandIn::AcceptLate(accept_bound + Duration::from_millis(700)),
+            );
+
+            let (result, local_runs, _) = launch_with_accept_bound(&socket, accept_bound).await;
+            let (session, attached) = daemon.join().expect("stand-in daemon");
+            std::fs::write(
+                &log,
+                format!(
+                    "session={session}\nattached={attached}\nresult={:?}\nlocal_runs={local_runs}\n",
+                    result.as_ref().map_err(|e| format!("{e:#}"))
+                ),
+            )
+            .expect("write test log");
+
+            assert_eq!(
+                local_runs,
+                0,
+                "the local launcher ran the command; log={}",
+                log.display()
+            );
+            let error = result.expect_err("an unanswered launch is a failed launch");
+            assert!(
+                format!("{error:#}").contains("it may have started the command"),
+                "{error:#}; log={}",
+                log.display()
+            );
+            assert!(
+                !attached,
+                "the late daemon could still attach to an abandoned session; log={}",
+                log.display()
+            );
         }
     }
 

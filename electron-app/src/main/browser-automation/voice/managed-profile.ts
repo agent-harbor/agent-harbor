@@ -62,6 +62,7 @@ import {
   chooseManagedSessionStore,
   managedStoreCookieDbPath,
 } from '../managed-session-store.js';
+import { loadProfileSitePolicy } from '../site-modes.js';
 
 /** Environment variable overriding the profiles base directory (absolute). */
 export const AGENT_BROWSER_PROFILES_DIR_ENV = 'AGENT_BROWSER_PROFILES_DIR';
@@ -148,6 +149,29 @@ function assertInside(base: string, path: string, label: string): void {
 }
 
 /**
+ * Refuse a profile whose per-site modes (BRW-AREQ3, `siteModes` in its
+ * metadata.json) restrict any site, or cannot be read. A voice turn is
+ * agent-driven, and the real Chromium it launches cannot enforce the modes
+ * (only the Electron automation browser does;
+ * specs/Browser-Automation/Browser-Command.md § Site modes).
+ *
+ * @throws Error starting with `SITE_MODE_REFUSED:`
+ */
+export function refuseRestrictedProfileForRealChromium(profileRoot: string): void {
+  let restricted: boolean;
+  try {
+    restricted = loadProfileSitePolicy(profileRoot) !== undefined;
+  } catch (error) {
+    throw new Error(`SITE_MODE_REFUSED: ${(error as Error).message}`);
+  }
+  if (restricted) {
+    throw new Error(
+      `SITE_MODE_REFUSED: the browser profile at ${profileRoot} restricts sites (siteModes), which the real-Chromium voice browser cannot enforce`,
+    );
+  }
+}
+
+/**
  * Resolve managed profile `name` (default: `AGENT_BROWSER_PROFILE`, else
  * "default") for `service`, read-only.
  *
@@ -175,6 +199,7 @@ export function resolveManagedProfile(
     );
   }
   assertInside(base, root, 'the profile directory');
+  refuseRestrictedProfileForRealChromium(root);
   const chromiumUserDataDir = join(root, 'browsers', 'chromium');
   if (!existsSync(chromiumUserDataDir)) {
     throw new ManagedProfileNotAuthenticated(

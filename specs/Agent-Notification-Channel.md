@@ -1388,6 +1388,12 @@ stream watcher.
 
 #### ☐ Manager Context File-Group Deltas and Scoped Manager Journal Routing (`FM-AREQ23`)
 
+_Superseded for the Manager (operator decision, 2026-11-13): there is no long-lived
+Manager session to deliver these deltas to. Each event spawns a Manager session whose
+seed already holds the new entries and edits
+([Manager-Agent.md → The seed](Manager-Agent.md#the-seed-fixed-order-append-only)). The text below is kept as
+the record of the proposal._
+
 Proposed (2026-10-27). For a canonical [Manager session](Manager-Agent.md#the-managers-three-part-context-live-monitor-deltas-and-zero-compaction-rollover)
 (`@fleet-manager` or `@<plan-slug>`), `ah agent monitor` also delivers live **context
 file-group deltas** so the Manager's cached prefix stays synchronized with the three

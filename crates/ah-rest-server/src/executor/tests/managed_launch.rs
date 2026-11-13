@@ -24,16 +24,24 @@
 
 use super::*;
 
+// The tests that read the ledger and the activation store, and the helpers
+// below that only they use, are Linux-only: Linux is the one platform that
+// publishes a launch's process identity (`local_process_identity`).
+#[cfg(target_os = "linux")]
 use ah_activation_store::{ActivationStore, LiveReferenceKind, VersionId};
+#[cfg(target_os = "linux")]
 use ah_local_db::{PayloadPinState, SessionObligation, SessionObligationStore, StartPhase};
 
 /// A distinctive credential-shaped value. It is planted in every place a
 /// launch can receive a secret (the daemon's environment overrides, the
 /// request's provider key, the inherited process environment) and must never
 /// appear in any durable supervision column.
+#[cfg(target_os = "linux")]
 const PLANTED_OVERRIDE_SECRET: &str = "sk-planted-override-5e0a1c7f9d2b4a68";
+#[cfg(target_os = "linux")]
 const PLANTED_PROVIDER_SECRET: &str = "sk-planted-provider-0b9d8c7a6e5f4d3c";
 /// A secret a user pasted into the task prompt itself.
+#[cfg(target_os = "linux")]
 const PLANTED_PROMPT_SECRET: &str = "sk-planted-prompt-7c6b5a4d3e2f1a09";
 
 /// Process environment variables that mark an installed runtime. Cleared so a
@@ -80,7 +88,7 @@ fn gated_recording_ah(dir: &Path) -> anyhow::Result<PathBuf> {
 }
 
 /// Wait for the stand-in launcher to report its pid, and return it.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 async fn wait_for_launcher_pid(dir: &Path) -> anyhow::Result<i64> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
@@ -180,10 +188,12 @@ impl LaunchFixture {
         Ok(self.store.create_session(&request).await?.pop().expect("a session"))
     }
 
+    #[cfg(target_os = "linux")]
     fn obligations(&self) -> SessionObligationStore {
         SessionObligationStore::for_database(self.db.as_ref(), &TenantContext::default())
     }
 
+    #[cfg(target_os = "linux")]
     async fn obligation(&self, session_id: &str) -> anyhow::Result<SessionObligation> {
         self.obligations()
             .get(session_id)
@@ -194,6 +204,7 @@ impl LaunchFixture {
     /// Every durable supervision value of `session_id`, rendered as text: the
     /// raw capsule column and the whole decoded row. A secret that reached any
     /// of it is found here.
+    #[cfg(target_os = "linux")]
     async fn persisted_text(&self, session_id: &str) -> anyhow::Result<String> {
         let capsule_json: String = sqlx::query_scalar(
             "SELECT launch_capsule_json FROM session_obligations WHERE session_id = ?",
@@ -208,6 +219,7 @@ impl LaunchFixture {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn provider_with_key(api_key: &str) -> LlmProviderConfig {
     serde_json::from_value(serde_json::json!({
         "baseUrl": "http://127.0.0.1:9/v1",

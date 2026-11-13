@@ -1,0 +1,159 @@
+#+TITLE: Over a hundred ah-cli tests fail on a clean origin/agents, and nothing records which, so every campaign re-derives the baseline
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ 11b4bb712d
+  :area: crates/ah-cli/tests, crates/ah-cli/src/vm/recipe.rs, .config/nextest.toml
+  :END:
+
+* Observed
+
+  Host nixos-ci-bare-004 (Linux x86_64). Two measurements of =ah-cli= tests on a
+  clean checkout of =origin/agents= (no uncommitted change), run under
+  =systemd-run --user --scope -p MemoryMax=16G --= through
+  =./dev-bin/just test-rust-package-focused ah-cli --no-fail-fast=.
+
+  *Measurement 1, 2026-11-12: 112 failing.* A run of the =ah-cli= package:
+  =Summary [4859.416s] 115 tests run: 3 passed, 112 failed, 6209 skipped= (115 of
+  6,324 selected by a filter, so this lists the failures of that selection). The
+  worktree was removed afterwards and the =origin/agents= commit it was built at
+  was not recorded. It lies between =a1c7e746307= (2026-11-12 11:03 +02, the base
+  of the tree the campaign was developing on) and the tip at about 15:22 +02 that
+  day, when the worktree was created. The exact commit is *not established*.
+
+  *Measurement 2, 2026-11-13, re-measured at the current tip =11b4bb712d=*
+  (=origin/agents=; includes the ORT1 credentials work, which touches none of the
+  tests below; submodules initialised with =git submodule update --init
+  --recursive=): the 112 tests plus six whole binaries a later partial run had
+  flagged. =Summary [5970.278s] 166 tests run: 39 passed, 127 failed, 4280
+  skipped=. Of the 112: *92 still fail and 20 now pass*. Another *35 tests fail
+  that were not in the 112* (their binaries were added to the second run). The two
+  runs agree on 92; whether the other 20 were fixed or load-dependent is not known.
+
+  Cost: a campaign that touches =ah-cli= cannot tell a regression from these
+  failures without a clean-tree run of the same tests, which is the 80 to 100
+  minutes above plus a cold build (about 40 minutes here), several times per
+  campaign. The manager's measure is several extra hours per campaign.
+
+  *Disposition of the 112, grouped by what the log shows.* "Now" is the count
+  still failing at =11b4bb712d=. The cause column states only what the failure
+  message says; "cause not determined" means the log does not name one.
+
+  | group (tests)                                                                     | n  | now | cause |
+  |-----------------------------------------------------------------------------------+----+-----+-------|
+  | ZFS / =ah-fs-snapshots-daemon= unreachable                                        | 13 | 13  | environmental. =branch_exec= x2, =branch_view_live_ah_state=, =sandbox_external_git_dir= x3, =sandbox_repository_boundary= x5, =sandbox_zfs_busy_teardown=, =task::tests::integration_test_agent_start_fs_snapshots=. Messages: "the privileged ah-fs-snapshots-daemon must be running (=just start-ah-fs-snapshots-daemon=)", "this checkout's snapshot daemon ... does not answer", "ZFS mount root /tmp/ah-zfs-clones is not owned by the daemon". The tests error instead of skipping. |
+  | enrollment browser exits                                                          | 7  | 7   | =credential_enrollment_m17= x6, =e2e_live_hard_recovery_m15 hermetic=: "enrollment browser: Target.getTargets: the browser exited". Why the browser exits is not shown. |
+  | loopback ssh reset                                                                | 8  | 6   | =ah_task_remote_m4= x2, =remote_agent_matrix= x6: "Read from remote host 127.0.0.1: Connection reset by peer", then =MaxRetriesExceeded=. Cause not determined (the two =native_tui= cells now pass). |
+  | guest-session ssh                                                                 | 5  | 5   | =guest_provisioner= x2, =guest_session_host_fs=, =guest_session_post_run=, =guest_transport=. Only =guest_transport='s log names a cause: "ControlPath too long ... cm.sock >= 108 bytes" (the socket sits under the long cargo-target path). The other four: cause not determined. |
+  | takeover / stall monitoring (=live_anti_halting_record= x17, =background_proc_cli=) | 18 | 18  | "the recorded session's stalled command reached its queue as stall.concluded" (most), "the tool call must complete once its command is taken over" (some with "No such file or directory"). Cause not determined. |
+  | daemon hot-upgrade (=daemon_hot_upgrade_m3=)                                      | 13 | 9   | "timed out waiting for daemon pid file ... last raw pid file: None" in all 13. Cause not determined; four pass at the tip. |
+  | =daemon_rest= recorder and reconcile                                              | 3  | 3   | one streams "ah-command-relay: expected =--exec <program> -- <argv...>=" instead of the PTY (a product or fixture defect candidate), two time out waiting for a session to be stopped. |
+  | =ah server start= readiness                                                       | 5  | 0   | =server_start_hosts_rest_and_fleet= x3 (two refuse because the test daemon's log path is in the user's primary =~/.local/share/agent-harbor=, one never reaches readiness), =executors_mint_token_m2=, =self_enroll_quic_e2e=. All five pass at the tip; whether fixed or load-dependent is not known. |
+  | direct sessions through the hub (=direct_sessions_reach_hub_m20= x4, =direct_session_activity=) | 5  | 5   | "ah session diff/files --server hub must ...", "recorder failed". Cause not determined. |
+  | sandbox and process-tree, other                                                   | 12 | 6   | =sandbox_workspace_agentharborfs_linux= x4 ("the sandboxed commands failed (1)"), =sandbox_jobs_cloud_vm= x4 ("controller exited during start"), =unsandboxed_stop_reaps_agent_tree= x2, =sub_session_reporting=, =plugin_host_reaper_hook=. Cause not determined; six pass at the tip. |
+  | zellij attach (=session_attach_placement_m6=)                                     | 3  | 3   | "expected one connected attach process, found []". Cause not determined (zellij availability not shown). |
+  | session state scenarios (=session_state_scenarios_e2e=)                           | 3  | 3   | "Hook(Stop): expected Expectation { state: WaitingOnOperator ...". An assertion mismatch; a product or stale-expectation defect candidate. |
+  | monitor and practices (=agent_monitor=, =monitor_bootstrap_harness= x2, =enabled_practices_ep2=) | 4  | 3   | =enabled_practices_ep2=: "the runner passed AH_CMDTRACE_SOCKET to the program" (the test host runs under the command-trace shim). =agent_monitor=: "debug logging with --log-dir must write a non-empty log file". =monitor_bootstrap_harness=: a settings assertion and a TLS request failure. One passes at the tip. |
+  | doc, spec and lint parity (deterministic; no host dependency)                     | 4  | 4   | =cli_doc_flag_parity=: "=ah session attach=: the CLI spec documents [--check-viewer, --resume-viewer] but the binary rejects ..."; =complete_rest_m18_cli=: the CLI table says =ah task create --schedule=, API.md says =ah task --schedule=; =milestone_lint_deployed_version_activation_docs=: README lacks the "Installing and Upgrading" pointer; =milestone_lint_exclude_list=: "1 of the 228 milestone/plan files ... fail plain ah lint". Real, fixable defects. |
+  | =vm::recipe= layer budget                                                         | 1  | 0   | "tracked submodule agent-harbor-public is not initialized" in the clean worktree; passes once submodules are initialised. A clean-checkout prerequisite, not a defect. |
+  | remote proxy, recorder, fleet, codex                                              | 8  | 7   | =remote_llm_proxy_e2e= x2, =recorder_terminal_input_e2e= x2 ("Enter submits the turn: no effect of Enter"; the shim check), =recorder_daemon_channel= tmux first content ("took 2.220s", the bound is 1s), =fleet_connect_m2_e2e=, =fleet_connect_m4_e2e=, =codex_host_home_account_e2e= (passes at the tip). Causes are per test; none shared. |
+  | total                                                                             | 112| 92  | |
+
+  *The 35 further failures at the tip (not in the 112):*
+  =runner_upgrade_resume_lu_m6= x26 (mostly "timed out waiting for the runner to
+  fence"), =runner_prepare_upgrade_lu_m6= x6 ("timed out waiting for the copy to
+  begin", and =left: [(0, "resume-unsupported")]=), =review_is_a_workflow= x2
+  (=test_no_rust_review_loop_body_remains=, "3 violation(s)";
+  =test_a_reviewed_repository_cannot_run_code_through_ah_review=),
+  =access_point_account_selection= x1. Whether they fail on the older clean tree
+  is unknown: they were not in the first selection. Of the extra six binaries a
+  later partial run listed, =login_enroll_m6= passed here (the report that it
+  fails under load was not reproduced). The grok replay failure belongs to a
+  different binary and has its own record (below).
+
+* Expected
+
+  Not specified for =ah-cli= as a whole. What is specified:
+
+  - =agent-harbor/AGENTS.md= § "Testing your changes": a reviewer "does not rerun
+    the complete suite or build a baseline tree", and "A failure in code the
+    change does not touch is not a blocker". It adds that "the tests here run
+    through =cargo nextest=, not =repro test=, so no recorded history says whether
+    a failure predates your change". The policy assumes a knowable baseline and
+    this package has none.
+  - =metacraft-dev-guidelines/policies/branching-policy.md= § "Test Scope": where
+    a repository runs through =repro test= or =ct test= "the baseline is already
+    recorded" (=repro_test_runner stats new-failures=). =ah-cli= is the case the
+    section names as not covered.
+  - the same policy's stabilisation rule: "Green must mean the suite genuinely
+    passes as written", with tests not skipped or weakened.
+
+  Not specified. Proposed: on a host without a prerequisite (privileged
+  =ah-fs-snapshots-daemon=, a working browser, loopback sshd, zellij, a real
+  agent credential) a test either skips loudly with the reason or is gated behind
+  an explicit opt-in, and does not fail. Whatever still fails on a clean
+  =origin/agents= is listed in one tracked, reviewed place, so a campaign reads
+  its baseline instead of measuring it.
+
+* Evidence
+
+  - Measurement 1: =/tmp/claude-1004/-home-zahary-ah-fixes-org-refusal-agent-harbor/5f7e33f3-88df-4707-a300-a79322aa28bf/scratchpad/c-cli.log=
+    (nextest log; the failure list is =failing-cli-clean.txt=). Scratch paths are
+    not durable: the tests, run command and counts above are the record.
+  - Measurement 2: same scratchpad, =remeasure.log=, run at =11b4bb712d= with
+    =./dev-bin/just test-rust-package-focused ah-cli --no-fail-fast -E
+    '<one (binary(x) & test(=name)) term per test> | binary(access_point_account_selection)
+    | binary(review_is_a_workflow) | binary(runner_prepare_upgrade_lu_m6)
+    | binary(runner_upgrade_resume_lu_m6) | binary(recorder_daemon_channel)
+    | binary(login_enroll_m6)'=. Library tests are selected with =kind(lib)=;
+    =binary(ah-cli)= matches no binary.
+  - Causes are quoted from the failure output of measurement 1 (and 2 for the 35).
+    Where a group says "cause not determined" no reading of the log was attempted
+    beyond the panic message. The environmental label on the ZFS group rests on its
+    messages naming the missing daemon; the others are not labelled environmental
+    because the logs do not show that.
+  - The 20 tests that failed in measurement 1 and pass in measurement 2 may be
+    fixed on =agents= since, or load-dependent; this was not separated.
+
+* Suggested direction
+
+  Not a single fix. In order of cost:
+
+  1. Land a tracked expected-failure baseline for =ah-cli= (test id, group, cause,
+     owning record) that CI and campaigns read, and a check that fails when a
+     listed test passes or an unlisted one fails. Cheap, and it ends the re-measuring
+     at once; the trade-off is that a baseline file can rot or hide a regression
+     inside a listed test.
+  2. Gate the environment-dependent groups (ZFS daemon, browser, loopback sshd,
+     zellij, real-agent cells) on a probe that skips loudly with the reason. This
+     changes what "green" means on a host without the prerequisite, which the
+     stabilisation rule above forbids doing silently, so the skip must be visible
+     in the run summary and the CI host must provide the prerequisites.
+  3. Fix the deterministic groups, which need no environment: the four
+     doc/spec/lint parity tests, the =server_start= log-path refusal, the
+     =daemon_rest= =ah-command-relay= argument error, and the 35 new failures once
+     their cause is read.
+  4. Run the clean-tree measurement in CI on =agents= and publish its failing list,
+     so the baseline is a measured artefact (the route the policy describes for
+     =repro test=).
+
+* Related
+
+  - =issues/2026-11-13-the-in-vm-grok-replay-test-finds-only-a-session-header-and-loses-the-assistant-record.org=
+    (the grok replay failure; not in this list).
+  - =issues/2026-11-13-the-contended-lease-unit-test-expects-claude-code-to-decline-ingestion-but-claude-code-now-joins-with-a-companion-lease.org=
+    (an =ah-tui= unit test failing on =origin/agents=; same cost, different crate).
+  - =issues/2026-10-18-what-is-left-of-the-shared-rust-test-failure-layer.org=
+    (the earlier per-cause inventory of the darwin shard; the method used there).
+  - =issues/2026-10-22-the-m23-real-browser-forwarding-tests-fail-when-the-electron-automation-host-exits-under-load.org=
+    and =issues/2026-10-23-remote-agent-matrix-real-agent-cells-fail-intermittently-in-a-full-ah-cli-run.org=
+    (earlier records touching the browser and =remote_agent_matrix= groups).
+  - =issues/2026-11-08-the-command-trace-shim-follows-a-process-started-without-the-session-environment.org=
+    (the =--check-viewer= shim environment; the =cli_doc_flag_parity= mismatch
+    is a different cause, the flag missing from the binary).
+  - =issues/2026-11-03-test-daemons-share-the-default-rest-port-range-with-every-daemon-on-the-host.org=
+    (test daemons on a shared host; relevant to the hot-upgrade and server-start groups).
+  - No milestone plans a baseline for =ah-cli=; a search of =milestones/= for
+    expected-failure or quarantine handling of its tests found none.
