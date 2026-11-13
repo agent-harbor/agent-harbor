@@ -4,7 +4,7 @@
 :PROPERTIES:
 :next_steps: AQ1 (nixos-ci-bare-004) and AQ2 (home-pc) are running. The operator decided on 2026-11-12: session capabilities with notify-and-delay (APR-AREQ4), vault payments (APR-AREQ5), a granted captcha-solver provider and per-site modes (BRW-AREQ3), and DMI-AREQ1 approved with D6 (always launchd). AQ6 then AQ7 run on m3 once the operator restores its tmux server's macOS Local Network access (Agent Harbor launches there cannot reach the hub). AQ8 waits on agent-harbor#690. AQ7 waits on two operator decisions (confirm DMI-AREQ1; decision D6 in specs/Computer-Use/Computer-Use.md). AQ8 waits on the Fleet Balance spec pull request (branch specs/fleet-capacity-balance) reaching agents. BRW-AREQ3 is proposed and waits on the operator.
 :last_updated: 2026-11-12
-:current_milestone: AQ1
+:current_milestone: AQ2
 :executive_summary: Close the six Agent Harbor gaps that keep an agent from conducting a compute purchase end to end: email with outside parties, approval requests, tracked correspondence, real-site browsing, macOS desktop from tmux, and prepared orders.
 :manager: @ah-acq-gaps-mgr
 :END:
@@ -46,7 +46,7 @@ or wait and pull again.
 
 ** AQ1: Replies to agent-started threads reach the agent
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on:
 :complexity: large
 :END:
@@ -54,30 +54,67 @@ or wait and pull again.
 Serves EML-AREQ1.
 
 *** Deliverables
-- [ ] The production email dispatcher gets its inner dispatcher and
+- [X] The production email dispatcher gets its inner dispatcher and
   dispatches through the conversation dispatch path of
   External-Conversation-Routing.md (launch settings, ordering, receipts),
   as chat does.
-- [ ] Every message an agent sends from an agent mailbox is recorded with its
+- [X] Every message an agent sends from an agent mailbox is recorded with its
   =Message-ID=, thread and owner (agent, session or task).
-- [ ] An authenticated message from an unbound sender whose =In-Reply-To= or
-  =References= names a recorded message is dispatched to the thread's owner;
+- [X] An authenticated message from an unbound sender whose =In-Reply-To= or
+  =References= names a recorded message is dispatched to the thread's owner
+  (the owning session itself, resumed if stopped; a task carrying the thread
+  only when it cannot be resumed);
   any other unbound mail is still dropped.
 
 *** Verification
 - test_name: email_reply_from_unbound_sender_to_agent_thread_reaches_owner
   description: An agent sends to vendor@example.test through Mailpit; a reply from that address with In-Reply-To set is dispatched to the owning session exactly once.
-  status: pending
+  file: crates/ah-rest-server/tests/email_agent_threads.rs
+  status: passing 2026-11-13
   negative_control: The same message without In-Reply-To/References is dropped as before.
 - test_name: email_reply_from_colleague_address_matched_by_thread
   description: A reply from another address of the vendor's domain, carrying only References to the agent's message, reaches the owner.
-  status: pending
+  file: crates/ah-rest-server/tests/email_agent_threads.rs
+  status: passing 2026-11-13
 - test_name: email_unbound_sender_dropped_silently
   description: The existing M2 test still passes unchanged.
-  status: pending
+  file: crates/ah-rest-server/tests/email_m2.rs
+  status: passing 2026-11-13
 - test_name: email_reply_failing_dmarc_not_dispatched
   description: A reply to an agent thread that fails the authentication gate is not dispatched.
-  status: pending
+  file: crates/ah-rest-server/tests/email_agent_threads.rs
+  status: passing 2026-11-13
+- test_name: email_reply_to_thread_owned_by_live_session_is_delivered_to_that_session
+  description: A reply to a thread a running session owns is pushed into that session, with no new task, and a redelivery of the message reaches it once.
+  file: crates/ah-rest-server/tests/email_agent_threads.rs
+  status: passing 2026-11-13
+- test_name: email_reply_to_thread_owned_by_stopped_session_resumes_it
+  description: The same reply to a stopped session resumes it and is delivered to it once.
+  file: crates/ah-rest-server/tests/email_agent_threads.rs
+  status: passing 2026-11-13
+- test_name: email_reply_falls_back_to_task_carrying_thread_when_session_cannot_resume
+  description: When the owning session is gone, or its resume is refused, the reply starts a task whose prompt carries the thread (the agent's message and the reply).
+  file: crates/ah-rest-server/tests/email_agent_threads.rs
+  status: passing 2026-11-13
+
+*** Notes
+- A reply to a thread a session owns is delivered to that session itself
+  (EML-AREQ1 as clarified 2026-11-13): pushed to it when it runs, after a
+  resume when it has stopped, through the durable session delivery of the REST
+  prompt endpoint, keyed by the reply's =Message-ID= so a redelivery reaches
+  the session once. Only when the session cannot receive it (gone, another
+  organization, no controller, resume failed and still dormant) a new task of
+  the thread's conversation starts, whose prompt carries the thread so far.
+- The three tests above cover this, beyond the named four.
+- Two further tests ship as well:
+  =email_reply_without_dkim_not_dispatched= (a thread reply is admitted only
+  when DKIM verifies) and
+  =email_conversation_dispatch_launches_task_through_admission= (the
+  production inner dispatcher records a conversation dispatch and launches
+  through admission).
+- New table =email_agent_messages= (migration =20261113000100=); the
+  outbound Message-ID is now assigned by =build_message= so a send can
+  report it.
 
 ** AQ2: Approval requests on the login-request substrate
 :PROPERTIES:
