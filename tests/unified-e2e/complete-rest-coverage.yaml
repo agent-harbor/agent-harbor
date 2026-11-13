@@ -106,6 +106,27 @@ endpoints:
     scenarios: [e2e_login_request_rest_resource]
   - endpoint: POST /api/v1/tasks/{param}/login-requests
     scenarios: [e2e_login_request_rest_resource]
+  - endpoint: POST /api/v1/approval-requests
+    scenarios: [approval_request_blocks_until_person_approves]
+  - endpoint: GET /api/v1/approval-requests
+    scenarios: [approval_request_expires_and_withdraws]
+  - endpoint: GET /api/v1/approval-requests/{param}
+    scenarios: [approval_request_blocks_until_person_approves]
+  - endpoint: POST /api/v1/approval-requests/{param}/decision
+    scenarios:
+      [approval_request_blocks_until_person_approves, approval_request_refuses_agent_approver]
+  - endpoint: POST /api/v1/approval-requests/{param}/withdraw
+    scenarios: [approval_request_expires_and_withdraws]
+  - endpoint: GET /api/v1/capability-policy
+    scenarios: [capability_ceiling_caps_session_grant]
+  - endpoint: PUT /api/v1/capability-policy/{param}
+    scenarios: [capability_grant_covers_only_its_limits, capability_ceiling_caps_session_grant]
+  - endpoint: POST /api/v1/capability-grants
+    scenarios: [capability_grant_covers_only_its_limits, capability_ceiling_caps_session_grant]
+  - endpoint: GET /api/v1/capability-grants
+    scenarios: [capability_grant_covers_only_its_limits]
+  - endpoint: POST /api/v1/capability-grants/{param}/revoke
+    scenarios: [capability_grant_covers_only_its_limits]
   - endpoint: GET /api/v1/tasks/{id}/research-threads
     scenarios: [complete-rest-m1-task-details-prompt-and-stop]
   - endpoint: GET /api/v1/tasks/{id}/features

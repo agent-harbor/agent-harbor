@@ -3187,7 +3187,11 @@ async fn hosted_server_refuses_drifted_vault_relations() {
 ///   relation or the role, each drift that would open the relations to
 ///   ordinary request statements or widen the service: a request SELECT, a
 ///   PUBLIC SELECT, the badge membership made inheritable, the service
-///   policy widened to every role, RLS no longer forced, a worker grant.
+///   policy widened to every role, RLS no longer forced, a worker grant;
+///   and each privilege of the badge role outside the five relations, which
+///   every badge statement would carry across organizations: a SELECT on
+///   `sessions`, a column SELECT on `tasks`, an INSERT on a table of another
+///   schema, and a default privilege on tables created later.
 ///   The reverted catalog boots again.
 #[tokio::test]
 async fn hosted_badge_relations_are_reachable_only_through_the_badge_service_role() {
@@ -3251,6 +3255,7 @@ async fn hosted_badge_relations_are_reachable_only_through_the_badge_service_rol
         project_fingerprint: "f".repeat(64),
         commit_sha: std::iter::repeat_n(id, 40).collect(),
         patch_id_sha256: Some(std::iter::repeat_n(id, 64).collect()),
+        message_digest_sha256: Some(std::iter::repeat_n(id, 64).collect()),
         lines_added: 3,
         lines_removed: 1,
         doc_lines_delta: 0,
@@ -3351,6 +3356,36 @@ async fn hosted_badge_relations_are_reachable_only_through_the_badge_service_rol
             "badge relation `badge_attributed_prs`".to_string(),
             format!("GRANT SELECT ON TABLE public.badge_attributed_prs TO {worker}"),
             format!("REVOKE SELECT ON TABLE public.badge_attributed_prs FROM {worker}"),
+        ),
+        // The badge role holds nothing outside the five relations.
+        (
+            format!("badge service role `{badge_role}`"),
+            format!("GRANT SELECT ON TABLE public.sessions TO {badge_role}"),
+            format!("REVOKE SELECT ON TABLE public.sessions FROM {badge_role}"),
+        ),
+        (
+            format!("badge service role `{badge_role}`"),
+            format!("GRANT SELECT (id) ON TABLE public.tasks TO {badge_role}"),
+            format!("REVOKE SELECT (id) ON TABLE public.tasks FROM {badge_role}"),
+        ),
+        (
+            format!("badge service role `{badge_role}`"),
+            format!(
+                "CREATE SCHEMA badge_elsewhere; \
+                 CREATE TABLE badge_elsewhere.badge_attributed_commits (id bigint); \
+                 GRANT USAGE ON SCHEMA badge_elsewhere TO {badge_role}; \
+                 GRANT INSERT ON TABLE badge_elsewhere.badge_attributed_commits TO {badge_role}"
+            ),
+            "DROP SCHEMA badge_elsewhere CASCADE".to_string(),
+        ),
+        (
+            format!("badge service role `{badge_role}`"),
+            format!(
+                "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO {badge_role}"
+            ),
+            format!(
+                "ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE SELECT ON TABLES FROM {badge_role}"
+            ),
         ),
     ];
     let mut refusals = Vec::new();

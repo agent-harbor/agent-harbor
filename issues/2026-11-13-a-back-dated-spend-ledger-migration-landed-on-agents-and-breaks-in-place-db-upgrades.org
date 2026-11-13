@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-13
+  :resolved: 2026-11-13
   :observed_in: agent-harbor =agents= tip =6c1eb77a1c5= (release `ah`/`ah-fs-snapshots-daemon` built from it), upgrading a =daemon.sqlite= previously migrated by =ah-fixed-004b4c9f5c7= (an older agents build). gpu-server-002 (NixOS), isolated dogfood pool (`AH_HOME=/run/user/1003/ahgp`).
   :area: =crates/ah-local-db/migrations/20261107000500_spend_ledger.{up,down}.sql= (+ =migrations/postgres/= twins), the migration runner in =crates/ah-local-db= that enforces forward-only (see =docs/Database-Migrations.md= §"No back-dating").
   :END:
@@ -74,3 +75,23 @@
   - =issues/2026-10-26-a-dev-build-of-an-unpushed-branch-migrated-a-fleet-hosts-release-database-with-a-colliding-version.org= (a sibling colliding-version failure).
   - =docs/Database-Migrations.md= §"Forward-only" / §"No back-dating".
   - Surfaced while dogfooding the AgentHarborFS mount-point fix (=6c1eb77a1c5=); the pool DB had to be reset to relaunch sessions.
+
+* Resolution
+
+  Resolved by the operator's decision of 2026-11-13 ("tolerate this one"): the
+  migration is not renamed or rewritten, and the forward-only runner now admits
+  exactly one back-dated version. The allowance is
+  =BACK_DATED_ALLOWANCE= in =crates/ah-local-db/src/migrations.rs= (one entry,
+  =20261107000500=), passed to the runner through
+  =MigrationConfig::back_dated_allowance=. Every other back-dated version is still
+  refused with =is back-dated=. The pin test
+  (=crates/ah-local-db/tests/migration_policy.rs=,
+  =new_migrations_are_not_back_dated_against_the_agents_history=) now compares the
+  tree with the =agents= manifest (=origin/agents=, or =AH_MIGRATION_BASELINE_REF=)
+  and refuses any migration added below its highest version, closing the gap that
+  let this one land. The upgrade paths are covered on SQLite and PostgreSQL by
+  =crates/ah-local-db/tests/migration_back_dated_allowance.rs=. The exception is
+  recorded in =docs/Database-Migrations.md= rule 2.
+
+  Landed in the commit "fix(migrations): allow back-dated spend ledger, guard
+  agents" on =agents=.

@@ -1199,3 +1199,8 @@ shared baselines, warm artifacts, dependency closure, and linked Git metadata. N
 move journal is kept: a crash discards the clone. Providers without copy-on-write
 clones materialize only the selected closure. See
 [Workspace Repositories](Workspace-Repositories.md#full-workspace-starting-points-and-session-views).
+
+☐ Name starting points, build them from a workspace or a subset of one (a
+monorepo included), declare how their caches are produced and combined (composable
+or whole-workspace only), let sessions contract them, and deliver them as bundles
+to targets without images. See [Named Starting Points](Named-Starting-Points.md).

@@ -53,6 +53,10 @@ pub struct LauncherConfig {
     /// Loopback TCP ports denied even with the network allowed (SDS5: the
     /// daemon's main REST port; see `ah_sandbox_macos::loopback_port_deny_rules`).
     pub deny_loopback_tcp_ports: Vec<u16>,
+    /// With the network denied, loopback TCP ports the workload may still
+    /// connect to (MACSB-AREQ2: its model endpoints, the capture wrapper's
+    /// listener, the host-side model egress relay).
+    pub allow_loopback_tcp_ports: Vec<u16>,
     /// Harden process-info and limit signals to same-group
     pub harden_process: bool,
     /// Allow non-exec file mappings (data mmaps)
@@ -78,6 +82,7 @@ impl LauncherConfig {
             allow_unix_sockets: Vec::new(),
             allow_network: false,
             deny_loopback_tcp_ports: Vec::new(),
+            allow_loopback_tcp_ports: Vec::new(),
             harden_process: false,
             allow_file_map: false,
             mmap_exec_policy: MmapExecPolicy::Allow,
@@ -140,6 +145,15 @@ impl LauncherConfig {
     pub fn deny_loopback_tcp_port(mut self, port: u16) -> Self {
         if !self.deny_loopback_tcp_ports.contains(&port) {
             self.deny_loopback_tcp_ports.push(port);
+        }
+        self
+    }
+
+    /// With the network denied, still allow outbound TCP to this loopback
+    /// port (MACSB-AREQ2).
+    pub fn allow_loopback_tcp_port(mut self, port: u16) -> Self {
+        if port != 0 && !self.allow_loopback_tcp_ports.contains(&port) {
+            self.allow_loopback_tcp_ports.push(port);
         }
         self
     }
@@ -312,6 +326,9 @@ fn seatbelt_profile(config: &LauncherConfig) -> SbplBuilder {
         builder = builder.allow_network();
     }
     builder = builder.deny_loopback_tcp_ports(config.deny_loopback_tcp_ports.iter().copied());
+    // MACSB-AREQ2: the loopback carve-outs of a network-denied profile
+    // (ignored by the builder when the network is allowed).
+    builder = builder.allow_loopback_tcp_ports(config.allow_loopback_tcp_ports.iter().copied());
     if config.harden_process {
         builder = builder.harden_process_info();
         // Note: allow_signal_same_group() generates invalid SBPL, skipping for now

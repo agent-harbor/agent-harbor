@@ -61,7 +61,10 @@ be read. A lagging channel fails the release visibly and names the channel. A ch
 that falls behind after a release is reported until it is current.
 _Why:_ a Homebrew tap was eight months stale without anyone noticing, because the
 release counted as done without it. _Observed by:_ the release workflow's final gate
-and a scheduled check failing on a lagging fixture.
+(the job `public-channels-gate`) and the daily check, both described in
+[Release gate and daily check](#release-gate-and-daily-check), each failing or opening
+an issue on a lagging channel; the gate's workflow can be dispatched against recorded
+fixtures that lag.
 
 ### PKG-AREQ4: macOS releases are Apple Silicon only, and every channel says so `[status:proposed]`
 
@@ -96,7 +99,7 @@ not reused.
 | 7   | Alpine (apk)                                                               | `https://apk.agent-harbor.com` (root answers 404)                                                                                                  | same job (`scripts/build-alpine-repo.sh`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | `v3.19/main/x86_64/APKINDEX.tar.gz`, whose `P:` and `V:` lines give `<pkg>` and `<ver>-r<rel>`. `v3.19/main/aarch64/APKINDEX.tar.gz` answers 404.                                                                                                                                                                                                                                                                                                                                                                                  |
 | 8   | Homebrew tap: formula `agent-harbor`, cask `agent-harbor`                  | `https://github.com/agent-harbor/homebrew-tap` (`brew install agent-harbor/tap/agent-harbor`; `brew install --cask agent-harbor/tap/agent-harbor`) | `release.yml` job `stage-homebrew-tap-release-assets` (`scripts/stage-homebrew-tap-release-assets.sh`) stages the tarballs and cask on a `release-assets/*` branch; the tap's `publish-release-assets.yml` publishes the release and updates the formula                                                                                                                                                                                                                                                                                                            | Formula: `RELEASE_VERSION` in `Formula/agent-harbor.rb`, plus the tap's latest release tag. Cask: `version` in `Casks/agent-harbor.rb`.                                                                                                                                                                                                                                                                                                                                                                                            |
 | 9   | Install script                                                             | `https://install.agent-harbor.com` (also `/install.sh`)                                                                                            | `.github/workflows/release.yml` job `generate-install-script` bundles `install/install.sh` and `install/lib/*` with the Nix store paths of the release's build (`scripts/generate-install-script.sh`) and deploys it to the Cloudflare Pages project `agent-harbor-install` (`--branch=main`): a release is what changes the live script. `nix-ci.yml` job `build-install-script` deploys a per-branch build (`--branch=<ref>`) to the same project; it is not what serves the domain (the live script carries the store paths of v0.6.17 while `dev` is at 0.6.16) | The script embeds no version. On macOS it requests `macos/latest/AgentHarbor-latest-arm64.dmg` (or `macos/v<ver>/...` with `--version`), and on an Intel Mac it stops with a message before any download; the native path installs from channels 4 to 7; the Nix path installs a store path baked in when the script was built. The probe checks that the defaults resolve to the latest version.                                                                                                                                  |
-| 10  | nixpkgs fork package `agent-harbor`                                        | `https://github.com/agent-harbor/nixpkgs`, branch `agent-harbor`, `pkgs/by-name/ag/agent-harbor/package.nix`                                       | By hand today; the release workflow does not update it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | `version` in `package.nix`. Its URLs point at channel 3 (`linux/v<ver>/...x86_64-linux.tar.gz` and `macos/v<ver>/ah-macos-arm64.tar.gz`). Supports `x86_64-linux` and `aarch64-darwin` only.                                                                                                                                                                                                                                                                                                                                       |
+| 10  | nixpkgs fork package `agent-harbor`                                        | `https://github.com/agent-harbor/nixpkgs`, branch `agent-harbor`, `pkgs/by-name/ag/agent-harbor/package.nix`                                       | `release.yml` job `nixpkgs-package-bump` (reusable `nixpkgs-package-bump.yml`, `scripts/publish-nixpkgs-package-bump.sh`): after `publish`, a pull request into branch `agent-harbor`, merged by the job                                                                                                                                                                                                                                                                                                                                                            | `version` in `package.nix`. Its URLs point at channel 3 (`linux/v<ver>/...x86_64-linux.tar.gz` and `macos/v<ver>/ah-macos-arm64.tar.gz`). Supports `x86_64-linux` and `aarch64-darwin` only.                                                                                                                                                                                                                                                                                                                                       |
 
 Not in the table, and outside [PKG-AREQ1](#pkg-areq1-every-public-channel-serves-the-latest-release-statusproposed)
 until this spec adds them: the Docker image (`ghcr.io/agent-harbor/agent-harbor`) and
@@ -171,54 +174,120 @@ as follows:
   Apple Silicon in its text (a link target such as `...-arm64.dmg` is not
   wording).
 
-### Observed state (2026-11-12)
+### Observed state (2026-11-13)
 
-What was true when this section was written, from the repository and by anonymous
-requests to the live URLs. The contract above is the target; this list is the evidence
-the later milestones start from, and it is replaced as the findings are fixed.
+What was true on 2026-11-13, after v0.6.17 was republished through the repositories and
+the Homebrew tap, from anonymous requests to the live URLs (`scripts/check-public-channels.sh 0.6.17`).
+The contract above is the target; this list is replaced as the findings change.
 
-- Release v0.6.17 (2026-11-08) is the latest tag. Channel 3, channels 4 to 7 (all `0.6.17` for `agent-harbor-cli`, `agent-harbor-ai-tools`)
-  and the Homebrew formula (`RELEASE_VERSION = "0.6.17"`, republished 2026-11-12) serve it.
-  The nixpkgs fork package is at `0.6.16`.
-- **No download page exists at `agent-harbor.com/download`.** That host is the hosted
-  WebUI behind the front-door Worker; every path (including `/download`) returns the same
-  960-byte client-side shell with HTTP 200, and that shell contains no download data. The
-  marketing site is `get.agent-harbor.com` (`/download` answers 404 there). It renders
-  no version and no per-platform downloads, only the install one-liner and links to
-  `releasesUrl`.
-- `releasesUrl` points at `github.com/agent-harbor/agent-harbor/releases/latest`, the
-  internal repository, which answers 404 to an anonymous visitor. The releases
-  are in `agent-harbor/agent-harbor-public`, which `release.yml` calls the public release
-  repository but whose GitHub visibility is `internal`: its `releases/latest` also
-  answers 404 anonymously. The site's download links are therefore dead for the people
-  the primary channel is for. There is no anonymous Windows download (the DMG does,
-  through `downloads.agent-harbor.com`).
-- The website says "Linux and macOS" without saying Apple Silicon only
-  (PKG-AREQ4).
-- `install.sh` maps an Intel Mac to `AgentHarbor-latest-x86_64.dmg`, which answers 404,
-  and to the `x86_64-darwin` Nix platform.
-- The Homebrew cask is not in the tap (`Casks/` does not exist):
-  `stage-homebrew-tap-release-assets.sh` stages it only when both the arm64 and the
-  x86_64 DMG hashes are present, and no x86_64 DMG has been released since v0.4.0. The
-  cask template (`packaging/homebrew/agent-harbor.rb.cask`) still declares an Intel
-  checksum and `x86_64` URL.
-- APT carries `agent-harbor` and `agent-harbor-fs` only at version `1.0` (no `0.6.17`
-  build of either), and YUM carries each of them at both `1.0` and `0.6.17`. Because `1.0`
-  sorts above `0.6.17`, `apt install agent-harbor` installs the stale `1.0` package.
-- The Arch and Alpine repositories have only `x86_64` indexes, and the public key
-  files that the documentation points at (`arch.agent-harbor.com/gpg-key.asc`,
-  `apk.agent-harbor.com/keys/agent-harbor.rsa.pub`) answer 404; the release workflow
-  builds both repositories unsigned (`just build-arch-repo-unsigned`,
-  `just build-alpine-repo-unsigned`).
+- Release v0.6.17 (2026-11-08) is the latest tag. The website (channel 1), the downloads
+  host (channel 3), APT, YUM, Arch and APK (channels 4 to 7), the tap's release, formula
+  and cask (channel 8) all serve `0.6.17`.
+- The website at `get.agent-harbor.com` links the anonymous `latest` aliases on
+  `downloads.agent-harbor.com` (the macOS Apple Silicon DMG and the Linux portable
+  archive) and says "Apple Silicon only" for macOS. It has no download page of its own;
+  `agent-harbor.com` is the hosted WebUI.
+- APT and YUM carry `agent-harbor` only at `0.6.17`. The stale `1.0` packages are gone:
+  the `1.0` `.deb` answers 404.
+- The Homebrew cask is in the tap (`Casks/agent-harbor.rb`, `0.6.17`, Apple Silicon only).
+- **The install script still sends an Intel Mac to an `x86_64` DMG that does not exist**
+  (the probe reports `MACOS`). The fix is in the repository and goes live with the next
+  release, v0.6.18 (decision 2026-11-13: postponed from v0.6.17).
+- The nixpkgs fork package (channel 10) was at `0.6.16` until it was bumped by hand to `0.6.17` (pull request agent-harbor/nixpkgs#7); from the next release the `nixpkgs-package-bump` job does it. It builds on `x86_64-linux`, and that `ah` reports version `0.6.17` with the published tarball's own `-dev` channel marker (tracked in `issues/2026-11-13-the-published-linux-portable-ah-reports-version-dev-and-channel-dev-instead-of-the-release-version-and-channel.org`).
+- The GitHub release repository `agent-harbor/agent-harbor-public` is internal: its
+  `releases/latest` answers 404 anonymously and there is no anonymous Windows download
+  (informational row; making it public is a human decision).
+- The Arch and Alpine repositories have only `x86_64` indexes and are unsigned; the
+  public key files that the documentation points at
+  (`arch.agent-harbor.com/gpg-key.asc`, `apk.agent-harbor.com/keys/agent-harbor.rsa.pub`)
+  answer 404.
 - The website is published by promotion to `live-marketing-website`, outside the
   release workflow, so a release can finish while the website lags.
 
+### Release gate and daily check
+
+Two checks enforce [PKG-AREQ3](#pkg-areq3-a-release-is-not-complete-while-a-public-channel-lags-statusproposed)
+with the [channel probe](#channel-probe). Both treat the same statuses as failures,
+through one piece of code (`scripts/lib/public-channels-report.sh`): every status
+except `OK` and `INFO` fails, including a status the probe may add later.
+
+- **The release gate.** The last job of `release.yml`, `public-channels-gate`, calls
+  the reusable workflow `public-channels-gate.yml` with the release tag (or, for a
+  `republish_tag` run, that tag). It runs `scripts/wait-for-public-channels.sh`,
+  which runs the probe up to 25 times, 60 seconds apart (both are inputs of the
+  script), and stops at the first run in which every channel is current, because a
+  CDN, an R2 bucket or a package index can take minutes to serve a file that was
+  just published. If a channel is still not current after the last run, the job
+  fails, names each such channel with its status line (as `::error` annotations and
+  in the final line), and so the release run fails; the wait is about 25 to 30
+  minutes at most; a wall-clock budget (40 minutes, `GATE_MAX_SECONDS`) stops the
+  retries before the job's own `timeout-minutes` (45) could cancel it, so the failure
+  still names the channel. A
+  probe that cannot run (a usage error) fails at once without retries.
+- **Position and scope.** The gate waits for every job that publishes a channel
+  (`publish`, the package repositories, the Homebrew staging, the install script and
+  the Docker manifest) and for nothing else, and no job waits for the gate; the
+  nixpkgs bump (`nixpkgs-package-bump`) is one of them. It runs after a failed
+  or skipped publishing job, because a channel that job left behind must fail the
+  release and be named, but it does not run when the run was cancelled
+  (`!cancelled()`, not `always()`): the gate never revives or prolongs a cancelled
+  run, holds no concurrency group, and cannot be the reason a release is cancelled.
+  It is skipped for a dry run, and it runs for `republish_tag`, where it checks the
+  channels the republish refreshed; the republish still creates no tag and no
+  release, and the gate has read-only permissions.
+- **Dry run on a lagging fixture.** The gate workflow also has a manual trigger
+  with a `fixtures_dir` input, which makes the probe read recorded responses
+  (`tests/fixtures/public-channels`) instead of the network. Only that trigger has
+  the input: `release.yml` cannot be told to use fixtures.
+- **The daily check.** `public-channels-daily.yml` runs every day and on request. It
+  takes the highest `vX.Y.Z` tag, runs the same probe loop (three runs one minute
+  apart, so a normal release is not reported as lagging while an index settles) and
+  calls `scripts/sync-public-channels-issue.sh`, which keeps one issue (label
+  `public-channels-lag`) in agent-harbor/agent-harbor: it opens the issue while a
+  channel is not current, listing each such channel with its status line and its
+  source URL; it edits the issue and adds a comment when the set of lagging channels
+  or the tag changes, and does nothing while the state is identical; and it closes
+  the issue when every channel is current. It needs `issues: write` only. A channel
+  that is not current for a known reason (the install script until the first release
+  with the Apple Silicon fix) keeps the issue open, correctly, until that reason is gone.
+
+- **The nixpkgs bump.** Channel 10 is the package expression in the public fork
+  `agent-harbor/nixpkgs` (branch `agent-harbor`). After `publish` has uploaded the
+  tarballs to `downloads.agent-harbor.com`, the job `nixpkgs-package-bump` calls the
+  reusable workflow `nixpkgs-package-bump.yml` with the tag. `scripts/publish-nixpkgs-package-bump.sh`
+  downloads the `x86_64-linux` portable tarball and the `aarch64-darwin`
+  `ah-macos-arm64` tarball as published, checks they are whole gzip files, computes
+  their SRI sha256 (never a hash taken from build output), and edits only `version` and the
+  two `hash` lines through `scripts/bump-nixpkgs-package.sh`, which fails when the
+  expression does not have the expected shape and refuses to move the package to an
+  older version. It then commits the file to a branch `bump/agent-harbor-<version>`
+  through the GitHub API (no clone of the fork), opens a pull request into `agent-harbor`,
+  waits for the pull request's checks, and merges it as a merge commit. The fork's
+  `agent-harbor` branch requires no check, but the fork's own workflows run a few jobs on
+  a pull request (a skipped job counts as done), so the job waits for the checks that
+  appear, merges when they are all done and green, and stops without merging, leaving
+  the pull request open, when one fails or they do not finish in 25 minutes. It waits
+  up to two minutes for a first check to appear and merges if none does. A version the package
+  already serves is a no-op (`already <version>`), which makes the job safe to re-run.
+  The job runs for `republish_tag` as well: the bump needs only published files and is the
+  way to repair a failed bump, and it creates no tag and no release in this repository.
+  A dispatch of `nixpkgs-package-bump.yml` with an already-served version exercises the
+  whole route without a release.
+- **Token for the nixpkgs bump.** The job's own token stays read-only. It writes to the
+  fork with an installation token of the CI Token Provider GitHub App that the release
+  workflow already uses for the public release repository, limited to the repository
+  `agent-harbor/nixpkgs` and to `contents: write` (create the branch, commit, merge) and
+  `pull_requests: write` (open the pull request). The App's installation already
+  covers the fork with both permissions, so nothing about it changes. A bump branch name
+  must not end in `-agent-harbor`: the fork's branch rules forbid creating, updating and
+  deleting branches that match `*-agent-harbor`.
+
 ### Causes and repository fixes (2026-11-13)
 
-The causes behind the observed state, as found in the release workflow runs and
-the code, and the fix for each. The list above stays as measured on 2026-11-12;
-a channel changes only when the fix is published (a release or a republish of
-v0.6.17 with `republish_tag`).
+The causes behind the state first measured on 2026-11-12, as found in the release
+workflow runs and the code, and the fix for each. A channel changes only when the fix is
+published (a release or a republish of v0.6.17 with `republish_tag`); each item says
+whether that has happened.
 
 - **APT and YUM, stale `1.0`.** `NixOS/bundlers` names its packages
   `agent-harbor_1.0_amd64.deb` and `agent-harbor-1.0-1.x86_64.rpm` (placeholder
@@ -228,10 +297,12 @@ v0.6.17 with `republish_tag`).
   `rclone sync` made the buckets match. Fixed: the bundler outputs are renamed
   `<package>-nix...`, the repository artifact excludes them, and
   `scripts/check-repo-package-versions.sh` fails the repository job on any package
-  file that is not the release version, before a repository is built.
+  file that is not the release version, before a repository is built. Published
+  2026-11-13 by the v0.6.17 republish; the stale files are gone.
 - **Website.** The links pointed at the internal repository. Fixed: they are the
   anonymous `latest` aliases on channel 3, the text says Apple Silicon, and the
-  Windows installer claim is gone (see the next item).
+  Windows installer claim is gone (see the next item). Live on
+  2026-11-13.
 - **Windows installers and the release repository.** The Windows installers and the
   distro package files exist only in the GitHub releases of
   `agent-harbor/agent-harbor` and `agent-harbor/agent-harbor-public`, both
@@ -242,11 +313,12 @@ v0.6.17 with `republish_tag`).
   the installers are also published on channel 3. That is a human decision.
 - **Homebrew cask.** The staging script required an x86_64 DMG hash. Fixed: it stages
   an Apple Silicon cask from the arm64 DMG and fails without one. The tap's
-  `publish-release-assets.yml` still copies only the formula to `main`, so the staged
-  cask never reaches the tap until that workflow also installs it (a change in
-  `agent-harbor/homebrew-tap`).
-- **Install script.** Fixed: an Intel Mac gets one message and a non-zero exit before
-  any download or Nix step; Apple Silicon under Rosetta 2 is still Apple Silicon.
+  `publish-release-assets.yml` also copied only the formula to `main`; the tap now
+  installs the staged cask too (a change in `agent-harbor/homebrew-tap`). Live on
+  2026-11-13.
+- **Install script.** Fixed in the repository, not yet live (it goes live with
+  v0.6.18): an Intel Mac gets one message and a non-zero exit before any
+  download or Nix step; Apple Silicon under Rosetta 2 is still Apple Silicon.
 
 ## Related Hot-Upgrade Specs
 
@@ -800,7 +872,7 @@ the entire Nix closure — all dependencies are bundled from `/nix/store`.
   placeholder version `1.0`). They are release assets only and are never input to
   the APT, YUM, Arch or Alpine repositories: a placeholder `1.0` outranks every
   `0.x` release, so one stray file there makes `apt install agent-harbor` install the
-  bundle ([Observed state](#observed-state-2026-11-12), APT and YUM).
+  bundle ([Observed state](#observed-state-2026-11-13), APT and YUM).
 - Pro: zero external dependencies — works on any Linux regardless of system packages
 - Con: large (~77 MB) because the full Nix closure is embedded
 - AppImage variant uses squashfs for faster startup vs extraction
@@ -874,7 +946,7 @@ The root URL of the Arch and Alpine repositories is not a page and answers 404; 
 files that clients and probes read are listed in
 [Public Release Channels](#public-release-channels). Packages are GPG-signed. Alpine uses
 RSA keys (not GPG) per apk conventions. The release workflow currently builds the Arch and
-Alpine repositories unsigned (see [Observed state](#observed-state-2026-11-12)).
+Alpine repositories unsigned (see [Observed state](#observed-state-2026-11-13)).
 
 ### Linux Hot-Upgrade Requirements
 
@@ -943,6 +1015,22 @@ Code that runs the installed Electron app (for example `ah ask`, which uses its
 binary as a Node.js runtime) looks for it by electron-builder's `productName`,
 `Agent Harbor.app/Contents/MacOS/Agent Harbor`, and never under the SwiftUI
 app's name, whose executable is not Electron.
+
+Finding the app is not enough to run the ah-lib loop driver with it. The
+driver compiles to CommonJS and `require()`s the ESM-only
+`@agent-harbor/sdk`, `@agent-harbor/workflow-sdk` and
+`@agent-harbor/milestones-file`, which needs a runtime with `require(esm)`
+(Node.js 20.19, 22.12, 23 or newer). The automatic interpreter choice
+(`NodejsInterpreter::Auto`, `crates/ah-core/src/nodejs_interpreter.rs`)
+therefore runs each runtime it finds, Electron first and then `node` on
+`PATH`, with a probe that reads Node.js's `process.features.require_module`,
+and takes the first that reports it. The Electron 33 the app pins embeds
+Node.js 20.18, which does not, so today the installed app is skipped and a
+system Node.js is required: see
+[the open issue](../issues/2026-11-13-the-installed-apps-electron-33-cannot-load-the-esm-only-sdk-so-workflows-need-a-system-node.org).
+Before the probe existed, finding the app (since the lookup used its real
+name) made every `ah review` and `ah exec` workflow on a Mac with the app
+installed fail with `ERR_REQUIRE_ESM` before any agent started.
 
 ```
 Agent Harbor.app/                    # Electron app bundle (one per architecture)

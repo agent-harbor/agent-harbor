@@ -4,7 +4,9 @@
 #
 # Keep ONE Cargo target dir that several sessions build into at different
 # revisions within a per-profile size cap, by pruning whole Cargo units, least
-# recently used first, never one a live build, test or session uses.
+# recently used first, never one a live build, test or session uses; and, with
+# --max-unused-days, prune every unit nobody has used in that many days,
+# whatever the cap.
 #
 # WHY THIS EXISTS
 # ---------------
@@ -49,6 +51,18 @@
 #      suite that is still running (written since its use-stamp, or recorded by
 #      its checkout's last suite, and everything those depend on); a unit with
 #      a held file; a unit that contains a symlink.
+#   5. Age (--max-unused-days=M, CTL-AREQ7), cargo-sweep style: also prune
+#      every unit whose last use (rule 3) is M or more days old, within the cap
+#      or not, with every protection of rule 4. On 2026-11-12 the fleet's live
+#      dirs held `debug/deps` and `debug/build` entries unused for days, under
+#      a cap they never reached (#692). Off by default here; the scheduled
+#      entry point (scripts/prune-cargo-target-root.sh) passes 3.
+#
+# A run does not make the dir look built: the mtimes of the dirs whose entries
+# it removes (the profile and its unit categories), and of the target dir when
+# it creates its state dir there, are put back afterwards. The LRU sweep ranks
+# and ages whole dirs by those mtimes (ah_target_dir_last_write), and a
+# scheduled run of this script over a dead dir would otherwise keep it alive.
 #
 # USE-STAMPS AND RECORDS (written by scripts/run-test-suite.sh)
 # --------------------------------------------------------------
@@ -74,9 +88,10 @@
 #
 # HELD (scripts/lib/cargo-target-holders.sh, the detector CTL-M1 uses)
 # --------------------------------------------------------------------
-# A unit is held when a live process other than this script has its cwd, exe,
-# an open fd or a mapped file in it (by path, or by inode, which catches a
-# binary run through its uplifted hard link `<profile>/<name>`); names a path
+# Read from /proc on Linux and from lsof(8) and ps(1) on macOS. A unit is held
+# when a live process other than this script has its cwd, exe, an open fd or a
+# mapped file in it (by path, or by inode, which catches a binary run through
+# its uplifted hard link `<profile>/<name>`); names a path
 # in it in its argv or CARGO_TARGET_DIR; or when a mount point lies in it. A
 # path a live process holds at or above a profile dir -- a nested target dir
 # under the target named by CARGO_TARGET_DIR, a mount -- defers that profile.
@@ -103,21 +118,22 @@
 # filesystem entered), symlinked profile and category dirs are skipped, a unit
 # containing a symlink is kept, and removal is `rm --one-file-system`.
 #
-# LINUX ONLY, AND IT SAYS SO
-# --------------------------
-# "Held" is read from /proc (cwd, exe, fds, maps, environ and argv of every
-# process). macOS has no /proc, so no unit could be proved unheld there, and
-# CTL-AREQ3 (never remove what a live process uses) wins over the cap: the
-# spec puts hosts without /proc out of scope. On any host but Linux the script
-# therefore refuses before it reads or writes anything -- no use-stamp, no
+# WHERE HOLDERS CANNOT BE SEEN, IT SAYS SO
+# ----------------------------------------
+# "Held" is read from /proc on Linux (cwd, exe, fds, maps, environ and argv of
+# every process) and from lsof and ps on macOS (CTL-AREQ8). A host with
+# neither could prove no unit unheld, and CTL-AREQ3 (never remove what a live
+# process uses) wins over the cap: the spec puts such hosts out of scope. There
+# the script refuses before it reads or writes anything -- no use-stamp, no
 # record, no state dir, no detached worker -- says why and what reclaims space
 # there instead, and exits 78 (EX_CONFIG, this repo's "the host cannot supply
 # what this run needs"), so a caller that asked for pruning learns it did not
-# happen instead of seeing a quiet success. scripts/run-test-suite.sh does not
-# call it there, and the dev shell launches it with its output discarded and
-# its status ignored, so neither changes. On macOS, reclaim space with the
-# sweeps that need no /proc (ah_no_proc_alternatives in
-# scripts/lib/cargo-target-holders.sh; Cargo-Target-Disk-Policy.md § 7).
+# happen instead of seeing a quiet success. scripts/run-test-suite.sh calls it
+# only on Linux and macOS, and the dev shell launches it with its output
+# discarded and its status ignored. On macOS it needs GNU coreutils,
+# findutils, grep, sed and awk and util-linux's flock(1) ahead of the
+# system's tools; the dev shell and the `cargo-target-prune` flake package
+# both put them on PATH.
 #
 # Usage:
 #   scripts/prune-cargo-target-units.sh [options]
@@ -129,14 +145,16 @@ set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 self="$script_dir/$(basename "${BASH_SOURCE[0]}")"
-# The holder detector, and the off-Linux refusal and alternatives that --help
-# prints, so sourced before the arguments are read.
+# The holder detector, and the unsupported-host refusal and alternatives that
+# --help prints, so sourced before the arguments are read.
 # shellcheck source=scripts/lib/cargo-target-holders.sh
 . "$script_dir/lib/cargo-target-holders.sh"
 
 target_arg=""
 cap_spec="${AH_CARGO_TARGET_PRUNE_CAP:-}"
 min_age_minutes=60
+max_unused_days=""
+report_file=""
 min_interval_minutes=""
 dry_run=0
 background=0
@@ -171,6 +189,10 @@ Usage: scripts/prune-cargo-target-units.sh [options]
                         units; a bare number is GiB). Default 120G, or
                         $AH_CARGO_TARGET_PRUNE_CAP.
   --min-age-minutes=N   Never prune a unit used within N minutes (default 60).
+  --max-unused-days=N   Also prune every unit last used N or more days ago,
+                        within the cap or not (default: off;
+                        scripts/prune-cargo-target-root.sh passes 3). Every
+                        other protection still applies.
   --min-interval-minutes=N
                         Skip the pruning if the last run started under N
                         minutes ago (default 0; 60 with --background).
@@ -190,11 +212,16 @@ Usage: scripts/prune-cargo-target-units.sh [options]
                         For tests: ZFS reports a new file's blocks only seconds
                         after it is written.
   --dry-run             Report what would be pruned; write and delete nothing.
+  --report=FILE         Append a line "prune TAB <target> TAB <profile> TAB
+                        <units> TAB <KiB>" per profile pruned (or, with
+                        --dry-run, that would be). For
+                        scripts/prune-cargo-target-root.sh.
   -h, --help            Show this help.
 
-Linux only. Without /proc (macOS) nothing can be proved unheld, so there the
-script prunes and writes nothing and exits 78 (specs/Cargo-Target-Lifetime.md,
-"Out of scope").
+Holders are read from /proc on Linux and from lsof and ps on macOS
+(AH_CARGO_TARGET_HOLDERS=proc|lsof overrides the choice). On a host with
+neither, nothing can be proved unheld, so the script prunes and writes nothing
+and exits 78 (specs/Cargo-Target-Lifetime.md, "Out of scope").
 
 See the comment block at the top of this script and
 docs/contributors/Cargo-Target-Disk-Policy.md § 7.
@@ -208,6 +235,8 @@ for arg in "$@"; do
   --target=*) target_arg="${arg#*=}" ;;
   --cap=*) cap_spec="${arg#*=}" ;;
   --min-age-minutes=*) min_age_minutes="${arg#*=}" ;;
+  --max-unused-days=*) max_unused_days="${arg#*=}" ;;
+  --report=*) report_file="${arg#*=}" ;;
   --min-interval-minutes=*) min_interval_minutes="${arg#*=}" ;;
   --suite-start) suite_mode=start ;;
   --suite-end) suite_mode=end ;;
@@ -241,6 +270,13 @@ require_whole() {
   fi
 }
 require_whole --min-age-minutes "$min_age_minutes"
+if [[ -n "$max_unused_days" ]]; then
+  require_whole --max-unused-days "$max_unused_days"
+  if ((max_unused_days < 1)); then
+    echo "ERROR: --max-unused-days must be at least 1; got $max_unused_days" >&2
+    exit 2
+  fi
+fi
 [[ -z "$min_interval_minutes" ]] || require_whole --min-interval-minutes "$min_interval_minutes"
 [[ -z "$owner_pid" ]] || require_whole --owner-pid "$owner_pid"
 if [[ -n "$suite_mode" ]]; then
@@ -274,15 +310,13 @@ cap_kib="$(size_to_kib "${cap_spec:-$DEFAULT_CAP}")" || {
   exit 2
 }
 
-# ── Linux only ────────────────────────────────────────────────────────────
-# Before anything is located, created or launched. A use-stamp needs the
-# owner's start time from /proc and a prune needs the holder scan, so on
-# another host the script would either fail misleadingly ("not a live
-# process") or report a run that could never remove anything. A Linux host
-# whose /proc is unreadable or namespaced is different: it is refused later,
-# by ah_holders_unavailable, after the stamps and records, which stay useful
-# to the sessions that can prune.
-ah_refuse_off_linux prune-cargo-target-units unit \
+# ── A host where holders can be seen ──────────────────────────────────────
+# Before anything is located, created or launched. A prune needs the holder
+# scan, so on a host without /proc or lsof the script would report a run that
+# could never remove anything. A host whose /proc is unreadable or namespaced
+# is different: it is refused later, by ah_holders_unavailable, after the
+# stamps and records, which stay useful to the sessions that can prune.
+ah_refuse_unsupported_host prune-cargo-target-units unit \
   "Nothing was pruned, stamped or recorded." || exit $?
 
 # ── Locate the target ─────────────────────────────────────────────────────
@@ -312,6 +346,12 @@ if ! ah_cargo_target_root_is_sane "$(dirname "$target")"; then
   echo "ERROR: refusing to prune $target: it is not a dir directly under a cargo-target root" >&2
   exit 2
 fi
+# A knob that changes how a running suite is recognised means an experiment:
+# only ever against a throwaway root (ah_cargo_target_root_allowed_under_test_hooks).
+if ! refusal="$(ah_cargo_target_root_allowed_under_test_hooks "$(dirname "$target")")"; then
+  echo "ERROR: prune-cargo-target-units: $refusal" >&2
+  exit 2
+fi
 if [[ ! -d "$target" ]]; then
   if [[ -z "$suite_mode" ]]; then
     ((background)) || echo "prune-cargo-target-units: nothing to do; $target does not exist"
@@ -334,15 +374,25 @@ lock_file="$state_dir/lock"
 now="$(date +%s)"
 gib() { awk -v k="$1" 'BEGIN { if (k >= 1048576) printf "%.1fGiB", k / 1048576; else printf "%.1fMiB", k / 1024 }'; }
 
-# Field 22 of /proc/PID/stat, the start time in clock ticks since boot, which
-# tells a live owner from a reused pid. The same field scripts/run-test-suite.sh
-# records as AH_TEST_SUITE_OWNER_START_TIME.
+# The owner's start identity, which tells a live owner from a reused pid: field
+# 22 of /proc/PID/stat, or its `lstart` where there is no /proc -- the value
+# scripts/run-test-suite.sh records as AH_TEST_SUITE_OWNER_START_TIME
+# (ah_process_start_identity), with its spaces turned into `_`, because a
+# use-stamp is one space-separated line.
 start_time_of() {
-  local stat rest fields
-  read -r stat 2>/dev/null <"/proc/$1/stat" || return 1
-  rest="${stat##*) }"
-  read -r -a fields <<<"$rest"
-  printf '%s\n' "${fields[19]:-}"
+  local identity
+  identity="$(ah_process_start_identity "$1")" || return 1
+  printf '%s\n' "${identity// /_}"
+}
+
+# The mtime of PATH to the nanosecond, to put back with restore_mtime.
+mtime_of() {
+  find "$1" -maxdepth 0 -printf '%T@\n' 2>/dev/null
+}
+# Put back an mtime that mtime_of read, when it was read.
+restore_mtime() {
+  [[ -n "$2" ]] || return 0
+  touch -c -m -d "@$2" "$1" 2>/dev/null || true
 }
 
 # The profiles: `<target>/<p>` or `<target>/<x>/<p>` holding a `.fingerprint/`,
@@ -500,7 +550,12 @@ fi
 # ── One run at a time, rate-limited ───────────────────────────────────────
 # A dry run writes nothing under the target: no state dir, lock or stamp.
 if ((!dry_run)); then
-  mkdir -p "$state_dir"
+  if [[ ! -d "$state_dir" ]]; then
+    # Creating the state dir writes the target dir; that is not a build.
+    target_mtime="$(mtime_of "$target")"
+    mkdir -p "$state_dir"
+    restore_mtime "$target" "$target_mtime"
+  fi
   exec 9>>"$lock_file"
   if ! flock -n 9; then
     echo "prune-cargo-target-units: another run holds $lock_file; skipping"
@@ -522,7 +577,7 @@ fi
 mode=""
 ((dry_run)) && mode=" DRY RUN"
 echo "== prune-cargo-target-units $(date '+%F %T %z') pid $$$mode"
-echo "target=$target cap=$(gib "$cap_kib") per profile, min age ${min_age_minutes} min"
+echo "target=$target cap=$(gib "$cap_kib") per profile, min age ${min_age_minutes} min${max_unused_days:+, max unused ${max_unused_days}d}, holders via $(ah_holder_backend)"
 # Nothing this script starts may look like it holds the target, and it must
 # not hold a dir open itself.
 unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR
@@ -596,7 +651,7 @@ scan_holders() {
       [[ "$path" == "$prefix"* ]] || continue
       rel="${path#"$prefix"}"
       rel="${rel%/}"
-      [[ -n "${comm_of[$pid]:-}" ]] || comm_of[$pid]="$(cat "/proc/$pid/comm" 2>/dev/null || echo '?')"
+      [[ -n "${comm_of[$pid]:-}" ]] || comm_of[$pid]="$(ah_holder_comm "$pid")"
       desc="pid $pid (${comm_of[$pid]}) $how"
       printf '%s\t%s\n' "$rel" "$desc" >>"$work/held"
       [[ -z "$rel" ]] || desc_of["$prefix$rel"]="$desc"
@@ -678,7 +733,7 @@ fingerprint_graph() {
 plan_profile() {
   local profile="$1"
   awk -F'\t' -v profile="$profile" -v now="$now" -v min_age="$((min_age_minutes * 60))" \
-    -v cap="$cap_kib" -v apparent="$apparent" -v live_since="${live_since:-0}" \
+    -v max_unused="$((${max_unused_days:-0} * 86400))" -v cap="$cap_kib" -v apparent="$apparent" -v live_since="${live_since:-0}" \
     -v inv="$work/inv" -v graph="$work/graph" -v records="$work/records" \
     -v held="$work/held" -v held_inodes="$work/held-inodes" -v order_file="$work/order" '
     # The unit key of a category entry: its Cargo hash, an incremental dir of
@@ -781,7 +836,7 @@ plan_profile() {
         if (!changed) break
       }
       print "TOTAL\t" total "\t" nentries "\t" units
-      if (total <= cap) exit
+      if (total <= cap && !max_unused) exit
       # Least recently used first: sorted by sort(1), since a profile holds
       # tens of thousands of units.
       cmd = "sort > \"" order_file "\""
@@ -790,7 +845,10 @@ plan_profile() {
       planned = 0
       while ((getline line < order_file) > 0) {
         split(line, f, "\t"); k = f[2]
-        if (total - planned <= cap) break
+        # Within the cap, only units unused for --max-unused-days remain
+        # candidates; the order is oldest first, so the first younger one ends
+        # the plan.
+        if (total - planned <= cap && !(max_unused && now - eff[k] >= max_unused)) break
         label = (k in unit_name) ? unit_name[k] : k
         if (k in held_by) { print "KEEP\theld\t" label "\t" held_by[k]; continue }
         if (k in symlink) { print "KEEP\tsymlink\t" label "\tcontains a symlink"; continue }
@@ -827,6 +885,25 @@ pruned_total=0
 deferred=0
 profiles="$(list_profiles)"
 [[ -n "$profiles" ]] || echo "no profile dirs under $target"
+# The age rule reads a unit's last use from what builds and suites write, and
+# running a binary writes nothing: a test run that rebuilt nothing, outside
+# scripts/run-test-suite.sh, would have its binaries pruned between two of
+# them. So while a live cargo builds into this target, the age rule waits for
+# the next run; the cap and its protections still apply. It is asked again for
+# every profile, once that profile's .cargo-lock is held: a cargo that started
+# while an earlier profile was pruned, built nothing and let go of the lock is
+# running its binaries by then.
+age_days="$max_unused_days"
+age_rule_for_profile() {
+  local live lc_pid lc_name lc_how
+  max_unused_days="$age_days"
+  [[ -n "$age_days" ]] || return 0
+  live="$(ah_live_cargo_for_target "$target")"
+  [[ -n "$live" ]] || return 0
+  read -r lc_pid lc_name lc_how <<<"$live"
+  echo "profile $1: age rule deferred: a live cargo uses this target: pid $lc_pid ($lc_name) through its $lc_how"
+  max_unused_days=""
+}
 while IFS= read -r profile; do
   [[ -n "$profile" ]] || continue
   pdir="$target/$profile"
@@ -836,8 +913,13 @@ while IFS= read -r profile; do
   if [[ -e "$pdir/.cargo-lock" ]] || ((!dry_run)); then
     if ((dry_run)); then
       exec {lock_fd}<"$pdir/.cargo-lock"
-    else
+    elif [[ -e "$pdir/.cargo-lock" ]]; then
       exec {lock_fd}>>"$pdir/.cargo-lock"
+    else
+      # Creating the lock writes the profile dir; that is not a build.
+      pdir_mtime="$(mtime_of "$pdir")"
+      exec {lock_fd}>>"$pdir/.cargo-lock"
+      restore_mtime "$pdir" "$pdir_mtime"
     fi
     if ! flock -n "$lock_fd"; then
       echo "profile $profile: deferred: a cargo holds $profile/.cargo-lock"
@@ -846,16 +928,17 @@ while IFS= read -r profile; do
       continue
     fi
   fi
+  age_rule_for_profile "$profile"
   inventory "$profile" >"$work/inv"
   total_kib="$(awk -F'\t' -v a="$apparent" '{ s += a ? int(($6 + 1023) / 1024) : $5 } END { printf "%d\n", s }' "$work/inv")"
-  if ((total_kib <= cap_kib)); then
+  if ((total_kib <= cap_kib)) && [[ -z "$max_unused_days" ]]; then
     echo "profile $profile: $(gib "$total_kib") <= cap; nothing to do"
     [[ -z "$lock_fd" ]] || exec {lock_fd}>&-
     continue
   fi
   if ! scan_holders; then
     echo "keeping everything: $hold_all"
-    exit 0
+    exit "$AH_EXIT_HOLDERS_UNKNOWN"
   fi
   fingerprint_graph "$profile" >"$work/graph"
   plan_profile "$profile" >"$work/plan"
@@ -866,11 +949,26 @@ while IFS= read -r profile; do
     continue
   fi
   read -r _ _ p_entries p_units <<<"$(grep '^TOTAL' "$work/plan" | tr '\t' ' ')"
-  echo "profile $profile: $(gib "$total_kib") in ${p_entries:-0} entries, ${p_units:-0} units and caches, over the cap"
+  if ((total_kib > cap_kib)); then
+    over="over the cap"
+  else
+    over="within the cap; looking for units unused for ${max_unused_days}d"
+  fi
+  echo "profile $profile: $(gib "$total_kib") in ${p_entries:-0} entries, ${p_units:-0} units and caches, $over"
   awk -F'\t' '$1 == "PRUNE" { print "prune  " $2 }' "$work/plan"
   awk -F'\t' '$1 == "KEEP" { n[$2]++ } END { for (r in n) printf "  kept %d (%s)\n", n[r], r }' "$work/plan"
   read -r _ pruned pruned_kib <<<"$(grep '^SUM' "$work/plan" | tr '\t' ' ')"
-  if ((!dry_run)); then
+  if [[ -n "$report_file" ]] && ((${pruned:-0} > 0)); then
+    printf 'prune\t%s\t%s\t%s\t%s\n' "${target##*/}" "$profile" "$pruned" "${pruned_kib:-0}" >>"$report_file"
+  fi
+  if ((!dry_run)) && ((${pruned:-0} > 0)); then
+    # Removing entries rewrites these dirs' mtimes, which the LRU sweep reads
+    # as a build (see the header). The profile's .cargo-lock is held, so no
+    # build can write them meanwhile.
+    declare -A kept_mtime=()
+    for d in "$pdir" "$pdir"/deps "$pdir"/build "$pdir"/.fingerprint "$pdir"/examples "$pdir"/incremental; do
+      [[ -d "$d" && ! -L "$d" ]] && kept_mtime[$d]="$(mtime_of "$d")"
+    done
     # Every fingerprint first: with it gone Cargo treats its unit as never
     # built, so a run killed part-way leaves nothing Cargo would trust. Then
     # the rest of each unit whose fingerprint is really gone.
@@ -884,6 +982,10 @@ while IFS= read -r profile; do
       fi
     done <"$work/fp-entries"
     remove_entries "$pdir" OUT "$work/plan" "$work/not-removed"
+    for d in "${!kept_mtime[@]}"; do
+      restore_mtime "$d" "${kept_mtime[$d]}"
+    done
+    unset kept_mtime
   fi
   [[ -z "$lock_fd" ]] || exec {lock_fd}>&-
   pruned_total=$((pruned_total + ${pruned:-0}))

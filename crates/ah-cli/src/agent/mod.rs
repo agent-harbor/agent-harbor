@@ -35,6 +35,9 @@ pub(crate) mod launch_worktree;
 pub mod limit_rollover;
 pub mod managed_home_env;
 pub mod models;
+// MACSB-AREQ2: only the macOS sandbox arm uses it; its tests run everywhere.
+#[cfg(any(target_os = "macos", test))]
+pub mod model_egress;
 pub mod monitor;
 pub mod notification_hook;
 pub mod status_line;

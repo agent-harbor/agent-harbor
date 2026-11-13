@@ -391,6 +391,18 @@ impl Server {
         // keeps this unported global supervisor disabled until its complete
         // catalog, worker policy, and PostgreSQL store contract lands.
         let start_unported_global_supervisors = should_start_unported_global_supervisors(&config);
+
+        // Email Channel (AQ1, EML-AREQ1): a server that wires no email
+        // dispatcher of its own gets the production one, whose inner
+        // dispatcher sends messages through the conversation dispatch path
+        // chat uses, and which routes replies to threads an agent started to
+        // their owner. The mailbox-agent tables are single-user for now, so
+        // a real-hosted server keeps none.
+        if start_unported_global_supervisors && state.email_dispatcher.is_none() {
+            state.email_dispatcher =
+                Some(crate::email_inbound::production_email_dispatcher(&state));
+        }
+
         if start_unported_global_supervisors {
             let sweeper = crate::github_inbound::spawn_pause_sweeper(state.clone());
             dependency_tasks.push(task_names::GITHUB_PAUSE_SWEEPER, sweeper.abort_handle());
@@ -1426,6 +1438,43 @@ impl Server {
             .route(
                 "/login-requests/:id/transition",
                 post(handlers::login::transition_login_request),
+            )
+            // Approval requests (APR-AREQ1, APR-AREQ2): an irreversible outward
+            // step an agent prepared waits on a person holding the grant.
+            .route(
+                "/approval-requests",
+                post(handlers::approvals::create_approval_request)
+                    .get(handlers::approvals::list_approval_requests),
+            )
+            .route(
+                "/approval-requests/:id",
+                get(handlers::approvals::get_approval_request),
+            )
+            .route(
+                "/approval-requests/:id/decision",
+                post(handlers::approvals::decide_approval_request),
+            )
+            .route(
+                "/approval-requests/:id/withdraw",
+                post(handlers::approvals::withdraw_approval_request),
+            )
+            // Session capabilities (APR-AREQ4): policy, grants, revocation.
+            .route(
+                "/capability-policy",
+                get(handlers::session_capabilities::get_capability_policy),
+            )
+            .route(
+                "/capability-policy/:scope",
+                put(handlers::session_capabilities::put_capability_policy),
+            )
+            .route(
+                "/capability-grants",
+                post(handlers::session_capabilities::create_capability_grants)
+                    .get(handlers::session_capabilities::list_capability_grants),
+            )
+            .route(
+                "/capability-grants/:id/revoke",
+                post(handlers::session_capabilities::revoke_capability_grant),
             )
             // POST /tasks/{id}/login-requests - create a task-linked login request
             .route(

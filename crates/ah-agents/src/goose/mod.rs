@@ -105,7 +105,7 @@ mod session_writer;
 
 pub use session_writer::{
     GOOSE_SCHEMA_VERSION, GooseContentBlock, GooseHeader, GooseMessage, GooseSessionWriter,
-    goose_session_id,
+    goose_session_id, map_tool_name_to_goose,
 };
 
 const DEFAULT_OPENAI_BASE_PATH: &str = "v1/chat/completions";

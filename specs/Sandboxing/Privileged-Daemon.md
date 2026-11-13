@@ -182,15 +182,29 @@ In the forked child, before `execve()`:
 6. **Clear environment** — `env_clear()` removes all inherited variables; only explicitly provided env vars are set.
 7. **Exec** — the specified command replaces the process image.
 
-### 4. Parent waits
+### 4. Reply, then report the exit over the session socket
 
-The daemon parent process waits for the child with a configurable timeout (`AH_SANDBOX_TIMEOUT_SECS`, default 300 seconds). On timeout, the child is killed.
+The daemon answers the `LaunchAgentHarborFsSandbox` request as soon as the
+child is spawned, with a `MacosLaunchResult` whose `status` is `0` and whose
+output is empty, or with `Error` when it refuses or fails before or at the
+spawn. A reply is therefore the daemon's _acceptance_, not the workload's
+result. It then connects to the request's session socket and, when the child
+exits, sends a `TaskManagerMessage::ExitStatus` frame there after the output
+relays have drained. A daemon that cannot connect to the session socket kills
+the child. A child with no I/O for `AH_SANDBOX_TIMEOUT_SECS` (default 300
+seconds) is killed (`SIGKILL`).
+
+The CLI side follows from this
+([Local-Sandboxing-on-macOS.md § 15](Local-Sandboxing-on-macOS.md#15-design--mechanics--architecture)):
+it bounds only the wait for the reply and for the daemon to attach to the
+session socket, never the workload's run, and it runs the command with its
+local launcher only when the daemon provably started nothing.
 
 ### 5. Cleanup
 
 On child exit (or timeout):
 
-- Exit status, captured stdout/stderr returned to the CLI as `MacosLaunchResult`.
+- Exit status sent to the CLI over the session socket (`ExitStatus`).
 - Session unregistered from `ActiveSessions`.
 - Chroot directory cleanup spawned as a background async task.
 

@@ -169,7 +169,7 @@
   },
   "key": "gemini/native_cli@undeclared",
   "program": "gemini",
-  "revision_id": "gemini/native_cli@undeclared#r1+sha256:a04de5f58393bfe7717b3744a2a4460e43b25adf195fcde7cd69d73c3e756b5e",
+  "revision_id": "gemini/native_cli@undeclared#r2+sha256:5a7e7c36ec786378b0d9e702500cf6fa023aeafbafa97802943fe1978e53afb0",
   "version_boundaries": {
     "any": {
       "refused": {

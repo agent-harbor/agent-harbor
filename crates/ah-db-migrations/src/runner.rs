@@ -257,7 +257,12 @@ pub async fn sqlite_migrations_are_current(
         return Ok(false);
     }
     let applied = sqlite_applied_migrations(connection, config.tracking_table).await?;
-    let Ok(plan) = plan_migrations(migrator, &applied, &config.transition) else {
+    let Ok(plan) = plan_migrations(
+        migrator,
+        &applied,
+        &config.transition,
+        config.back_dated_allowance,
+    ) else {
         return Ok(false);
     };
     let current = plan.pending.is_empty() && plan.checksum_upgrades.is_empty();
@@ -314,7 +319,12 @@ async fn run_sqlite_migrations_inner(
         .map_err(|error| Error::database("failed to create SQLite migration table", error))?;
 
     let applied = sqlite_applied_migrations(connection, table).await?;
-    let plan = plan_migrations(migrator, &applied, &config.transition)?;
+    let plan = plan_migrations(
+        migrator,
+        &applied,
+        &config.transition,
+        config.back_dated_allowance,
+    )?;
     report_newer_build("SQLite", &plan.newer);
     let update = format!("UPDATE {table} SET checksum = ? WHERE version = ? AND checksum = ?");
     for upgrade in &plan.checksum_upgrades {
@@ -421,7 +431,12 @@ async fn run_postgres_migrations_inner(
         .map_err(|error| Error::database("failed to create PostgreSQL migration table", error))?;
 
     let applied = postgres_applied_migrations(connection, table).await?;
-    let plan = plan_migrations(migrator, &applied, &config.transition)?;
+    let plan = plan_migrations(
+        migrator,
+        &applied,
+        &config.transition,
+        config.back_dated_allowance,
+    )?;
     report_newer_build("PostgreSQL", &plan.newer);
     let update = format!("UPDATE {table} SET checksum = $1 WHERE version = $2 AND checksum = $3");
     for upgrade in &plan.checksum_upgrades {

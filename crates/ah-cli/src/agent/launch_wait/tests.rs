@@ -222,9 +222,11 @@ async fn test_the_listener_reads_each_signal_s_origin() {
 }
 
 /// The launch's exit code is the agent's own: its code, or `128 +
-/// signal` when it died by one — never the signal the launch received —
-/// and the run ends dormant exactly when a stop signal ended it: `stopped`
-/// for a `SIGINT`, `interrupted` for a `SIGTERM` or a `SIGHUP`.
+/// signal` when it died by one — never the signal the launch received.
+/// A run a stop signal ended reads as that signal: `stopped` for a
+/// `SIGINT`, `interrupted` for a `SIGTERM` or a `SIGHUP`; one nobody
+/// stopped is `completed` when it succeeded and `interrupted` otherwise
+/// (a signal death, NI-OD5, or a non-zero exit, NI-M7 (2)).
 ///
 /// @tag inbox-prioritization
 /// @tag unit
@@ -265,7 +267,8 @@ fn test_waited_agent_exit_code_is_the_agents_own() {
         waited(libc::SIGHUP, Some(libc::SIGHUP)).end(),
         AdoptedRunEnd::Interrupted
     );
-    assert_eq!(waited(7 << 8, None).end(), AdoptedRunEnd::Failed);
+    // NI-M7 (2): a non-zero exit no stop explains is a crash, `interrupted`.
+    assert_eq!(waited(7 << 8, None).end(), AdoptedRunEnd::Interrupted);
     assert_eq!(waited(7 << 8, None).exit_code(), 7);
     // NI-OD5 (S5): an agent that died by a signal this launch did not send
     // (the OOM killer's SIGKILL, a SIGSEGV) lost its execution, as the
@@ -577,7 +580,10 @@ async fn test_wait_without_a_signal_returns_the_agents_status() {
         .await
         .expect("wait");
     assert_eq!(waited.exit_code(), 5);
-    assert_eq!(waited.end(), crate::session_priority::AdoptedRunEnd::Failed);
+    assert_eq!(
+        waited.end(),
+        crate::session_priority::AdoptedRunEnd::Interrupted
+    );
     assert!(!waited.settled);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
@@ -922,7 +928,8 @@ fn test_an_agent_whose_launch_died_before_its_prctl_kills_itself() {
 /// function, so each case here holds for all three. Real SQLite rows,
 /// registered as a launch registers them and read back through a second
 /// connection: a re-run that exits 0 is `completed`; one that exits
-/// non-zero is `failed`; one that **dies by a signal** this launch did not
+/// non-zero with no stop crashed and is `interrupted` (NI-M7 (2)); one that
+/// **dies by a signal** this launch did not
 /// send (the relaunched copy killed outright) or dumps core lost its
 /// execution and is `interrupted`, as the recorder reads the same death
 /// (NI-OD5); one this launch was told to stop (`SIGINT`, the sandbox's
@@ -942,7 +949,7 @@ async fn test_a_rerun_settles_the_row_from_how_it_ended() {
     let died = ExitStatus::from_raw;
     let cases = [
         (code(0), None, "completed"),
-        (code(3), None, "failed"),
+        (code(3), None, "interrupted"),
         (died(libc::SIGKILL), None, "interrupted"),
         (died(libc::SIGTERM), None, "interrupted"),
         (died(libc::SIGSEGV | 0x80), None, "interrupted"),
@@ -958,25 +965,7 @@ async fn test_a_rerun_settles_the_row_from_how_it_ended() {
     let path = directory.path().join("daemon.sqlite");
     for (index, (status, stop_signal, expected)) in cases.into_iter().enumerate() {
         let session_id = format!("6f1e5b0e-0000-4000-8000-0000000001{index:02}");
-        let sessions = crate::run_sessions::RunSessions::with_database_path(&path, &session_id)
-            .await
-            .expect("open the daemon database");
-        sessions
-            .register_launch(&crate::run_sessions::LaunchRunDescriptor {
-                unit: "agent start",
-                role: crate::detach::FOREGROUND_LAUNCH_ROLE,
-                worker_noun: "workers",
-                prompt: "a re-run launch".to_string(),
-                workspace_path: directory.path(),
-                workspace_provider: None,
-                agent: None,
-                workers: &[],
-                priority: ah_domain_types::SessionPriority::High,
-                description: None,
-                name: None,
-            })
-            .await;
-        let row = crate::session_priority::AdoptedRowLocation::for_tests(&session_id, &path);
+        let row = register_launch_row(&path, directory.path(), &session_id).await;
         let outcome = RerunOutcome {
             status,
             stop_signal,
@@ -994,6 +983,123 @@ async fn test_a_rerun_settles_the_row_from_how_it_ended() {
             "a re-run that ended {status:?} after stop signal {stop_signal:?}"
         );
     }
+}
+
+/// Register `session_id`'s row in the daemon database at `path`, as a
+/// foreground launch registers it, and name it for a settlement.
+async fn register_launch_row(
+    path: &Path,
+    workspace: &Path,
+    session_id: &str,
+) -> crate::session_priority::AdoptedRowLocation {
+    let sessions = crate::run_sessions::RunSessions::with_database_path(path, session_id)
+        .await
+        .expect("open the daemon database");
+    sessions
+        .register_launch(&crate::run_sessions::LaunchRunDescriptor {
+            unit: "agent start",
+            role: crate::detach::FOREGROUND_LAUNCH_ROLE,
+            worker_noun: "workers",
+            prompt: "a re-run launch".to_string(),
+            workspace_path: workspace,
+            workspace_provider: None,
+            agent: None,
+            workers: &[],
+            priority: ah_domain_types::SessionPriority::High,
+            description: None,
+            name: None,
+        })
+        .await;
+    crate::session_priority::AdoptedRowLocation::for_tests(session_id, path)
+}
+
+/// NI-M7 (2): an agent a launch runs without a recorder that exits with a
+/// non-zero code, was not killed by a signal and was not stopped crashed:
+/// its execution is lost, and the row reads `interrupted`, not `failed`,
+/// exactly as the recorder reads the same exit. A real `/bin/sh` child that
+/// exits 5 is waited for as a launch waits for its agent; the launch still
+/// ends with the agent's own code. Its row, and a re-run's that exited 3
+/// (the sandbox relaunch and the branch-view re-runs), are settled into real
+/// SQLite and read back through a second connection. A zero exit stays
+/// `completed`, and a failure the launch observed itself (its run returned an
+/// error) stays `failed`.
+///
+/// A re-run that fails on its own before its agent starts exits 1 as a
+/// crashing agent does, and the waiting launch has no record that tells the
+/// two apart (the re-run neither owns the row nor has a report to annotate),
+/// so the re-run's exit 3 here stands for both and reads `interrupted`: a
+/// known residual of NI-M7 (2) (`specs/CLI/server.md` § Signals and exit
+/// status, the re-run rule).
+///
+/// @tag session-lifecycle
+/// @tag unit
+/// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn test_ni_m7_2_an_unrecorded_agents_non_zero_exit_settles_interrupted() {
+    use crate::session_priority::AdoptedRunEnd;
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("daemon.sqlite");
+
+    let mut child = tokio::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg("exit 5")
+        .spawn()
+        .expect("spawn");
+    let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (calls, settle) = counting_settle();
+    let waited = wait_for_adopted_agent(&mut child, &mut rx, FAST, here(), settle)
+        .await
+        .expect("wait");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "no stop signal, no settlement"
+    );
+    assert_eq!(
+        waited.exit_code(),
+        5,
+        "the launch still ends with its agent's code"
+    );
+    assert_eq!(waited.end(), AdoptedRunEnd::Interrupted);
+    let row = register_launch_row(
+        &path,
+        directory.path(),
+        "6f1e5b0e-0000-4000-8000-000000000271",
+    )
+    .await;
+    waited.settle(Some(&row)).await;
+    assert_eq!(row_status(&path, &row.session_id).await, "interrupted");
+
+    for (index, (code, expected)) in [(3, "interrupted"), (0, "completed")].into_iter().enumerate()
+    {
+        let outcome = RerunOutcome {
+            status: ExitStatus::from_raw(code << 8),
+            stop_signal: None,
+        };
+        let session_id = format!("6f1e5b0e-0000-4000-8000-00000000027{}", index + 2);
+        let row = register_launch_row(&path, directory.path(), &session_id).await;
+        outcome.settle(Some(&row)).await;
+        assert_eq!(
+            row_status(&path, &session_id).await,
+            expected,
+            "a re-run that exited {code}"
+        );
+    }
+
+    // A failure the launch observed itself is not a bare exit code: a run
+    // that returns an error (an unknown `--branch`, refused before its agent
+    // started) is settled from that result by the adopted row's own
+    // settlement, the one `ah agent start` runs when its launch returns.
+    let session_id = "6f1e5b0e-0000-4000-8000-000000000279";
+    register_launch_row(&path, directory.path(), session_id).await;
+    let sessions = crate::run_sessions::RunSessions::with_database_path(&path, session_id)
+        .await
+        .expect("open the daemon database");
+    crate::session_priority::AdoptedSessionRow::for_tests(sessions, session_id)
+        .settle::<()>(&Err(anyhow::anyhow!("no such branch: no-such-branch")))
+        .await;
+    assert_eq!(row_status(&path, session_id).await, "failed");
 }
 
 /// The status of `session_id`'s row in the database at `path`.
