@@ -1,0 +1,134 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# NI-M5 (milestones/2026-11-05-Needs-Input-Classifier.milestones.org): real
+# Claude Code, driven by
+# `tests/e2e-tests/acp-client-runs-scenario/tests/ni_m5_real_claude_lab.rs`,
+# starts the three kinds of background work the task ledger reads
+# (specs/Session-Activity-States.md T1, T2): a background sub-agent, a
+# background command and a Monitor. Each outlives the turn that starts it, so
+# the transcript holds the launch lines, the turn's end, and then the
+# notifications that end each task (T4).
+#
+# The tool calls name Claude Code's own tools (`Agent`, `Bash`, `ToolSearch`,
+# `Monitor`), which the proxy passes through as the agent declared them.
+# `Monitor` is a deferred tool: Claude Code declares it only after a
+# `ToolSearch` selects it, and offers tool search to an endpoint other than
+# Anthropic's only when `ENABLE_TOOL_SEARCH` is set (the lab sets it).
+#
+# Roles: `main_agent` is the conversation (the harness's API key); the
+# background sub-agent inherits that key, so it is matched by the marker its
+# prompt carries.
+name: ni_m5_background_work
+server:
+  roles:
+    main_agent:
+      matchApiKey: true
+    sub_agent:
+      promptContains: 'NI-M5-SUBAGENT-MARKER'
+timeline:
+  - role: main_agent
+    userInputs:
+      - relativeTime: 0
+        input: 'NI-M5-START'
+  - role: main_agent
+    agentToolUse:
+      toolName: Agent
+      toolCallId: ni-m5-agent
+      args:
+        description: 'NI-M5 reviewer'
+        prompt: 'NI-M5-SUBAGENT-MARKER: wait, then report.'
+        subagent_type: 'general-purpose'
+        run_in_background: true
+  - role: main_agent
+    agentToolUse:
+      toolName: Bash
+      toolCallId: ni-m5-bash
+      args:
+        command: 'sleep 30; echo NI-M5-BACKGROUND-DONE'
+        description: 'NI-M5 background command'
+        run_in_background: true
+  - role: main_agent
+    agentToolUse:
+      toolName: ToolSearch
+      toolCallId: ni-m5-search
+      args:
+        query: 'select:Monitor'
+        max_results: 1
+  # Claude Code declares `Monitor` only in the request after the ToolSearch
+  # result, so the Monitor call is the next response, not this one.
+  - role: main_agent
+    llmResponse: []
+    _meta:
+      toolRoundBoundaryFor: [claude]
+  - role: main_agent
+    agentToolUse:
+      toolName: Monitor
+      toolCallId: ni-m5-monitor
+      args:
+        command: 'for i in 1 2; do sleep 12; echo NI-M5-TICK-$i; done'
+        description: 'NI-M5 ticks'
+        timeout_ms: 60000
+        persistent: false
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'NI-M5-LAUNCHED'
+  # The sub-agent waits in the foreground, so it still runs when the main
+  # turn ends, then reports.
+  - role: sub_agent
+    agentToolUse:
+      toolName: Bash
+      toolCallId: ni-m5-sub-wait
+      args:
+        command: 'sleep 15'
+        description: 'NI-M5 sub-agent wait'
+  - role: sub_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'NI-M5-SUBAGENT-DONE'
+  # Each notification (the sub-agent's, the command's, each Monitor event and
+  # its end) starts a turn of the main agent; how many is Claude Code's to
+  # decide, so there are more answers than it needs.
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'NI-M5-NOTED-1'
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'NI-M5-NOTED-2'
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'NI-M5-NOTED-3'
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'NI-M5-NOTED-4'
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'NI-M5-NOTED-5'
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'NI-M5-NOTED-6'
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'NI-M5-NOTED-7'
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'NI-M5-NOTED-8'
