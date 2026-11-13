@@ -264,6 +264,11 @@ channel's lifecycle and outcome, the operations settlement, the TUI's
 cards), except the session view and the inbox, which this section
 changes; giving an interrupted session's parent task, notification and
 operation outcome a meaning of their own is not part of this decision.
+One reader differs by a later operator decision (2026-11-13): a scheduled
+task's run fails when a session of its task ends `interrupted`, so
+`notify_on_failure` still alerts for a crash, while a `stopped` session
+ends the run `Cancelled` and silent
+([Scheduled-Tasks.md § Run history](Scheduled-Tasks.md#run-history)).
 
 **Neither ends a wait.** In every channel (the session list and detail,
 `ah session list` / `show`, a hub's projection of an uploaded recording,

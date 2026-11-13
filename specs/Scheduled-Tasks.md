@@ -653,12 +653,51 @@ pub enum RunState {
     Provisioning,   // reserved: dispatcher preparing the downstream task; no code path sets it today
     Running,        // dispatcher is processing the fire
     Succeeded,      // the dispatch succeeded (task created / inbound accepted)
-    Failed,         // the dispatch failed, or the run exceeded timeout_secs
+    Failed,         // the dispatch failed, its task failed or crashed, or the run exceeded timeout_secs
     Cancelled,      // operator-initiated termination
     Skipped,        // never dispatched: Forbid, or a missed fire outside the misfire window
     Replaced,       // concurrency_policy = Replace superseded this one
 }
 ```
+
+A `task` fire's run stays `Running` while its task runs and ends with
+the task's outcome, read from the statuses of the task's sessions once
+every one of them is terminal (a task with no session ends with its own
+status):
+
+- `Failed` if any session is `failed` or `interrupted`, with an `error`
+  that counts each (`downstream task <id>: 1 of 2 session(s) interrupted`).
+  A failed run of a task with `notify_on_failure` publishes
+  `ScheduledTaskFailed`.
+- otherwise `Cancelled` if any session is `stopped` or `cancelled`. No
+  notification is published.
+- otherwise `Succeeded`.
+
+_Operator decision, 2026-11-13:_ **a crashed scheduled run still
+alerts.** An `interrupted` session is one whose execution was lost and
+that nobody stopped: its agent crashed, or a reboot or logout killed it
+([Session-Activity-States.md § How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12)).
+The session can be resumed, but the schedule's owner did not get the
+run's work, so the run is a failure. Only a stop or cancel that someone
+chose (the operator, a manager or a policy: `stopped`, `cancelled`) ends
+a run silently as `Cancelled`.
+
+What this changes for a schedule with `notify_on_failure`:
+
+- A crash keeps alerting. Until the session-ending decisions of
+  2026-11-12 a crash recorded the session `failed`; since then it records
+  `interrupted`, for which this decision fails the run.
+- A lost execution now alerts where it used to be silent. A reboot or a
+  logout (since 2026-11-12), a signal the recorder did not send, a
+  recorder that vanished, or a daemon restart that finds the session still
+  running (the daemon's startup mark; these since NI-OD5, 2026-11-10, and
+  `stopped` before it) records `interrupted`, which ended the run
+  `Cancelled` and now fails it. This holds for a restart the operator ran
+  on purpose too: a restart is not a decision to stop the session.
+- A run is read once. A run that failed because its session was
+  interrupted stays `Failed`, and its alert stands, when the session is
+  resumed later and then completes; the resumed execution does not reopen
+  the run.
 
 ### Convenience endpoints
 
@@ -1131,6 +1170,11 @@ Berlin")` returns the cron `0 9 * * 1-5` with
     Notification Routing.
 26. A scheduled run that exceeds its own `timeout_secs` is cancelled
     and recorded as `Failed(reason = "Timeout")`.
+27. A scheduled run whose task's agent crashes (its session ends
+    `interrupted`) records `state = Failed` and, with
+    `notify_on_failure`, publishes `ScheduledTaskFailed`; a run whose
+    session the operator stopped or cancelled records `Cancelled` and
+    publishes nothing (§ Run history, operator decision of 2026-11-13).
 
 ## Cross-references
 
