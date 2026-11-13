@@ -4698,6 +4698,10 @@ test-collect-windows-artifacts:
 test-release-linux-repo-packages:
     @"{{root-dir}}/tests/release-linux-repo-packages-test"
 
+# Validate that the Homebrew cask is staged for Apple Silicon from the arm64 DMG alone.
+test-stage-homebrew-cask:
+    @"{{root-dir}}/tests/stage-homebrew-tap-release-assets-test"
+
 # Validate Windows CLI staging, including a relocated Cargo target directory.
 test-stage-windows-cli:
     @python3 "{{root-dir}}/tests/stage_windows_cli_test.py"
