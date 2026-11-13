@@ -187,6 +187,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 #[path = "common/env_snapshot.rs"]
 mod env_snapshot;
 
@@ -770,7 +771,7 @@ fn run_mock_agent_recorded(
         cmd.env(k, v);
     }
 
-    let output = cmd.output().expect("run ah agent record");
+    let output = cmd.reliable_output().expect("run ah agent record");
     assert!(
         output.status.success(),
         "ah agent record failed\nstatus: {:?}\nstdout:\n{}\nstderr:\n{}",
@@ -1955,7 +1956,7 @@ fn parse_claude_version(s: &str) -> Option<(u32, u32, u32)> {
 fn claude_version_at_least(path: &Path, min: (u32, u32, u32)) -> bool {
     Command::new(path)
         .arg("--version")
-        .output()
+        .reliable_output()
         .ok()
         .and_then(|o| parse_claude_version(&String::from_utf8_lossy(&o.stdout)))
         .is_some_and(|v| v >= min)
@@ -2644,7 +2645,7 @@ fn run_real_agent_recorded(
         ACP_CLIENT_WATCHDOG_MS.to_string(),
     );
 
-    let output_result = cmd.output();
+    let output_result = cmd.reliable_output();
     task_manager_drain_shutdown.store(true, Ordering::Release);
     let drain_result = task_manager_drain
         .join()
@@ -5242,7 +5243,7 @@ fn run_native_tui_recorded(
         .arg(agent_flags);
     cmd.env("AH_ACP_CLIENT_TEST_WATCHDOG_MS", "120000");
 
-    let output = cmd.output().map_err(|e| anyhow::anyhow!("run ah agent record: {e}"))?;
+    let output = cmd.reliable_output().map_err(|e| anyhow::anyhow!("run ah agent record: {e}"))?;
     let _ = std::fs::remove_file(&session_socket);
     if !output.status.success() {
         anyhow::bail!(
@@ -5828,7 +5829,7 @@ fn run_native_real_agent_recorded(
     cmd.arg("--llm-api-key").arg(format!("test-session-{session_id}"));
     cmd.env("AH_ACP_CLIENT_TEST_WATCHDOG_MS", "120000");
 
-    let output = cmd.output().map_err(|e| anyhow::anyhow!("run ah agent record: {e}"))?;
+    let output = cmd.reliable_output().map_err(|e| anyhow::anyhow!("run ah agent record: {e}"))?;
     let _ = std::fs::remove_file(&session_socket);
     if !output.status.success() {
         anyhow::bail!(

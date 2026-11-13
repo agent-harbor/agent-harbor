@@ -22,6 +22,7 @@ ah-domain-types = { workspace = true }
 # a background process (`specs/Halt-Discovery.md`, the investigator's
 # read-only boundary).
 ah-ipc = { workspace = true }
+ah-process-output = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

@@ -49,6 +49,7 @@
 //! output) to its own log file and prints only that file's path and size on
 //! failure.
 
+use ah_process_output::ReliableOutput;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -206,7 +207,7 @@ impl Sandbox {
             .args(["ls-remote", "origin", &format!("refs/heads/{branch}")])
             .current_dir(&self.work)
             .envs(self.git_env.iter().map(|(k, v)| (k, v)))
-            .output()
+            .reliable_output()
             .expect("git ls-remote");
         assert!(out.status.success(), "ls-remote failed");
         String::from_utf8_lossy(&out.stdout)
@@ -349,7 +350,7 @@ fn run_git(dir: &Path, args: &[&str], env: &[(String, String)], log: &TestLog) -
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .envs(env.iter().map(|(k, v)| (k, v)))
-        .output()
+        .reliable_output()
         .expect("spawn git");
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();

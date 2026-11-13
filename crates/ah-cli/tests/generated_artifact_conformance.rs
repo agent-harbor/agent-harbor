@@ -46,6 +46,7 @@
 
 #![allow(clippy::disallowed_methods)]
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -120,7 +121,7 @@ fn drive(workdir: &Path, steps: Value) -> Vec<StepResult> {
         .env_remove("AH_LIB_OVERLAY_DIR")
         .env_remove("AH_REMOTE_SERVER")
         .env_remove("AH_REST_BASE_URL")
-        .output()
+        .reliable_output()
         .expect("run the pipeline driver under node");
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -151,7 +152,7 @@ fn milestone_check(plan: &Path) -> (bool, String) {
     let output = Command::new(ah_bin())
         .args(["milestone", "check"])
         .arg(plan)
-        .output()
+        .reliable_output()
         .expect("run `ah milestone check`");
     let combined = format!(
         "{}{}",

@@ -14,6 +14,7 @@
 #![cfg(unix)]
 #![allow(clippy::disallowed_methods)] // tests write diagnostics to their logs
 
+use ah_process_output::ReliableOutput;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
@@ -67,7 +68,7 @@ impl Sandbox {
         if let Some(path) = fake {
             command.env("AH_TEST_HEALTH_FAKE_GRANTS", path);
         }
-        command.output().expect("spawn ah")
+        command.reliable_output().expect("spawn ah")
     }
 
     /// A debug-seam script whose calls are logged to `calls.jsonl`.

@@ -28,6 +28,7 @@
 
 use ah_core::communication::{ChannelMessage, MessageId, Urgency};
 use ah_domain_types::multi_os::OperatingSystem;
+use ah_process_output::ReliableOutput;
 use ah_rest_api_contract::{SessionEvent, SessionToolStatus};
 use ah_rest_server::fleet_assignment::AvailableHost;
 use ah_scenario_format::Scenario;
@@ -1221,7 +1222,7 @@ async fn test_ultimate_e2e() {
             .arg("-not")
             .arg("-path")
             .arg("*/.git/*")
-            .output()
+            .reliable_output()
         {
             let listing = String::from_utf8_lossy(&output.stdout);
             let _ = std::fs::write(

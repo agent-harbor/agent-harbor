@@ -335,13 +335,26 @@ adapter consults it too, because it moves an API-key Grok launch to the
 A captured launch must look the same to its caller as an uncaptured one, in
 which the agent replaces the launcher process. The wrapper adds two processes
 between them: `ah agent start` waits for `llm-api-proxy`, and the proxy waits
-for the agent. On Linux each of them runs its child as a stand-in
+for the agent. On Linux and macOS each of them runs its child as a stand-in
 (`ah_proc_contain::forward_signals::run_as_stand_in`). `SIGTERM`, `SIGHUP`
 and `SIGINT` addressed to the launcher reach the agent. The terminal's own
-Ctrl-C, which the agent already received, is not sent a second time. The
-child is killed when its parent dies (`PR_SET_PDEATHSIG`), and the launcher
-exits with the agent's code. A session stop, a closed terminal or a killed
-launcher therefore ends the agent as it did before capture was on by default.
+Ctrl-C, which the agent already received, is not sent a second time, and
+neither is a stop the command supervisor sent the whole tree. The child is
+killed when its parent dies, and the launcher exits with the agent's code. A
+session stop, a closed terminal or a killed launcher therefore ends the agent
+as it did before capture was on by default.
+
+The two platforms tell these cases apart differently. Linux reports where a
+signal came from (`si_code`): the kernel's Ctrl-C, a `kill(2)`, or a queued
+signal marked as the supervisor's. It kills the child with the parent-death
+signal (`PR_SET_PDEATHSIG`). Darwin reports only the sender's pid, so on macOS
+a `SIGINT` is read as the terminal's Ctrl-C, which a child in the launcher's
+process group already received. A `SIGTERM` or `SIGHUP` is passed on unless
+it came from the supervisor the launcher runs under, which the supervisor
+names in `AH_TREE_SIGNAL_SENDER`. Each launcher reads that variable for
+itself, and the agent does not inherit it. macOS has no parent-death signal,
+so a watchdog process forked from the launcher watches both the launcher and
+the child with `kqueue` and kills the child if the launcher exits first.
 For the same reason the command-trace shim that the wrapper loads into the agent
 does not log to the agent's stderr unless its log is asked for: `AH_CMDTRACE_LOG`
 set to `1`, `true`, `yes` or `on` turns on the shim's own diagnostics, and
@@ -451,8 +464,8 @@ and the terminal is going away. A `SIGINT` the wrapper outlives is not one:
 when the agent survives it (an interactive agent reads Ctrl-C as "interrupt
 the turn") and later exits normally, the kept notices go to stderr after the
 agent's exit, as without a signal.
-On Linux the local launch and the device relay pass the stop on to the agent
-and outlive it (see above), then exit with the agent's code; the relay runs
+On Linux and macOS the local launch and the device relay pass the stop on to
+the agent and outlive it (see above), then exit with the agent's code; the relay runs
 its clean-up after the agent's exit (the final traffic report, the
 refused-tunnel summary) after a stop too. The wrapper exits because of the
 stop when it received a `SIGTERM` or `SIGHUP` while the agent ran
@@ -464,9 +477,8 @@ ended on a stop too, so that the wrapper exits with `128 + N` for `SIGHUP`,
 `SIGINT` or `SIGTERM` (the agent killed by one, or exiting with the code a
 shell reports for that); 137 is then an exit like any other, as is every
 code with no stop received. Only then does the reservation end into the
-log file. Every launch on other Unix platforms, local or relay (issue
-`2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent`),
-does not pass stops on, so the signal ends the wrapper at once: there it always
+log file. Every launch on another Unix platform than Linux and macOS, local
+or relay, does not pass stops on, so the signal ends the wrapper at once: there it always
 exits because of the stop. While the agent runs, such a wrapper handles the
 three signals (`KeptNoticesOnStop`): it writes the kept
 notices to the log file (`ah_logging::write_kept_notices_to_log_file`), then
@@ -2635,13 +2647,12 @@ request differ shows the last request.
 
 #### LRC-AREQ4: The context breakdown is computed on demand where the plaintext is
 
-(Operator, 2026-11-05; amended 2026-11-11, approved by the operator on
-2026-11-11. The amendment replaces the 2026-11-05 text, which emitted a
-breakdown beside each usage record. The operator decided that the breakdown
-is **not an event**, that its primary content is **which files are still in
-the context, with their line ranges**, and that its counts come from
-**real tokenizers run offline** (never a provider endpoint). The endpoint, the format and the error cases below were
-delegated to the specification.)
+(Operator, 2026-11-05; approved by the operator on 2026-11-11.) The operator
+decided that the breakdown is **not an event**, that its primary content is
+**which files are still in the context, with their line ranges**, and that its
+counts come from **real tokenizers run offline** (never a provider endpoint).
+The endpoint, the format and the error cases below were delegated to the
+specification.
 
 When the viewer asks for it (the operator clicks `N% ctx` or opens the Agent
 Activity view's `F2` sidebar), the component that holds the plaintext of the

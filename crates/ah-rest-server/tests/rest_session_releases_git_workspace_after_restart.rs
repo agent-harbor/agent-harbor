@@ -26,6 +26,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -131,7 +132,7 @@ fn git(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
         ])
         .args(args)
         .current_dir(dir)
-        .output()?;
+        .reliable_output()?;
     anyhow::ensure!(
         output.status.success(),
         "git {args:?} in {}: {}",

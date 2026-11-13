@@ -21,6 +21,7 @@
 // --nocapture (mirrors tests/exec_supervisor.rs).
 #![allow(clippy::disallowed_methods)]
 
+use ah_process_output::ReliableOutput;
 use std::ffi::CString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -67,7 +68,7 @@ fn build_static_leaf(dir: &Path, name: &str) -> Option<PathBuf> {
         ])
         .arg(&bin)
         .arg(&src)
-        .output();
+        .reliable_output();
     match out {
         Ok(o) if o.status.success() => Some(bin),
         Ok(o) => {

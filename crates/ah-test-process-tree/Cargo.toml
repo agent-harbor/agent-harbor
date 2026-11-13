@@ -16,6 +16,9 @@ publish = false
 [dev-dependencies]
 tempfile = { workspace = true }
 
+[dependencies]
+ah-process-output = { workspace = true }
+
 # Unix only: on other targets the crate is empty (see `src/lib.rs`), so a
 # cross-platform test crate can depend on it unconditionally.
 [target.'cfg(unix)'.dependencies]

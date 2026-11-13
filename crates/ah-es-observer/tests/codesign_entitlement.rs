@@ -47,6 +47,7 @@ fn observer_binary_signs_with_es_entitlement() {
 }
 
 fn assert_entitlement_embedded(bin: &PathBuf) {
+    use ah_process_output::ReliableOutput;
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let script = manifest_dir.join("scripts/sign-es-observer.sh");
     let ents = manifest_dir.join("entitlements/ah-es-observer.entitlements");
@@ -66,7 +67,7 @@ fn assert_entitlement_embedded(bin: &PathBuf) {
         .arg(&script)
         .arg(&tmp)
         .arg(&ents)
-        .output()
+        .reliable_output()
         .expect("run sign-es-observer.sh");
     assert!(
         sign.status.success(),
@@ -78,7 +79,7 @@ fn assert_entitlement_embedded(bin: &PathBuf) {
     let dump = Command::new("codesign")
         .args(["-d", "--entitlements", ":-"])
         .arg(&tmp)
-        .output()
+        .reliable_output()
         .expect("codesign -d --entitlements");
     let entitlements = format!(
         "{}{}",

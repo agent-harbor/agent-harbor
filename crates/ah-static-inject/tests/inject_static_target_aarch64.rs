@@ -103,6 +103,7 @@ fn ptrace_scope() -> i32 {
 /// Build the static target; returns its path, or `None` (with a printed
 /// skip reason) if no usable C compiler is available.
 fn build_static_target(dir: &Path) -> Option<PathBuf> {
+    use ah_process_output::ReliableOutput;
     let src = dir.join("sbi_target_aarch64.c");
     let bin = dir.join("sbi_target_aarch64");
     fs::write(&src, TARGET_SRC).expect("write target source");
@@ -119,7 +120,7 @@ fn build_static_target(dir: &Path) -> Option<PathBuf> {
         ])
         .arg(&bin)
         .arg(&src)
-        .output();
+        .reliable_output();
 
     match out {
         Ok(o) if o.status.success() => Some(bin),
@@ -140,7 +141,8 @@ fn build_static_target(dir: &Path) -> Option<PathBuf> {
 /// Confirm via `readelf`/`file` that the built target is really static with no
 /// PT_INTERP. Best-effort: only asserts when the tool is available.
 fn assert_no_pt_interp(bin: &Path) {
-    if let Ok(out) = Command::new("readelf").arg("-l").arg(bin).output() {
+    use ah_process_output::ReliableOutput;
+    if let Ok(out) = Command::new("readelf").arg("-l").arg(bin).reliable_output() {
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(
             !text.contains("INTERP") && !text.to_lowercase().contains("interpreter"),
@@ -148,7 +150,7 @@ fn assert_no_pt_interp(bin: &Path) {
         );
         eprintln!("target has NO PT_INTERP (confirmed via readelf -l)");
     }
-    if let Ok(out) = Command::new("file").arg(bin).output() {
+    if let Ok(out) = Command::new("file").arg(bin).reliable_output() {
         let text = String::from_utf8_lossy(&out.stdout);
         eprintln!("file: {}", text.trim());
         assert!(

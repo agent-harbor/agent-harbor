@@ -45,6 +45,7 @@ tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 ah-fs-snapshots-daemon = { workspace = true }
+ah-process-output = { workspace = true }
 ah-test-paths = { workspace = true }
 ci-skip-tracker = { workspace = true }
 tempfile = { workspace = true }

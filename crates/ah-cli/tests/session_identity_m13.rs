@@ -101,7 +101,8 @@ mod service_spawned_sessions {
     /// The account this test is running as, in `DOMAIN\name` form —
     /// i.e. "the requesting user".
     fn requesting_user() -> String {
-        let out = std::process::Command::new("whoami").output().expect("spawn whoami");
+        use ah_process_output::ReliableOutput;
+        let out = std::process::Command::new("whoami").reliable_output().expect("spawn whoami");
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
@@ -114,9 +115,10 @@ mod service_spawned_sessions {
     /// token M13 can duplicate? Without one there is nothing to
     /// duplicate and the credential-free path cannot be exercised.
     fn requester_has_a_logon_session() -> bool {
+        use ah_process_output::ReliableOutput;
         // `query user` lists interactive sessions. Its absence, or an
         // empty listing, both mean "cannot tell / nobody logged on".
-        let Ok(out) = std::process::Command::new("query").args(["user"]).output() else {
+        let Ok(out) = std::process::Command::new("query").args(["user"]).reliable_output() else {
             return false;
         };
         let text = String::from_utf8_lossy(&out.stdout).to_lowercase();
@@ -219,7 +221,11 @@ mod service_spawned_sessions {
     }
 
     fn icacls(args: &[&str]) -> std::process::Output {
-        std::process::Command::new("icacls").args(args).output().expect("spawn icacls")
+        use ah_process_output::ReliableOutput;
+        std::process::Command::new("icacls")
+            .args(args)
+            .reliable_output()
+            .expect("spawn icacls")
     }
 
     fn skip_unless_runnable(test: &str) -> bool {

@@ -27,6 +27,7 @@
 //! None. It runs the real `cargo metadata` over this workspace and reads the
 //! crate's real sources.
 
+use ah_process_output::ReliableOutput;
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -88,7 +89,7 @@ fn resolved_graph_with(log: &mut TestLog, features: &[&str]) -> (BTreeMap<String
     for feature in features {
         command.args(["--features", feature]);
     }
-    let output = command.output().expect("run cargo metadata");
+    let output = command.reliable_output().expect("run cargo metadata");
     log.line(String::from_utf8_lossy(&output.stderr));
     assert!(
         output.status.success(),

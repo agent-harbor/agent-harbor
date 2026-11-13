@@ -309,8 +309,9 @@ One AH-written location deliberately has no channel: the native-session
 ownership leases a recorder takes on an agent's native home
 ([AHR-Event-Fusion.md § Native Session Ownership Invariant](AHR-Event-Fusion.md#native-session-ownership-invariant),
 rule 3). That home is the agent's, shared by every build, so a `release` and a
-`dev` recorder of the same home and workspace must contend on one lease; a
-per-channel lease would let both record the same native session. The lease
+`dev` recorder of the same home and workspace must meet on one lease and see
+each other's companion leases; per-channel leases would let both follow a
+native session no session map names. The lease
 directory holds only empty lock files and no state that DBISO-AREQ2 protects.
 
 `quarantine/` sits beside the store it holds; the reset, repair and import

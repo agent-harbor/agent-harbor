@@ -24,6 +24,37 @@ source "$HERE/../dev-shell.sh"
 voice_poc_dev_shell "$HERE/.." "$0" "$@"
 CACHE="${CONDUCTOR_CACHE:-$HOME/.cache/agent-harbor/voice-poc/conductor}"
 export UV_PROJECT_ENVIRONMENT="$CACHE/venv" CONDUCTOR_CACHE="$CACHE" PYTHONUNBUFFERED=1
+# A bench checkout on m1-mini keeps its caches (this venv, about 2.5 GB, and
+# the results) under the checkout, in cache.noindex/ (README.md "m1-mini:
+# everyday-use figures"). macOS's Spotlight skips a folder whose name ends in
+# .noindex or starts with a dot (the default caches, under ~/.cache), but
+# indexes any other folder; an empty .metadata_never_index inside a folder no
+# longer stops it on current macOS
+# (https://eclecticlight.co/2024/07/09/excluding-folders-and-files-from-time-machine-spotlight-and-icloud-drive/).
+# So warn about a cache inside the checkout that no such folder covers.
+if [[ "$(uname -s)" == Darwin ]]; then
+  # The physical path of $1, which need not exist yet: its longest existing
+  # ancestor resolved (symlinks, "..") and the rest appended as given.
+  physical_path() {
+    local p="$1" rest=""
+    [[ "$p" == /* ]] || p="$PWD/$p"
+    while [[ -n "$p" && ! -d "$p" ]]; do
+      rest="/${p##*/}$rest"
+      p="${p%/*}"
+    done
+    echo "$(cd "${p:-/}" && pwd -P)$rest"
+  }
+  root="$(cd "$HERE/../../.." && pwd -P)"
+  unindexed='/(\.[^./][^/]*|[^/]*\.noindex)/'
+  for c in "$CACHE" "${LATENCY_CACHE:-}"; do
+    [[ -n "$c" ]] || continue
+    c="$(physical_path "$c")"
+    if [[ "$c/" == "$root/"* && ! "$c/" =~ $unindexed ]]; then
+      echo "run.sh: warning: the cache $c is inside the checkout, where Spotlight indexes it;" \
+        "keep the caches under $root/cache.noindex/ (README.md, \"m1-mini: everyday-use figures\")" >&2
+    fi
+  done
+fi
 (cd "$HERE/../conductor" && { uv sync --frozen --quiet 2>/dev/null || uv sync --quiet; })
 if [[ "${1:-}" == pytest ]]; then
   shift

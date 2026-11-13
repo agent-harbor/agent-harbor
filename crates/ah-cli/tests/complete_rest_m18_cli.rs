@@ -1,6 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use ah_process_output::ReliableOutput;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File, metadata},
@@ -256,7 +257,7 @@ fn run_ah_output(ah_home: &Path, cwd: &Path, args: &[String]) -> Result<std::pro
         .env_remove("AH_REMOTE_SERVER")
         .env_remove("AH_REST_BASE_URL")
         .current_dir(cwd)
-        .output()
+        .reliable_output()
         .with_context(|| format!("run ah {}", args.join(" ")))
 }
 

@@ -6,6 +6,7 @@
 //! Enhanced Vim/Neovim implementation that leverages Neovim's RPC interface
 //! for better automation capabilities.
 
+use ah_process_output::ReliableOutput;
 use std::process::Command;
 use tracing::{debug, error, info, instrument, warn};
 
@@ -50,7 +51,7 @@ impl NeovimMultiplexer {
     #[instrument(skip(args))]
     fn run_nvim_command(&self, args: &[&str]) -> Result<String, MuxError> {
         debug!("Running nvim command with args: {:?}", args);
-        let output = Command::new("nvim").args(args).output().map_err(|e| {
+        let output = Command::new("nvim").args(args).reliable_output().map_err(|e| {
             error!("Failed to execute nvim: {}", e);
             MuxError::Other(format!("Failed to execute nvim: {}", e))
         })?;

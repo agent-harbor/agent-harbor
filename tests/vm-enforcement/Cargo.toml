@@ -22,6 +22,7 @@ name = "vm_test_orchestrator"
 path = "src/main.rs"
 
 [dependencies]
+ah-process-output = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 

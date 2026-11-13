@@ -20,6 +20,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 #[path = "common/env_snapshot.rs"]
 mod env_snapshot;
 
@@ -392,7 +393,7 @@ async fn wait_for_session_status(
 
     while Instant::now() < deadline {
         let output = session_list_command(ah_home, pid_file)
-            .output()
+            .reliable_output()
             .context("run ah session list while waiting for session status")?;
         if output.status.success() {
             let json: Value = serde_json::from_slice(&output.stdout).with_context(|| {
@@ -857,7 +858,7 @@ async fn webui_command_cold_starts_local_daemon() -> Result<()> {
         .env_remove("AH_BEARER")
         .env_remove("AH_REST_TOKEN")
         .env_remove("AH_REST_BEARER")
-        .output()
+        .reliable_output()
         .context("run ah webui with daemon autostart")?;
 
     assert!(
@@ -927,7 +928,7 @@ async fn webui_command_rejects_unauthenticated_non_loopback_rest_bind() -> Resul
         .env_remove("AH_BEARER")
         .env_remove("AH_REST_TOKEN")
         .env_remove("AH_REST_BEARER")
-        .output()
+        .reliable_output()
         .context("run ah webui with unauthenticated non-loopback daemon bind")?;
 
     terminate_daemon_from_pid_file(&env.pid_file).await;
@@ -1050,7 +1051,7 @@ async fn session_list_discovers_running_local_daemon_without_remote_flag() -> Re
     wait_for_rest_health(&rest, DAEMON_READY_TIMEOUT).await?;
 
     let output = session_list_command(&ah_home, &pid_file)
-        .output()
+        .reliable_output()
         .context("run ah session list")?;
     if !output.status.success() {
         bail!(
@@ -1137,7 +1138,7 @@ async fn session_commands_on_an_unknown_id_report_the_problem_not_a_debug_dump()
     let mut failures = Vec::new();
     for args in commands {
         let output = session_command(&ah_home, &pid_file, args)
-            .output()
+            .reliable_output()
             .with_context(|| format!("run ah {}", args.join(" ")))?;
         let stderr = String::from_utf8_lossy(&output.stderr);
         let dumped: Vec<&str> =
@@ -1224,7 +1225,7 @@ async fn session_cancel_reason_reaches_the_parent_of_a_deleted_sub_session() -> 
             "superseded by the\nother attempt",
         ],
     )
-    .output()
+    .reliable_output()
     .context("run ah session cancel")?;
     log.push_str(&format!(
         "ah session cancel: {:?}\nstdout: {}\nstderr: {}\n",
@@ -1236,7 +1237,7 @@ async fn session_cancel_reason_reaches_the_parent_of_a_deleted_sub_session() -> 
     let result: Result<()> = async {
         anyhow::ensure!(output.status.success(), "ah session cancel failed");
 
-        let listed = session_list_command(&ah_home, &env.pid_file).output()?;
+        let listed = session_list_command(&ah_home, &env.pid_file).reliable_output()?;
         let listed = String::from_utf8_lossy(&listed.stdout).into_owned();
         log.push_str(&format!("ah session list: {listed}\n"));
         anyhow::ensure!(
@@ -1372,7 +1373,7 @@ async fn session_list_restarts_unhealthy_local_daemon_before_listing() -> Result
         env._db.path(),
         &log_file,
     )
-    .output()
+    .reliable_output()
     .context("run ah session list against stale local daemon")?;
 
     assert!(
@@ -1458,7 +1459,7 @@ async fn agent_record_autostarts_daemon_rest_for_session_discovery() -> Result<(
         .env_remove("AH_REST_PORT")
         .env_remove("AH_REMOTE_SERVER")
         .env_remove("AH_REST_BASE_URL")
-        .output()
+        .reliable_output()
         .context("run ah agent record")?;
 
     if !output.status.success() {
@@ -1481,7 +1482,7 @@ async fn agent_record_autostarts_daemon_rest_for_session_discovery() -> Result<(
     wait_for_rest_health(&rest, DAEMON_READY_TIMEOUT).await?;
 
     let output = session_list_command(&ah_home, &pid_file)
-        .output()
+        .reliable_output()
         .context("run ah session list after record autostart")?;
     terminate_daemon_from_pid_file(&pid_file).await;
 
@@ -1570,7 +1571,7 @@ async fn session_list_reconciles_persisted_running_sessions_on_daemon_startup() 
     let running_cli = session_list_command(&ah_home, &env.pid_file)
         .arg("--status")
         .arg("running")
-        .output()
+        .reliable_output()
         .context("run ah session list --status running")?;
     assert!(
         running_cli.status.success(),
@@ -1689,7 +1690,7 @@ async fn session_list_reconciles_disconnected_recorder_status() -> Result<()> {
     let running = session_list_command(&ah_home, &pid_file)
         .arg("--status")
         .arg("running")
-        .output()
+        .reliable_output()
         .context("run ah session list --status running")?;
     assert!(
         running.status.success(),
@@ -1830,7 +1831,7 @@ async fn session_list_reconciles_running_recordings_after_daemon_restart() -> Re
     let running = session_list_command(&ah_home, &pid_file)
         .arg("--status")
         .arg("running")
-        .output()
+        .reliable_output()
         .context("run ah session list --status running after daemon restart")?;
     assert!(
         running.status.success(),
@@ -1926,7 +1927,7 @@ async fn session_list_without_daemon_autostarts_local_daemon() -> Result<()> {
         .env_remove("AH_BEARER")
         .env_remove("AH_REST_TOKEN")
         .env_remove("AH_REST_BEARER")
-        .output()
+        .reliable_output()
         .context("run ah session list with daemon autostart")?;
 
     assert!(

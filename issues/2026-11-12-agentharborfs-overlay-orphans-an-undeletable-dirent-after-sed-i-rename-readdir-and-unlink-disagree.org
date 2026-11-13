@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-12
+  :resolved: 2026-11-12
   :observed_in: agent-harbor on =gpu-server-002= (NixOS), =ah= built at =agents= tip =e9cece4e058=. On-demand FUSE overlay branch (=overlay.lower_root = <workspace>=), host =agentharborfs-fuse-host --overlay-materialization lazy=.
   :area: =crates/agentharborfs-core= / =crates/agentharborfs-fuse-host= — the overlay's rename / copy-up and the readdir-vs-lookup-vs-unlink coherence for upper-layer dirents.
   :END:
@@ -75,6 +76,40 @@
   that (1) rename a new file over an existing lower-layer file under
   concurrency, and (2) assert readdir/stat/unlink coherence for every returned
   dirent.
+
+* Resolution (2026-11-12, on =agents=)
+
+  Root-caused and fixed. The earlier "upper-layer dirent whose inode/lookup
+  record was dropped" hypothesis was wrong: nothing was dropped. The file's
+  node is created and linked correctly. The failure was a **branch mismatch in
+  the overlay's POSIX permission check**:
+
+  =FsCore::check_dir_permissions= (=crates/agentharborfs-core/src/vfs.rs=)
+  looked the directory node up in =self.branch_for_process(pid)= — the FUSE
+  client's branch — instead of the branch the operation was explicitly for. A
+  FUSE host serving =/branches/<id>/= registers its client processes against the
+  mount's **default** branch, so for a branch-explicit =rename=/=unlink=/
+  =rmdir=/=link= the permission check resolved the parent in the wrong branch.
+  A copied-up **subdirectory**'s node exists only in the operated branch, so the
+  lookup answered =NotFound=, and =rename_in_branch_with= failed =ENOENT= — while
+  the file stayed physically present (readdir/stat saw it; =sed='s orphaned temp
+  became unremovable).
+
+  This matched every observation: the **default branch** worked (client branch
+  == operated branch); the **branch root** worked (the root node id is shared
+  across branches); only a **created branch's subdirectory** failed; and
+  =enforce_posix_permissions= (true for real branch mounts, false in the old
+  unit-test config) gated whether the check ran at all.
+
+  Fix: =check_dir_permissions= now takes the operation's scope explicitly. The
+  branch-explicit callers pass the operated =branch=; the plain callers pass
+  =branch_for_process(pid)=. Covered by
+  =tests/branch_create_in_lower_dir.rs::rename_in_a_lower_only_subdir_under_posix_enforcement_from_another_branch=
+  (red before, green after), plus two sibling tests for the create+rename
+  sequence. Verified live on =gpu-server-002=: =sed -i= on a lower-layer
+  subdirectory file, plain subdir create+rename, and 20 concurrent =sed= runs
+  all succeed with no wedged temp; clippy clean and 393/393 agentharborfs-core
+  tests pass.
 
 * Cross-references
   - =issues/2026-11-12-ah-claude-agentharborfs-on-linux-uses-one-global-mount-point-...org= (the other defect this dogfood batch surfaced).

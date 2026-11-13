@@ -44,6 +44,7 @@ use ah_core::{
     SessionMetadata, ToolResult,
 };
 use ah_fs_snapshots_traits::{SnapshotProviderKind, SnapshotRef};
+use ah_process_output::ReliableOutput;
 use claude_code_fork::{
     TestContext, create_fork_test_timeline, get_last_user_message, init_logging,
     parse_session_entries,
@@ -112,7 +113,7 @@ struct ResumeMessage {
 fn is_claude_code_available() -> bool {
     Command::new("which")
         .arg(CLAUDE_BINARY)
-        .output()
+        .reliable_output()
         .map(|output| output.status.success())
         .unwrap_or(false)
 }
@@ -1407,7 +1408,7 @@ fn e2e_claude_code_resume_with_binary() {
         .arg(&session_file)
         .arg("--help")
         .current_dir(workspace_path)
-        .output();
+        .reliable_output();
 
     match output {
         Ok(result) => {

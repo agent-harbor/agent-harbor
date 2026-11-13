@@ -36,6 +36,7 @@
 //! tmpfs directory, sealed through the vault envelope, and never written back
 //! out by this test.
 
+use ah_process_output::ReliableWaitWithOutput;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -229,7 +230,7 @@ fn command_output_with_timeout(mut command: Command, timeout: Duration) -> std::
     let deadline = Instant::now() + timeout;
     loop {
         if child.try_wait()?.is_some() {
-            return child.wait_with_output();
+            return child.reliable_wait_with_output();
         }
         if Instant::now() >= deadline {
             terminate_process_tree(&mut child);

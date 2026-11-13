@@ -30,6 +30,7 @@
 //! success only minimal output is printed. On failure the log file path and
 //! size are included in the panic message.
 
+use ah_process_output::ReliableOutput;
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -213,7 +214,7 @@ async fn test_reference_devcontainer_opens() {
     // lets a warm image cache make reruns fast. A pull failure is non-fatal
     // here: `run` will surface a clear error if the image is truly unavailable.
     writeln!(log_file, "Pre-pulling image: {image}").ok();
-    let pull_output = std::process::Command::new(bin).args(["pull", image]).output();
+    let pull_output = std::process::Command::new(bin).args(["pull", image]).reliable_output();
     match &pull_output {
         Ok(o) if o.status.success() => {
             writeln!(log_file, "Image pull succeeded").ok();
@@ -241,7 +242,7 @@ async fn test_reference_devcontainer_opens() {
             "sleep",
             "infinity",
         ])
-        .output();
+        .reliable_output();
 
     // Ensure cleanup happens regardless of test outcome.
     let _guard = CleanupGuard {
@@ -279,7 +280,7 @@ async fn test_reference_devcontainer_opens() {
     // Verify the container is running by inspecting its state.
     let inspect_output = std::process::Command::new(bin)
         .args(["inspect", "--format", "{{.State.Running}}", &container_name])
-        .output();
+        .reliable_output();
 
     match inspect_output {
         Ok(o) if o.status.success() => {
@@ -313,7 +314,7 @@ async fn test_reference_devcontainer_opens() {
     // Verify we can execute a simple command inside the container.
     let exec_output = std::process::Command::new(bin)
         .args(["exec", &container_name, "echo", "devcontainer-ok"])
-        .output();
+        .reliable_output();
 
     match exec_output {
         Ok(o) if o.status.success() => {

@@ -12,6 +12,7 @@
 //!
 //! The tests are non-destructive and should complete in under 2 seconds.
 
+use ah_process_output::ReliableOutput;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::process::Command;
@@ -365,7 +366,7 @@ async fn test_sandbox_quick() -> SelfTestResult {
 
     // Try a minimal sandbox run with /bin/true or echo
     // This tests that libseccomp works and namespaces can be created
-    let result = Command::new(&ah_path).args(["sandbox", "--", "true"]).output();
+    let result = Command::new(&ah_path).args(["sandbox", "--", "true"]).reliable_output();
 
     let duration = start.elapsed();
 

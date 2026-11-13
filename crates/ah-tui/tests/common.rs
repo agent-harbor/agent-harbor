@@ -366,8 +366,8 @@ pub fn build_view_model_with_repos() -> ViewModel {
         },
     ];
 
-    // Also populate raw_repositories for the specialized RepositorySelectorViewModel
-    // used when opening RepositorySearch modal
+    // Also populate raw_repositories: the items of the repository dialog's picker
+    // (TPK-AREQ1) when opening the RepositorySearch modal
     vm.raw_repositories = vec![
         ah_domain_types::Repository {
             id: "repo-1".to_string(),

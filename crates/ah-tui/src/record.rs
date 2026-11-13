@@ -4983,6 +4983,10 @@ pub struct RecordArgs {
     /// Optional bytes to inject directly into the recorded child PTY after
     /// startup. This is a general test harness escape hatch for interactive
     /// TUIs that prefill an initial prompt but wait for explicit submission.
+    /// They are typed once the child's prompt takes keys as typed (it reads
+    /// its terminal key by key and has turned bracketed paste on), or after
+    /// 10 s for a child that never does. The headless passthrough recorder
+    /// (`--passthrough --headless`) does not type them.
     #[arg(
         long = "initial-input",
         value_name = "TEXT",
@@ -4991,7 +4995,8 @@ pub struct RecordArgs {
     )]
     pub initial_input: Option<String>,
 
-    /// Delay before injecting --initial-input.
+    /// Delay before injecting --initial-input, counted from when the child's
+    /// prompt takes keys as typed (see --initial-input).
     #[arg(
         long = "initial-input-delay-ms",
         value_name = "MS",
@@ -6828,6 +6833,58 @@ fn decode_initial_input(text: &str) -> Vec<u8> {
     }
 
     out
+}
+
+/// How long `--initial-input` waits for the recorded program to be ready for
+/// typed input (see [`wait_until_ready_for_typed_input`]). A program that
+/// reads lines (a shell's `read`) never is, and reads the input correctly as
+/// the line it is, so after this the input is typed anyway.
+const INITIAL_INPUT_READY_LIMIT: Duration = Duration::from_secs(10);
+
+/// Wait, at most `limit`, until the recorded program's prompt takes typed
+/// input as typed: it reads its terminal key by key, and it has turned
+/// bracketed paste on (`paste_mode`, which the main loop publishes).
+///
+/// Typed while the terminal is still in line mode, the input is echoed by the
+/// terminal and its submit key turned into a line feed, which a TUI's
+/// composer takes as a newline, not as Enter. And an interactive TUI takes
+/// its terminal out of line mode before its composer is up: Cursor's text
+/// input turns bracketed paste on when it mounts, Claude Code's and Codex's
+/// TUIs when they start, and keys read before that are handled by whatever
+/// was listening, or not at all. Where the terminal mode cannot be told
+/// (Windows), bracketed paste alone is waited for.
+async fn wait_until_ready_for_typed_input(
+    probe: &ah_recorder::PtyInputModeProbe,
+    mut paste_mode: tokio::sync::watch::Receiver<bool>,
+    limit: Duration,
+) {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let reads_keys = probe.reads_by_line() != Some(true);
+        let pastes = *paste_mode.borrow_and_update();
+        if reads_keys && pastes {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            // Right for a program that reads lines; for an interactive agent
+            // that is merely slow to start, the input may not be submitted.
+            warn!(
+                ?limit,
+                reads_by_line = !reads_keys,
+                bracketed_paste = pastes,
+                "--initial-input: the program is still not ready for typed input; typing anyway"
+            );
+            return;
+        }
+        // Either fact can change first; the paste mode wakes this at once,
+        // the terminal mode is polled. Once the main loop has stopped
+        // publishing, `changed` fails at once, so then only sleep.
+        if let Ok(Err(_)) =
+            tokio::time::timeout(Duration::from_millis(50), paste_mode.changed()).await
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
 }
 
 fn split_initial_input_submit(mut bytes: Vec<u8>) -> (Vec<u8>, Option<u8>) {
@@ -9296,16 +9353,19 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     let hook_events = event_forwarder.as_ref().map(|sink| sink.sender());
     let hook_stop = session_watcher_stop.clone();
     // NI-M3: Claude Code's state, from its hooks and its transcript ledger.
-    let state_feed =
-        SessionStateFeed::for_launch(args.agent_software.as_deref(), watcher_plan.is_some())
-            .map(|feed| std::sync::Arc::new(std::sync::Mutex::new(feed)));
+    let state_feed = SessionStateFeed::for_launch(
+        args.agent_software.as_deref(),
+        watcher_plan
+            .as_ref()
+            .map(ah_agents::NativeSessionWatchPlan::main_transcript_followed),
+    )
+    .map(|feed| std::sync::Arc::new(std::sync::Mutex::new(feed)));
     // The passthrough recorder runs no command-tree supervisor, so no process
     // tree feeds the record here (LU-M5).
     let (hook_observability, _) = crate::activity_tree::activity_observability(
         args.agent_software.as_deref(),
         &crate::activity_tree::TreeFeed::None,
         state_feed.is_some(),
-        true,
     );
     // The session's activity record, shared by the hook task and the codex settle task (LU-M5).
     let activity = std::sync::Arc::new(std::sync::Mutex::new(
@@ -9392,20 +9452,15 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                     Some(ah_recorder::ipc::IpcCommand::Snapshot { response_tx, .. }) => {
                         let _ = response_tx.send(ah_recorder::ipc::Response::error("Snapshot requests use the passthrough snapshot channel".into()));
                     }
-                    Some(ah_recorder::ipc::IpcCommand::SubAgent { started, tool_use_id, response_tx }) => {
-                        // A sub-agent of the launch started or stopped (LU-M5): the tracker
-                        // holds it open until its stop, so a checkpoint waits for it.
-                        // With the state feed the transcript ledger keeps the
-                        // sub-agents, by agent id (T1); the hooks' copy, by
-                        // call id, would count each one twice.
-                        if hook_state_feed.is_none() {
-                            let signal = if started {
-                                ah_agent_activity::Signal::SubAgentStarted { id: tool_use_id }
-                            } else {
-                                ah_agent_activity::Signal::SubAgentFinished { id: tool_use_id }
-                            };
-                            apply_activity_and_forward(&activity, signal, true, &hook_feed, hook_events.as_ref()).await;
-                        }
+                    Some(ah_recorder::ipc::IpcCommand::SubAgent { response_tx, .. }) => {
+                        // A sub-agent of the launch started or stopped. The
+                        // transcript ledger keeps the sub-agents, by agent id
+                        // (T1); the hooks' copy, by call id, would count each
+                        // one twice, and without the ledger it does not stand
+                        // in for it: the class is then unobservable, and a
+                        // signal would make it known (operator decision,
+                        // 2026-11-12; Session-Activity-States.md § Where the
+                        // state is computed and how it travels).
                         let _ = response_tx.send(ah_recorder::ipc::Response::success(0, 0, ah_recorder::now_ns()));
                     }
                     Some(ah_recorder::ipc::IpcCommand::TuiInjection { response_tx, .. }) => {
@@ -9526,6 +9581,21 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                         let ev = tokio::select! {
                             event = session_file_event_rx.recv() => match event { Some(event) => event, None => break },
                             _ = tick.tick() => {
+                                // T0: the ledger's classes, once the watcher
+                                // follows the transcript and every line it
+                                // sent has been applied here.
+                                let drained = session_file_event_rx.is_empty();
+                                let state_events = apply_to_state_feed(
+                                    watcher_state_feed.as_deref(),
+                                    &codex_activity,
+                                    |feed, _| feed.observe_followed(drained),
+                                );
+                                forward_state_feed_events(
+                                    &feed_tx,
+                                    structured_event_tx.as_ref(),
+                                    state_events,
+                                )
+                                .await;
                                 if let Some(events) = settle.as_mut().and_then(|s| s.settled(std::time::Instant::now())) {
                                     for event in events {
                                         if let Err(error) = forward_passthrough_activity(&feed_tx, structured_event_tx.as_ref(), event).await {
@@ -11886,9 +11956,18 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
 
     info!("Command spawned, starting capture");
 
+    // Whether the recorded program has turned bracketed paste on, published by
+    // the main loop while `--initial-input` waits for it (see
+    // `wait_until_ready_for_typed_input`).
+    let mut initial_input_paste_mode: Option<tokio::sync::watch::Sender<bool>> = None;
     if let Some(bytes) = initial_input {
         let inject_tx = tm_inject_tx.clone();
+        let input_mode = recorder.input_mode_probe();
+        let (paste_mode_tx, paste_mode_rx) = tokio::sync::watch::channel(false);
+        initial_input_paste_mode = Some(paste_mode_tx);
         tokio::spawn(async move {
+            wait_until_ready_for_typed_input(&input_mode, paste_mode_rx, INITIAL_INPUT_READY_LIMIT)
+                .await;
             tokio::time::sleep(Duration::from_millis(initial_input_delay_ms)).await;
             let (text_bytes, submit_byte) = split_initial_input_submit(bytes);
             if !text_bytes.is_empty() {
@@ -12377,7 +12456,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // NI-M3: Claude Code's state, from its hooks and its transcript ledger.
     let mut state_feed = SessionStateFeed::for_launch(
         args.agent_software.as_deref(),
-        session_watcher_plan.is_some(),
+        session_watcher_plan
+            .as_ref()
+            .map(ah_agents::NativeSessionWatchPlan::main_transcript_followed),
     );
     // LU-M5: the supervisor's process tree feeds the record's tool executions
     // (the agent's command relays, where the shim runs them under the takeover
@@ -12393,8 +12474,6 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         args.agent_software.as_deref(),
         &tree_feed,
         state_feed.is_some(),
-        // The native recorder refuses the sub-agent hooks (`IpcCommand::SubAgent`).
-        false,
     );
     let (tree_tx, mut tree_rx) = mpsc::unbounded_channel::<Vec<ah_agent_activity::Signal>>();
     #[cfg(target_os = "linux")]
@@ -12894,6 +12973,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     let mut tui_injection = crate::notification_inject::TuiInjectionHost::default();
     let mut tui_offer_tick = tokio::time::interval(crate::notification_inject::OFFER_INTERVAL);
     tui_offer_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut initial_input_tick = tokio::time::interval(Duration::from_millis(50));
+    initial_input_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     // HL11: a one-shot launch's output watch (`args.one_shot_agent`). A login
     // prompt stops the agent and fails the recording with a message saying how
@@ -13050,7 +13131,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         &mut quit_deadline,
                         &mut stand_down_cancelled,
         );
-                        recorder_stop.get_or_insert(RecorderStop::Requested);
+                        recorder_stop.get_or_insert(RecorderStop::for_lifecycle_reason("SIGTERM"));
                         arm_recorded_child_termination(
                             &mut session,
                             agent_pid,
@@ -13606,6 +13687,18 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             // None immediately forever. If we keep input_rx=Some(rx), the select! loop
                             // will spin on this branch and starve PTY processing + rendering.
                             input_rx = None;
+                        }
+                    }
+                    // `--initial-input` waits for the program to turn bracketed
+                    // paste on; tell it, from the screen this loop maintains.
+                    _ = initial_input_tick.tick(), if initial_input_paste_mode.is_some() => {
+                        if let Some(paste_mode) = &initial_input_paste_mode {
+                            if paste_mode.is_closed() {
+                                initial_input_paste_mode = None;
+                            } else if session.term_features().bracketed_paste_2004 {
+                                let _ = paste_mode.send(true);
+                                initial_input_paste_mode = None;
+                            }
                         }
                     }
                     // TUI injection (Agent Notification Channel M6): while the gate is
@@ -14244,7 +14337,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     }
                     _ = fusion_flush_tick.tick(), if session_watcher_active => {
                         if let Some(feed) = state_feed.as_mut() {
-                            let emitted = feed.step(&mut activity, |feed, now_ms| feed.tick(now_ms).into_iter().collect());
+                            let drained = session_file_event_rx.as_ref().is_none_or(|rx| rx.is_empty());
+                            let emitted = feed.step(&mut activity, |feed, now_ms| {
+                                let mut signals = feed.observe_followed(drained);
+                                signals.extend(feed.tick(now_ms));
+                                signals
+                            });
                             emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, emitted);
                         }
                         if use_settle_heuristic {
@@ -20716,6 +20814,11 @@ struct SessionStateFeed {
     publisher: ah_agent_activity::StatePublisher,
     /// When the clock last reached the tracker ([`Self::tick`]).
     last_tick_ms: u64,
+    /// The watcher's [`ah_agents::NativeSessionWatchPlan::main_transcript_followed`].
+    followed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the ledger's classes have been made known: once the watcher
+    /// follows the agent's main transcript (Session-Activity-States.md T0).
+    classes_observed: bool,
 }
 
 /// Names a file holding how many milliseconds the session-state clock runs
@@ -20745,17 +20848,24 @@ fn session_state_clock_ms() -> u64 {
 const SESSION_STATE_TICK_MS: u64 = 1_000;
 
 impl SessionStateFeed {
-    /// The feed of a launch whose watcher runs (OD-19 (c) otherwise).
-    fn for_launch(agent_software: Option<&str>, watcher_runs: bool) -> Option<Self> {
+    /// The feed of a launch whose watcher runs (OD-19 (c) otherwise), given
+    /// the watcher's flag that says it follows the agent's main transcript.
+    fn for_launch(
+        agent_software: Option<&str>,
+        followed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Option<Self> {
         let claude = agent_software
             .and_then(ah_agent_activity::declaration_for_software)
             .is_some_and(|declaration| declaration.agent == "claude-code");
-        (claude && watcher_runs).then(|| Self {
+        let followed = followed.filter(|_| claude)?;
+        Some(Self {
             ledger: ah_agent_activity::ClaudeTaskLedger::default(),
             publisher: ah_agent_activity::StatePublisher::new(
                 ah_agent_activity::StateSource::ClaudeTaskLedger,
             ),
             last_tick_ms: 0,
+            followed,
+            classes_observed: false,
         })
     }
 
@@ -20786,6 +20896,26 @@ impl SessionStateFeed {
         }
         self.last_tick_ms = now_ms;
         Some(ah_agent_activity::Signal::Tick { now_ms })
+    }
+
+    /// Once, the ledger's classes as known, when the watcher has come to
+    /// follow the agent's main transcript (Session-Activity-States.md T0)
+    /// and `drained`: the caller, the one that applies the watcher's events,
+    /// has applied every event it was sent (its receiver is empty), so no
+    /// line read before the watcher caught up is applied after. Until then
+    /// (no transcript taken, or the resumed one left in the pre-spawn
+    /// baseline) they stay unobservable, never empty.
+    fn observe_followed(&mut self, drained: bool) -> Vec<ah_agent_activity::Signal> {
+        if self.classes_observed
+            || !drained
+            || !self.followed.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Vec::new();
+        }
+        self.classes_observed = true;
+        vec![ah_agent_activity::Signal::ClassesObserved(
+            ah_agent_activity::ClaudeTaskLedger::observability(),
+        )]
     }
 
     /// What to emit for the record as it now stands.
@@ -21101,8 +21231,53 @@ mod activity_wiring_tests {
         assert_eq!(checkpoint_events(&mut publisher, &activity, 3_000).len(), 1);
     }
 
+    /// Session-Activity-States.md T0: the feed makes the ledger's classes
+    /// known only once the watcher's flag says it follows the agent's main
+    /// transcript and the caller has applied every event it was sent, and
+    /// only once; until then they stay unobservable. A launch without a
+    /// watcher plan has no feed.
+    #[test]
+    fn the_state_feed_observes_the_ledger_classes_once_the_transcript_is_followed() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        assert!(SessionStateFeed::for_launch(Some("claude"), None).is_none());
+        let followed = std::sync::Arc::new(AtomicBool::new(false));
+        let mut feed = SessionStateFeed::for_launch(Some("claude"), Some(followed.clone()))
+            .expect("Claude Code with a watcher has a feed");
+        let mut tracker =
+            ah_agent_activity::ActivityTracker::new(ah_agent_activity::Observability::none());
+        let observed = |signals: &[ah_agent_activity::Signal]| {
+            signals
+                .iter()
+                .filter(|signal| matches!(signal, ah_agent_activity::Signal::ClassesObserved(_)))
+                .count()
+        };
+        let signals = feed.observe_followed(true);
+        assert_eq!(observed(&signals), 0, "the watcher follows nothing yet");
+        signals.into_iter().for_each(|signal| tracker.apply(signal));
+        assert_eq!(
+            tracker.record().watchers,
+            ah_agent_activity::Observed::Unobservable
+        );
+
+        followed.store(true, Ordering::Relaxed);
+        assert_eq!(
+            observed(&feed.observe_followed(false)),
+            0,
+            "lines are still waiting to be applied"
+        );
+        let signals = feed.observe_followed(true);
+        assert_eq!(observed(&signals), 1, "followed: the classes become known");
+        signals.into_iter().for_each(|signal| tracker.apply(signal));
+        assert_eq!(
+            tracker.record().watchers,
+            ah_agent_activity::Observed::Known(Vec::new())
+        );
+        assert_eq!(observed(&feed.observe_followed(true)), 0, "only once");
+    }
+
     /// A hook boundary reaches the record of an agent without the state feed
     /// (codex, grok, ...): its turn ends and starts with the hooks.
+
     #[test]
     fn hook_boundary_moves_the_turn_without_a_state_feed() {
         let mut activity =

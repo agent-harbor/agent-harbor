@@ -707,6 +707,7 @@ impl AccountRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
     use serde_json::json;
     use std::io::Write;
     use std::process::Command;
@@ -730,7 +731,7 @@ mod tests {
         } else {
             ("which", "node")
         };
-        if let Ok(out) = Command::new(locator).arg(target).output() {
+        if let Ok(out) = Command::new(locator).arg(target).reliable_output() {
             if out.status.success() {
                 if let Some(line) = String::from_utf8_lossy(&out.stdout).lines().next() {
                     let candidate = std::path::PathBuf::from(line.trim());
@@ -742,7 +743,7 @@ mod tests {
         }
         // Fallback: bare-name probe. If the PATH resolves "node" for us we
         // let Command::new do the same resolution when we actually spawn.
-        if let Ok(out) = Command::new("node").arg("--version").output() {
+        if let Ok(out) = Command::new("node").arg("--version").reliable_output() {
             if out.status.success() {
                 return Some(std::path::PathBuf::from("node"));
             }
@@ -1060,7 +1061,7 @@ process.stdout.write(JSON.stringify(record));
             }
         }
         let output = cmd
-            .output()
+            .reliable_output()
             .unwrap_or_else(|err| panic!("run {} {}: {err}", node.display(), tsx_cli.display()));
         let mut log_file = std::fs::OpenOptions::new().append(true).open(&log).expect("open log");
         writeln!(log_file, "node={}", node.display()).unwrap();

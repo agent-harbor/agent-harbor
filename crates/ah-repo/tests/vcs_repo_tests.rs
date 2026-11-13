@@ -1,6 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use ah_process_output::ReliableOutput;
 use futures::StreamExt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -37,36 +38,36 @@ fn setup_git_repo() -> Result<(TempDir, TempDir), Box<dyn std::error::Error>> {
     std::process::Command::new("git")
         .args(["init", "--bare"])
         .current_dir(&remote_dir)
-        .output()?;
+        .reliable_output()?;
 
     // Initialize local repository
     std::process::Command::new("git")
         .args(["init", "-b", "main"])
         .current_dir(&repo_dir)
-        .output()?;
+        .reliable_output()?;
 
     // Configure git
     std::process::Command::new("git")
         .args(["config", "user.email", "test@example.com"])
         .current_dir(&repo_dir)
-        .output()?;
+        .reliable_output()?;
 
     std::process::Command::new("git")
         .args(["config", "user.name", "Test User"])
         .current_dir(&repo_dir)
-        .output()?;
+        .reliable_output()?;
 
     // Create initial file and commit
     fs::write(repo_dir.path().join("README.md"), "Initial content")?;
     std::process::Command::new("git")
         .args(["add", "README.md"])
         .current_dir(&repo_dir)
-        .output()?;
+        .reliable_output()?;
 
     std::process::Command::new("git")
         .args(["commit", "-m", "Initial commit"])
         .current_dir(&repo_dir)
-        .output()?;
+        .reliable_output()?;
 
     // Don't add remote for now to avoid potential issues
 
@@ -294,7 +295,7 @@ fn test_default_remote_http_url() {
             "https://github.com/user/repo.git",
         ])
         .current_dir(repo.path())
-        .output()
+        .reliable_output()
         .unwrap();
 
     let url = vcs_repo.default_remote_http_url().unwrap();
@@ -309,7 +310,7 @@ fn test_default_remote_http_url() {
             "git@github.com:user/repo.git",
         ])
         .current_dir(repo.path())
-        .output()
+        .reliable_output()
         .unwrap();
 
     let url = vcs_repo.default_remote_http_url().unwrap();
@@ -380,12 +381,12 @@ edition = "2021""#,
     std::process::Command::new("git")
         .args(["add", "."])
         .current_dir(repo.path())
-        .output()
+        .reliable_output()
         .unwrap();
     std::process::Command::new("git")
         .args(["commit", "-m", "Add source files"])
         .current_dir(repo.path())
-        .output()
+        .reliable_output()
         .unwrap();
 
     let mut stream = vcs_repo.stream_tracked_files().await.unwrap();
@@ -453,12 +454,12 @@ async fn test_stream_tracked_files_partial_collection() {
     std::process::Command::new("git")
         .args(["add", "."])
         .current_dir(repo.path())
-        .output()
+        .reliable_output()
         .unwrap();
     std::process::Command::new("git")
         .args(["commit", "-m", "Add test files"])
         .current_dir(repo.path())
-        .output()
+        .reliable_output()
         .unwrap();
 
     let mut stream = vcs_repo.stream_tracked_files().await.unwrap();
@@ -498,12 +499,12 @@ async fn test_stream_tracked_files_with_nested_dirs() {
     std::process::Command::new("git")
         .args(["add", "."])
         .current_dir(repo.path())
-        .output()
+        .reliable_output()
         .unwrap();
     std::process::Command::new("git")
         .args(["commit", "-m", "Add nested files"])
         .current_dir(repo.path())
-        .output()
+        .reliable_output()
         .unwrap();
 
     let stream = vcs_repo.stream_tracked_files().await.unwrap();
@@ -597,12 +598,12 @@ async fn test_stream_tracked_files_large_repo() {
     std::process::Command::new("git")
         .args(["add", "."])
         .current_dir(repo.path())
-        .output()
+        .reliable_output()
         .unwrap();
     std::process::Command::new("git")
         .args(["commit", "-m", "Add many files"])
         .current_dir(repo.path())
-        .output()
+        .reliable_output()
         .unwrap();
 
     let stream = vcs_repo.stream_tracked_files().await.unwrap();
@@ -636,12 +637,12 @@ async fn test_stream_tracked_files_concurrent_access() {
     std::process::Command::new("git")
         .args(["add", "."])
         .current_dir(repo.path())
-        .output()
+        .reliable_output()
         .unwrap();
     std::process::Command::new("git")
         .args(["commit", "-m", "Add files"])
         .current_dir(repo.path())
-        .output()
+        .reliable_output()
         .unwrap();
 
     // Test concurrent streaming
@@ -677,50 +678,50 @@ fn setup_git_repo_with_branches() -> Result<(TempDir, TempDir), Box<dyn std::err
     std::process::Command::new("git")
         .args(["checkout", "-b", "feature-branch"])
         .current_dir(repo.path())
-        .output()?;
+        .reliable_output()?;
 
     // Add a commit on feature branch
     fs::write(repo.path().join("feature.txt"), "feature content")?;
     std::process::Command::new("git")
         .args(["add", "feature.txt"])
         .current_dir(repo.path())
-        .output()?;
+        .reliable_output()?;
     std::process::Command::new("git")
         .args(["commit", "-m", "Feature commit"])
         .current_dir(repo.path())
-        .output()?;
+        .reliable_output()?;
 
     // Go back to main
     std::process::Command::new("git")
         .args(["checkout", "main"])
         .current_dir(repo.path())
-        .output()?;
+        .reliable_output()?;
 
     // Create another branch that will be merged
     std::process::Command::new("git")
         .args(["checkout", "-b", "merged-branch"])
         .current_dir(repo.path())
-        .output()?;
+        .reliable_output()?;
 
     fs::write(repo.path().join("merged.txt"), "merged content")?;
     std::process::Command::new("git")
         .args(["add", "merged.txt"])
         .current_dir(repo.path())
-        .output()?;
+        .reliable_output()?;
     std::process::Command::new("git")
         .args(["commit", "-m", "Merged branch commit"])
         .current_dir(repo.path())
-        .output()?;
+        .reliable_output()?;
 
     // Merge back to main
     std::process::Command::new("git")
         .args(["checkout", "main"])
         .current_dir(repo.path())
-        .output()?;
+        .reliable_output()?;
     std::process::Command::new("git")
         .args(["merge", "merged-branch", "--no-edit"])
         .current_dir(repo.path())
-        .output()?;
+        .reliable_output()?;
 
     Ok((temp_home, repo))
 }

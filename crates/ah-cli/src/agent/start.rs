@@ -5,6 +5,7 @@
 
 use crate::agent::launch_wait::LaunchWait;
 use crate::agent::launch_worktree::{GitWorktreeRemovedOnReturn, is_launch_owned_git_worktree};
+use ah_process_output::ReliableOutput;
 use clap::Args;
 use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
@@ -1941,7 +1942,7 @@ fn git_stdout_for_starting_point(workdir: &Path, args: &[&str]) -> Option<String
         .arg("-C")
         .arg(workdir)
         .args(args)
-        .output()
+        .reliable_output()
         .ok()
         .filter(|output| output.status.success())
         .and_then(|output| String::from_utf8(output.stdout).ok())
@@ -5467,7 +5468,8 @@ impl AgentStartArgs {
         tracing::debug!("Executing `ah branch create` command: {:?}", cmd);
 
         // Execute the command and capture output
-        let output = cmd.output().context("Failed to execute `ah branch create` command")?;
+        let output =
+            cmd.reliable_output().context("Failed to execute `ah branch create` command")?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -5997,7 +5999,7 @@ impl AgentStartArgs {
                 "{{.Config.WorkingDir}}",
                 image_ref,
             ])
-            .output()
+            .reliable_output()
             .ok()?;
         if !output.status.success() {
             return None;

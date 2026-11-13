@@ -50,6 +50,8 @@
 //! Every fixture value is invented; the test log records commands and
 //! outcomes with the login address replaced by `<redacted>`.
 
+use ah_process_output::ReliableOutput;
+use ah_process_output::ReliableWaitWithOutput;
 #[path = "common/env_snapshot.rs"]
 mod env_snapshot;
 
@@ -201,7 +203,7 @@ impl ClientHome {
 
     async fn run(&self, args: &[&str], log: &mut TestLog, secrets: &[String]) -> Output {
         let mut cmd = self.command(args);
-        let output = tokio::task::spawn_blocking(move || cmd.output())
+        let output = tokio::task::spawn_blocking(move || cmd.reliable_output())
             .await
             .expect("join")
             .expect("run ah");
@@ -744,7 +746,7 @@ async fn test_email_enrollment_mints_an_inbound_address() {
             "--json",
         ]);
         cmd.env_remove("AH_VAULT_PASSPHRASE");
-        tokio::task::spawn_blocking(move || cmd.output())
+        tokio::task::spawn_blocking(move || cmd.reliable_output())
             .await
             .expect("join")
             .expect("run ah")
@@ -1004,12 +1006,20 @@ async fn launch_claude_agent(home: &ClientHome, account: &str, provider_base: &s
             vec!["config", "user.name", "Test"],
             vec!["config", "commit.gpgsign", "false"],
         ] {
-            let out = Command::new("git").args(&args).current_dir(&work).output().expect("git");
+            let out = Command::new("git")
+                .args(&args)
+                .current_dir(&work)
+                .reliable_output()
+                .expect("git");
             assert!(out.status.success(), "git {args:?}");
         }
         std::fs::write(work.join("README.md"), "scratch\n").unwrap();
         for args in [vec!["add", "."], vec!["commit", "-q", "-m", "init"]] {
-            let out = Command::new("git").args(&args).current_dir(&work).output().expect("git");
+            let out = Command::new("git")
+                .args(&args)
+                .current_dir(&work)
+                .reliable_output()
+                .expect("git");
             assert!(out.status.success(), "git {args:?}");
         }
     }
@@ -1038,7 +1048,7 @@ async fn launch_claude_agent(home: &ClientHome, account: &str, provider_base: &s
         .env("AH_LOG_LEVEL", "error")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let output = tokio::task::spawn_blocking(move || cmd.output())
+    let output = tokio::task::spawn_blocking(move || cmd.reliable_output())
         .await
         .expect("join")
         .expect("run ah agent start");
@@ -1537,7 +1547,7 @@ async fn test_scenario_two_enrolled_factors_sign_in_and_reach_the_agent_launch()
         use std::io::Write as _;
         let mut child = mint.spawn().expect("spawn ah credentials mint");
         child.stdin.take().expect("stdin").write_all(line.as_bytes()).expect("write");
-        child.wait_with_output().expect("wait")
+        child.reliable_wait_with_output().expect("wait")
     })
     .await
     .expect("join");

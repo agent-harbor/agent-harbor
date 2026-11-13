@@ -76,6 +76,7 @@ use std::time::{Duration, Instant};
 
 use ah_domain_types::{SESSION_EXECUTION_PROFILE_CHANGED_EVENT, SessionExecutionProfileChanged};
 use ah_local_db::SessionEpochStore;
+use ah_process_output::ReliableOutput;
 use ah_rest_api_contract::SessionEvent;
 use ah_rest_server::ahr_events::{events_ahr_path, reconstruct_session_events};
 
@@ -491,7 +492,7 @@ impl Lab {
             .args(["--working-copy", "in-place", "--cwd"])
             .arg(&self.repo)
             .arg(PROMPT)
-            .output()
+            .reliable_output()
             .expect("run ah claude --detach");
         self.log.output("ah claude --detach", &output);
         assert!(
@@ -531,7 +532,7 @@ impl Lab {
         let output = self
             .ah()
             .args(["upgrade", "status", "--json"])
-            .output()
+            .reliable_output()
             .expect("run ah upgrade status");
         assert!(
             output.status.success(),
@@ -637,7 +638,7 @@ impl Lab {
         let output = self
             .ah()
             .args(["session", "show", &self.session])
-            .output()
+            .reliable_output()
             .expect("run ah session show");
         String::from_utf8_lossy(&output.stdout)
             .lines()
@@ -830,7 +831,7 @@ async fn eager_upgrade_resumes_conversation_claude() {
     let prompt = lab
         .ah()
         .args(["session", "prompt", &lab.session, "--message", "third task"])
-        .output()
+        .reliable_output()
         .expect("run ah session prompt");
     assert!(
         prompt.status.success(),
@@ -949,7 +950,7 @@ async fn eager_upgrade_resumes_conversation_claude() {
     let prompt = lab
         .ah()
         .args(["session", "prompt", &lab.session, "--message", "/exit"])
-        .output()
+        .reliable_output()
         .expect("run ah session prompt");
     assert!(
         prompt.status.success(),
@@ -1081,7 +1082,7 @@ async fn eager_upgrade_rolls_back_when_the_new_agent_cannot_resume() {
             "--message",
             "after the rollback",
         ])
-        .output()
+        .reliable_output()
         .expect("run ah session prompt");
     assert!(
         prompt.status.success(),

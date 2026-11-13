@@ -64,9 +64,9 @@ use crate::view_model::task_entry::{
 };
 use crate::view_model::{
     AgentActivityRow, ButtonStyle, ButtonViewModel, DraftSaveState, FilterControl, ModalState,
-    SearchMode, TaskCardType, TaskEntryControlsViewModel, TaskEntryViewModel,
-    TaskExecutionFocusState, TaskExecutionInfoViewModel, TaskExecutionViewModel,
-    TaskMetadataViewModel,
+    PickerHit, PickerInput, PickerOutcome, SearchMode, TaskCardType, TaskEntryControlsViewModel,
+    TaskEntryViewModel, TaskExecutionFocusState, TaskExecutionInfoViewModel,
+    TaskExecutionViewModel, TaskMetadataViewModel,
 };
 use ah_core::agent_executor::{AgentExecutor, ah_full_path};
 use ah_core::branches_enumerator::BranchesEnumerator;
@@ -79,6 +79,7 @@ use ah_domain_types::{
     DEFAULT_ALLOW_NETWORK, DEFAULT_OUTPUT_FORMAT_STR, DEFAULT_RECORD_OUTPUT, DeliveryStatus,
     DraftTask, TaskExecution, TaskInfo, TaskState,
 };
+use ah_process_output::ReliableOutput;
 use ah_workflows::WorkspaceWorkflowsEnumerator;
 use chrono;
 use crossbeam_channel::Sender as UiSender;
@@ -96,7 +97,7 @@ use uuid;
 /// Type alias for repository data returned from async loading:
 /// A tuple of (display names, display-to-info mapping where info = (actual_name, id), raw repos).
 /// The display string is used in the modal, while actual_name is the real repo path/name.
-/// The raw repositories are used for the specialized RepositorySelectorViewModel.
+/// The raw repositories are the items of the repository dialog's picker.
 type RepositoryLoadResult = (
     Vec<String>,
     std::collections::HashMap<String, (String, String)>,
@@ -573,59 +574,228 @@ impl ViewModel {
         false
     }
 
-    /// Update filtered options for search modals (repository/branch search)
-    #[allow(dead_code)] // Unified search modal filtering retained; may replace duplicated logic below.
-    fn update_search_modal_filtered_options(&mut self, modal: &mut ModalViewModel) {
-        let all_options: &[String] = match self.modal_state {
-            ModalState::RepositorySearch => &self.available_repositories,
-            ModalState::BranchSearch => {
-                // Extract branch names from rich branch data for legacy modal interface
-                self.branch_names_cache.get_or_insert_with(|| {
-                    self.available_branches.iter().map(|b| b.name.clone()).collect()
-                });
-                self.branch_names_cache.as_ref().unwrap()
+    /// The repository dialog's picker over the loaded repositories
+    /// (`specs/Task-Entry-TUI-PRD.md` §6.3.1): the draft's current repository is
+    /// marked, the rest is in the default order.
+    fn build_repository_picker(&self) -> crate::view_model::PickerViewModel {
+        let current_repo_id =
+            self.get_focused_draft_card().and_then(|card| card.repository_id.clone());
+        crate::view_model::repository_picker_from_repositories(
+            &self.raw_repositories,
+            current_repo_id.as_deref(),
+        )
+    }
+
+    /// The branch dialog's picker over the loaded branches
+    /// (`specs/Task-Entry-TUI-PRD.md` §6.3.2). In `in-place` working copy mode
+    /// the agent works directly on the repository, so every branch but the
+    /// checked-out one is listed disabled, with the reason.
+    fn build_branch_picker(&self) -> crate::view_model::PickerViewModel {
+        let draft = self.get_focused_draft_card();
+        let repo_path = draft.map(|card| card.repository.clone()).unwrap_or_default();
+        let current_branch = draft.map(|card| card.branch.clone()).unwrap_or_default();
+
+        // The working copy mode comes from the draft card's advanced options, or
+        // from the defaults the Launch Options modal would show ("in-place").
+        let working_copy_mode: String = draft
+            .and_then(|card| card.advanced_options.as_ref())
+            .map(|opts| opts.working_copy_mode.clone())
+            .unwrap_or_else(|| AdvancedLaunchOptions::default().working_copy_mode);
+        tracing::debug!(
+            "BranchSearch modal: working_copy_mode={}",
+            working_copy_mode
+        );
+
+        let restriction = if working_copy_mode == "in-place" {
+            crate::view_model::BranchRestriction::InPlace {
+                checked_out: (!current_branch.is_empty()).then_some(current_branch),
             }
-            ModalState::ModelSearch => {
-                // For model search, we need to convert ModelInfo to display names
-                self.model_display_names_cache.get_or_insert_with(|| {
-                    self.available_models.iter().map(|m| m.display_name()).collect()
-                });
-                self.model_display_names_cache.as_ref().unwrap()
+        } else {
+            crate::view_model::BranchRestriction::None
+        };
+        crate::view_model::branch_picker_from_domain_branches(
+            &self.available_branches,
+            (!repo_path.is_empty()).then_some(repo_path.as_str()),
+            &restriction,
+        )
+    }
+
+    /// The picker's focus and list keys for the agent multi-selector
+    /// (`specs/TUI-PRD.md` TPK-AREQ3: "the filter, list keys and mouse come from
+    /// the picker; the counts and checkboxes are the instance's").
+    ///
+    /// The selector keeps its own rows (agent groups, counts), so this handles
+    /// only the inputs that are the picker's and not already the selector's:
+    /// Tab (focus), `j`, `k` and `/` on the list, and PageUp, PageDown, Home and
+    /// End. Returns `None` for every other input, and when the selector is not
+    /// the open modal.
+    fn handle_agent_selector_input(&mut self, input: PickerInput) -> Option<bool> {
+        use crate::view_model::PickerFocus;
+
+        let modal = self.active_modal.as_mut()?;
+        if !matches!(modal.modal_type, ModalType::AgentSelection { .. }) {
+            return None;
+        }
+        let on_list = self.agent_selector_focus == PickerFocus::List;
+
+        // Rows that are models, not group headers, by index in the visible list.
+        let option_rows: Vec<usize> = modal
+            .filtered_options
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, opt)| matches!(opt, FilteredOption::Option { .. }).then_some(idx))
+            .collect();
+        let page = crate::view_model::DEFAULT_PAGE_SIZE;
+
+        // The row a movement lands on, or `None` for no movement.
+        let target = |current: usize, step: i64| -> Option<usize> {
+            let last = modal.filtered_options.len().checked_sub(1)?;
+            let wanted = (current as i64 + step).clamp(0, last as i64) as usize;
+            // A page lands on a model: the nearest one in the direction of travel.
+            let landed = if step >= 0 {
+                option_rows.iter().find(|&&row| row >= wanted).or(option_rows.last())
+            } else {
+                option_rows.iter().rev().find(|&&row| row <= wanted).or(option_rows.first())
+            };
+            landed.copied()
+        };
+        let moved_to = match input {
+            PickerInput::ToggleFocus => {
+                self.agent_selector_focus = if on_list {
+                    PickerFocus::Filter
+                } else {
+                    PickerFocus::List
+                };
+                self.needs_redraw = true;
+                return Some(true);
             }
-            _ => &[],
+            PickerInput::Char('/') if on_list => {
+                self.agent_selector_focus = PickerFocus::Filter;
+                self.needs_redraw = true;
+                return Some(true);
+            }
+            // The list takes no other character and no Backspace; they are not
+            // text for the filter box (TPK-AREQ3).
+            PickerInput::Char(c) if on_list && !matches!(c, 'j' | 'k') => return Some(true),
+            PickerInput::Backspace if on_list => return Some(true),
+            PickerInput::Char('j') if on_list => {
+                target(modal.selected_index, 1).filter(|&row| row != modal.selected_index)
+            }
+            PickerInput::Char('k') if on_list => {
+                target(modal.selected_index, -1).filter(|&row| row != modal.selected_index)
+            }
+            PickerInput::PageUp => target(modal.selected_index, -(page as i64)),
+            PickerInput::PageDown => target(modal.selected_index, page as i64),
+            PickerInput::Home => option_rows.first().copied(),
+            PickerInput::End => option_rows.last().copied(),
+            _ => return None,
         };
 
-        let query = modal.input_value.to_lowercase();
-        let mut filtered: Vec<FilteredOption> = all_options
-            .iter()
-            .filter(|option| {
-                if query.is_empty() {
-                    true // Show all options when no query
-                } else {
-                    option.to_lowercase().contains(&query)
+        if let Some(row) = moved_to {
+            modal.selected_index = row;
+            for (idx, option) in modal.filtered_options.iter_mut().enumerate() {
+                if let FilteredOption::Option { selected, .. } = option {
+                    *selected = idx == row;
                 }
-            })
-            .cloned()
-            .map(|opt| FilteredOption::Option {
-                text: opt,
-                selected: false,
-                original_index: None,
-            })
-            .collect();
-
-        // Reset selected index if it's out of bounds
-        if modal.selected_index >= filtered.len() && !filtered.is_empty() {
-            modal.selected_index = 0;
-        }
-
-        // Mark the selected option
-        if !filtered.is_empty() && modal.selected_index < filtered.len() {
-            if let FilteredOption::Option { selected, .. } = &mut filtered[modal.selected_index] {
-                *selected = true;
             }
+            self.needs_redraw = true;
         }
+        Some(true)
+    }
 
-        modal.filtered_options = filtered;
+    /// The picker of the open repository or branch dialog, if one is open.
+    fn picker_dialog_mut(&mut self) -> Option<&mut crate::view_model::PickerViewModel> {
+        match self.modal_state {
+            ModalState::RepositorySearch => self.repository_selector.as_mut(),
+            ModalState::BranchSearch => self.branch_selector.as_mut(),
+            _ => None,
+        }
+    }
+
+    /// Give `input` to the open repository or branch dialog's picker, which owns
+    /// the filter, the highlight, the keys and the mouse of those dialogs
+    /// (TPK-AREQ1 to TPK-AREQ4).
+    ///
+    /// Returns `None` when no such dialog is open, or when the picker has nothing
+    /// to do with a list input because it has no rows (the operator typed a
+    /// filesystem path or a branch name that is not in the list): the caller
+    /// then handles the input as typed text. Otherwise returns whether the input
+    /// was handled.
+    fn handle_picker_input(&mut self, input: PickerInput) -> Option<bool> {
+        if self.modal_state == ModalState::ModelSearch {
+            return self.handle_agent_selector_input(input);
+        }
+        let picker = self.picker_dialog_mut()?;
+        let filter_before = picker.filter().to_string();
+        let outcome = picker.handle(input);
+        let filter_after = picker.filter().to_string();
+        let highlight = picker.highlight();
+
+        match outcome {
+            PickerOutcome::Ignored => {
+                // A character the list focus does not take is consumed; list
+                // movement and Enter on an empty list are left to the caller.
+                return matches!(
+                    input,
+                    PickerInput::Char(_) | PickerInput::Backspace | PickerInput::ClearFilter
+                )
+                .then_some(true);
+            }
+            PickerOutcome::Updated => {
+                if filter_before != filter_after {
+                    // Keep the typed text beside the picker current: Enter on a
+                    // path or a branch name that is not in the list applies it.
+                    if let Some(modal) = self.active_modal.as_mut() {
+                        modal.input_value = filter_after;
+                    }
+                    let _ = self.refresh_active_search_modal_options();
+                } else if let Some(modal) = self.active_modal.as_mut() {
+                    modal.selected_index = highlight;
+                }
+            }
+            // Nothing is chosen and the dialog stays open.
+            PickerOutcome::Refused => {}
+            PickerOutcome::Chosen(id) => self.apply_picker_choice(&id),
+            PickerOutcome::Closed => {
+                self.handle_dismiss_overlay();
+            }
+            PickerOutcome::HeaderAction => self.open_modal(ModalState::BranchCreation),
+        }
+        self.needs_redraw = true;
+        Some(true)
+    }
+
+    /// Apply the item a picker dialog returned: the repository or the branch
+    /// becomes the draft's, and the dialog closes.
+    fn apply_picker_choice(&mut self, id: &str) {
+        let selection = match self.modal_state {
+            ModalState::RepositorySearch => {
+                // The catalog maps display strings to (path, id); selecting by
+                // the repository's id or path finds the string the rest of the
+                // selection code expects.
+                let full_path = self
+                    .raw_repositories
+                    .iter()
+                    .find(|repo| repo.id == id)
+                    .map(|repo| repo.path.clone());
+                self.repository_display_to_info
+                    .iter()
+                    .find(|(_, (path, repo_id))| {
+                        repo_id == id || full_path.as_deref() == Some(path.as_str())
+                    })
+                    .map(|(display, _)| display.clone())
+                    .or(full_path)
+                    .unwrap_or_else(|| id.to_string())
+            }
+            // A branch's id is its name.
+            _ => id.to_string(),
+        };
+        self.apply_modal_selection(
+            ModalType::Search {
+                placeholder: String::new(),
+            },
+            selection,
+        );
     }
 
     fn refresh_active_search_modal_options(&mut self) -> bool {
@@ -647,7 +817,7 @@ impl ViewModel {
             return false;
         }
 
-        // Extract branch names from rich branch data for the legacy modal interface
+        // The branch names beside the picker: candidates for a typed branch name
         let branch_names = self.branch_names_cache.get_or_insert_with(|| {
             self.available_branches.iter().map(|b| b.name.clone()).collect()
         });
@@ -671,31 +841,47 @@ impl ViewModel {
             group_states,
         } = &mut modal.modal_type
         {
-            let query = modal.input_value.to_lowercase();
+            // The filter is the picker's (TPK-AREQ2): one matcher, substring
+            // before subsequence, equal ranks keep the catalog's order. Models
+            // with a non-zero count stay listed below the matches even when the
+            // filter hides them, as the spec's pinned items.
+            let query = modal.input_value.clone();
             let mut filtered: Vec<FilteredOption> = Vec::new();
 
-            // Build grouped list: group label -> models in that group that should be visible
+            // Build grouped list: group label -> models in that group that should be
+            // visible, each with the rank of its match (`None`: kept for its count).
+            type Rank = Option<crate::view_model::MatchRank>;
             let mut grouped: std::collections::BTreeMap<
                 String,
-                Vec<(usize, &AgentSelectionViewModel)>,
+                Vec<(usize, &AgentSelectionViewModel, Rank)>,
             > = std::collections::BTreeMap::new();
 
             for (i, opt) in options.iter().enumerate() {
-                let name_lc = opt.name.to_lowercase();
-                let matches_query = query.is_empty() || name_lc.contains(&query);
+                let rank: Rank = if query.is_empty() {
+                    None
+                } else {
+                    crate::view_model::fuzzy_match(&opt.name, &query).map(|m| m.rank())
+                };
+                let matches_query = query.is_empty() || rank.is_some();
                 let include_non_matching_selected =
                     !query.is_empty() && !matches_query && opt.count > 0;
 
                 if matches_query || include_non_matching_selected {
-                    grouped.entry(opt.group_label.clone()).or_default().push((i, opt));
+                    grouped.entry(opt.group_label.clone()).or_default().push((i, opt, rank));
                 }
             }
 
             // If nothing matched and there is no selection, fall back to showing all models
             if grouped.is_empty() && query.is_empty() {
                 for (i, opt) in options.iter().enumerate() {
-                    grouped.entry(opt.group_label.clone()).or_default().push((i, opt));
+                    grouped.entry(opt.group_label.clone()).or_default().push((i, opt, None));
                 }
+            }
+
+            // Best match first within a group; a stable sort keeps the catalog's
+            // order among equal ranks, and `None` (kept for its count) sorts last.
+            for items in grouped.values_mut() {
+                items.sort_by(|a, b| b.2.cmp(&a.2));
             }
 
             // Construct the filtered options with group headers and indented children.
@@ -711,7 +897,7 @@ impl ViewModel {
                 });
 
                 if expanded {
-                    for (i, opt) in items {
+                    for (i, opt, _) in items {
                         filtered.push(FilteredOption::Option {
                             // Indent children under the group header for a tree-like
                             // appearance; count is rendered separately in the view.
@@ -766,76 +952,16 @@ impl ViewModel {
             return false;
         }
 
-        // Handle navigation for the specialized RepositorySelectorViewModel.
-        // When the selector has matches, navigate within those. When empty
-        // (e.g., user typed a filesystem path), fall through to the old
-        // active_modal.filtered_options navigation for directory suggestions.
-        if self.modal_state == ModalState::RepositorySearch {
-            if let Some(repo_selector) = self.repository_selector.as_mut() {
-                let count = repo_selector.filtered_repositories.len();
-                if count > 0 {
-                    match direction {
-                        NavigationDirection::Next => {
-                            repo_selector.selected_index =
-                                (repo_selector.selected_index + 1) % count;
-                        }
-                        NavigationDirection::Previous => {
-                            if repo_selector.selected_index == 0 {
-                                repo_selector.selected_index = count - 1;
-                            } else {
-                                repo_selector.selected_index -= 1;
-                            }
-                        }
-                    }
-                    // Update is_selected flag on display items
-                    for (idx, item) in repo_selector.filtered_repositories.iter_mut().enumerate() {
-                        item.is_selected = idx == repo_selector.selected_index;
-                    }
-
-                    // Sync the selected_index to active_modal for backwards compatibility
-                    // with tests and other code that checks active_modal.selected_index
-                    if let Some(modal) = self.active_modal.as_mut() {
-                        modal.selected_index = repo_selector.selected_index;
-                    }
-
-                    self.needs_redraw = true;
-                    return true;
-                }
-                // count == 0: fall through to active_modal navigation below
-            }
-        }
-
-        // Handle navigation for the specialized BranchSelectorViewModel.
-        // Same fallthrough logic as repository selector above.
-        if self.modal_state == ModalState::BranchSearch {
-            if let Some(branch_selector) = self.branch_selector.as_mut() {
-                let count = branch_selector.filtered_branches.len();
-                if count > 0 {
-                    match direction {
-                        NavigationDirection::Next => {
-                            branch_selector.selected_index =
-                                (branch_selector.selected_index + 1) % count;
-                        }
-                        NavigationDirection::Previous => {
-                            if branch_selector.selected_index == 0 {
-                                branch_selector.selected_index = count - 1;
-                            } else {
-                                branch_selector.selected_index -= 1;
-                            }
-                        }
-                    }
-
-                    // Sync the selected_index to active_modal for backwards compatibility
-                    // with tests and other code that checks active_modal.selected_index
-                    if let Some(modal) = self.active_modal.as_mut() {
-                        modal.selected_index = branch_selector.selected_index;
-                    }
-
-                    self.needs_redraw = true;
-                    return true;
-                }
-                // count == 0: fall through to active_modal navigation below
-            }
+        // The repository and branch dialogs are pickers (TPK-AREQ1): the arrows
+        // move their highlight. When the picker has no rows (for example the
+        // operator typed a filesystem path) the generic navigation below walks
+        // the directory suggestions instead.
+        let picker_input = match direction {
+            NavigationDirection::Next => PickerInput::Down,
+            NavigationDirection::Previous => PickerInput::Up,
+        };
+        if let Some(handled) = self.handle_picker_input(picker_input) {
+            return handled;
         }
 
         let Some(modal) = self.active_modal.as_mut() else {
@@ -1132,121 +1258,6 @@ impl ViewModel {
         handled
     }
 
-    #[allow(dead_code)] // Superseded by specialized filtering; kept for consolidation later.
-    fn update_modal_filtered_options(&mut self, modal: &mut ModalViewModel) {
-        match &modal.modal_type {
-            ModalType::Search { .. } => {
-                // Get all available options based on modal state
-                let all_options: &[String] = match self.modal_state {
-                    ModalState::RepositorySearch => &self.available_repositories,
-                    ModalState::BranchSearch => {
-                        // Extract branch names from rich branch data for legacy modal interface
-                        self.branch_names_cache.get_or_insert_with(|| {
-                            self.available_branches.iter().map(|b| b.name.clone()).collect()
-                        });
-                        self.branch_names_cache.as_ref().unwrap()
-                    }
-                    ModalState::ModelSearch => {
-                        // For model search, we need to convert ModelInfo to display names
-                        // This is a temporary allocation - in the future we might want to cache this
-                        self.model_display_names_cache.get_or_insert_with(|| {
-                            self.available_models.iter().map(|m| m.display_name()).collect()
-                        });
-                        self.model_display_names_cache.as_ref().unwrap()
-                    }
-                    _ => &[],
-                };
-
-                // Filter options based on input value (case-insensitive fuzzy match)
-                let query = modal.input_value.to_lowercase();
-                let mut filtered: Vec<FilteredOption> = all_options
-                    .iter()
-                    .filter(|option| {
-                        if query.is_empty() {
-                            true // Show all options when no query
-                        } else {
-                            option.to_lowercase().contains(&query)
-                        }
-                    })
-                    .cloned()
-                    .map(|opt| FilteredOption::Option {
-                        text: opt,
-                        selected: false,
-                        original_index: None,
-                    })
-                    .collect();
-
-                // Reset selected index if it's out of bounds
-                if modal.selected_index >= filtered.len() && !filtered.is_empty() {
-                    modal.selected_index = 0;
-                }
-
-                // Mark the selected option
-                if !filtered.is_empty() && modal.selected_index < filtered.len() {
-                    if let FilteredOption::Option { selected, .. } =
-                        &mut filtered[modal.selected_index]
-                    {
-                        *selected = true;
-                    }
-                }
-
-                modal.filtered_options = filtered;
-            }
-            ModalType::AgentSelection { options, .. } => {
-                // For model selection, filter the available model options
-                let query = modal.input_value.to_lowercase();
-                let mut filtered: Vec<FilteredOption> = options
-                    .iter()
-                    .enumerate()
-                    .filter(|(_i, option)| {
-                        if query.is_empty() {
-                            true // Show all options when no query
-                        } else {
-                            option.name.to_lowercase().contains(&query)
-                        }
-                    })
-                    .map(|(i, opt)| FilteredOption::Option {
-                        text: format!("{} (x{})", opt.name, opt.count),
-                        selected: false,
-                        original_index: Some(i),
-                    })
-                    .collect();
-
-                // Reset selected index if it's out of bounds
-                if modal.selected_index >= filtered.len() && !filtered.is_empty() {
-                    modal.selected_index = 0;
-                }
-
-                // Mark the selected option
-                if !filtered.is_empty() && modal.selected_index < filtered.len() {
-                    if let FilteredOption::Option { selected, .. } =
-                        &mut filtered[modal.selected_index]
-                    {
-                        *selected = true;
-                    }
-                }
-
-                modal.filtered_options = filtered;
-            }
-            ModalType::Settings { .. } => {
-                // Settings don't have filtered options based on input
-                modal.filtered_options = Vec::new();
-            }
-            ModalType::LaunchOptions { .. } => {
-                // Launch options don't have filtered options based on input
-                // The options are static
-            }
-            ModalType::EnumSelection { .. } => {
-                // Enum selection doesn't use filtered_options
-            }
-            ModalType::TaskInfo => {
-                // Task info modals are read-only; they don't use filtered options
-            }
-            // Wave D: Scheduled Tasks adoption — the embedded view
-            // manages its own row list; no filter operation here.
-            ModalType::ScheduledTasks { .. } => {}
-        }
-    }
     /// Navigate to the next focusable control
     pub fn focus_next_control(&mut self) -> bool {
         // Implement PRD-compliant tab navigation for draft cards
@@ -1307,45 +1318,10 @@ impl ViewModel {
 
     /// Handle character input in focused text areas
     pub fn handle_char_input(&mut self, ch: char) -> bool {
-        // Handle specialized RepositorySelectorViewModel input
-        if self.modal_state == ModalState::RepositorySearch {
-            if let Some(repo_selector) = self.repository_selector.as_mut() {
-                // Build new query with the typed character
-                let new_query = format!("{}{}", repo_selector.search_query, ch);
-                repo_selector.set_search_query(&new_query);
-
-                // Sync the search query to active_modal.input_value and refresh
-                // filtered_options so the fallback paths (filesystem path entry,
-                // directory suggestions) remain functional when the specialized
-                // selector has no matches.
-                if let Some(modal) = self.active_modal.as_mut() {
-                    modal.input_value = new_query;
-                }
-                let _ = self.refresh_active_search_modal_options();
-
-                self.needs_redraw = true;
-                return true;
-            }
-        }
-
-        // Handle specialized BranchSelectorViewModel input
-        if self.modal_state == ModalState::BranchSearch {
-            if let Some(branch_selector) = self.branch_selector.as_mut() {
-                // Build new query with the typed character
-                let new_query = format!("{}{}", branch_selector.search_query, ch);
-                branch_selector.set_search_query(&new_query);
-
-                // Sync the search query to active_modal.input_value and refresh
-                // filtered_options so the free-text branch entry fallback works
-                // when the specialized selector has no matches.
-                if let Some(modal) = self.active_modal.as_mut() {
-                    modal.input_value = new_query;
-                }
-                let _ = self.refresh_active_search_modal_options();
-
-                self.needs_redraw = true;
-                return true;
-            }
+        // The repository and branch dialogs are pickers: the character is the
+        // filter's text, or a list key while the list has focus (TPK-AREQ3).
+        if let Some(handled) = self.handle_picker_input(PickerInput::Char(ch)) {
+            return handled;
         }
 
         // Handle modal input when a modal is active
@@ -1367,6 +1343,13 @@ impl ViewModel {
                     }
                 }
                 ModalType::AgentSelection { .. } => {
+                    // With focus on the list the character is a list key, not text.
+                    if self.agent_selector_focus == crate::view_model::PickerFocus::List {
+                        let _ = modal;
+                        return self
+                            .handle_agent_selector_input(PickerInput::Char(ch))
+                            .unwrap_or(false);
+                    }
                     // Model selection modals use the same tree-style filtering as other
                     // operations; update the tree whenever the query changes.
                     modal.input_value.push(ch);
@@ -1508,42 +1491,9 @@ impl ViewModel {
 
     /// Handle backspace in focused text areas and modals
     pub fn handle_backspace(&mut self) -> bool {
-        // Handle backspace for the specialized RepositorySelectorViewModel
-        if self.modal_state == ModalState::RepositorySearch {
-            if let Some(repo_selector) = self.repository_selector.as_mut() {
-                if !repo_selector.search_query.is_empty() {
-                    let mut new_query = repo_selector.search_query.clone();
-                    new_query.pop();
-                    repo_selector.set_search_query(&new_query);
-
-                    if let Some(modal) = self.active_modal.as_mut() {
-                        modal.input_value = new_query;
-                    }
-                    let _ = self.refresh_active_search_modal_options();
-
-                    self.needs_redraw = true;
-                    return true;
-                }
-            }
-        }
-
-        // Handle backspace for the specialized BranchSelectorViewModel
-        if self.modal_state == ModalState::BranchSearch {
-            if let Some(branch_selector) = self.branch_selector.as_mut() {
-                if !branch_selector.search_query.is_empty() {
-                    let mut new_query = branch_selector.search_query.clone();
-                    new_query.pop();
-                    branch_selector.set_search_query(&new_query);
-
-                    if let Some(modal) = self.active_modal.as_mut() {
-                        modal.input_value = new_query;
-                    }
-                    let _ = self.refresh_active_search_modal_options();
-
-                    self.needs_redraw = true;
-                    return true;
-                }
-            }
+        // The repository and branch dialogs are pickers.
+        if let Some(handled) = self.handle_picker_input(PickerInput::Backspace) {
+            return handled;
         }
 
         // Handle modal backspace when a modal is active
@@ -1567,6 +1517,10 @@ impl ViewModel {
                     }
                 }
                 ModalType::AgentSelection { .. } => {
+                    // With focus on the list Backspace is not text.
+                    if self.agent_selector_focus == crate::view_model::PickerFocus::List {
+                        return true;
+                    }
                     // For model selection modals, remove last character from input value
                     if !modal.input_value.is_empty() {
                         modal.input_value.pop();
@@ -2835,7 +2789,7 @@ impl ViewModel {
         let tmux_stdout = |args: &[&str]| -> Result<String, String> {
             let output = Self::tmux_command()
                 .args(args)
-                .output()
+                .reliable_output()
                 .map_err(|err| format!("Failed to execute tmux {}: {}", args.join(" "), err))?;
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -2855,7 +2809,7 @@ impl ViewModel {
         let tmux_ok = |args: &[&str]| -> Result<(), String> {
             let output = Self::tmux_command()
                 .args(args)
-                .output()
+                .reliable_output()
                 .map_err(|err| format!("Failed to execute tmux {}: {}", args.join(" "), err))?;
             if !output.status.success() {
                 let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -2879,7 +2833,7 @@ impl ViewModel {
             }
             let output = Self::tmux_command()
                 .args(["switch-client", "-t", session])
-                .output()
+                .reliable_output()
                 .map_err(|err| {
                     format!(
                         "Failed to execute tmux switch-client -t {}: {}",
@@ -2993,8 +2947,9 @@ impl ViewModel {
         };
 
         let window_prefix = format!("ah-task-{}", task_id);
-        let list_output =
-            Self::tmux_command().args(["list-windows", "-a", "-F", "#S:#I:#W"]).output();
+        let list_output = Self::tmux_command()
+            .args(["list-windows", "-a", "-F", "#S:#I:#W"])
+            .reliable_output();
 
         let list_output = match list_output {
             Ok(output) => output,
@@ -3055,8 +3010,9 @@ impl ViewModel {
             // and agent panes may live in different tmux sessions (dashboard in
             // "agent-harbor", agents in "ah"). `switch-client -t session:window`
             // handles both cross-session and same-session navigation.
-            let switch_output =
-                Self::tmux_command().args(["switch-client", "-t", &target_window]).output();
+            let switch_output = Self::tmux_command()
+                .args(["switch-client", "-t", &target_window])
+                .reliable_output();
 
             match switch_output {
                 Ok(output) if output.status.success() => {
@@ -3173,7 +3129,7 @@ impl ViewModel {
                 "-F",
                 "#{pane_id}\t#{session_name}:#{window_index}\t#{pane_title}\t#{pane_start_command}\t#{@ah_task_id}\t#{@ah_session_id}",
             ])
-            .output();
+            .reliable_output();
 
         let panes_output = match panes_output {
             Ok(output) => output,
@@ -3289,7 +3245,7 @@ impl ViewModel {
                                     "--viewer",
                                     &path_str,
                                 ])
-                                .output();
+                                .reliable_output();
                             match result {
                                 Ok(output) if output.status.success() => {
                                     self.status_bar.status_message =
@@ -3345,8 +3301,9 @@ impl ViewModel {
 
         // Use `switch-client` for consistency — it handles both cross-session
         // and same-session navigation in a single call.
-        let switch_output =
-            Self::tmux_command().args(["switch-client", "-t", &window_target]).output();
+        let switch_output = Self::tmux_command()
+            .args(["switch-client", "-t", &window_target])
+            .reliable_output();
 
         match switch_output {
             Ok(output) if output.status.success() => {
@@ -3361,7 +3318,7 @@ impl ViewModel {
                 }
 
                 let select_output =
-                    Self::tmux_command().args(["select-pane", "-t", &pane_id]).output();
+                    Self::tmux_command().args(["select-pane", "-t", &pane_id]).reliable_output();
 
                 match select_output {
                     Ok(output) if output.status.success() => {
@@ -3477,7 +3434,7 @@ impl ViewModel {
 
         let output = Self::tmux_command()
             .args(["display-message", "-pt", &pane_id, "#{pane_active}"])
-            .output();
+            .reliable_output();
 
         match output {
             Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim() == "1",
@@ -3486,11 +3443,13 @@ impl ViewModel {
     }
 
     fn list_tmux_windows() -> Vec<(String, String)> {
-        let output =
-            match Self::tmux_command().args(["list-windows", "-a", "-F", "#S:#I:#W"]).output() {
-                Ok(output) if output.status.success() => output,
-                Ok(_) | Err(_) => return Vec::new(),
-            };
+        let output = match Self::tmux_command()
+            .args(["list-windows", "-a", "-F", "#S:#I:#W"])
+            .reliable_output()
+        {
+            Ok(output) if output.status.success() => output,
+            Ok(_) | Err(_) => return Vec::new(),
+        };
 
         String::from_utf8_lossy(&output.stdout)
             .lines()
@@ -3515,7 +3474,7 @@ impl ViewModel {
                 "-F",
                 "#{session_name}:#{window_index}\t#{pane_title}\t#{@ah_task_id}\t#{@ah_session_id}",
             ])
-            .output()
+            .reliable_output()
         {
             Ok(output) if output.status.success() => output,
             Ok(_) | Err(_) => return Vec::new(),
@@ -3543,10 +3502,11 @@ impl ViewModel {
     }
 
     fn list_tmux_sessions() -> Vec<String> {
-        let output = match Self::tmux_command().args(["list-sessions", "-F", "#S"]).output() {
-            Ok(output) if output.status.success() => output,
-            Ok(_) | Err(_) => return Vec::new(),
-        };
+        let output =
+            match Self::tmux_command().args(["list-sessions", "-F", "#S"]).reliable_output() {
+                Ok(output) if output.status.success() => output,
+                Ok(_) | Err(_) => return Vec::new(),
+            };
 
         String::from_utf8_lossy(&output.stdout)
             .lines()
@@ -3824,14 +3784,15 @@ impl ViewModel {
                             }
                             card.branch = selected_option.clone();
 
-                            // Update branch metadata from the branch selector if available
-                            if let Some(ref branch_selector) = self.branch_selector {
-                                if let Some(branch_item) = branch_selector
-                                    .filtered_branches
+                            // Update the branch metadata (icon, state, ahead/behind) from
+                            // the loaded branch the dialog offered, if it is one.
+                            if self.branch_selector.is_some() {
+                                if let Some(branch_item) = self
+                                    .available_branches
                                     .iter()
                                     .find(|b| b.name == selected_option)
+                                    .map(crate::view_model::display_item_from_domain_branch)
                                 {
-                                    // Copy metadata from the selected branch item
                                     card.branch_icon = branch_item.icon;
                                     card.branch_state = branch_item.state;
                                     card.branch_ahead_behind = branch_item.ahead_behind.clone();
@@ -3840,7 +3801,7 @@ impl ViewModel {
                                     // it would need to be fetched separately from repo status
                                 }
                             } else {
-                                // Reset to defaults if no branch selector available
+                                // Reset to defaults if no branch dialog was open
                                 card.branch_icon = crate::view_model::BranchIcon::default();
                                 card.branch_state = crate::view_model::BranchState::default();
                                 card.branch_ahead_behind = None;
@@ -4886,13 +4847,23 @@ pub struct ViewModel {
     // Modals
     pub active_modal: Option<ModalViewModel>,
 
-    /// Repository selector view model - used for the specialized repository selector UI.
-    /// This is populated when the RepositorySearch modal is opened.
-    pub repository_selector: Option<crate::view_model::RepositorySelectorViewModel>,
+    /// Where keyboard focus is in the agent multi-selector: its filter box or
+    /// its list (TPK-AREQ3: Tab moves it, `j`/`k` and `/` work on the list).
+    /// Reset to the filter box whenever a modal opens.
+    pub agent_selector_focus: crate::view_model::PickerFocus,
 
-    /// Branch selector view model - used for the specialized branch selector UI.
-    /// This is populated when the BranchSearch modal is opened.
-    pub branch_selector: Option<crate::view_model::BranchSelectorViewModel>,
+    /// The repository dialog: an instance of the picker (TPK-AREQ1, see
+    /// `view_model::repository_selector_model`). Populated when the
+    /// RepositorySearch modal is opened. `active_modal` stays beside it for the
+    /// text the picker cannot offer as an item: a typed filesystem path and its
+    /// directory suggestions.
+    pub repository_selector: Option<crate::view_model::PickerViewModel>,
+
+    /// The branch dialog: an instance of the picker (see
+    /// `view_model::branch_selector_model`). Populated when the BranchSearch
+    /// modal is opened. `active_modal` stays beside it for a typed branch name
+    /// that is not in the list.
+    pub branch_selector: Option<crate::view_model::PickerViewModel>,
 
     /// Branch creation view model - used for the branch creation dialog.
     /// This is populated when the BranchCreation modal is opened from the branch selector.
@@ -4980,13 +4951,13 @@ pub struct ViewModel {
     // Domain state - available options
     pub available_repositories: Vec<String>,
     /// Raw repository data loaded from the enumerator.
-    /// Used to populate the RepositorySelectorViewModel with full repository metadata.
+    /// The items of the repository dialog's picker (TPK-AREQ1) are built from it.
     pub raw_repositories: Vec<ah_domain_types::Repository>,
     /// Maps repository display string to (actual_name, id) for setting repository fields on draft cards.
     /// The display string may include icons and formatting, while actual_name is the real repo path.
     pub repository_display_to_info: std::collections::HashMap<String, (String, String)>,
     /// Rich branch data including is_current, ahead/behind, state, timestamps.
-    /// Used to populate the BranchSelectorViewModel with full metadata.
+    /// The items of the branch dialog's picker (TPK-AREQ1) are built from it.
     pub available_branches: Vec<ah_domain_types::Branch>,
     /// Repository identifier/path used to populate `available_branches`.
     ///
@@ -4998,7 +4969,8 @@ pub struct ViewModel {
     // Cache for model display names (to avoid repeated allocations)
     model_display_names_cache: Option<Vec<String>>,
 
-    // Cache for branch names (extracted from available_branches for legacy modal interfaces)
+    // Cache for branch names (extracted from available_branches): the candidates the
+    // text-entry options beside the branch picker rank for a typed branch name
     branch_names_cache: Option<Vec<String>>,
 
     // Preloaded autocomplete data
@@ -5628,7 +5600,7 @@ impl ViewModel {
             repository_id: draft_cards[0].repository_id.clone(),
         };
 
-        // Extract branch names for legacy modal interface
+        // Branch names for the text-entry options beside the branch picker
         let branch_names: Vec<String> = available_branches.iter().map(|b| b.name.clone()).collect();
 
         let active_modal = create_modal_view_model(
@@ -5713,6 +5685,7 @@ impl ViewModel {
             active_modal: active_modal.clone(),
             repository_selector: None,
             branch_selector: None,
+            agent_selector_focus: crate::view_model::PickerFocus::Filter,
             branch_creation: None,
             settings_dialog: None,
             footer: footer.clone(),
@@ -6388,19 +6361,28 @@ impl ViewModel {
 
                 // For the AgentSelection modal, Up/Down arrow keys (NextLine)
                 // should move one visual row at a time, including headers,
-                // while Tab (NextField) continues to use option-based
-                // navigation.
+                // while Tab (NextField) moves focus between the filter box and
+                // the list (TPK-AREQ3).
                 if let Some(modal) = self.active_modal.as_ref() {
                     if matches!(modal.modal_type, ModalType::AgentSelection { .. }) {
                         return match operation {
                             KeyboardOperation::MoveToNextLine => {
                                 self.handle_modal_line_navigation(NavigationDirection::Next)
                             }
+                            // Tab moves focus between the filter box and the list.
                             KeyboardOperation::MoveToNextField => {
-                                self.handle_modal_navigation(NavigationDirection::Next)
+                                self.handle_picker_input(PickerInput::ToggleFocus).unwrap_or(false)
                             }
                             _ => false,
                         };
+                    }
+                }
+
+                // Tab moves a picker's focus between its filter box and its list
+                // (TPK-AREQ3); Down keeps moving the highlight.
+                if matches!(operation, KeyboardOperation::MoveToNextField) {
+                    if let Some(handled) = self.handle_picker_input(PickerInput::ToggleFocus) {
+                        return handled;
                     }
                 }
 
@@ -6472,59 +6454,12 @@ impl ViewModel {
                 false
             }
             KeyboardOperation::ActivateCurrentItem => {
-                // Handle Enter key for specialized RepositorySelectorViewModel
-                // This must be checked BEFORE the active_modal check below,
-                // because repository_selector uses its own filtered_repositories and selected_index
-                // while active_modal uses filtered_options which are NOT updated by navigation
-                if self.modal_state == ModalState::RepositorySearch {
-                    if let Some(repo_selector) = &self.repository_selector {
-                        if let Some(selected_item) =
-                            repo_selector.filtered_repositories.get(repo_selector.selected_index)
-                        {
-                            // Get the corresponding display string from repository_display_to_info
-                            // The display string is formatted with emoji, name, and branch
-                            let display_string = self
-                                .repository_display_to_info
-                                .iter()
-                                .find(|(_, (path, id))| {
-                                    *id == selected_item.id || *path == selected_item.full_path
-                                })
-                                .map(|(display, _)| display.clone())
-                                .unwrap_or_else(|| selected_item.full_path.clone());
-
-                            // Apply the selection and close the modal
-                            self.apply_modal_selection(
-                                ModalType::Search {
-                                    placeholder: String::new(),
-                                },
-                                display_string,
-                            );
-                            return true;
-                        }
-                    }
-                }
-
-                // Handle Enter key for specialized BranchSelectorViewModel
-                // This must be checked BEFORE the active_modal check below,
-                // because branch_selector uses its own filtered_branches and selected_index
-                // while active_modal uses filtered_options which are NOT updated by navigation
-                if self.modal_state == ModalState::BranchSearch {
-                    if let Some(branch_selector) = &self.branch_selector {
-                        if let Some(selected_item) =
-                            branch_selector.filtered_branches.get(branch_selector.selected_index)
-                        {
-                            let branch_name = selected_item.name.clone();
-
-                            // Apply the selection and close the modal
-                            self.apply_modal_selection(
-                                ModalType::Search {
-                                    placeholder: String::new(),
-                                },
-                                branch_name,
-                            );
-                            return true;
-                        }
-                    }
+                // The repository and branch dialogs are pickers: Enter chooses the
+                // highlighted item, and does nothing on a disabled one. With no
+                // item to choose (the operator typed a path or a new branch name)
+                // it falls through to the typed-text handling below.
+                if let Some(handled) = self.handle_picker_input(PickerInput::Activate) {
+                    return handled;
                 }
 
                 if let Some(modal) = self.active_modal.as_mut() {
@@ -7195,30 +7130,9 @@ impl ViewModel {
                 self.handle_backspace()
             }
             KeyboardOperation::DeleteToEndOfLine => {
-                // Handle specialized RepositorySelectorViewModel input clearing
-                if self.modal_state == ModalState::RepositorySearch {
-                    if let Some(repo_selector) = self.repository_selector.as_mut() {
-                        repo_selector.set_search_query("");
-                        if let Some(modal) = self.active_modal.as_mut() {
-                            modal.input_value.clear();
-                        }
-                        let _ = self.refresh_active_search_modal_options();
-                        self.needs_redraw = true;
-                        return true;
-                    }
-                }
-
-                // Handle specialized BranchSelectorViewModel input clearing
-                if self.modal_state == ModalState::BranchSearch {
-                    if let Some(branch_selector) = self.branch_selector.as_mut() {
-                        branch_selector.set_search_query("");
-                        if let Some(modal) = self.active_modal.as_mut() {
-                            modal.input_value.clear();
-                        }
-                        let _ = self.refresh_active_search_modal_options();
-                        self.needs_redraw = true;
-                        return true;
-                    }
+                // A picker's filter is cleared as a whole.
+                if let Some(handled) = self.handle_picker_input(PickerInput::ClearFilter) {
+                    return handled;
                 }
 
                 if let Some(modal) = self.active_modal.as_mut() {
@@ -7934,6 +7848,23 @@ impl ViewModel {
                 }
             }
 
+            // The list-movement keys of a picker (TPK-AREQ3) are not text and
+            // have no keyboard operation: PageUp, PageDown, Home and End.
+            if key.modifiers.is_empty() {
+                let picker_input = match key.code {
+                    KeyCode::PageUp => Some(PickerInput::PageUp),
+                    KeyCode::PageDown => Some(PickerInput::PageDown),
+                    KeyCode::Home => Some(PickerInput::Home),
+                    KeyCode::End => Some(PickerInput::End),
+                    _ => None,
+                };
+                if let Some(handled) =
+                    picker_input.and_then(|input| self.handle_picker_input(input))
+                {
+                    return handled;
+                }
+            }
+
             // Choose the appropriate input mode based on modal type
             let mode = if let Some(modal) = self.active_modal.as_ref() {
                 match modal.modal_type {
@@ -7957,58 +7888,15 @@ impl ViewModel {
                 return handled;
             }
 
-            // Handle character input for specialized RepositorySelectorViewModel
-            // This must be checked BEFORE the generic modal character input handling
-            // because repository_selector uses its own search_query and filtered_repositories
-            if self.modal_state == ModalState::RepositorySearch {
-                if let KeyCode::Char(c) = key.code {
-                    if let Some(repo_selector) = self.repository_selector.as_mut() {
-                        // Build new query with the typed character
-                        let new_query = format!("{}{}", repo_selector.search_query, c);
-                        repo_selector.set_search_query(&new_query);
-
-                        // Sync the search query to active_modal.input_value for backwards compatibility
-                        if let Some(modal) = self.active_modal.as_mut() {
-                            modal.input_value = new_query;
-                        }
-
-                        self.needs_redraw = true;
-                        return true;
-                    }
-                }
-            }
-
-            // Handle character input for specialized BranchSelectorViewModel
-            // This must be checked BEFORE the generic modal character input handling
-            // because branch_selector uses its own search_query and filtered_branches
-            if self.modal_state == ModalState::BranchSearch {
-                // Ctrl+N: Open branch creation dialog from the branch search modal
-                if matches!(key.code, KeyCode::Char('n'))
-                    && key.modifiers.contains(KeyModifiers::CONTROL)
-                {
-                    trace!(
-                        "handle_key_event: Ctrl+N in BranchSearch → opening BranchCreation modal"
-                    );
-                    self.open_modal(ModalState::BranchCreation);
-                    self.needs_redraw = true;
-                    return true;
-                }
-
-                if let KeyCode::Char(c) = key.code {
-                    if let Some(branch_selector) = self.branch_selector.as_mut() {
-                        // Build new query with the typed character
-                        let new_query = format!("{}{}", branch_selector.search_query, c);
-                        branch_selector.set_search_query(&new_query);
-
-                        // Sync the search query to active_modal.input_value for backwards compatibility
-                        if let Some(modal) = self.active_modal.as_mut() {
-                            modal.input_value = new_query;
-                        }
-
-                        self.needs_redraw = true;
-                        return true;
-                    }
-                }
+            // Ctrl+N: open the branch creation dialog from the branch dialog
+            if self.modal_state == ModalState::BranchSearch
+                && matches!(key.code, KeyCode::Char('n'))
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+            {
+                trace!("handle_key_event: Ctrl+N in BranchSearch → opening BranchCreation modal");
+                self.open_modal(ModalState::BranchCreation);
+                self.needs_redraw = true;
+                return true;
             }
 
             // Handle character input for modal input fields
@@ -9686,6 +9574,15 @@ impl ViewModel {
     ) -> bool {
         self.clear_exit_confirmation();
 
+        // The wheel scrolls a picker's list.
+        let wheel_rows = match direction {
+            NavigationDirection::Next => 1,
+            NavigationDirection::Previous => -1,
+        };
+        if let Some(handled) = self.handle_picker_input(PickerInput::Scroll(wheel_rows)) {
+            return handled;
+        }
+
         // Handle modal list scrolling first
         if let Some(modal) = &mut self.active_modal {
             match &modal.modal_type {
@@ -10081,23 +9978,13 @@ impl ViewModel {
                 self.repositories_receiver = None;
                 self.needs_redraw = true; // Trigger redraw to update UI
 
-                // If the repository modal is currently open, refresh both the specialized
-                // RepositorySelectorViewModel and the legacy filtered_options so navigation
-                // and activation use the newly loaded data.
+                // If the repository dialog is currently open, give its picker the
+                // newly loaded repositories (it keeps the filter and the highlighted
+                // item) and refresh the typed-path suggestions beside it.
                 if self.modal_state == ModalState::RepositorySearch {
-                    let current_repo_id =
-                        self.get_focused_draft_card().and_then(|card| card.repository_id.clone());
-                    if let Some(repo_selector) = self.repository_selector.as_mut() {
-                        // Preserve the current search query and rebuild from new raw repos
-                        let query = repo_selector.search_query.clone();
-                        *repo_selector =
-                            crate::view_model::RepositorySelectorViewModel::from_simple_repositories(
-                                self.raw_repositories.clone(),
-                                current_repo_id.as_deref(),
-                            );
-                        if !query.is_empty() {
-                            repo_selector.set_search_query(&query);
-                        }
+                    let fresh = self.build_repository_picker();
+                    if let Some(picker) = self.repository_selector.as_mut() {
+                        picker.set_items(fresh.items().to_vec());
                     }
                     let _ = self.refresh_active_search_modal_options();
                 }
@@ -10128,7 +10015,8 @@ impl ViewModel {
                             card.branch = current_branch.name.clone();
 
                             // Also update branch metadata
-                            card.branch_icon = crate::view_model::BranchSelectorViewModel::determine_icon_for_branch(current_branch);
+                            card.branch_icon =
+                                crate::view_model::determine_icon_for_branch(current_branch);
                             // SAFETY: BranchState::from_str is infallible (uses Infallible error type)
                             card.branch_state = current_branch.state.parse().unwrap();
                             card.branch_ahead_behind = if current_branch.ahead_count.is_some()
@@ -10149,9 +10037,15 @@ impl ViewModel {
                     }
                 }
 
-                // If the branch modal is currently open, refresh its filtered options
-                // without clobbering the user's input.
+                // If the branch dialog is currently open, give its picker the
+                // newly loaded branches (it keeps the filter and the highlighted
+                // branch) and refresh the typed-name options beside it, without
+                // clobbering the user's input.
                 if self.modal_state == ModalState::BranchSearch {
+                    let fresh = self.build_branch_picker();
+                    if let Some(picker) = self.branch_selector.as_mut() {
+                        picker.set_items(fresh.items().to_vec());
+                    }
                     let _ = self.refresh_active_search_modal_options();
                 }
             }
@@ -11011,6 +10905,13 @@ impl ViewModel {
                 }
             }
             MouseAction::ModalSelectOption(index) => {
+                // A click on a row of a picker is a click on that item: it is
+                // highlighted and chosen as Enter would (TPK-AREQ3), which does
+                // nothing on a disabled item (TPK-AREQ4).
+                if self.handle_picker_input(PickerInput::Click(PickerHit::Row(index))).is_some() {
+                    self.needs_redraw = true;
+                    return;
+                }
                 if let Some(modal) = &self.active_modal {
                     match &modal.modal_type {
                         ModalType::AgentSelection { options, .. } => {
@@ -11419,6 +11320,8 @@ impl ViewModel {
         }
 
         self.modal_state = modal_state;
+        // Every dialog opens with focus on its filter box (TPK-AREQ2).
+        self.agent_selector_focus = crate::view_model::PickerFocus::Filter;
         if matches!(modal_state, ModalState::RepositorySearch) {
             self.status_bar.status_message = Some(REPOSITORY_PATH_HINT_MESSAGE.to_string());
             self.status_bar.error_message = None;
@@ -11495,92 +11398,40 @@ impl ViewModel {
             }
         });
 
-        // Initialize repository selector if opening RepositorySearch modal
+        // Initialize the repository dialog's picker if opening RepositorySearch
         if matches!(modal_state, ModalState::RepositorySearch) {
-            // Get current repository ID from the focused draft card (if any)
-            let current_repo_id =
-                self.get_focused_draft_card().and_then(|card| card.repository_id.clone());
-
-            // Create the specialized RepositorySelectorViewModel from raw repositories
-            self.repository_selector = Some(
-                crate::view_model::RepositorySelectorViewModel::from_simple_repositories(
-                    self.raw_repositories.clone(),
-                    current_repo_id.as_deref(),
-                ),
+            let mut picker = self.build_repository_picker();
+            // Until the first load completes there is nothing to list yet.
+            picker.set_loading(
+                self.loading_repositories
+                    && self.repositories_receiver.is_some()
+                    && picker.items().is_empty(),
             );
+            self.repository_selector = Some(picker);
         } else {
-            // Clear repository selector for other modals
             self.repository_selector = None;
         }
 
-        // Initialize branch selector if opening BranchSearch modal
+        // Initialize the branch dialog's picker if opening BranchSearch
         if matches!(modal_state, ModalState::BranchSearch) {
-            // Get repository info from the focused draft card (if any)
+            // Trigger branch loading for the selected repository using the filesystem path
+            // The LocalBranchesEnumerator accepts paths directly to discover branches
             let repo_path = self
                 .get_focused_draft_card()
                 .map(|card| card.repository.clone())
                 .unwrap_or_default();
-
-            // Get the currently selected branch from the draft card
-            let current_branch = self
-                .get_focused_draft_card()
-                .map(|card| card.branch.clone())
-                .unwrap_or_default();
-
-            // Get working copy mode from draft card's advanced options (or defaults).
-            // If the card has no advanced_options, we use AdvancedLaunchOptions::default()
-            // to stay consistent with what the user would see in the Launch Options modal.
-            // The default is "in-place" mode.
-            let working_copy_mode: String = self
-                .get_focused_draft_card()
-                .map(|card| {
-                    card.advanced_options
-                        .as_ref()
-                        .map(|opts| opts.working_copy_mode.clone())
-                        .unwrap_or_else(|| AdvancedLaunchOptions::default().working_copy_mode)
-                })
-                .unwrap_or_else(|| AdvancedLaunchOptions::default().working_copy_mode);
-            tracing::debug!(
-                "BranchSearch modal: working_copy_mode={}",
-                working_copy_mode
-            );
-
-            // Trigger branch loading for the selected repository using the filesystem path
-            // The LocalBranchesEnumerator accepts paths directly to discover branches
             if !repo_path.is_empty() {
                 self.request_branch_loading(&repo_path);
             }
 
-            // Create the specialized BranchSelectorViewModel from rich branch data
-            // The is_current flag in the branch data will show ✓ on the correct branch
-            let mut branch_selector =
-                crate::view_model::BranchSelectorViewModel::from_domain_branches(
-                    self.available_branches.clone(),
-                    None, // repo_id not needed for display
-                    if repo_path.is_empty() {
-                        None
-                    } else {
-                        Some(repo_path.as_str())
-                    },
-                );
-
-            // Check if working copy mode is set to "in-place"
-            // In-place mode works directly on the repository without isolation,
-            // so the user can only work on the currently checked-out branch.
-            let is_in_place_mode = working_copy_mode == "in-place";
-
-            if is_in_place_mode {
-                let current_branch_ref = if current_branch.is_empty() {
-                    None
-                } else {
-                    Some(current_branch.as_str())
-                };
-                branch_selector.set_in_place_restricted(current_branch_ref);
-            }
-
-            self.branch_selector = Some(branch_selector);
+            let mut picker = self.build_branch_picker();
+            picker.set_loading(
+                self.loading_branches
+                    && self.branches_receiver.is_some()
+                    && picker.items().is_empty(),
+            );
+            self.branch_selector = Some(picker);
         } else {
-            // Clear branch selector for other modals
             self.branch_selector = None;
         }
 
@@ -11604,11 +11455,7 @@ impl ViewModel {
             let branch_display_items: Vec<crate::view_model::BranchDisplayItem> = self
                 .available_branches
                 .iter()
-                .map(|b| {
-                    crate::view_model::BranchSelectorViewModel::domain_branch_to_display_item_public(
-                        b,
-                    )
-                })
+                .map(crate::view_model::display_item_from_domain_branch)
                 .collect();
 
             self.branch_creation = Some(crate::view_model::BranchCreationViewModel::new(
@@ -11622,7 +11469,7 @@ impl ViewModel {
             self.branch_creation = None;
         }
 
-        // Get branch names for the legacy modal interface
+        // Branch names for the text-entry options beside the branch picker
         let branch_names: Vec<String> =
             self.available_branches.iter().map(|b| b.name.clone()).collect();
 
@@ -12519,7 +12366,8 @@ impl ViewModel {
         self.branch_names_cache = None;
     }
 
-    /// Get branch names as a slice of strings (for legacy modal interfaces).
+    /// Get branch names as a slice of strings (the text-entry options beside the
+    /// branch picker rank them for a typed branch name).
     /// This caches the result for efficiency.
     pub fn get_branch_names(&mut self) -> &[String] {
         if self.branch_names_cache.is_none() {
@@ -13581,15 +13429,31 @@ fn normalize_search_modal_selection(filtered: &mut [FilteredOption], selected_in
     }
 }
 
+/// `options` that match `filter`, best match first, by the picker's matcher
+/// (TPK-AREQ2: substring before subsequence, then by score; equal ranks keep
+/// their order). An empty filter keeps everything in order.
+///
+/// The text-entry fallback of the repository and branch dialogs lists the same
+/// candidates the picker does, in the same order, so the two never disagree.
+fn rank_by_filter<'a>(options: &'a [String], filter: &str) -> Vec<&'a String> {
+    let mut matched: Vec<(&String, crate::view_model::MatchRank)> = options
+        .iter()
+        .filter_map(|option| {
+            crate::view_model::fuzzy_match(option, filter).map(|m| (option, m.rank()))
+        })
+        .collect();
+    // Stable: equal ranks keep the default order.
+    matched.sort_by(|a, b| b.1.cmp(&a.1));
+    matched.into_iter().map(|(option, _)| option).collect()
+}
+
 fn build_branch_search_options(
     options: &[String],
     query: &str,
     selected_branch: Option<&str>,
 ) -> (Vec<FilteredOption>, Option<usize>) {
-    let query = query.to_ascii_lowercase();
-    let filtered = options
-        .iter()
-        .filter(|option| query.is_empty() || option.to_ascii_lowercase().contains(&query))
+    let filtered = rank_by_filter(options, query)
+        .into_iter()
         .cloned()
         .map(|opt| FilteredOption::Option {
             text: opt,
@@ -13701,10 +13565,8 @@ fn build_repository_search_options(
         }
     }
 
-    for repository in repositories {
-        if (query_lc.is_empty() || repository.to_ascii_lowercase().contains(&query_lc))
-            && seen.insert(repository.clone())
-        {
+    for repository in rank_by_filter(repositories, query_trimmed) {
+        if seen.insert(repository.clone()) {
             ordered.push(repository.clone());
         }
     }

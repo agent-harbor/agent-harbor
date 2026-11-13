@@ -470,7 +470,7 @@ with a warning
 
 A launch with `--home-isolation host` and no `--account` never reaches step 4,
 whatever its stdin is: it chooses among the agent's active accounts with the
-selection policy (`auto` unless another strategy is configured) or, with none,
+selection policy (`balanced`, which `auto` also names, unless another strategy is configured) or, with none,
 keeps the agent's own login. See
 [Stored accounts with the host HOME](#stored-accounts-with-the-host-home).
 
@@ -608,7 +608,7 @@ whose agent has active accounts in the registry uses one of them:
   account (its session affinity), then a task hint, then the configured default
   account, then the
   [Multi-Account Selection Policy](#multi-account-selection-policy) over the
-  active accounts. The prompting `default` strategy is replaced by `auto` for
+  active accounts. The prompting `default` strategy is replaced by `balanced` (`auto`) for
   this choice; a configured `round-robin` or `highest-limit` applies as
   configured. The governed repositories' LLM policy narrows the candidates,
   and when it leaves none the launch is refused with the policy error.
@@ -1494,7 +1494,7 @@ direct launchers, the host-home launch of the dotfiles `ai --ah-lite`) and the r
 
 1. **A launch never starts on an account known to be at a limit while another usable account
    covers the agent.** Such an account is removed from the candidates before the single-account
-   shortcut and before every strategy (`default`, `round-robin`, `highest-limit`, `auto`), after the
+   shortcut and before every strategy (`default`, `round-robin`, `highest-limit`, `balanced` or its alias `auto`), after the
    repository policy filter (`credential_selection::select_credential_with_load`). The scored
    policy applies the same rule inside `select_assignments` (`ah_credentials::selection`), so
    `ah review`, session forks, the resume fallback and the remote proxy's ranking follow it too.
@@ -5175,7 +5175,8 @@ Local files are paths in this repository at `57e007a8561` unless marked; web pag
   (`ah claude`, `ah codex`, …), `ah agent start`, and `ah review`
   commands accept `--accounts-strategy <STRATEGY>` to override
   `accounts.toml` for one invocation. Values: `default` |
-  `round-robin` | `highest-limit` | `auto`. Has no effect when
+  `round-robin` | `highest-limit` | `balanced`; `auto` is accepted as an alias of
+  `balanced`. Has no effect when
   `--account NAME` pins a single account.
 
 - **Multi-slot wiring in `ah review codebase` (shipped)**: with
@@ -5195,22 +5196,18 @@ Local files are paths in this repository at `57e007a8561` unless marked; web pag
 ### Proposed by account-limits AL48: accounts with no 5-hour limit (for the account-selection campaign to adopt)
 
 > **Status:** proposed by the account-limits campaign (milestone AL48, 2026-11-03), for the
-> credential-acquisition and account-selection campaign to adopt, amend or reject. Nothing in this
-> subsection is implemented in selection, and account-limits changes no selection code
+> credential-acquisition and account-selection campaign to adopt or reject. Account-limits itself
+> changes no selection code
 > ([Account-Limits-Dashboard.md § AL-AREQ8](Account-Limits-Dashboard.md#al-areq8-non-goal-changing-the-selection-policy-or-spending-resets)).
 > Routing issue:
 > `issues/2026-11-03-account-selection-reads-a-verified-ultra-accounts-superseded-five-hour-window.org`.
 >
-> **Update (operator, 2026-11-04): ☐ to be implemented by the account-limits campaign**, as
-> milestone AL52 (planned), under the rule [AL48-SEL](#al48-sel-account-selection-reads-an-absent-5-hour-limit-account-limits-al52)
-> below and the conditions agreed with the credential-acquisition campaign. The text of this
-> subsection is unchanged; AL48-SEL is what AL52 builds, and its open choices are in its own
-> decision table.
->
-> **Update (AL52, 2026-11-05):** points 1, 2, 4 (the `ah accounts rotate` picker; the `auto`
-> launch path reads the same `score_account`) and 5 are implemented as AL48-SEL; point 3 (the
-> multi-slot preference and the cap) waits for rows 2 and 3 of the AL48-SEL decision table, and
-> point 6 (pacing) is not adopted by selection. See
+> **Status (operator, 2026-11-04; AL52, 2026-11-05):** implemented by the account-limits campaign
+> as milestone AL52 under the rule [AL48-SEL](#al48-sel-account-selection-reads-an-absent-5-hour-limit-account-limits-al52)
+> and the conditions agreed with the credential-acquisition campaign. Points 1, 2, 4 (the
+> `ah accounts rotate` picker; the `auto` launch path reads the same `score_account`) and 5 are
+> implemented as AL48-SEL; point 3 (the multi-slot preference and the cap) waits for rows 2 and 3
+> of the AL48-SEL decision table, and point 6 (pacing) is not adopted by selection. See
 > [As implemented (AL52)](#al48-sel-as-implemented-al52).
 
 **The fact.** Source: the Anthropic @claudeai announcement of 2026-10-30 and secondary reports,
@@ -6232,11 +6229,12 @@ answer, so both clients show the same thing.
 The picker's items are, in this order:
 
 1. **Auto**, one entry per automatic-selection strategy, the default strategy
-   first ([ASTR-AREQ1](Remote-LLM-Proxy-Account-Selection.md#astr-areq1): `auto`,
-   the scored selection of
-   [Remote-LLM-Proxy-Account-Selection.md § Which account a session gets](Remote-LLM-Proxy-Account-Selection.md#which-account-a-session-gets);
-   further strategies appear only once the operator has approved them). Each
-   entry shows the strategy's title and a one-line description.
+   first, then `highest-limit` and `round-robin`
+   ([ASTR-AREQ1](Remote-LLM-Proxy-Account-Selection.md#astr-areq1), approved by
+   the operator on 2026-11-12). The default is `balanced`, titled "Balanced
+   (default)": the scored selection of
+   [Remote-LLM-Proxy-Account-Selection.md § Which account a session gets](Remote-LLM-Proxy-Account-Selection.md#which-account-a-session-gets).
+   Each entry shows the strategy's title and a one-line description.
 2. **Every account** of the agent, each showing its name, its plan, its
    **headroom** (the remaining share of its binding window) and its **reset**
    (when that window resets). An account with no reading shows no headroom
@@ -6267,17 +6265,19 @@ NAME` (`agents[].settings.account` over REST), which is step 1 of
   [Selection Logic](#account-selection-in-ah-agent-start) and is never switched
   at runtime;
 - choosing **an Auto entry** pins nothing: the launch carries `--accounts-strategy
-NAME` (`agents[].settings.accountsStrategy`), and omits it for the default
-  strategy, so the launch is what a launch without `--account` is today.
+NAME` (`agents[].settings.accountsStrategy`) for `highest-limit` and
+  `round-robin`, and omits it for the default strategy `balanced`, so that
+  launch is what a launch without `--account` is. `--accounts-strategy auto`
+  and `accountsStrategy: "auto"` are accepted as aliases of `balanced`.
 
-The default is the default Auto entry. The picker disables a limited account,
+The default is the `balanced` Auto entry. The picker disables a limited account,
 whereas `--account` on the command line still overrides a limit with a warning
 ([Current Policy](#current-policy-subject-to-change), rule 3): naming a limited
 account at launch is a command-line act. _Why_: the operator can pin a session
 to an account, or leave it to the policy, from the screen where they start it.
 _Observed_: a launch from the dashboard after choosing `work` runs on `work`
-and its session is pinned; after choosing `Auto` it runs on the account the
-policy picks.
+and its session is pinned; after choosing `Balanced (default)` it runs on the
+account the policy picks.
 
 <a id="accp-areq3"></a>
 
@@ -6515,7 +6515,7 @@ directory. Write an absolute path until the reader conforms
 default-credentials = "last-used" # other options are `always-ask` and `use-preferred-account`
 ```
 
-The account selector is the [account picker](#account-picker); it has no style option (the `account_selector_style` setting this section once listed was never implemented and is removed).
+The account selector is the [account picker](#account-picker); it has no style option.
 
 When `use-preferred-account` is selected, check whether the user has multiple credentials for the selected agent type. If there are multiple credentials, require that only one of them is marked with the property `preferred = true`.
 

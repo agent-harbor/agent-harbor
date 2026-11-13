@@ -22,6 +22,7 @@
 //! 8. `test_gc_removes_orphaned_starting_points` — removes starting points for unknown repos
 //! 9. `test_gc_removes_corrupted_starting_points` — removes entries with corrupt metadata
 
+use ah_process_output::ReliableOutput;
 #[path = "common/env_snapshot.rs"]
 mod env_snapshot;
 
@@ -297,7 +298,7 @@ impl GcTestLog {
         let output = std::process::Command::new("git")
             .args(&args)
             .current_dir(cwd)
-            .output()
+            .reliable_output()
             .unwrap_or_else(|error| {
                 panic!(
                     "failed to run git in {}: {error}; {}",

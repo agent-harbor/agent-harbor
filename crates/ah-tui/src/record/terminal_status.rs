@@ -11,23 +11,34 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RecorderStop {
     /// The recorder was asked to stop: the task manager's stop
-    /// (`ah session stop`), or a `SIGTERM` (in passthrough mode also a
-    /// `SIGINT`) to the recorder itself.
+    /// (`ah session stop`, a `TaskManagerMessage::Signal` over its
+    /// task-manager connection or session socket, whatever the number), or,
+    /// in passthrough mode, a `SIGINT` to the recorder itself.
     Requested,
     /// The recorder lost its terminal (`SIGHUP`) or the process that
-    /// launched it. Nobody decided the session stops.
+    /// launched it, or received a `SIGTERM` (a reboot or a logout). Nobody
+    /// decided the session stops.
     Lost,
 }
 
 impl RecorderStop {
-    /// The stop the passthrough lifecycle bridge makes for `reason`, the name
-    /// of what woke it: a `SIGINT` or `SIGTERM` to the recorder asks it to
-    /// stop, and a `SIGHUP` or the launching process's exit loses it. Unix
-    /// only, like the bridge.
-    #[cfg(unix)]
+    /// The stop a signal to the recorder's own process makes, by `reason`,
+    /// the name of what woke the recorder: a `SIGINT` (a person's Ctrl-C to
+    /// a headless recorder) asks it to stop; a `SIGTERM`, a `SIGHUP` or the
+    /// launching process's exit loses it. Both recorder backends read their
+    /// own `SIGTERM` through this.
+    ///
+    /// A `SIGTERM` is a lost execution because the recorder cannot tell a
+    /// reboot's or a logout's from any other, and every deliberate stop
+    /// reaches the session without depending on it: `ah session stop` comes
+    /// as a task-manager stop ([`Self::Requested`]), and a daemon that signals
+    /// a launch writes `stopping` to the row first, which keeps the
+    /// operator's stop over this `interrupted`
+    /// (`specs/Session-Activity-States.md` § How an execution ends,
+    /// decision 1).
     pub(super) fn for_lifecycle_reason(reason: &str) -> Self {
         match reason {
-            "SIGINT" | "SIGTERM" => Self::Requested,
+            "SIGINT" => Self::Requested,
             _ => Self::Lost,
         }
     }
@@ -37,7 +48,8 @@ impl RecorderStop {
 /// recorder emits (`specs/Session-Activity-States.md` § A stop or a lost
 /// execution does not end a session, NI-OD5): `stopped` when the recorder
 /// stopped it on request, `interrupted` when the recorder lost its terminal
-/// or launcher, or when the agent died by a signal the recorder did not send
+/// or launcher or received a `SIGTERM` ([`RecorderStop::for_lifecycle_reason`]),
+/// or when the agent died by a signal the recorder did not send
 /// (the OOM killer's `SIGKILL`, a `SIGSEGV`); otherwise `completed` for a
 /// zero exit code and `failed` for any other or an unknown one. Shared by the
 /// passthrough and the native PTY branches so the rule is unit-testable
@@ -198,25 +210,21 @@ mod tests {
         );
     }
 
-    /// The passthrough bridge reads a `SIGINT` / `SIGTERM` as a stop request
-    /// and anything else (a `SIGHUP`, the launcher's exit) as a lost
-    /// execution; the status settled for an exit is the one left in the slot.
+    /// The passthrough bridge reads a `SIGINT` as a stop request and anything
+    /// else (a `SIGHUP`, the launcher's exit) as a lost execution; the status
+    /// settled for an exit is the one left in the slot. (`SIGTERM`:
+    /// `test_ni_m7_1_a_sigterm_to_the_recorder_is_a_lost_execution`.)
     #[test]
     fn test_ni_od5_lifecycle_reasons_and_the_settlement_slot() {
-        #[cfg(unix)]
-        {
-            for reason in ["SIGINT", "SIGTERM"] {
-                assert_eq!(
-                    RecorderStop::for_lifecycle_reason(reason),
-                    RecorderStop::Requested
-                );
-            }
-            for reason in ["SIGHUP", "parent exit"] {
-                assert_eq!(
-                    RecorderStop::for_lifecycle_reason(reason),
-                    RecorderStop::Lost
-                );
-            }
+        assert_eq!(
+            RecorderStop::for_lifecycle_reason("SIGINT"),
+            RecorderStop::Requested
+        );
+        for reason in ["SIGHUP", "parent exit"] {
+            assert_eq!(
+                RecorderStop::for_lifecycle_reason(reason),
+                RecorderStop::Lost
+            );
         }
         let slot = RecorderTerminalStatus::default();
         assert_eq!(slot.get(), None);
@@ -226,6 +234,40 @@ mod tests {
         assert_eq!(
             settle_terminal_status(Some(0), false, None, None),
             SessionStatus::Completed
+        );
+    }
+
+    /// NI-M7 (1): a `SIGTERM` to the recorder's own process (a reboot or a
+    /// logout) is a lost execution, `interrupted`, in both backends (the
+    /// passthrough bridge and the native recorder read it through
+    /// `for_lifecycle_reason`), whatever the agent then exits with. A
+    /// headless recorder's `SIGINT` stays a stop request, `stopped`. The
+    /// task manager's stop is `Requested` whatever its number: that arm
+    /// never reads the signal's name.
+    ///
+    /// @tag session-lifecycle
+    /// @tag unit
+    /// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
+    #[test]
+    fn test_ni_m7_1_a_sigterm_to_the_recorder_is_a_lost_execution() {
+        let sigterm = RecorderStop::for_lifecycle_reason("SIGTERM");
+        assert_eq!(sigterm, RecorderStop::Lost);
+        // The agent the recorder then terminated: a trapped `SIGTERM` that
+        // exits 143, a death by the signal, or a clean exit.
+        for (code, signaled) in [(Some(143), false), (Some(15), true), (Some(0), false)] {
+            assert_eq!(
+                terminal_status_for_exit(code, signaled, Some(sigterm)),
+                SessionStatus::Interrupted,
+                "{code:?} {signaled}"
+            );
+        }
+        assert_eq!(
+            terminal_status_for_exit(
+                Some(130),
+                false,
+                Some(RecorderStop::for_lifecycle_reason("SIGINT"))
+            ),
+            SessionStatus::Stopped
         );
     }
 }

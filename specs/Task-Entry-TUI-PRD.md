@@ -398,7 +398,7 @@ Credentials-Management.md (ACCP-AREQ1 to ACCP-AREQ3): choosing an account
 **pins** the launch to it, exactly as `--account NAME` does; choosing an
 **Auto** entry leaves the account to the selection policy and names the
 strategy, as `--accounts-strategy NAME` does. The row shows the choice
-(`Auto`, `Auto · <strategy>` or the account's name) and the choice is part of
+(`Auto · balanced` for the default strategy, `Auto · <strategy>` for another, or the account's name) and the choice is part of
 the advanced launch options, so it follows their persistence rules (TUI-PRD.md
 § Advanced Task Launch Options Modal).
 

@@ -90,6 +90,7 @@ use ah_domain_types::{
     meets_findings_history_floor, meets_reviewer_floor, meets_survived_re_review_floor,
     round_counts_as_survived_re_review, round_recorded_a_finding,
 };
+use ah_process_output::ReliableOutput;
 use loop_modes_e2e::proxy::LlmProxy;
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -648,7 +649,7 @@ fn run_ah(ah: &Path, campaign: &Campaign, cwd: &Path, args: &[&str]) -> (String,
     for (name, value) in campaign.env() {
         command.env(name, value);
     }
-    let output = command.output().unwrap_or_else(|error| {
+    let output = command.reliable_output().unwrap_or_else(|error| {
         append_test_log(format_args!("spawn error: {error:#}"));
         panic!("failed to run ah; {}", test_log_hint());
     });
@@ -1112,7 +1113,7 @@ fn run_plan(ah: &Path, features_dir: &Path, spec_dir: &Path) -> (String, String)
         .env("GOOGLE_GEMINI_BASE_URL", DEAD_ENDPOINT)
         .env("AMP_URL", DEAD_ENDPOINT)
         .env("AH_DISABLE_KEYCHAIN_FALLBACK", "1")
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| {
             append_test_log(format_args!("spawn error: {error:#}"));
             panic!("failed to run ah plan; {}", test_log_hint());
@@ -1306,7 +1307,7 @@ fn git(cwd: &Path, args: &[&str]) -> bool {
     let output = std::process::Command::new("git")
         .args(args)
         .current_dir(cwd)
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| {
             append_test_log(format_args!("spawn error: {error:#}"));
             panic!("failed to run git; {}", test_log_hint());

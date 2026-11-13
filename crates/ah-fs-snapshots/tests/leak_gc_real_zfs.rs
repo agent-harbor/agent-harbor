@@ -40,6 +40,7 @@ use ah_fs_snapshots::leak_gc::{
 use ah_fs_snapshots::resource_provider::zfs_identity::{plan_clone_name, plan_snapshot_name};
 use ah_fs_snapshots_daemon::client::DaemonClient;
 use ah_fs_snapshots_daemon::types::{ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE, ZfsResourceIdentity};
+use ah_process_output::ReliableOutput;
 use std::collections::HashSet;
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -79,7 +80,7 @@ impl Log {
 fn zfs_names() -> Option<Vec<String>> {
     let out = Command::new("zfs")
         .args(["list", "-H", "-o", "name", "-t", "filesystem,snapshot"])
-        .output()
+        .reliable_output()
         .ok()?;
     out.status
         .success()

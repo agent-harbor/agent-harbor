@@ -59,6 +59,7 @@ ah-fs-snapshots-traits = { workspace = true }
 # typed usage EP14's normaliser fills.
 ah-llm-cost = { workspace = true }
 ah-plugin-protocol = { workspace = true }
+ah-process-output = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-scenario-format = { workspace = true }
 anyhow = { workspace = true }

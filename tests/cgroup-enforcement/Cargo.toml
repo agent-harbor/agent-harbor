@@ -30,6 +30,7 @@ name = "cgroup_probe"
 path = "src/cgroup_probe.rs"
 
 [dependencies]
+ah-process-output = { workspace = true }
 libc = { workspace = true }
 signal-hook = { workspace = true }
 tempfile = { workspace = true }

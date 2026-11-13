@@ -826,6 +826,7 @@ fn opencode_stores_are_read_where_opencode_keeps_them() {
 
     #[cfg(windows)]
     {
+        use ah_process_output::ReliableOutput;
         // One store, reached through both candidate directories.
         let local_app_data_dir = windows_store.parent().expect("store dir").to_path_buf();
         std::fs::remove_dir_all(&local_app_data_dir).expect("remove the Windows-layout store");
@@ -837,7 +838,7 @@ fn opencode_stores_are_read_where_opencode_keeps_them() {
             .args(["/c", "mklink", "/J"])
             .arg(backslashed(&local_app_data_dir))
             .arg(backslashed(xdg_dir))
-            .output()
+            .reliable_output()
             .expect("run mklink /J");
         log.output("mklink /J", &junction);
         assert!(
@@ -1187,7 +1188,8 @@ fn wer_entries_for_ah() -> std::collections::BTreeSet<PathBuf> {
 /// lines are `    <name>    <type>    <data>`.
 #[cfg(windows)]
 fn registry_string(key: &str, value: &str) -> Option<String> {
-    let output = Command::new("reg").args(["query", key, "/v", value]).output().ok()?;
+    use ah_process_output::ReliableOutput;
+    let output = Command::new("reg").args(["query", key, "/v", value]).reliable_output().ok()?;
     if !output.status.success() {
         return None;
     }

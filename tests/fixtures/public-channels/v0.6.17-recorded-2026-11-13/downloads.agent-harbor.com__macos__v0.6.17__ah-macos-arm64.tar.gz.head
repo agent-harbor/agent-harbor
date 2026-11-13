@@ -1,0 +1,14 @@
+HTTP/1.1 200 Connection Established
+
+HTTP/2 200 
+date: Thu, 12 Nov 2026 22:09:18 GMT
+content-type: application/gzip
+content-length: 87314370
+cache-control: public, max-age=31536000, immutable
+etag: "5c7d5ce08d7d59e2b4cf07c75a10d6ed"
+last-modified: Sun, 08 Nov 2026 20:40:38 GMT
+accept-ranges: bytes
+server: cloudflare
+age: 31712
+cf-cache-status: HIT
+

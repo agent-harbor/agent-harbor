@@ -897,12 +897,13 @@ mod lower_layer_links {
 
     /// `mklink /J link target` on the host — no privilege needed.
     fn host_junction(link: &Path, target: &Path) {
+        use ah_process_output::ReliableOutput;
         let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
         let output = std::process::Command::new(Path::new(&system_root).join(r"System32\cmd.exe"))
             .args(["/c", "mklink", "/J"])
             .arg(link)
             .arg(target)
-            .output()
+            .reliable_output()
             .expect("run mklink");
         assert!(output.status.success(), "mklink /J: {output:?}");
     }

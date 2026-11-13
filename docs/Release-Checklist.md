@@ -285,7 +285,7 @@ ah --version
 - [ ] Verify signature: `codesign --verify --deep --strict AgentHarbor-1.0.0.dmg`
 - [ ] Verify notarization: `spctl --assess --type open --context context:primary-signature AgentHarbor-1.0.0.dmg`
 - [ ] Mount DMG and drag to Applications
-- [ ] Launch AgentHarbor.app from /Applications
+- [ ] Launch Agent Harbor.app from /Applications
 - [ ] Verify CLI symlink created at `/usr/local/bin/ah`
 - [ ] Run `ah --version` from terminal
 

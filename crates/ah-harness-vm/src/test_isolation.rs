@@ -1634,6 +1634,8 @@ pub mod mock {
 pub mod local_vm {
     use super::*;
     use crate::{VMConfig, VMInstance, build_isolated_git_snapshot, shell_escape};
+    #[cfg(test)]
+    use ah_process_output::ReliableOutput;
     use std::fs::OpenOptions;
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::net::TcpListener;
@@ -3156,7 +3158,7 @@ echo AH_TEST_IN_VM_SOURCE_STATE_TRANSFER_OK head={baseline_head}"#
         fn is_gnu_tar(candidate: &Path) -> Result<bool, String> {
             let output = std::process::Command::new(candidate)
                 .arg("--version")
-                .output()
+                .reliable_output()
                 .map_err(|error| error.to_string())?;
             Ok(output.status.success()
                 && String::from_utf8_lossy(&output.stdout).contains("GNU tar"))
@@ -3196,7 +3198,7 @@ echo AH_TEST_IN_VM_SOURCE_STATE_TRANSFER_OK head={baseline_head}"#
                               if command -v cygpath >/dev/null 2>&1; \
                               then cygpath -m \"$p\"; \
                               else printf '%s\\n' \"$p\"; fi";
-                match std::process::Command::new("bash").arg("-lc").arg(lookup).output() {
+                match std::process::Command::new("bash").arg("-lc").arg(lookup).reliable_output() {
                     Ok(output) if output.status.success() => {
                         let resolved = String::from_utf8_lossy(&output.stdout).trim().to_string();
                         if !resolved.is_empty() {
@@ -3762,6 +3764,7 @@ fi"#
     #[cfg(test)]
     mod tests {
         use super::*;
+        use ah_process_output::ReliableOutput;
         use std::process::Command as StdCommand;
         use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -3827,7 +3830,7 @@ fi"#
             command: &mut StdCommand,
         ) -> std::process::Output {
             let description = format!("{command:?}");
-            let output = command.output().unwrap_or_else(|error| {
+            let output = command.reliable_output().unwrap_or_else(|error| {
                 panic!(
                     "start {description}: {error}; full log: {}",
                     log_path.display()
@@ -4160,7 +4163,7 @@ fi"#
                 std::process::Command::new("git")
                     .arg("init")
                     .arg(ws.path())
-                    .output()
+                    .reliable_output()
                     .expect("git init")
                     .status
                     .success(),
@@ -4215,7 +4218,7 @@ fi"#
                         "deleted.rs",
                         "escape-link",
                     ])
-                    .output()
+                    .reliable_output()
                     .expect("git add")
                     .status
                     .success(),
@@ -4245,7 +4248,7 @@ fi"#
                     "{archive_command} > {}",
                     shell_escape(&archive_path.display().to_string()),
                 ))
-                .output()
+                .reliable_output()
                 .expect("create tracked archive");
             let extracted = ws.path().join("extracted");
             std::fs::create_dir(&extracted).expect("extraction root");
@@ -4254,12 +4257,12 @@ fi"#
                 .arg(&extracted)
                 .args(["--no-same-owner", "--no-overwrite-dir", "-xf"])
                 .arg(&archive_path)
-                .output()
+                .reliable_output()
                 .expect("extract tracked archive");
             let listing_output = std::process::Command::new(tar)
                 .arg("-tf")
                 .arg(&archive_path)
-                .output()
+                .reliable_output()
                 .expect("list tracked archive");
             let archive_len =
                 std::fs::metadata(&archive_path).map(|metadata| metadata.len()).unwrap_or(0);
@@ -4365,7 +4368,7 @@ fi"#
 
             let mut command_log = String::new();
             let mut run = |label: &str, command: &mut std::process::Command| {
-                let output = command.output().unwrap_or_else(|error| {
+                let output = command.reliable_output().unwrap_or_else(|error| {
                     panic!("run {label}: {error}; full log: {}", log_path.display())
                 });
                 use std::fmt::Write as _;
@@ -4610,7 +4613,7 @@ fi"#
             let log_path = ws.path().join("guest-capacity-preflight.log");
             let syntax = std::process::Command::new("bash")
                 .args(["-n", "-c", &script])
-                .output()
+                .reliable_output()
                 .expect("parse preflight with bash");
             std::fs::write(
                 &log_path,
@@ -5171,7 +5174,7 @@ fusermount3() {{ :; }}
             }
             let syntax = StdCommand::new("bash")
                 .args(["-n", "-c", &script])
-                .output()
+                .reliable_output()
                 .expect("run bash -n");
             assert!(
                 syntax.status.success(),
@@ -5270,7 +5273,7 @@ fusermount3() {{ :; }}
             let script = guest_artifact_tar_script(&screens);
             let output = StdCommand::new("bash")
                 .args(["-c", &script])
-                .output()
+                .reliable_output()
                 .expect("run artifact script");
             let log = write_unique_test_log(
                 "artifact-tar-script",
@@ -5304,7 +5307,7 @@ fusermount3() {{ :; }}
                     "-c",
                     &guest_artifact_tar_script(&source.path().join("absent")),
                 ])
-                .output()
+                .reliable_output()
                 .expect("run artifact script");
             assert_eq!(missing.status.code(), Some(66), "log: {}", log.display());
         }

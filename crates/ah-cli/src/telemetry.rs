@@ -655,8 +655,11 @@ pub(crate) mod tests {
     //! else is real: the layered configuration loader over real files, the
     //! exporter, the shield and the status files.
     use super::*;
+    #[cfg(unix)]
     use ah_otel::TelemetryShield;
     use ah_otel::test_support::OtlpHttpReceiver;
+    #[cfg(unix)]
+    use ah_process_output::ReliableOutput;
 
     fn env_of(pairs: Vec<(String, String)>) -> impl Fn(&str) -> Option<String> {
         move |name| pairs.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
@@ -925,7 +928,7 @@ pub(crate) mod tests {
         // A launched child sees the table.
         let output = std::process::Command::new("/bin/sh")
             .args(["-c", "env"])
-            .output()
+            .reliable_output()
             .expect("run a child");
         let child_env: std::collections::BTreeMap<String, String> =
             String::from_utf8_lossy(&output.stdout)

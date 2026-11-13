@@ -112,7 +112,7 @@ Implementation tracking and verification live in `TUI-Dashboard-UX.plan.org`.
 
 The repository dialog is an instance of the [picker dialog](TUI-PRD.md#picker-dialog); its filter, keys, mouse and disabled items are the picker's (TPK-AREQ1 to TPK-AREQ5), and the requirements below are what it adds.
 
-✅ **Implemented (core)** — `RepositorySelectorViewModel` with fuzzy search, sort orders, and virtual scrolling.
+✅ **Implemented (core)** — the repository dialog as a picker instance (`repository_picker`) with fuzzy search, sort orders, and virtual scrolling.
 
 - Repository selection MUST accept manually typed directory paths.
 - While typing a filesystem path, the modal SHOULD show available child directories for the current path level.

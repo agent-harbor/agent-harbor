@@ -1,6 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use ah_process_output::ReliableOutput;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
@@ -56,7 +57,7 @@ fn cargo_lock_matches_windows_dependency_resolution() {
             "--format-version",
             "1",
         ])
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| {
             fs::write(
                 &log,

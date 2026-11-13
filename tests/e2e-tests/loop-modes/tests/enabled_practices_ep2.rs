@@ -51,6 +51,7 @@
 // are Unix-only, and so are the fixtures only they use.
 #![cfg_attr(not(unix), allow(dead_code))]
 
+use ah_process_output::ReliableOutput;
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -930,7 +931,7 @@ impl ExecutorHub {
             .env("HOME", &executor_home)
             .env_remove("AH_EXECUTOR_BOOTSTRAP_TOKEN")
             .stdin(std::process::Stdio::null())
-            .output()
+            .reliable_output()
             .expect("run ah login --bootstrap-token-file");
         h.log.append(&format!(
             "ah login --bootstrap-token-file: {}\n{}\n{}",
@@ -1068,7 +1069,7 @@ impl ExecutorHub {
             .env_remove("AH_REMOTE_SERVER")
             .env_remove("AH_REST_BASE_URL")
             .stdin(std::process::Stdio::null())
-            .output()
+            .reliable_output()
             .expect("run ah agent start against the hub");
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         h.log.append(&format!(
@@ -1230,7 +1231,7 @@ impl ResumeBranch {
 fn zfs_exists(name: &str) -> bool {
     Command::new("zfs")
         .args(["list", "-H", "-o", "name", name])
-        .output()
+        .reliable_output()
         .is_ok_and(|output| output.status.success())
 }
 

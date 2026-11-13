@@ -41,6 +41,7 @@
 //! clock.
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 #[path = "common/daemon_stand_in.rs"]
 mod daemon_stand_in;
 
@@ -202,7 +203,7 @@ fn initialize_workspace(workspace: &Path) {
             .arg("-C")
             .arg(workspace)
             .args(args)
-            .output()
+            .reliable_output()
             .unwrap();
         assert!(
             output.status.success(),

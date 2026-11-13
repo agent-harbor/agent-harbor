@@ -457,11 +457,14 @@ fn only_the_expected_new_runners_resumed_manifest_counts() {
     }
 
     // A link to a manifest elsewhere is not the file the new runner wrote.
-    let elsewhere = dir.path().join("elsewhere.json");
-    running_manifest(&elsewhere, serde_json::json!({"state": "resumed"}));
-    let linked = dir.path().join("linked.json");
-    std::os::unix::fs::symlink(&elsewhere, &linked).unwrap();
-    assert!(!successor_has_resumed(&linked, &expected()));
+    #[cfg(unix)]
+    {
+        let elsewhere = dir.path().join("elsewhere.json");
+        running_manifest(&elsewhere, serde_json::json!({"state": "resumed"}));
+        let linked = dir.path().join("linked.json");
+        std::os::unix::fs::symlink(&elsewhere, &linked).unwrap();
+        assert!(!successor_has_resumed(&linked, &expected()));
+    }
 }
 
 /// The new runner that did not confirm in time is stopped, with its process
@@ -1029,7 +1032,12 @@ fn failed_handover() -> Failed {
     // What the new executable did to the session while it failed to resume it.
     std::fs::write(&transcript, "migrated by the new executable\n").unwrap();
     let previous = dir.path().join("claude-1");
+    #[cfg(unix)]
     ah_test_process_tree::write_executable(&previous, "#!/bin/sh\nexit 0\n").unwrap();
+    // The rollback only identifies the file, never runs it; the helper above
+    // comes from a Unix-only dev-dependency.
+    #[cfg(not(unix))]
+    std::fs::write(&previous, "#!/bin/sh\nexit 0\n").unwrap();
     plan.previous_agent = Some(record_of(&previous));
     Failed {
         dir,

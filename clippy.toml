@@ -8,6 +8,14 @@ disallowed-methods = [
   # Prevent use of println!/eprintln! in production code
   { path = "std::io::_print", reason = "see specs/Logging-Guidelines.md" },
   { path = "std::io::_eprint", reason = "see specs/Logging-Guidelines.md" },
+  # std's `Command::output` and `Child::wait_with_output` read a child's
+  # stdout and stderr through poll(2) and panic when it fails with EAGAIN,
+  # which aborts a release build on a host short of memory (#681). Code that
+  # allows this lint for printing is not checked by these entries either:
+  # `cargo clippy -- --force-warn clippy::disallowed_methods` lists every
+  # call there.
+  { path = "std::process::Command::output", reason = "#681: use ah_process_output::ReliableOutput::reliable_output" },
+  { path = "std::process::Child::wait_with_output", reason = "#681: use ah_process_output::ReliableWaitWithOutput::reliable_wait_with_output" },
 ]
 
 # Allow expect in tests (commonly needed)
