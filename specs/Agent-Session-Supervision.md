@@ -649,14 +649,43 @@ approve any `structured_context` or `replay` result that omits, summarizes, or
 changes the semantics of recorded context. Unsupported targets fail preflight
 before the source execution is quiesced or a fork obligation is allocated.
 
-**Implementation (FSA7 of the Fleet Session Archive plan).** The import-mode
-enum is `AhrImportMode` in `crates/ah-domain-types/src/session_supervision.rs`.
-The capability is `AhrImportCapability`, returned per agent by
-`ahr_import_capability` in `crates/ah-agents/src/ahr_import.rs`. It names the
-mode, whether the result is installed in the agent's own store, and that tool
-names are kept. It converts nothing itself: the conversion is the production
-`AgentSessionWriter` the session forker registers
-(`session_writer_registry.rs`), fed by the AHR reader of `ah session export`.
+**Implementation.** The import-mode enum is `AhrImportMode` in
+`crates/ah-domain-types/src/session_supervision.rs`. The capability is
+`AhrImportCapability`, returned per agent by `ahr_import_capability` in
+`crates/ah-agents/src/ahr_import.rs`. It converts nothing itself: the
+conversion is the production `AgentSessionWriter` the session forker
+registers (`session_writer_registry.rs`), fed by the AHR reader of
+`ah session export`. Its data comes from the agent's native-CLI entry in the
+§6 recovery capability registry (`crates/ah-recovery-capability`), whose
+`ahr_import` declaration carries the mode, the target's context limit and its
+compaction behaviour, so the entry's revision digest covers them. An agent is
+an advertised target (`advertised_continuation_targets`) only when that entry
+declares an import and a production writer is registered for it; a writer
+alone does not make one (`agy` has a writer and no import). The capability
+reports:
+
+- the mode, and whether the result is installed in the agent's own store;
+- the registry revision it was read from (`<key>#r<n>+sha256:<hex>`) and the
+  entry's tested version range;
+- the tool-name mapping of the production writer: `identity` for Claude Code,
+  Codex and Grok Build; `target_tools` for Gemini CLI and Qwen Code
+  (`map_tool_name_to_gemini`), goose (`map_tool_name_to_goose`) and opencode
+  (`map_tool_name_to_opencode`), which rename known tools to the target's
+  own (`Bash` becomes `run_shell_command`, `developer__shell`, `bash`);
+- the target's context limit: undeclared for every agent, because the window
+  belongs to the model a profile selects and no source states it;
+- the target's own compaction, with its source: Claude Code, Codex, Gemini CLI
+  and Grok Build compact automatically; goose, opencode and Qwen Code are
+  undeclared. No writer compacts;
+- what the production writer loses of the history the target model receives
+  (`WriterLoss`, declared beside each writer): every writer drops observed
+  file modifications, sub-agent markers and captured LLM requests, and all
+  but Codex drop observed terminal commands (Codex writes them as `Bash`
+  calls). Claude Code, Codex, Gemini CLI, Qwen Code, goose and opencode drop
+  thinking (Codex keeps it only as a display event); Grok Build keeps it.
+  Gemini CLI and Qwen Code also merge a turn's assistant text into one model
+  message ahead of its tool calls, so text that followed a tool result is
+  seen before it.
 
 | Agent                                              | Mode                 | Result                                                                                                  |
 | -------------------------------------------------- | -------------------- | ------------------------------------------------------------------------------------------------------- |
@@ -679,17 +708,35 @@ AntiGravity is refused because `agy` resumes only from its own
 `conversations/<id>.db`. `replay` is offered by no agent.
 
 Each import reports its coverage (`AhrReadCoverage`, in
-`crates/ah-cli/src/session_file_cmd.rs`):
+`crates/ah-cli/src/session_file_cmd.rs`) and the digest of what it wrote:
 
 - the covered AHR sequence (the highest `event_idx` read);
 - the `SessionEvent` types that map to no timeline event, with their counts;
 - the raw native records an imported AHR carries;
 - the tool results paired with their call by `tool_execution_id`, and those
   whose call is not in the recording;
-- whether the import is lossless: only when nothing was left out.
+- the events of the history the target's writer loses, by loss, and the
+  tool names it renames;
+- whether the import is lossless: only when nothing was left out, by the
+  read or by the writer;
+- the artifact digest, `sha256:<hex>` of the session file as written.
 
-The context limit and compaction behavior are not modelled. No writer
-compacts, and no limit is checked.
+The preflight of a continuation import is
+`preflight_continuation_import` (`crates/ah-cli/src/session_resume_archived.rs`).
+It refuses an agent that is no target before the AHR is read, then reads the
+AHR and applies the default context policy. It writes nothing, so a refusal
+leaves no trace. The policy asks for an approval only where the paragraph
+above does, for `structured_context` and `replay` results:
+
+- a `native` import (Claude Code, Codex) is admitted. What it loses is
+  reported in its coverage, not refused, so the archived resume of those
+  sessions works with the preflight in front of it;
+- a `replay` result, and a lossy `structured_context` result, are refused,
+  because no request can carry an approval yet;
+- a lossless `structured_context` import is refused while the target's
+  context limit is undeclared, because the target may then compact the
+  history it is given. No limit is declared yet, so no `structured_context`
+  import is admitted today.
 
 The consumer is `ah session resume <id> --agent claude-code|codex` and its
 local form `ah session resume-ahr`
@@ -701,10 +748,10 @@ launch names the installed transcript to `ah agent record`, which follows it
 from its length at launch, so the resumed turns are recorded as conversation
 events and the imported history is not recorded again. They are not yet steps
 of the durable `SessionContinuationOperation`: there is no checkpoint, fencing
-or approval gate, and a resumed session is a new session linked by
-`continues_from`. A native session imported into the server is an ordinary
-recorded session with an AHR, so it resumes through this capability like any
-recorded one.
+or approval gate, they do not run the preflight above, and a resumed session
+is a new session linked by `continues_from`. A native session imported into
+the server is an ordinary recorded session with an AHR, so it resumes through
+this capability like any recorded one.
 
 ### 7.4 AHR continuation checkpoint
 

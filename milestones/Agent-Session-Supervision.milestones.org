@@ -4012,7 +4012,7 @@
     - [ ] Add proven Copilot and Cursor native/synced recovery plus Amp's server-thread strategy using isolated homes and authoritative identifiers; query thread state before attach, continuation, or blocking.
     - [ ] Add ACP capability negotiation and GUI/cloud provider strategies that persist exact identities, query authoritative state, and prohibit blind duplicate job creation.
     - [ ] Probe the actual binary/backend at admission and recovery, persist the capability digest, require explicit compatible migration after recipe changes, and generate documentation/matrix cells whose unsupported or blocked results cannot pass.
-    - [ ] Add versioned =AhrImportCapability= metadata around the existing production =AgentSessionWriter=, =ah session-file convert=/AHR export, and =SessionForker= registry: report covered sequence/event types, import mode, tool mappings, context limits, compaction/loss, and artifact digest; never build a second cross-agent converter or advertise a target from writer presence alone.
+    - [X] Add versioned =AhrImportCapability= metadata around the existing production =AgentSessionWriter=, =ah session-file convert=/AHR export, and =SessionForker= registry: report covered sequence/event types, import mode, tool mappings, context limits, compaction/loss, and artifact digest; never build a second cross-agent converter or advertise a target from writer presence alone.
 
 *** Verification
     - test_name: test_session_supervision_registry_covers_agent_software
@@ -4037,11 +4037,19 @@
 
     - test_name: test_session_supervision_ahr_import_capability_registry
       description: Every advertised transition/fork target uses the production writer/conversion registry, emits exact AHR coverage and fidelity metadata, and fails closed on unsupported or unapproved lossy conversions.
-      status: pending
+      file: crates/ah-cli/tests/session_supervision_ahr_import.rs
+      status: passing
+      vacuity_guard: The advertised targets equal the seven-row table and include both a lossless (Grok Build) and a lossy (thinking-dropping) import of the fixture; every import's covered sequence, agent-event count, writer losses, renamed tools and artifact digest are compared with values read independently from the AHR and the written file.
+      negative_control: Agents that are no target (anti-gravity, cursor, copilot, muse, zed) are refused before a missing AHR path is read, and no refused preflight writes a file.
+      evidence: =just test-rust-package-focused ah-cli --test session_supervision_ahr_import test_session_supervision_ahr_= passed 2/2 on 2026-11-13.
 
     - test_name: test_session_supervision_ahr_continuation_checkpoint_round_trip
       description: An immutable AHR checkpoint and aligned filesystem snapshot export through each supported real writer and parse back to the declared covered history and artifact digest.
-      status: pending
+      file: crates/ah-cli/tests/session_supervision_ahr_import.rs
+      status: passing
+      vacuity_guard: The source conversation parses to all four fixture markers and the Bash tool before any export is compared, and the AHR digest, git tree id and clean status are rechecked after every export.
+      falsifying_mutation: With no writer losses or tool renames declared (the tree before this change), the test failed for six of seven targets on 2026-11-13: dropped thinking, renamed tools, closing text moved ahead of the tool output.
+      evidence: =just test-rust-package-focused ah-cli --test session_supervision_ahr_import test_session_supervision_ahr_= passed 2/2 on 2026-11-13.
 
 *** Key Source Files
     - =crates/ah-domain-types/src/agent.rs= — Current resume booleans and complete agent inventory.

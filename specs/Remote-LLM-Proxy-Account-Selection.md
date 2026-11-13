@@ -852,15 +852,25 @@ resolved <time> by <recheck|verification> after <duration>`.
 - Metrics ([Remote-LLM-Proxy.md § Metrics](Remote-LLM-Proxy.md#metrics)):
   `account_health_cause{agent,account,cause}` (1 for the current unhealthy
   cause), `account_refused_since_timestamp_seconds{agent,account}`,
-  `account_refusal_last_recheck_timestamp_seconds{agent,account}`,
+  `account_refusal_last_recheck_timestamp_seconds{agent,account,outcome}`
+  (the outcome of the latest re-check, one series per refused account),
   `account_refusal_rechecks_total{agent,account,outcome}` and
   `account_refusal_resolved_timestamp_seconds{agent,account,cause}` (for
   the 30 days the ended record is kept).
 - Grafana (infra, `services/monitoring/dashboards/agent-harbor-control-plane.json`):
-  a table of refused accounts (account, since, how long, last re-check and
-  outcome) and of refusals resolved in the last 30 days; an alert rule that
-  fires when an account is refused, so the operator learns of it without
-  looking.
+  the tables "Accounts refused by their organization" (account, since, how
+  long, last re-check and its outcome) and "Accounts whose organization
+  refusal ended in the last 30 days" (account, resolved at, by what), both
+  built from the series above with no account named in the dashboard; and
+  the alert `MclAgentHarborLlmProxyAccountOrgRefused`
+  (`infra/services/monitoring/rules/mcl-agent-harbor-org-refusal.yml`,
+  warning, `for: 5m`), which fires for each account whose
+  `account_health_cause{cause="organization_refused"}` is `1` and names
+  it, so the operator learns of it without looking, and resolves when the
+  mark ends. The table's last re-check time and its outcome come from the
+  one series `account_refusal_last_recheck_timestamp_seconds{outcome}`
+  (value: when, label: the outcome), restricted to the accounts currently
+  refused and reduced to one row per account (the latest re-check).
 
 ### Local mode
 

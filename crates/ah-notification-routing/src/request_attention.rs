@@ -332,6 +332,60 @@ pub async fn request_human_attention(
     }
 }
 
+/// [`request_human_attention`] for a host that is **not** the process serving
+/// the response API but shares its notification store — `ah browser
+/// run-script`, publishing into the local daemon's database while the person
+/// answers through the daemon (`specs/Browser-Automation/README.md` §
+/// "`requestHumanAttention` (host bridge)").
+///
+/// The notification is always published with `expect_response = true`: a
+/// handoff waits for the person to say they are done even when the script
+/// wants no payload back ([`RequestHumanAttentionOpts::expect_response`] then
+/// only decides what the script receives, which is the host's business).
+/// `on_published` runs once the notification is persisted and routed, before
+/// the wait, so the host can link the live view and its measurements to the
+/// notification id. The wait reads the store
+/// ([`crate::router::await_response_in_store`]), bounded by
+/// `expires_in_secs` (or [`crate::router::DEFAULT_AWAIT_TIMEOUT`]); the
+/// session's idle TTL is paused for the whole round trip, exactly as in
+/// [`request_human_attention`].
+///
+/// Dropping the returned future (the requester was cancelled) leaves the
+/// notification open; the caller retracts it
+/// ([`crate::router::retract_open_notification`]).
+pub async fn request_human_attention_via_store<F>(
+    router: &crate::router::BasicNotificationRouter,
+    recipient: NotificationRecipient,
+    opts: RequestHumanAttentionOpts,
+    session_ttl_guard: Option<&dyn SessionTtlGuard>,
+    poll_interval: std::time::Duration,
+    on_published: F,
+) -> Result<crate::router::ResolvedNotification, RouterError>
+where
+    F: FnOnce(&crate::model::Notification) + Send,
+{
+    let mut body = build_new_notification(&recipient, &opts);
+    body.expect_response = true;
+    if body.expires_at.is_none() {
+        body.expires_at = Utc::now().checked_add_signed(
+            chrono::Duration::from_std(crate::router::DEFAULT_AWAIT_TIMEOUT)
+                .unwrap_or_else(|_| chrono::Duration::seconds(300)),
+        );
+    }
+    let deadline = body.expires_at;
+    let _ttl_guard = TtlPauseGuard::new(session_ttl_guard);
+    let notification = router.publish(body).await?;
+    on_published(&notification);
+    crate::router::await_response_in_store(
+        router.store(),
+        router.org_id(),
+        notification.id,
+        deadline,
+        poll_interval,
+    )
+    .await
+}
+
 /// Build the [`NewNotification`] body the router consumes from a
 /// [`RequestHumanAttentionOpts`].  Pulled out so tests can assert the
 /// exact shape without round-tripping through a router.

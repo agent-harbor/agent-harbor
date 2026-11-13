@@ -1,0 +1,52 @@
+#+TITLE: The published Linux portable `ah` reports `<version>-dev (channel dev, ...)`, not a release build
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: downloads.agent-harbor.com linux/v0.6.17 and linux/v0.6.16 portable x86_64 tarballs
+  :area: release.yml Linux portable tarball build; crates/ah-domain-types/build.rs (AH_BUILD_CHANNEL)
+  :END:
+
+* Observed
+
+  The `ah` inside the published Linux portable tarballs reports a dev build:
+
+  #+begin_example
+  $ ah --version        # linux/v0.6.17/agent-harbor-portable-0.6.17-x86_64-linux.tar.gz
+  ah 0.6.17-dev (channel dev, checkout 27ef7db63f9c)
+  $ ah --version        # linux/v0.6.16/agent-harbor-portable-0.6.16-x86_64-linux.tar.gz
+  ah 0.6.16-dev
+  #+end_example
+
+  Found while verifying the nixpkgs fork package at 0.6.17 (milestone PRC4,
+  =nix build= of =agent-harbor= on x86_64-linux, whose =ah= is this binary). The
+  checkout id =27ef7db63f9c= is not a commit of this repository, so it is the id
+  of a Nix flake revision (a Nix build).
+
+* Expected
+
+  [[file:../specs/Local-State-Channels.md][Local-State-Channels.md § Build channels]] (DBISO-AREQ1, DBISO-AREQ11):
+  a release build is a =release=-channel build, which ignores =AH_DEV_MODE=,
+  uses the release state roots, and reports =ah <version> (channel release)= (or
+  no =-dev= suffix and no checkout id). The published release binary must not
+  be a =dev= channel build, whatever the nixpkgs package or any other channel
+  ships.
+
+* Evidence
+
+  Downloaded both tarballs from downloads.agent-harbor.com and ran
+  =bin/ah --version=. release.yml notes that "Nix builds are hermetic and do
+  not see [AH_BUILD_CHANNEL]: a Nix output is =release= only if its derivation
+  sets the channel itself (=packages.<system>.ah-release=)". The portable
+  tarball's binary carries a Nix checkout id, which suggests the portable
+  tarball is staged from a Nix output that is not the =release= one (not
+  investigated further; the cause is a hypothesis).
+
+* Proposed
+
+  Stage the portable tarball from the =release= Nix output (or build it with
+  =AH_BUILD_CHANNEL=release= visible to the build), add a release-workflow
+  check that the staged =ah --version= contains =channel release= (or lacks
+  =-dev=), and see whether the macOS tarball has the same flaw. Until then the
+  =fork_package_builds_0_6_17= check can only show =0.6.17-dev=.

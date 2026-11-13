@@ -218,7 +218,7 @@
   },
   "key": "codex/native_cli@0.165.0..=0.165.0",
   "program": "codex",
-  "revision_id": "codex/native_cli@0.165.0..=0.165.0#r1+sha256:3227b552abfb9e6107f62e05a96ac66e799ff4ce727aea8c29c53748024e4177",
+  "revision_id": "codex/native_cli@0.165.0..=0.165.0#r2+sha256:f34bc8f94a17d7c2610a44afe90c0a05f83bb3b4856c959688a7edb92a777a27",
   "version_boundaries": {
     "above_max": {
       "refused": {
@@ -229,11 +229,11 @@
       "version": "0.165.1"
     },
     "at_max": {
-      "selected": "codex/native_cli@0.165.0..=0.165.0#r1+sha256:3227b552abfb9e6107f62e05a96ac66e799ff4ce727aea8c29c53748024e4177",
+      "selected": "codex/native_cli@0.165.0..=0.165.0#r2+sha256:f34bc8f94a17d7c2610a44afe90c0a05f83bb3b4856c959688a7edb92a777a27",
       "version": "0.165.0"
     },
     "at_min": {
-      "selected": "codex/native_cli@0.165.0..=0.165.0#r1+sha256:3227b552abfb9e6107f62e05a96ac66e799ff4ce727aea8c29c53748024e4177",
+      "selected": "codex/native_cli@0.165.0..=0.165.0#r2+sha256:f34bc8f94a17d7c2610a44afe90c0a05f83bb3b4856c959688a7edb92a777a27",
       "version": "0.165.0"
     },
     "below_min": {

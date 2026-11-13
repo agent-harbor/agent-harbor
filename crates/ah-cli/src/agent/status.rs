@@ -627,6 +627,14 @@ impl AgentStatusArgs {
                     String::from_utf8_lossy(&e.commit_sha)
                 );
             }
+            SessionEvent::SessionGitCommitMessageDigest(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] COMMIT MESSAGE DIGEST: {}",
+                    timestamp,
+                    String::from_utf8_lossy(&e.commit_sha)
+                );
+            }
             SessionEvent::AgentCacheReport(e) => {
                 let timestamp = format_timestamp(e.timestamp);
                 println!(

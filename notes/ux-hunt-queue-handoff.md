@@ -384,3 +384,37 @@ ensure --vcs`, and clone the record store;
     cache has stale commit-graphs for third-party codex, goose and cline,
     and the cline checkout's remote is named `cline`. Use `repro branch
 <path> --unpublished=declared` from HEAD instead.
+
+Ninth session (ux-hunt10, on m1, 2026-11-13):
+
+| Item                                                                                     | Commits on `agents`                         |
+| ---------------------------------------------------------------------------------------- | ------------------------------------------- |
+| 2026-10-21: `ah agent start` passes stops on on macOS; supervisor pid survives the scrub | eb4e391ce9 (fix), abb555716c (issue closed) |
+
+- **The fix** is ux-hunt9's patch, rebased, with rustfmt and two comment
+  fixes from its reviewer. `tests/agent_start_stops.rs` failed on the old
+  code (the agent got no SIGTERM; the wrapper outlived a SIGKILLed `ah`)
+  and passes with the fix. Its interactive launch with stdin null works:
+  the agent runs behind `llm-api-proxy`, not the stdin wrapper.
+- **Left open**, recorded in the 2026-10-24 `si_code` issue: the
+  adopted-row wait's read of the supervisor's pid has no test, because the
+  macOS signal-origin reading never consults the sender while that issue
+  stands.
+- **Building `ah-cli` on m1 does fit**, if the build is narrow. The target dir is
+  `~/.cache/ah/cargo-target/<hash>`, not `./target`. `just
+test-rust-package` builds the workspace and all ~400 ah-cli test
+  binaries, so instead run `cargo build -p ah-cli --bin ah -p llm-api-proxy
+--bin llm-api-proxy`, then a separate `cargo build -p
+ah-command-trace-shim` (a `--bin` filter drops the shim's cdylib), then
+  `just test-rust-package-focused ah-cli --lib --test <name> -E ...`.
+  That build adds about 8 GB. `ah-cli` clippy `--all-targets` takes the
+  target to about 24 GB; shrink it afterwards with
+  `scripts/prune-cargo-target-units.sh --target=<dir> --cap=12G
+--min-age-minutes=30`.
+- **The push** caught up by merge, as the db2b65744f issue advises, and the
+  record-store race did not occur.
+- **The queue's state.** The m1 order is done. g37 stays parked. The
+  snapshot-indicator issue (2026-11-09) has all three causes resolved
+  (06e0339e7, 8f711cee81; Codex TUI is the environment) but is still open.
+  Closing it, and whether the orphan-at-pid-1 and PTY-gate issues join
+  the queue, are the manager's calls.

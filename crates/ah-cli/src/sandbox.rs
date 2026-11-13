@@ -5873,16 +5873,12 @@ pub fn configure_macos_launcher(
             config = config.allow_write(logs_str);
         }
 
-        // Also allow ~/Library/Application Support/agent-harbor/ for config/state
-        let app_support = home.join("Library").join("Application Support").join("agent-harbor");
-        let canonical_app_support = app_support.canonicalize().unwrap_or(app_support);
-        if let Some(app_str) = canonical_app_support.to_str() {
-            tracing::debug!(
-                "configure_macos_launcher: adding app support directory allowlist: {}",
-                app_str
-            );
-            config = config.allow_write(app_str);
-        }
+        // No write allowance for `~/Library/Application Support/agent-harbor`:
+        // that is Agent Harbor's own state root, which every profile hides
+        // (`specs/Sandboxing/Local-Sandboxing-on-macOS.md` §5.2). What a
+        // sandboxed workload legitimately writes there — the agent's managed
+        // HOME, the session's capture output — is granted by its exact path
+        // by the arm that launches it.
     }
 
     // Add Nix store allowance if it exists (needed for dev environments)
@@ -6032,6 +6028,88 @@ pub(crate) fn agent_exec_dirs(agent: ah_domain_types::AgentSoftware) -> Vec<Path
         }
     }
     dirs
+}
+
+/// Agent Harbor's own state that a macOS `ah <agent>` profile hides
+/// (`specs/Sandboxing/Local-Sandboxing-on-macOS.md` §5.2): the sensitive set
+/// of [`ah_domain_types::agent_harbor_state`] for this process's environment
+/// (`AH_HOME`, `AH_DAEMON_DB_PATH`, the platform state root
+/// `~/Library/Application Support/agent-harbor`, the credential directories,
+/// the existing per-worktree subdirectories of development builds, and the
+/// mail and chat clients' stores), plus the entries of the state roots this
+/// very process resolves — [`ah_domain_types::ah_state_base_dir`] and the
+/// directory of [`ah_local_db::Database::default_daemon_path`], which carry
+/// this build's development-channel worktree suffix even before anything is
+/// created there — and each database in `databases` (the session's), with
+/// its SQLite companions and the entries beside it.
+///
+/// Each path is given as named and, when that differs, in its canonical form
+/// (the longest existing ancestor resolved): Seatbelt matches the resolved
+/// path, so a deny of `/var/folders/…` alone would not cover
+/// `/private/var/folders/…`.
+///
+/// Must be called before `ah agent start` scrubs `AH_HOME` and
+/// `AH_DAEMON_DB_PATH` from this process, since every location is resolved
+/// from them: `ah agent start` calls it inside
+/// `scrub_internal_env_vars_after`, which runs it first.
+#[cfg(target_os = "macos")]
+pub(crate) fn agent_harbor_hidden_state_paths(databases: &[PathBuf]) -> Vec<PathBuf> {
+    use ah_domain_types::agent_harbor_state::{
+        entries_of_state_root, host_agent_harbor_sensitive_paths,
+    };
+    let mut named = host_agent_harbor_sensitive_paths();
+    let mut roots: Vec<PathBuf> = Vec::new();
+    roots.extend(ah_domain_types::ah_state_base_dir());
+    let mut all_databases: Vec<PathBuf> = databases.to_vec();
+    all_databases.extend(ah_local_db::Database::default_daemon_path().ok());
+    for database in &all_databases {
+        if let Some(name) = database.file_name().map(|name| name.to_string_lossy().into_owned()) {
+            named.push(database.clone());
+            for suffix in ["-wal", "-shm", "-journal"] {
+                named.push(database.with_file_name(format!("{name}{suffix}")));
+            }
+        }
+        roots.extend(database.parent().map(Path::to_path_buf));
+    }
+    for root in &roots {
+        named.extend(entries_of_state_root(root));
+    }
+    let mut out: Vec<PathBuf> = Vec::new();
+    for path in named.into_iter().filter(|path| path.is_absolute()) {
+        for form in seatbelt_path_forms(&path) {
+            if !out.contains(&form) {
+                out.push(form);
+            }
+        }
+    }
+    out
+}
+
+/// `path` and, when it differs, the path Seatbelt sees for it: its longest
+/// existing ancestor canonicalized, with the rest appended (the entry itself
+/// may not exist yet; a rule on it still covers it once created).
+#[cfg(target_os = "macos")]
+pub(crate) fn seatbelt_path_forms(path: &Path) -> Vec<PathBuf> {
+    let mut forms = vec![path.to_path_buf()];
+    let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut existing = path;
+    loop {
+        if let Ok(canonical) = existing.canonicalize() {
+            let resolved = rest.iter().rev().fold(canonical, |acc, part| acc.join(part));
+            if resolved != path {
+                forms.push(resolved);
+            }
+            break;
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name);
+                existing = parent;
+            }
+            _ => break,
+        }
+    }
+    forms
 }
 
 /// Discover a SIP-safe tools directory for sandbox PATH overrides: the
@@ -9292,7 +9370,7 @@ mod tests {
     /// — the relaunched copy dying by a signal of its own lost its execution
     /// and is `interrupted` (NI-OD5), as the recorder reads the same death,
     /// and so does a `SIGTERM` this launch was sent (a reboot or a logout,
-    /// NI-M7 (1)).
+    /// NI-M7 (1)) and a non-zero exit nobody stopped (a crash, NI-M7 (2)).
     ///
     /// @tag inbox-prioritization
     /// @tag unit
@@ -9311,12 +9389,13 @@ mod tests {
                 None,
                 AdoptedRunEnd::Succeeded,
             ),
+            // NI-M7 (2): a non-zero exit no stop explains is a crash.
             (
                 RelaunchEnded::Exited(3),
                 None,
                 Some(3),
                 None,
-                AdoptedRunEnd::Failed,
+                AdoptedRunEnd::Interrupted,
             ),
             (
                 RelaunchEnded::Signalled(libc::SIGKILL),

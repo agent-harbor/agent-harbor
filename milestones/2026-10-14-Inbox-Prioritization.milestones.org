@@ -157,9 +157,10 @@
       description: Unit, ah-cli, real SQLite through RunSessions::with_database_path. The daemon-row lookup an unrecorded launch under the local daemon's recorder makes before registering reads an absent row as Absent, a registered row as Stored(level), and a row whose priority cannot be decoded (written past the CHECK constraint) as Unreadable, with RunSessions::run_priority an error rather than None — so the full-upsert registration is never run over a row that exists but could not be read.
       status: passing 2026-10-17
       falsifying_mutation: Classifying a read error as Absent fails it (applied 2026-10-16: red, left Absent, right Unreadable; reverted)
-    - test_name: e2e_cli_recorder_wrapped_agent_start_failing_agent_settles_failed
+    - test_name: e2e_cli_recorder_wrapped_agent_start_failing_agent_settles_interrupted
+      renamed: 2026-11-12, from ..._settles_failed; the row now reads interrupted (NI-M7 (2), Needs-Input-Classifier milestones: a non-zero exit nobody stopped is a crash, a lost execution)
       file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
-      description: Higher layer, launcher-commands. The spawn-and-wait path (a recorder-wrapped ah agent start that registered its own row, run_prepared_command_and_exit / settle_adopted_session_row) with an agent that fails: mock-agent given a scenario file that does not exist exits non-zero. Twin, first: the same launch on its own exits non-zero (the code the failure produces). Under ah agent record --session-id <id> --headless --task-manager-socket <the daemon's socket> with [inbox] default-priority = "high", the recorder exits with that same code, and the row read straight from the daemon database (no restart, so no startup sweep can answer for it) is high and failed.
+      description: Higher layer, launcher-commands. The spawn-and-wait path (a recorder-wrapped ah agent start that registered its own row, run_prepared_command_and_exit / settle_adopted_session_row) with an agent that fails: mock-agent given a scenario file that does not exist exits non-zero. Twin, first: the same launch on its own exits non-zero (the code the failure produces). Under ah agent record --session-id <id> --headless --task-manager-socket <the daemon's socket> with [inbox] default-priority = "high", the recorder exits with that same code, and the row read straight from the daemon database (no restart, so no startup sweep can answer for it) is high and failed (interrupted since NI-M7 (2)).
       status: passing 2026-10-23
       allowed_mocks: mock-agent stands in for the LLM-driven agent
       falsifying_mutation: Forcing succeeded = true in settle_adopted_session_row fails it (applied 2026-10-17 with ah rebuilt: red, the row read ("high", "completed"); reverted)
@@ -306,9 +307,10 @@
       status: passing 2026-10-23
       allowed_mocks: mock-agent stands in for the LLM-driven agent
       falsifying_mutation: Dropping the settle in AgentStartArgs::acquire_delegated_cgroup_root (the relaunching process's settle_adopted_session_row) fails it (applied 2026-10-23 with ah rebuilt: red, the row was still running 60 s after the recorder exited; reverted)
-    - test_name: e2e_cli_recorder_wrapped_sandboxed_agent_start_failing_agent_settles_failed
+    - test_name: e2e_cli_recorder_wrapped_sandboxed_agent_start_failing_agent_settles_interrupted
+      renamed: 2026-11-12, from ..._settles_failed; the row now reads interrupted (NI-M7 (2), Needs-Input-Classifier milestones: a non-zero exit nobody stopped is a crash, a lost execution)
       file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
-      description: The same with mock-agent given a scenario file that does not exist: the recorder reports a non-zero status of the launch, and the row reads ("high", "failed") straight from the daemon database.
+      description: The same with mock-agent given a scenario file that does not exist: the recorder reports a non-zero status of the launch, and the row reads ("high", "failed") straight from the daemon database (("high", "interrupted") since NI-M7 (2)).
       status: passing 2026-10-23
       allowed_mocks: mock-agent stands in for the LLM-driven agent
       falsifying_mutation: The same mutation fails it (applied 2026-10-23 with ah rebuilt: red, the row stayed running; reverted)
@@ -374,9 +376,10 @@
       status: passing 2026-10-23
       allowed_mocks: a shell-script claude (AH_CLAUDE_BINARY) stands in for the LLM-driven agent
       falsifying_mutation: Dropping the settle in enter_branch_view fails it (applied 2026-10-23 with ah rebuilt: red, ("high", "running") 30 s after the launch ended; reverted)
-    - test_name: a_recorded_launch_rerun_in_a_branch_view_settles_failed
+    - test_name: a_recorded_launch_rerun_in_a_branch_view_settles_interrupted_on_a_non_zero_exit
+      renamed: 2026-11-12, from ..._settles_failed; the row now reads interrupted (NI-M7 (2), Needs-Input-Classifier milestones: a non-zero exit nobody stopped is a crash, a lost execution)
       file: crates/ah-cli/tests/branch_exec.rs
-      description: The same with a claude that exits 3 once released: ("high", "failed"); the recorder exits 1 after reporting "Process exited with non-zero status: 3", and the daemon is the same live process.
+      description: The same with a claude that exits 3 once released: ("high", "failed") (("high", "interrupted") since NI-M7 (2)); the recorder exits 1 after reporting "Process exited with non-zero status: 3", and the daemon is the same live process.
       status: passing 2026-10-23
       allowed_mocks: a shell-script claude stands in for the LLM-driven agent
       falsifying_mutation: The same mutation fails it (applied 2026-10-23: red, still running; reverted)
@@ -389,7 +392,7 @@
       falsifying_mutation: The same mutation fails it (applied 2026-10-23: red, still running; reverted). Reading the stop from the hold alone (TerminationHold::requested, without sandbox_core::process::termination_signal_received_while_forwarding) fails it (applied 2026-10-23: red, ("high", "failed"): the hold does not see a signal sandbox-core forwards while the re-run runs; reverted). Dropping the settle and replacing the daemon once the launch ends (SIGKILL it, then a second ah agent record -- true starts a new one) fails it on the daemon check alone (applied 2026-10-23: the new daemon's startup sweep wrote ("high", "stopped"), so the row check passed, and the daemon read Some(1709162) where Some(1708039) ran; reverted)
     - test_name: a_recorded_launch_in_its_own_zfs_clone_settles_completed
       file: crates/ah-cli/tests/branch_exec.rs
-      description: Integration, ah-cli, ZFS. The recorder-wrapped ah claude --fs-snapshots zfs --working-copy cow-overlay --no-record --no-sandbox in a repository on the AH_test_zfs dataset: the provider makes a clone, the launch re-runs itself in its view (settle_launch_workspace) and removes it afterwards. Once the claude runs the row reads ("high", "running") and the daemon PID file names a live process; released, the claude exits 0, the recorder exits 0, the row reads ("high", "completed") while that same daemon process is alive and still the pid in server.pid, and no dataset is left behind. Twins a_recorded_launch_in_its_own_zfs_clone_settles_failed (exit 3: "failed", the recorder exits 1 reporting the 3) and a_recorded_launch_in_its_own_zfs_clone_settles_interrupted_on_sigterm (SIGTERM to the launch; the claude receives it once, traps it and exits 7: "interrupted" since NI-M7 (1), "stopped" before, the recorder exits 1 reporting the 7), with the same daemon check.
+      description: Integration, ah-cli, ZFS. The recorder-wrapped ah claude --fs-snapshots zfs --working-copy cow-overlay --no-record --no-sandbox in a repository on the AH_test_zfs dataset: the provider makes a clone, the launch re-runs itself in its view (settle_launch_workspace) and removes it afterwards. Once the claude runs the row reads ("high", "running") and the daemon PID file names a live process; released, the claude exits 0, the recorder exits 0, the row reads ("high", "completed") while that same daemon process is alive and still the pid in server.pid, and no dataset is left behind. Twins a_recorded_launch_in_its_own_zfs_clone_settles_interrupted_on_a_non_zero_exit (exit 3: "interrupted" since NI-M7 (2), "failed" before, renamed 2026-11-12 from ..._settles_failed; the recorder exits 1 reporting the 3) and a_recorded_launch_in_its_own_zfs_clone_settles_interrupted_on_sigterm (SIGTERM to the launch; the claude receives it once, traps it and exits 7: "interrupted" since NI-M7 (1), "stopped" before, the recorder exits 1 reporting the 7), with the same daemon check.
       status: pending (written 2026-10-23, not run: this worktree's ah-fs-snapshots-daemon is down and starting it needs sudo; the cells skip without a reachable daemon)
       allowed_mocks: a shell-script claude stands in for the LLM-driven agent
       falsifying_mutation: Dropping the settle in settle_launch_workspace should fail all three (not applied: not runnable here)
