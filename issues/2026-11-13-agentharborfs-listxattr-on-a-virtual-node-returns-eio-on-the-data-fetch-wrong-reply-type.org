@@ -1,0 +1,104 @@
+#+TITLE: AgentHarborFS (Linux FUSE): listxattr on a path-less virtual node (/branches) returns EIO on the data-fetch phase — the host answers a data request with a size reply
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor =agents= tip =5d50dbe0cd2= (release host built from it), AgentHarborFS FUSE (Linux), gpu-server-002. Reproduced with a direct =agentharborfs-fuse-host --config= mount while dogfooding; confirmed with the real host binary in an unprivileged FUSE test.
+  :area: =crates/agentharborfs-fuse-host/src/adapter.rs=, =Filesystem::listxattr= (and the sibling =getxattr=).
+  :END:
+
+* Observed
+
+  =listxattr(2)= on the mount's synthetic =branches/= directory succeeds for
+  the size probe but fails =EIO= for the data fetch:
+
+  #+begin_example
+  listxattr("<mount>/branches", buf, 0)    = 0                    # size probe: "0 bytes of names"
+  listxattr("<mount>/branches", buf, 4096) = -1 EIO               # data fetch: Input/output error
+  #+end_example
+
+  So =ls -la <mount>= prints, every time:
+
+  #+begin_example
+  $ ls -la <mount>
+  ls: <mount>/branches: Input/output error
+  ...
+  drwxr-xr-x 2 ...  branches          # the entry is still listed, with valid attrs
+  #+end_example
+
+  =strace= of =ls= masks it (serialising the requests changes the path =ls=
+  takes to fetch attributes), which is why it looks intermittent; a tight
+  loop issuing the two-phase =listxattr= directly reproduces it 200/200.
+
+* Root cause
+
+  A =listxattr= request arrives in two phases, and the reply TYPE must match
+  the phase (see =man 2 listxattr= and the FUSE =listxattr= contract):
+  - =size == 0= — a size probe. Answer with =reply.size(n)= (how many bytes
+    of NUL-separated names exist).
+  - =size > 0=  — a data fetch into a caller buffer. Answer with
+    =reply.data(&names)= (possibly empty), or =ERANGE= if the buffer is too
+    small.
+
+  The virtual-node arm of =listxattr= (an inode the kernel resolved but that
+  has no entry in the path table — =BRANCHES_INO= for =/branches=) replied
+  =reply.size(0)= unconditionally. For the size probe that is correct; for the
+  data fetch it is a protocol violation — the server returned a size when the
+  kernel asked for data — and the kernel reports it to the caller as =EIO=.
+
+  Every tool that reads xattrs does the data fetch right after the probe:
+  =ls -la=, =getfattr=, =cp -a=, =tar=, =rsync -X=. So any such scan that
+  touches =/branches= at the mount root fails =EIO= on that entry.
+
+  The adjacent =NotFound | Unsupported= arm already branched on =size=
+  correctly; only the path-less =None= arm did not. (=getxattr='s =None= arm
+  separately returned =ENOENT= where =ENODATA= is correct — the inode was
+  already resolved, so the object exists; the named attribute simply does
+  not.)
+
+* Impact
+
+  =ls -la= (and any xattr-aware copy/scan) at the AgentHarborFS mount root
+  errors on =branches/=. Non-fatal for most agent work (agents operate inside
+  =branches/<id>/=, whose real files carry a path mapping and take the correct
+  arm), but it is a spurious I/O error on the control plane, it breaks
+  =cp -a= / =tar= / =rsync -X= sweeps that start at the mount root, and an
+  =EIO= from a filesystem is the kind of error a caller is entitled to treat
+  as corruption.
+
+* Regression note
+
+  This is the residue of =423343ca26d= ("listxattr on a virtual node returns
+  an empty list, not ENOENT"). That change cured the =ls= =?= (the size probe,
+  which GNU =ls= issues first) but left the data fetch replying with the wrong
+  type, trading =ENOENT= for =EIO=. The size-probe-only symptom hid the data
+  fetch.
+
+* Fix
+
+  In the =None= arm of =listxattr=, mirror the size branch used everywhere
+  else: =reply.size(0)= for a probe, =reply.data(&[])= for a data fetch. In
+  the =None= arm of =getxattr=, return =ENODATA= (no such attribute) rather
+  than =ENOENT= (no such file). Landed on =agents=.
+
+* Expected
+
+  =listxattr= on any node the kernel resolved returns an empty list for both
+  phases when the node has no extended attributes; it never returns =EIO=.
+  =ls -la <mount>= lists =branches/= with no error.
+
+* Test
+
+  =crates/agentharborfs-fuse-host/tests/virtual_node_xattr.rs= — real
+  unprivileged FUSE mount; asserts the size probe AND the data fetch of
+  =listxattr= on =/branches= and =/.agentharborfs= both return an empty list
+  (0), not =EIO=. Red before the fix (=data fetch ... got Err(5)=), green
+  after.
+
+* Cross-references
+  - =423343ca26d= (the incomplete predecessor fix).
+  - =44a620a8b29= (listxattr/getxattr lower-only-file lower fallback), same
+    "xattr query answers the wrong thing for an object with no modelled
+    attributes" family.
+  - Surfaced by a direct overlay stress-probe during dogfooding.
