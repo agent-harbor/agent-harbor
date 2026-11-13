@@ -1464,41 +1464,19 @@ fn apply_grok_max_turns_env(
     Some(max_turns)
 }
 
-fn resumed_agent_cli_name(agent_type: &AgentType) -> anyhow::Result<&str> {
-    match agent_type {
-        AgentType::ClaudeCode => Ok("claude"),
-        AgentType::Codex => Ok("codex"),
-        AgentType::Goose => Ok("goose"),
-        AgentType::OpenCode => Ok("opencode"),
-        AgentType::Grok => Ok("grok"),
-        AgentType::Gemini => Ok("gemini"),
-        AgentType::Qwen => Ok("qwen"),
-        AgentType::Copilot => {
-            anyhow::bail!("Copilot session writing/resume is not supported")
-        }
-        AgentType::Cursor => {
-            anyhow::bail!("Cursor session writing/resume is not supported")
-        }
-        // `ah muse` exists (Muse campaign M4), but Muse has no session writer
-        // to seed a resumed session with until M5/M7.
-        AgentType::Muse => {
-            anyhow::bail!("Muse session writing/resume is not supported yet")
-        }
-        AgentType::CopilotChat => {
-            anyhow::bail!("VS Code Copilot Chat session writing/resume is not supported")
-        }
-        AgentType::Windsurf => {
-            anyhow::bail!("Windsurf Cascade session writing/resume is not supported")
-        }
-        AgentType::Zed => {
-            anyhow::bail!("Zed agent thread writing/resume is not supported")
-        }
-        AgentType::AntiGravity => Ok("agy"),
-        AgentType::MockAgent => anyhow::bail!("mock agent has no production resume executable"),
-        AgentType::Unknown(name) => {
-            anyhow::bail!("unknown agent '{name}' has no production resume executable")
-        }
+/// The `ah <agent>` launcher word of a resumed launch: the program of the
+/// agent's native resume recipe in the recovery capability registry
+/// (`ah_core::resume_recipe`), which is also the launcher's name. An agent
+/// without a recipe there (no registry entry, a protocol-only resume, the
+/// test mock) is refused: there is no production executable to resume it.
+pub fn resumed_agent_cli_name(agent_type: &AgentType) -> anyhow::Result<&'static str> {
+    if *agent_type == AgentType::MockAgent {
+        anyhow::bail!("mock agent has no production resume executable");
     }
+    let recipe = ah_core::resume_recipe(agent_type).map_err(|reason| {
+        anyhow::anyhow!("{} cannot be resumed: {reason}", agent_type.display_name())
+    })?;
+    Ok(recipe.recipe.program.as_str())
 }
 
 /// The environment of a resumed launch: the agent's own resume environment
@@ -1525,19 +1503,28 @@ fn append_branch_resume_launch(
     env_vars: &mut Vec<(String, String)>,
     extra_cli_args: &mut Vec<String>,
     resume: &ah_core::AgentLaunchConfig,
-) {
+) -> Result<(), ah_core::ResumeArgsError> {
     apply_resume_launch_env(env_vars, resume);
-    extra_cli_args.extend(resumed_agent_cli_args(resume));
+    extra_cli_args.extend(resumed_agent_cli_args(resume)?);
+    Ok(())
 }
 
 /// The launcher arguments that resume `config`'s session: the seeded session
 /// file (`--resume-session-file`), which the launcher carries into the home and
 /// working directory it runs the agent with before the agent starts, then a
-/// `--` and the agent-native resume arguments (without `--cwd`: the launch's
-/// own working directory is the fork's).
-fn resumed_agent_cli_args(config: &ah_core::AgentLaunchConfig) -> Vec<String> {
-    let args = config.to_cli_args();
-    let mut launcher = Vec::with_capacity(args.len() + 3);
+/// `--` and the agent-native resume arguments
+/// ([`ah_core::AgentLaunchConfig::resume_args`], rendered from the recovery
+/// capability registry) and the configuration's extra arguments. No `--cwd`:
+/// the launch's own working directory is the fork's.
+///
+/// # Errors
+///
+/// The resume cannot be rendered ([`ah_core::ResumeArgsError`]).
+pub fn resumed_agent_cli_args(
+    config: &ah_core::AgentLaunchConfig,
+) -> Result<Vec<String>, ah_core::ResumeArgsError> {
+    let native = config.resume_args()?;
+    let mut launcher = Vec::with_capacity(native.len() + config.extra_args.len() + 3);
     if config.resume_mode {
         if let Some(session_file) = &config.session_file_path {
             launcher.push("--resume-session-file".to_string());
@@ -1545,15 +1532,9 @@ fn resumed_agent_cli_args(config: &ah_core::AgentLaunchConfig) -> Vec<String> {
         }
     }
     launcher.push("--".to_string());
-    let mut args = args.into_iter();
-    while let Some(arg) = args.next() {
-        if arg == "--cwd" {
-            let _ = args.next();
-            continue;
-        }
-        launcher.push(arg);
-    }
-    launcher
+    launcher.extend(native);
+    launcher.extend(config.extra_args.iter().cloned());
+    Ok(launcher)
 }
 
 fn grok_max_turns_setting(session: &Session) -> Option<u64> {
@@ -3907,6 +3888,18 @@ impl TaskExecutor {
         Ok(true)
     }
 
+    /// Ask `session_id`'s recorder, if one is connected, to stop its agent
+    /// (`TaskManagerMessage::Signal(SIGTERM)`), which it reads as a stop
+    /// request whatever the number. Best effort: a recorder whose connection
+    /// has just closed is retired by its process group's signal instead, and
+    /// the row's `stopping` keeps the stop then.
+    #[cfg(unix)]
+    async fn send_stop_to_recorder(&self, session_id: &str) {
+        if let Err(error) = self.send_runtime_signal(session_id, libc::SIGTERM as u32).await {
+            warn!(%session_id, %error, "could not ask the session's recorder to stop");
+        }
+    }
+
     async fn transition_session_status(
         &self,
         session_id: &str,
@@ -3942,6 +3935,11 @@ impl TaskExecutor {
         }
         let daemon_owned = self.running_tasks.read().await.contains_key(session_id);
         if daemon_owned {
+            // As in `stop_task`: a park is deliberate, so the recorder is told
+            // over its task-manager connection before its process is retired,
+            // and does not read the retirement as a lost execution.
+            #[cfg(unix)]
+            self.send_stop_to_recorder(session_id).await;
             retire_registered_agent_process(session_id, &self.running_tasks).await?;
             self.cleanup_session_socket(session_id).await;
         }
@@ -4262,7 +4260,9 @@ impl TaskExecutor {
             extra_cli_args.push("--prompt-snapshot".to_string());
             extra_cli_args.push(path.to_string_lossy().into_owned());
         }
-        extra_cli_args.extend(resumed_agent_cli_args(launch_config));
+        extra_cli_args.extend(resumed_agent_cli_args(launch_config).with_context(|| {
+            format!("refusing to relaunch session {session_id}: its resume cannot be rendered")
+        })?);
         Ok(ResumedLaunchInputs {
             prompt: prompt.unwrap_or_default(),
             agent_type,
@@ -6231,7 +6231,9 @@ impl TaskExecutor {
         // after the `--` that ends the launcher's options. Its task prompt — the injected message
         // — is the turn it takes after resuming.
         if let Some(resume) = branch_resume.as_ref() {
-            append_branch_resume_launch(&mut env_vars, &mut extra_cli_args, resume);
+            append_branch_resume_launch(&mut env_vars, &mut extra_cli_args, resume).with_context(
+                || format!("refusing to launch session branch child {session_id} in resume mode"),
+            )?;
             info!(
                 session_id = %session_id,
                 session_file = %resume.session_file_path.as_deref().unwrap_or(Path::new("")).display(),
@@ -8237,6 +8239,17 @@ impl TaskExecutor {
         self.launch_fences
             .withdraw(session_id, crate::launch_fence::Withdrawal::Stopped)
             .await;
+        // The session's recorder learns of the stop over its task-manager
+        // connection before anything signals its process: it reads that as a
+        // stop request (`stopped`), while a `SIGTERM` to its process reads as
+        // a reboot's or a logout's (`interrupted`;
+        // `specs/Session-Activity-States.md` § How an execution ends,
+        // decision 1). A launch with no recorder is kept `stopped` by the
+        // `stopping` written above.
+        #[cfg(unix)]
+        if !terminal {
+            self.send_stop_to_recorder(session_id).await;
+        }
 
         let daemon_owned = self.running_tasks.read().await.contains_key(session_id);
         retire_registered_agent_process(session_id, &self.running_tasks).await?;
@@ -10956,10 +10969,16 @@ struct RecordedAgentLaunch {
 }
 
 /// The agent type an executor recording of a session running `agent` is
-/// labelled with: the session's own agent (the spelling `ah agent start`
-/// launches it by, mapped as a dormant resume maps it).
+/// labelled with: the session's own agent's canonical type
+/// (`AgentType::from_software`). Muse and Cursor recordings keep the label
+/// they had before the canonical conversion, their CLI name as an unknown
+/// agent, because no executor recording of them is read as their native
+/// session format yet.
 fn recorded_agent_type(agent: &ah_domain_types::AgentChoice) -> AgentType {
-    crate::resume_machinery::agent_type_for_name(agent.agent.software.cli_arg())
+    let software = agent.agent.software;
+    AgentType::from_software(software)
+        .filter(|agent_type| !matches!(agent_type, AgentType::Muse | AgentType::Cursor))
+        .unwrap_or_else(|| AgentType::Unknown(software.cli_arg().to_string()))
 }
 
 /// The version an executor recording of a session running `agent` records:

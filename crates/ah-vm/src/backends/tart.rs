@@ -57,6 +57,7 @@
 //! | Stop | `tart stop <name>` |
 //! | Delete | `tart delete <name>` |
 
+use ah_process_output::{ReliableOutput, ReliableWaitWithOutput};
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -1239,14 +1240,14 @@ fn resolve_tart_path() -> Result<String, VmError> {
 /// Nim `runProcessCapture` helper.
 fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<std::process::Output, VmError> {
     if timeout.is_zero() {
-        return cmd.output().map_err(VmError::Io);
+        return cmd.reliable_output().map_err(VmError::Io);
     }
     let mut child =
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(VmError::Io)?;
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait().map_err(VmError::Io)? {
-            Some(_status) => return child.wait_with_output().map_err(VmError::Io),
+            Some(_status) => return child.reliable_wait_with_output().map_err(VmError::Io),
             None => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();

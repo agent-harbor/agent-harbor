@@ -1,0 +1,47 @@
+#+TITLE: "a script that aborts itself records SIGABRT" records =exited=, not =failed-to-start=, on Linux
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-12
+  :observed_in: agent-harbor 1909ba6abc9 (clean tree, everything stashed) and agents @ 35cbba86112 with unrelated electron-app changes (the whole unit project, 1328 passed, 4 failed); Linux x86_64 workstation under load, Node 24.14.1 from =./scripts/nix-env.sh=
+  :area: electron-app/src/main/__tests__/background-process-problems.test.ts ("spawned binary" group, STARTUP_WINDOW_MS), electron-app/src/main/background-process.ts (the startup-window classification)
+  :END:
+
+* Observed
+
+  =yarn workspace agent-harbor-gui playwright test --project=unit
+  src/main/__tests__/background-process-problems.test.ts= fails this test on
+  the first attempt and both retries:
+
+  #+begin_example
+  [unit] › background-process-problems.test.ts:898:5 › gui_reports_missing_background_process › spawned binary › a script that aborts itself records SIGABRT
+    Error: expect(received).toMatchObject(expected)
+      Object {
+        "exitCode": null,
+        "signal": "SIGABRT",
+    -   "state": "failed-to-start",
+    +   "state": "exited",
+      }
+    > 905 |         expect(record.problem).toMatchObject({
+  #+end_example
+
+  The fixture's startup window is =STARTUP_WINDOW_MS = 200= (line 61), and
+  =background-process.ts= classifies a signal as =failed-to-start= only when
+  =ranForMs < startupWindowMs=. The child is a =/bin/sh= script running
+  =kill -ABRT $$=, so =exited= means the script took 200 ms or more from
+  =spawn= to its abort. The failure output does not print =ranForMs=; why the
+  shell takes that long here (host load, or the dev shell's command-trace
+  shim) was not investigated. Agent-Harbor-GUI.plan.org already notes the
+  test "failed once in three repeats" on 2026-11-04; here it fails every
+  attempt.
+
+* Expected
+
+  =specs/Agent-Harbor-GUI.md= (Background Process status table): a child that
+  "exits within the startup window with a non-zero code or a signal" is
+  =failed-to-start=; the product window is 10 seconds. The test should not
+  depend on a shell starting within 200 ms: either a window long enough for a
+  loaded host (other tests in the group that need =exited= can keep a short
+  one, or wait past it explicitly) or a child that does not go through a
+  shell. The product classification itself is not in question.

@@ -1,0 +1,80 @@
+Package: agent-harbor
+Version: 1.0
+License: unknown
+Vendor: none
+Architecture: amd64
+Maintainer: <@localhost>
+Installed-Size: 9533771
+Homepage: http://example.com/no-uri-given
+Priority: extra
+Section: default
+Filename: pool/main/a/agent-harbor/agent-harbor_1.0_amd64.deb
+Size: 2201490992
+SHA512: ef07d0ab03d46c0869c5f272bbb2e93f24b37eb54bde81039f77b7965c22c7d55dfdb8ce68350e557b035e1b309284821a5794e1b10a4f77fe6ee29bbfca0912
+SHA256: f67bf565df51dffc3724060adb96971ebcf79e53ad19550b34b2320c3bb6f78f
+SHA1: 84d8b39fc9abf9b7d8006e113c30d53bc38c5bd9
+MD5sum: 68818f07ff63e28b2d057408a18896c4
+Description: no description given
+
+Package: agent-harbor-ai-tools
+Version: 0:0.6.17-1
+Architecture: amd64
+Maintainer: Schelling Point Labs <support@schellingpoint.ai>
+Installed-Size: 793710
+Depends: ripgrep, bubblewrap
+Recommends: nodejs
+Homepage: https://github.com/agent-harbor/agent-harbor-public
+Priority: optional
+Section: devel
+Filename: pool/main/a/agent-harbor-ai-tools/agent-harbor-ai-tools_0.6.17-1_amd64.deb
+Size: 221341960
+SHA512: 38944bb24ef52b42ccc4fb879171158ae18bb47c2e071c88e44d7e51f9b92bb395d33b4dfbc69baaf1972797cf062dd169e090f3bb3238e86f1c833cd31a1e4c
+SHA256: 4e32719fd56a1592872b85d4201a1e5f6c756e2dc08308c21d14f46223695398
+SHA1: ce67e5538d1143f0476e2711e589936697237aa8
+MD5sum: d9916bd56f7dafcfcdd633e308a02b71
+Description: AI coding agents for Agent Harbor (codex, codex-acp, claude-code-acp)
+ .
+ Standalone package providing AI coding assistants that can be used with
+ Agent Harbor or independently. Includes OpenAI Codex CLI, Codex with ACP
+ support, and Claude Code with ACP support. Requires nodejs for claude-code-acp.
+
+Package: agent-harbor-cli
+Version: 0:0.6.17-1
+Architecture: amd64
+Maintainer: Schelling Point Labs <support@schellingpoint.ai>
+Installed-Size: 297117
+Depends: agent-harbor-fs, tmux
+Recommends: zellij
+Homepage: https://github.com/agent-harbor/agent-harbor-public
+Priority: optional
+Section: devel
+Filename: pool/main/a/agent-harbor-cli/agent-harbor-cli_0.6.17-1_amd64.deb
+Size: 97944398
+SHA512: 0c4fdf68500b591514f7d2475908a4b16d34a6548b72b377092e74eae48fe9869f8c15f3b6e401f26802030432663fe0197ebd716baa8b7e2c29c21da2fdefaf
+SHA256: 2fbfd07db6161efff57be7fb1828f8e356ff0bd21ef2a6211a1ae85cecba2e59
+SHA1: 1d3a852cc9b97f052edabcdfc2a12b8d59f7058b
+MD5sum: b152d3be20b28eba4e8cc8895a707307
+Description: Agent Harbor Command-Line Interface
+ .
+ Includes the ah CLI and snapshot daemon. Depends on agent-harbor-fs
+ for FUSE filesystem support. For AI coding assistants (codex, codex-acp,
+ claude-code-acp), install the agent-harbor-ai-tools package separately.
+
+Package: agent-harbor-fs
+Version: 1.0
+License: unknown
+Vendor: none
+Architecture: amd64
+Maintainer: <@localhost>
+Installed-Size: 62513
+Homepage: http://example.com/no-uri-given
+Priority: extra
+Section: default
+Filename: pool/main/a/agent-harbor-fs/agent-harbor-fs_1.0_amd64.deb
+Size: 23192588
+SHA512: 288c401ce3a13d68cc54526303009fe661e9036b9ce4ff54278a1267905c32ee29dc367145a350b2611b82a9de68ea42dee7fa91dec7839dc942d66b3a9ec4ad
+SHA256: aadb0da7d000af63d08a3602fba297ef7132915705d070df02303d35b4cbd9f4
+SHA1: 751397d9d54c707493993798639b760631e07113
+MD5sum: 654fa825e7063cf2b7eca020c715cbca
+Description: no description given
+

@@ -23,6 +23,7 @@ path = "src/bin/ah-materializer-fixture.rs"
 
 [dependencies]
 ah-config-types = { workspace = true }
+ah-process-output = { workspace = true }
 ah-project-materializer = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

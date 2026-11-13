@@ -12,6 +12,7 @@
 //! otherwise, and nothing a test runs may write the developer's home.
 
 use ah_core::task_manager::SessionEvent;
+use ah_process_output::ReliableOutput;
 use ah_recorder::replay::{InterleavedItem, create_branch_points};
 use ah_scenario_format::{ContentBlock, InputContent, Scenario, TimelineEvent};
 use serde_json::Value;
@@ -157,7 +158,7 @@ fn acp_recording_captures_terminal_output() {
         .arg("Run a terminal command")
         .env("AH_ACP_CLIENT_TEST_WATCHDOG_MS", "15000");
 
-    let output = cmd.output().expect("failed to run recorder");
+    let output = cmd.reliable_output().expect("failed to run recorder");
     if !output.status.success() {
         panic!(
             "acp recording command failed\nstatus: {:?}\nstdout:\n{}\nstderr:\n{}",
@@ -259,7 +260,7 @@ fn acp_json_normalized_emits_events() {
         .arg("--prompt")
         .arg("Run a terminal command")
         .env("AH_ACP_CLIENT_TEST_WATCHDOG_MS", "15000")
-        .output()
+        .reliable_output()
         .expect("failed to run ah agent start");
 
     assert!(

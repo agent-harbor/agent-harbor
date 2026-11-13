@@ -16,6 +16,7 @@
 
 use crate::{ENV_GUARD, PRELOAD_ENV, find_daemon_path, find_shim_path};
 use agentharborfs_client::{AgentHarborFsClient, ClientConfig};
+use ah_process_output::ReliableWaitWithOutput;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write as _;
@@ -159,7 +160,7 @@ impl StoreDaemon {
         let mut shell = self.shell(workspace, branch, script);
         shell.stdout(Stdio::piped()).stderr(Stdio::piped());
         let child = self.spawn_bound(shell, branch);
-        let output = child.wait_with_output().unwrap();
+        let output = child.reliable_wait_with_output().unwrap();
         assert!(
             output.status.success(),
             "the shell failed ({}): {}\nstderr: {}\ndaemon log: {}",

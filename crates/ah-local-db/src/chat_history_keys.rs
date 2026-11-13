@@ -1747,6 +1747,7 @@ mod tests {
     #[test]
     #[ignore = "writes to the login Keychain; run by hand on a Mac"]
     fn macos_real_keychain_untrusted_build_is_refused_without_a_dialog() {
+        use ah_process_output::ReliableOutput;
         let service = format!(
             "agent-harbor.chat-history.prompt-test.{}",
             std::process::id()
@@ -1755,7 +1756,7 @@ mod tests {
         let security = |args: &[&str]| {
             std::process::Command::new("/usr/bin/security")
                 .args(args)
-                .output()
+                .reliable_output()
                 .expect("run /usr/bin/security")
         };
         let added = security(&[
@@ -1808,6 +1809,7 @@ mod tests {
         }
         impl Drop for DeleteItem<'_> {
             fn drop(&mut self) {
+                use ah_process_output::ReliableOutput;
                 let _ = std::process::Command::new("/usr/bin/security")
                     .args([
                         "delete-generic-password",
@@ -1816,7 +1818,7 @@ mod tests {
                         "-a",
                         self.account,
                     ])
-                    .output();
+                    .reliable_output();
             }
         }
         let cleanup = DeleteItem {

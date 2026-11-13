@@ -14,6 +14,7 @@
 
 #![allow(dead_code)]
 
+use ah_process_output::{ReliableOutput, ReliableWaitWithOutput};
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -71,7 +72,7 @@ pub fn pinned_probe() -> PathBuf {
             let output = Command::new(find_tool("nix-store", None))
                 .arg("--add")
                 .arg(&package)
-                .output()
+                .reliable_output()
                 .expect("run nix-store --add");
             assert!(
                 output.status.success(),
@@ -222,7 +223,7 @@ pub fn run_probe(
         let mut input = child.stdin.take().expect("stdin");
         input.write_all(stdin).map_err(|error| error.to_string())?;
     }
-    let output = child.wait_with_output().map_err(|error| error.to_string())?;
+    let output = child.reliable_wait_with_output().map_err(|error| error.to_string())?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     log.record(format!(

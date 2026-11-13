@@ -37,6 +37,7 @@
 #![cfg(unix)]
 #![allow(clippy::disallowed_methods)] // tests write diagnostics to their logs
 
+use ah_process_output::ReliableOutput;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -138,7 +139,7 @@ impl Device {
     }
 
     fn run(&self, log: &mut FailureLog, label: &str, args: &[&str]) -> Output {
-        let output = self.command(args).output().expect("spawn ah");
+        let output = self.command(args).reliable_output().expect("spawn ah");
         log.output(label, &output);
         output
     }
@@ -226,7 +227,7 @@ impl Device {
             .env("AH_ELECTRON_PATH", &host.path)
             // The stand-in host never draws, so no compositor is needed.
             .env("WAYLAND_DISPLAY", "ah-test-wayland");
-        let output = command.output().expect("spawn ah backfill");
+        let output = command.reliable_output().expect("spawn ah backfill");
         log.output(label, &output);
         output
     }

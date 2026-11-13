@@ -1323,8 +1323,11 @@ impl RecordingAggregator {
     }
 
     /// Whether the session's row in the daemon database holds an operator's
-    /// stop (`stopped` or `cancelled`). `false` without a database, a row, or
-    /// a successful read: the marker then behaves as it always did.
+    /// stop (`stopped` or `cancelled`), or one in progress (`stopping`, which
+    /// the daemon writes before it signals the session's launch:
+    /// `specs/Session-Activity-States.md` § How an execution ends, decision
+    /// 1). `false` without a database, a row, or a successful read: the
+    /// marker then behaves as it always did.
     async fn session_row_holds_an_operators_stop(&self, session_id: &str) -> bool {
         let Some(index) = self.inner.recordings_index.as_ref() else {
             return false;
@@ -1333,7 +1336,7 @@ impl RecordingAggregator {
             return false;
         };
         match ah_local_db::SessionStore::new(&index.pool, &tenant).get(session_id).await {
-            Ok(Some(row)) => matches!(row.status.as_str(), "stopped" | "cancelled"),
+            Ok(Some(row)) => matches!(row.status.as_str(), "stopped" | "stopping" | "cancelled"),
             Ok(None) => false,
             Err(error) => {
                 warn!(%session_id, %error, "could not read the session's row before marking its recorder's disconnect");
@@ -4565,8 +4568,9 @@ mod tests {
     /// `interrupted`: it would be later than the row's end, and the session
     /// view, which lets a status event newer than a terminal row's end
     /// decide, would relabel the operator's stop as a lost execution. A row
-    /// the store holds `stopped` or `cancelled` gets no marker; a `running`
-    /// one still does. Real SQLite (in memory) as the daemon database.
+    /// the store holds `stopped` or `cancelled` gets no marker, nor (NI-M7
+    /// (1)) one that reads `stopping`, a stop in progress; a `running` one
+    /// still does. Real SQLite (in memory) as the daemon database.
     ///
     /// @tag session-lifecycle
     /// @spec specs/Session-Activity-States.md#a-stop-or-a-lost-execution-does-not-end-a-session
@@ -4579,11 +4583,12 @@ mod tests {
         for (id, row_status) in [
             ("sess-op-stopped", "stopped"),
             ("sess-op-cancelled", "cancelled"),
+            ("sess-op-stopping", "stopping"),
             ("sess-lost", "running"),
         ] {
             let mut record =
                 ah_local_db::SessionRecord::new(id, row_status, "2026-11-10T00:00:00Z");
-            if row_status != "running" {
+            if !matches!(row_status, "running" | "stopping") {
                 record.ended_at = Some("2026-11-10T00:01:00Z".to_string());
             }
             sessions.insert(&record).await.unwrap();
@@ -4600,6 +4605,7 @@ mod tests {
         for (id, expected) in [
             ("sess-op-stopped", vec![SessionStatus::Running]),
             ("sess-op-cancelled", vec![SessionStatus::Running]),
+            ("sess-op-stopping", vec![SessionStatus::Running]),
             (
                 "sess-lost",
                 vec![SessionStatus::Running, SessionStatus::Interrupted],

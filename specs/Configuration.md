@@ -1263,17 +1263,28 @@ does not load, refuses the capture. Typed as
 
 ### `[milestones]` Section
 
-Milestone-driven execution policy (M19). Today it carries one table: the
-mapping from a milestone's `:complexity:` annotation to the **tier** its
-sessions run at.
+Milestone-driven execution policy (M19). It carries the mapping from a
+milestone's `:complexity:` annotation to the **tier** its sessions run at, and
+the per-entry specification approval policy of the completion gate.
 
 ```toml
+[milestones]
+spec-approval = "required"
+
 [milestones.complexity-tiers]
 small = "cheap"
 medium = "standard"
 large = "heavy"
 ```
 
+- `milestones.spec-approval`: `"required"` (the default, also when the key or
+  the section is absent) or `"advisory"`. Under `"required"`,
+  `ah milestone complete`, `ah review milestone` and `ah milestone check`
+  refuse a milestone whose `*** Spec Changes` entry is still `pending`;
+  `"advisory"` reports the pending entries and lets the gate pass. Malformed
+  entries fail in both modes. Any other value is a configuration error. The
+  record grammar is
+  [Milestones-Files.md → Review Record](../ah-lib/specs/Milestones-Files.md#review-record).
 - `milestones.complexity-tiers`: `:complexity:` value ⇒ tier name. Keys are
   matched case-insensitively; values are passed through verbatim, because the
   tier vocabulary belongs to whoever wrote the task's `agents[]`.
@@ -1566,7 +1577,10 @@ model = "opus"     # default: that default-agents entry's model, else the agent'
   that same `default-agents` entry; when it names none, the agent's own default.
 - **Precedence**: the standard chain. The server and the daemon read both from the host's layers.
   With neither key set and no installed `default-agents` entry there is no Manager session, and
-  the scheduler does not run; the server logs why.
+  the scheduler does not run; the server logs why. The same holds when `manager.agent` names an agent whose CLI is
+  not installed: no fallback to another agent, and the server still starts (operator decision,
+  2026-11-12). In both cases the reason is also shown by `GET /api/v1/manager/status`
+  ([REST-Service/API.md → Manager Status](REST-Service/API.md#manager-status)).
 
 The Manager acts in time to use the warm cache (operator decision, 2026-11-10;
 [Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler)): an
@@ -1582,8 +1596,61 @@ acting-bias = 0.5        # 0.0..=1.0; after an evaluation that defers, the bias 
 
 `acting-lifetime` is the `L` used when the server has no warmth estimate for the session, and the
 cap on an estimate's lifetime when it has one: a longer estimate acts at `acting-lifetime`
-(operator decision, 2026-11-11). `acting-bias` applies only to re-planning an item after an evaluation that deferred; the
-first evaluation is always at the acting point.
+(operator decision, 2026-11-11). The cap holds under every `auto-answer-timing`: under
+`cache-deadline` a deadline later than the acting point is not waited for (operator decision,
+2026-11-12). `acting-bias` applies only to re-planning an item after an evaluation that deferred; the
+first evaluation is always planned no later than the acting point.
+
+`manager.claim-lifetime` is how long a Manager's claim on an inbox item lasts, and how long the
+evaluation scheduler waits for the Manager's reply before it cancels the evaluation and retries
+it (operator decision, 2026-11-12;
+[Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler)):
+
+```toml
+[manager]
+claim-lifetime = "10m"
+```
+
+- **Flag**: `--manager-claim-lifetime`. **ENV**: `AH_MANAGER_CLAIM_LIFETIME`.
+- **Precedence**: the standard chain; the server and the daemon read it from the host's layers.
+- ☐ Proposed, for the operator. **Validation**: a duration above zero. A zero lifetime would lapse every claim as it is taken
+  and cancel every evaluation before the Manager could reply. A zero or malformed value is
+  logged, naming its layer, and the 10-minute default applies; like an `[inbox]` preference, it
+  never keeps the server from starting.
+
+`manager.self-answer` is an experiment, off by default (operator decision, 2026-11-12;
+[Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler), "The
+Manager's own waits"):
+
+```toml
+[manager]
+self-answer = false   # true: the baseline Manager may answer its forks' questions
+```
+
+- **Flag**: `--manager-self-answer`. **ENV**: `AH_MANAGER_SELF_ANSWER`.
+- **Precedence**: the standard chain; the server and the daemon read it from the host's layers.
+
+The Manager's own questions, from the canonical session and from its forks, go to the
+operator's inbox and are not auto-answered. With `self-answer = true` the canonical session
+(the baseline) may answer a question raised by one of its forks when the count of journal
+entries written since the fork meets the threshold below (☐ Open: as a minimum or a maximum). Every such answer is recorded with the fork's divergence.
+
+`manager.self-answer-journal-entries` is that threshold (operator decision, 2026-11-12): a
+count of the Manager Journal entries written since the fork was made. `0` answers every fork
+question, even when no entry has been written since the fork, and is the value of the
+operator's own experiment. ☐ Open: whether a value above `0` is a minimum or a maximum
+([Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler),
+"The Manager's own waits"); the gate is not built until the operator rules.
+☐ Proposed: the key's name, its flag and environment variable, and the default `0`.
+
+```toml
+[manager]
+self-answer-journal-entries = 0   # a count of journal entries; 0 always answers
+```
+
+- **Flag**: `--manager-self-answer-journal-entries`. **ENV**:
+  `AH_MANAGER_SELF_ANSWER_JOURNAL_ENTRIES`.
+- **Precedence**: the standard chain; the server and the daemon read it from the host's layers.
 
 ☐ Proposed: the answering timeline adds four keys beside `auto-answer`, specified in
 [Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline):

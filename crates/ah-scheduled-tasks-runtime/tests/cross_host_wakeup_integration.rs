@@ -106,6 +106,10 @@ fn task_with(
         notify_on_failure: false,
         created_at: t0(),
         updated_at: t0(),
+        workspace_uid: None,
+        repository_id: None,
+        owner: None,
+        retired_at: None,
     }
 }
 

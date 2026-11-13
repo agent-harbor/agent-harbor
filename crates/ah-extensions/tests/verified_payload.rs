@@ -4,6 +4,8 @@
 //! Real signed-artifact boundary tests. These exercise filesystem capture,
 //! Ed25519 verification, and materialization, not forged verification objects.
 
+#[cfg(unix)]
+use ah_process_output::ReliableOutput;
 mod support;
 
 use std::fs;
@@ -405,6 +407,7 @@ fn verify_generated_metadata_is_bounded_after_compact_input_expands() {
 #[cfg(windows)]
 #[test]
 fn windows_revocation_junction_is_rejected_before_verified_staging() {
+    use ah_process_output::ReliableOutput;
     support::logged("windows_revocation_junction", |log| {
         let temporary = tempfile::tempdir()?;
         let source = temporary.path().join("source");
@@ -425,7 +428,7 @@ fn windows_revocation_junction_is_rejected_before_verified_staging() {
             .args(["/d", "/c", "mklink", "/J"])
             .arg(junction.to_string_lossy().replace('/', "\\"))
             .arg(outside.to_string_lossy().replace('/', "\\"))
-            .output()?;
+            .reliable_output()?;
         log.write_all(&output.stdout)?;
         log.write_all(&output.stderr)?;
         assert!(
@@ -462,7 +465,7 @@ fn unix_revocation_symlinks_and_fifo_fail_closed_without_blocking() {
             registry.verify("mixed", "1.0.0")?;
             let path = market.join("revocations.toml");
             if kind == "fifo" {
-                let output = std::process::Command::new("mkfifo").arg(&path).output()?;
+                let output = std::process::Command::new("mkfifo").arg(&path).reliable_output()?;
                 log.write_all(&output.stdout)?;
                 log.write_all(&output.stderr)?;
                 assert!(output.status.success());
@@ -1147,6 +1150,7 @@ fn materialization_never_overwrites_an_existing_destination() {
 #[cfg(windows)]
 #[test]
 fn windows_payload_junction_is_rejected_without_reading_its_target() {
+    use ah_process_output::ReliableOutput;
     support::logged("windows_reparse_rejection", |log| {
         let temporary = tempfile::tempdir()?;
         let source = temporary.path().join("source");
@@ -1159,7 +1163,7 @@ fn windows_payload_junction_is_rejected_without_reading_its_target() {
             .args(["/d", "/c", "mklink", "/J"])
             .arg(junction.to_string_lossy().replace('/', "\\"))
             .arg(outside.to_string_lossy().replace('/', "\\"))
-            .output()?;
+            .reliable_output()?;
         log.write_all(&output.stdout)?;
         log.write_all(&output.stderr)?;
         assert!(
@@ -1182,7 +1186,7 @@ fn windows_payload_junction_is_rejected_without_reading_its_target() {
             .args(["/d", "/c", "mklink", "/J"])
             .arg(name_junction.to_string_lossy().replace('/', "\\"))
             .arg(outside.to_string_lossy().replace('/', "\\"))
-            .output()?;
+            .reliable_output()?;
         log.write_all(&output.stdout)?;
         log.write_all(&output.stderr)?;
         assert!(output.status.success());
@@ -1321,7 +1325,7 @@ fn unix_payload_symlink_and_fifo_are_rejected_without_following_or_blocking() {
         fs::write(temporary.path().join("extra.toml"), MANIFEST)?;
         let output = std::process::Command::new("mkfifo")
             .arg(temporary.path().join("ui/fifo"))
-            .output()?;
+            .reliable_output()?;
         log.write_all(&output.stdout)?;
         log.write_all(&output.stderr)?;
         assert!(output.status.success());

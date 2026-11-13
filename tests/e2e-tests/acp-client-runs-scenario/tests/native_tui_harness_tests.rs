@@ -33,6 +33,7 @@ use acp_client_runs_scenario::native_tui_harness::{
     CLAUDE_NATIVE_SMOKE_MODEL, CODEX_NATIVE_SMOKE_MODEL, NativeTuiHarnessBuilder,
     QWEN_NATIVE_SMOKE_MODEL,
 };
+use ah_process_output::ReliableOutput;
 // Only the Nix-hosted Gemini pin puts the selected model on the wire verbatim,
 // so only that arm names the selection constant. See
 // `PinnedGeminiPackage::wire_model`.
@@ -840,7 +841,7 @@ fn current_claude_flake_pin(log: &PersistentTestLog) -> Result<String> {
     // leaves the version evidence in the persistent log instead of an empty file.
     let output = std::process::Command::new(&canonical_claude_path)
         .arg("--version")
-        .output()
+        .reliable_output()
         .context("run packaged Claude --version")?;
     let installed_version = format!(
         "{}{}",
@@ -1014,7 +1015,7 @@ fn current_packaged_gemini(log: &PersistentTestLog) -> Result<PinnedGeminiPackag
         .with_context(|| format!("canonicalize packaged Gemini {}", resolved.display()))?;
     let output = std::process::Command::new(&canonical)
         .arg("--version")
-        .output()
+        .reliable_output()
         .context("run packaged Gemini --version")?;
     let version_output = format!(
         "{}{}",
@@ -1441,7 +1442,7 @@ fn run_nix(
     let output = std::process::Command::new("nix")
         .args(arguments)
         .current_dir(workspace_root)
-        .output()
+        .reliable_output()
         .with_context(|| format!("{description}: run nix"))?;
     let stdout = String::from_utf8(output.stdout).context("Nix stdout was not UTF-8")?;
     let stderr = String::from_utf8(output.stderr).context("Nix stderr was not UTF-8")?;
@@ -1545,7 +1546,7 @@ fn current_packaged_qwen(log: &PersistentTestLog) -> Result<PinnedQwenPackage> {
     );
     let output = std::process::Command::new(&binary)
         .arg("--version")
-        .output()
+        .reliable_output()
         .context("run flake-built Qwen --version")?;
     let version_output = format!(
         "{}{}",
@@ -2443,7 +2444,7 @@ fn assert_current_codex_rollout(
 fn agent_reported_version(binary: &Path, log: &PersistentTestLog) -> Result<String> {
     let output = std::process::Command::new(binary)
         .arg("--version")
-        .output()
+        .reliable_output()
         .with_context(|| format!("run {} --version", binary.display()))?;
     let stdout =
         String::from_utf8(output.stdout).context("agent --version stdout was not UTF-8")?;

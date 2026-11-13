@@ -1,0 +1,56 @@
+#+TITLE: The existing-tasks filter controls have no selection dialog to move onto the picker
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-12
+  :observed_in: agent-harbor @ 2aee5b1ab
+  :area: specs/TUI-PRD.md (Inline Selection Dialogs, TPK-AREQ1), crates/ah-tui/src/view_model/agents_selector_model.rs (MouseAction::EditFilter), crates/ah-tui/src/view/filter_bar.rs
+  :END:
+
+* Observed
+
+  Milestone M13 (deliverable 2) and TUI-PRD.md § Picker Dialog say the
+  existing-tasks filter controls (=Repo=, =Status=, =Creator= of the filter
+  bar) are instances of the picker in its inline style, and that they take the
+  picker's filter, list keys and mouse. In the code they open no dialog at all:
+  =MouseAction::EditFilter(filter)= only moves focus
+  (=change_focus(DashboardFocusState::Filter(filter))=), the keyboard handling of
+  =DashboardFocusState::Filter(_)= only moves between the three controls, and
+  =filter_bar.rs= draws =[value]= for each. The only filtering of the task list is
+  the free-text =TaskSearch= modal (=/=), a substring match
+  (=task_matches_query=). So there is no dialog whose filter, keys and mouse
+  could be moved onto the picker, and the picker's inline style has no caller
+  in the dashboard.
+
+* Expected
+
+  Not specified. TUI-PRD.md § Inline Selection Dialogs says the dialog is
+  placed over the control so the displayed value falls where the editable input
+  box is, but nothing says what the three controls offer: the repositories of the
+  listed tasks, the task states (the line above lists =All, Active, Completed,
+  Merged= and a time range), the creators; whether the choice replaces the
+  =TaskSearch= text; or how a chosen value filters =task_cards=. Proposed: a
+  spec section per control (items, match fields, default order, what choosing
+  does), then an instance each; the picker already draws the inline style
+  (=PickerPlacement::Inline=, tested in =tests/picker_dialog.rs=) and returns the
+  chosen id, so each instance is its items plus a handler.
+
+* Evidence
+
+  - =grep -n "EditFilter" crates/ah-tui/src/view_model/agents_selector_model.rs=
+    finds only the enum variant and the focus-changing arm in
+    =perform_mouse_action=.
+  - =grep -rn "FilterControl" crates/ah-tui/src= finds no dialog or item source.
+
+* Suggested direction
+
+  Specify the three instances first (a human decision: the value sets and
+  whether the controls replace the text search), then implement them as picker
+  instances. Until then M13 part A ships the inline renderer and its tests but no
+  filter-control instance.
+
+* Related
+
+  - milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org (M13, deliverable 2)
+  - specs/TUI-PRD.md § Picker Dialog, § Inline Selection Dialogs

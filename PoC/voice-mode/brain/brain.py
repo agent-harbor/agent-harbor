@@ -16,7 +16,8 @@ already loaded. The session is exposed as:
                               supersedes one in flight; see Brain.submit())
 - POST /v1/brain/cancel      (stop a /v1/brain/events request; Brain.cancel())
 - GET  /v1/brain/trace       (each request's events, ACP trace and latency
-                              breakdown; Brain.trace(), telemetry.py)
+                              breakdown; Brain.trace(), telemetry.py; and
+                              the warm-up turn's outcome, "warmup")
 
 Only the user messages after the last assistant reply are sent: the agent
 session already holds the conversation. A request that arrives while the agent is still
@@ -30,6 +31,7 @@ import itertools
 import json
 import os
 import queue
+import re
 import shlex
 import subprocess
 import sys
@@ -93,6 +95,59 @@ def log(message):
     print(f"[brain {time.strftime('%H:%M:%S')}] {message}", file=sys.stderr, flush=True)
 
 
+# A provider usage-limit refusal: the agent's account may not run the model
+# now, so the turn's text is the provider's notice, not an answer.
+#
+# The structured signal: claude-agent-acp (0.52.0, dist/acp-agent.js,
+# runConsumer and errorKindData) fails a turn the Claude Agent SDK classed as
+# failed with a JSON-RPC internal error (-32603, "Internal error: <the
+# result text>") whose `data` is {"errorKind": <the SDK's
+# SDKAssistantMessage.error>}; sdk.d.ts (claude-agent-sdk 0.3.191) types that
+# 'authentication_failed' | 'oauth_org_not_allowed' | 'billing_error' |
+# 'rate_limit' | 'overloaded' | ... . The SDK has no separate kind for the
+# subscription's usage limit: "rate_limit" covers it and any API rate limit
+# that outlasted Claude Code's own retries. Both are treated as the limit:
+# either way the turn failed and an immediate retry would fail too, so the
+# brain bench stops rather than measuring on ("overloaded" is not one).
+LIMIT_ERROR_KINDS = {"rate_limit"}
+# The fallback, for an adapter that sends no errorKind: Claude Code's own
+# notice, which it also streams as the turn's text (agent_message_chunk).
+# Seen on 2026-11-12 (Claude Code 2.1.272 via claude-agent-acp 0.52.0, the
+# account at its weekly limit), for the warm-up and every thinker turn, with
+# stopReason "error" and the same text after "Internal error: ":
+#   "You've hit your weekly limit · resets Nov 13 at 8pm (Europe/Sofia)"
+# Anchored at the start of the text, so an answer that only mentions a limit
+# does not match; "usage limit reached" is the older wording (Claude Code
+# lists it among its own sign-in and quota failures).
+LIMIT_TEXT = re.compile(r"\s*(?:internal error:\s*)?(?:you(?:'|\u2019)ve (?:hit|reached) your\b[^.\n]{0,40}?\blimit"
+                        r"|(?:claude (?:ai )?)?usage limit reached)", re.IGNORECASE)
+LIMIT_RESETS = re.compile(r"\bresets?\s+(?:at\s+|on\s+)?(?P<when>[^\n|]+?)\s*$", re.IGNORECASE)
+
+
+def usage_limit(text=None, error_kind=None, error_message=None):
+    """The provider's usage-limit refusal in one turn's outcome, or None:
+    {"source": "error_kind" | "text", "error_kind", "message", "resets"}.
+
+    `text` is the turn's reply text, `error_kind` the ACP error's
+    data.errorKind and `error_message` its message. "resets" is the reset
+    time as the provider wrote it ("Nov 13 at 8pm (Europe/Sofia)"), or None."""
+    candidates = [t.strip() for t in (error_message, text) if isinstance(t, str) and t.strip()]
+    matched = next((t for t in candidates if LIMIT_TEXT.match(t)), None)
+    if error_kind not in LIMIT_ERROR_KINDS and matched is None:
+        return None
+    message = matched or (candidates[0] if candidates else "")
+    message = re.sub(r"^internal error:\s*", "", message, flags=re.IGNORECASE)
+    resets = LIMIT_RESETS.search(message)
+    return {"source": "error_kind" if error_kind in LIMIT_ERROR_KINDS else "text", "error_kind": error_kind,
+            "message": message, "resets": resets.group("when") if resets else None}
+
+
+def turn_limit(turn, text):
+    """usage_limit() of a finished Turn whose reply text is `text`."""
+    error = turn.error or {}
+    return usage_limit(text, error.get("kind"), error.get("message"))
+
+
 class Turn:
     """One `session/prompt`: its reply text and a timestamped trace.
 
@@ -109,6 +164,9 @@ class Turn:
         self.trace = []
         self.listeners = []
         self.stop_reason = None
+        # The prompt's JSON-RPC error, if it failed: {"code", "message",
+        # "kind": the adapter's data.errorKind (usage_limit())}.
+        self.error = None
         self.ended = threading.Event()
 
     def note(self, what, **data):
@@ -147,6 +205,7 @@ class AcpAgent:
         self.turn_lock = threading.Lock()
         self.current = None  # the Turn in flight
         self.session_id = None
+        self.warmup = None  # the warm-up turn's outcome (start())
         threading.Thread(target=self._read_loop, daemon=True).start()
 
     # -- JSON-RPC plumbing ------------------------------------------------
@@ -257,8 +316,12 @@ class AcpAgent:
             return
         result = reply.get("result") or {}
         turn.stop_reason = result.get("stopReason") or ("error" if "error" in reply else None)
+        error = reply.get("error")
+        if isinstance(error, dict):
+            data = error.get("data") if isinstance(error.get("data"), dict) else {}
+            turn.error = {"code": error.get("code"), "message": error.get("message"), "kind": data.get("errorKind")}
         turn.note("prompt_result", stop_reason=turn.stop_reason, usage=result.get("usage"),
-                  error=(reply.get("error") or {}).get("message"))
+                  error=(turn.error or {}).get("message"), error_kind=(turn.error or {}).get("kind"))
         if self.current is turn:
             self.current = None
         turn.ended.set()
@@ -281,8 +344,17 @@ class AcpAgent:
             params["_meta"] = {"claudeCode": {"options": {"disallowedTools": list(DENIED_TOOLS)}}}
         self.session_id = self.request("session/new", params)["sessionId"]
         log(f"session {self.session_id} ready in {time.time() - started:.1f}s")
-        warm = "".join(self.turn(VOICE_INSTRUCTIONS))
-        log(f"warmed up in {time.time() - started:.1f}s: {warm.strip()[:80]!r}")
+        turn = self.open_turn(VOICE_INSTRUCTIONS)
+        warm = "".join(turn.text_chunks()).strip()
+        # Kept for GET /v1/brain/trace: a warm-up the provider refused for
+        # its usage limit means every turn of this session will be refused
+        # too (the brain bench stops on it before measuring anything).
+        self.warmup = {"secs": round(time.time() - started, 3), "text": warm, "stop_reason": turn.stop_reason,
+                       "error": turn.error, "limit": turn_limit(turn, warm)}
+        log(f"warmed up in {time.time() - started:.1f}s: {warm[:80]!r}")
+        if self.warmup["limit"]:
+            log(f"the provider refused the warm-up for its usage limit (resets {self.warmup['limit']['resets']}): "
+                "every turn will be refused until then")
 
     def cancel(self):
         if self.session_id:
@@ -806,7 +878,8 @@ def make_handler(brain):
                 self._json(200, {"object": "list", "data": [{"id": "harbor", "object": "model", "owned_by": "agent-harbor"}]})
             elif path.rstrip("/").endswith("/brain/trace"):
                 params = urllib.parse.parse_qs(query)
-                self._json(200, {"requests": brain.trace((params.get("id") or [None])[0])})
+                self._json(200, {"requests": brain.trace((params.get("id") or [None])[0]),
+                                 "warmup": getattr(brain.agent, "warmup", None)})
             else:
                 self._json(404, {"error": "not found"})
 

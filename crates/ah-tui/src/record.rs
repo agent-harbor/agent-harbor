@@ -1265,23 +1265,15 @@ fn agent_reported_model_event(
 // any tool/thought/message RecAgentEvents.
 
 /// Map the recorder's `--agent-software` value onto the [`AgentType`] used by the
-/// native session-file watchers. Returns `None` for agents without a watcher.
+/// native session-file watchers: the canonical conversion
+/// (`AgentType::from_software`), for the agents that have a watcher. Muse and
+/// the Cursor store have none yet, so they get no watcher.
 fn agent_software_to_watcher_agent_type(
     software: AgentSoftware,
 ) -> Option<ah_core::observed_events::AgentType> {
     use ah_core::observed_events::AgentType;
-    Some(match software {
-        AgentSoftware::Claude => AgentType::ClaudeCode,
-        AgentSoftware::Codex => AgentType::Codex,
-        AgentSoftware::Goose => AgentType::Goose,
-        AgentSoftware::Opencode => AgentType::OpenCode,
-        AgentSoftware::Grok => AgentType::Grok,
-        AgentSoftware::Gemini => AgentType::Gemini,
-        AgentSoftware::Qwen => AgentType::Qwen,
-        AgentSoftware::Copilot => AgentType::Copilot,
-        AgentSoftware::AntiGravity => AgentType::AntiGravity,
-        _ => return None,
-    })
+    AgentType::from_software(software)
+        .filter(|agent_type| !matches!(agent_type, AgentType::Muse | AgentType::Cursor))
 }
 
 fn remote_command_exec_socket() -> Option<std::ffi::OsString> {
@@ -4983,6 +4975,10 @@ pub struct RecordArgs {
     /// Optional bytes to inject directly into the recorded child PTY after
     /// startup. This is a general test harness escape hatch for interactive
     /// TUIs that prefill an initial prompt but wait for explicit submission.
+    /// They are typed once the child's prompt takes keys as typed (it reads
+    /// its terminal key by key and has turned bracketed paste on), or after
+    /// 10 s for a child that never does. The headless passthrough recorder
+    /// (`--passthrough --headless`) does not type them.
     #[arg(
         long = "initial-input",
         value_name = "TEXT",
@@ -4991,7 +4987,8 @@ pub struct RecordArgs {
     )]
     pub initial_input: Option<String>,
 
-    /// Delay before injecting --initial-input.
+    /// Delay before injecting --initial-input, counted from when the child's
+    /// prompt takes keys as typed (see --initial-input).
     #[arg(
         long = "initial-input-delay-ms",
         value_name = "MS",
@@ -6828,6 +6825,58 @@ fn decode_initial_input(text: &str) -> Vec<u8> {
     }
 
     out
+}
+
+/// How long `--initial-input` waits for the recorded program to be ready for
+/// typed input (see [`wait_until_ready_for_typed_input`]). A program that
+/// reads lines (a shell's `read`) never is, and reads the input correctly as
+/// the line it is, so after this the input is typed anyway.
+const INITIAL_INPUT_READY_LIMIT: Duration = Duration::from_secs(10);
+
+/// Wait, at most `limit`, until the recorded program's prompt takes typed
+/// input as typed: it reads its terminal key by key, and it has turned
+/// bracketed paste on (`paste_mode`, which the main loop publishes).
+///
+/// Typed while the terminal is still in line mode, the input is echoed by the
+/// terminal and its submit key turned into a line feed, which a TUI's
+/// composer takes as a newline, not as Enter. And an interactive TUI takes
+/// its terminal out of line mode before its composer is up: Cursor's text
+/// input turns bracketed paste on when it mounts, Claude Code's and Codex's
+/// TUIs when they start, and keys read before that are handled by whatever
+/// was listening, or not at all. Where the terminal mode cannot be told
+/// (Windows), bracketed paste alone is waited for.
+async fn wait_until_ready_for_typed_input(
+    probe: &ah_recorder::PtyInputModeProbe,
+    mut paste_mode: tokio::sync::watch::Receiver<bool>,
+    limit: Duration,
+) {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let reads_keys = probe.reads_by_line() != Some(true);
+        let pastes = *paste_mode.borrow_and_update();
+        if reads_keys && pastes {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            // Right for a program that reads lines; for an interactive agent
+            // that is merely slow to start, the input may not be submitted.
+            warn!(
+                ?limit,
+                reads_by_line = !reads_keys,
+                bracketed_paste = pastes,
+                "--initial-input: the program is still not ready for typed input; typing anyway"
+            );
+            return;
+        }
+        // Either fact can change first; the paste mode wakes this at once,
+        // the terminal mode is polled. Once the main loop has stopped
+        // publishing, `changed` fails at once, so then only sleep.
+        if let Ok(Err(_)) =
+            tokio::time::timeout(Duration::from_millis(50), paste_mode.changed()).await
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
 }
 
 fn split_initial_input_submit(mut bytes: Vec<u8>) -> (Vec<u8>, Option<u8>) {
@@ -8716,6 +8765,14 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     let upgrade_runner = upgrade_runner_for(&args, stop_refusal);
     let handover_signal =
         upgrade_runner.as_ref().map(|_| ah_recorder::handover::HandoverSignal::new());
+    // A runner that adopted a session has not confirmed its resume: until it
+    // does, its agent's exit is a failed resume the old runner rolls back, not
+    // the session's end (`specs/Live-Upgrades.md` § Failure and rollback).
+    if args.adoption.adopted.is_some() {
+        if let Some(signal) = &handover_signal {
+            signal.arm_until_confirmed();
+        }
+    }
     let handover_slot: std::sync::Arc<std::sync::Mutex<Option<StopState>>> = Default::default();
     let (upgrade_requests_tx, upgrade_requests_rx) =
         mpsc::unbounded_channel::<ah_core::task_manager_wire::PrepareUpgradePayload>();
@@ -8931,7 +8988,8 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             args.follow_native_session.as_deref(),
             args.resume_native_session.as_deref(),
         )?
-        .map(|plan| listing_recorded_native_sessions(plan, &args)),
+        .map(|plan| listing_recorded_native_sessions(plan, &args))
+        .map(|plan| plan.continuing_launch(ah_agents::launch_resume(agent_type, &args.args))),
         None => None,
     };
     // M10: the session's live Anti-Halting Monitor. This path has no
@@ -8959,6 +9017,10 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         &args.args,
         u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
     );
+    // That id is reported once: the watcher, which follows the same session
+    // (`ah_agents::launch_resume`), does not report its header again.
+    let launch_reported_native_id =
+        hook_launch_report.as_ref().map(|report| report.native_session_id.clone());
     let env_script = ah_agents::env_script_launch(&args.command, &args.args, child_path.as_deref());
     let env_script_spawn = env_script.clone().filter(|launch| {
         let cwd = std::env::current_dir().unwrap_or_default();
@@ -9283,16 +9345,19 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     let hook_events = event_forwarder.as_ref().map(|sink| sink.sender());
     let hook_stop = session_watcher_stop.clone();
     // NI-M3: Claude Code's state, from its hooks and its transcript ledger.
-    let state_feed =
-        SessionStateFeed::for_launch(args.agent_software.as_deref(), watcher_plan.is_some())
-            .map(|feed| std::sync::Arc::new(std::sync::Mutex::new(feed)));
+    let state_feed = SessionStateFeed::for_launch(
+        args.agent_software.as_deref(),
+        watcher_plan
+            .as_ref()
+            .map(ah_agents::NativeSessionWatchPlan::main_transcript_followed),
+    )
+    .map(|feed| std::sync::Arc::new(std::sync::Mutex::new(feed)));
     // The passthrough recorder runs no command-tree supervisor, so no process
     // tree feeds the record here (LU-M5).
     let (hook_observability, _) = crate::activity_tree::activity_observability(
         args.agent_software.as_deref(),
         &crate::activity_tree::TreeFeed::None,
         state_feed.is_some(),
-        true,
     );
     // The session's activity record, shared by the hook task and the codex settle task (LU-M5).
     let activity = std::sync::Arc::new(std::sync::Mutex::new(
@@ -9312,8 +9377,9 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         let activity = hook_activity;
         // LRC-AREQ2: a launch whose own arguments name the session it
         // continues (`codex resume <uuid>`, `opencode --session <id>`)
-        // reports that id now, marked as coming from the launch arguments;
-        // no native session file is read for it.
+        // reports that id now, marked as coming from the launch arguments,
+        // before the agent writes to the session (the watcher follows it
+        // from then on).
         if let Some(report) = hook_launch_report {
             if let Err(error) = forward_passthrough_session_event(
                 &hook_feed,
@@ -9378,20 +9444,15 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                     Some(ah_recorder::ipc::IpcCommand::Snapshot { response_tx, .. }) => {
                         let _ = response_tx.send(ah_recorder::ipc::Response::error("Snapshot requests use the passthrough snapshot channel".into()));
                     }
-                    Some(ah_recorder::ipc::IpcCommand::SubAgent { started, tool_use_id, response_tx }) => {
-                        // A sub-agent of the launch started or stopped (LU-M5): the tracker
-                        // holds it open until its stop, so a checkpoint waits for it.
-                        // With the state feed the transcript ledger keeps the
-                        // sub-agents, by agent id (T1); the hooks' copy, by
-                        // call id, would count each one twice.
-                        if hook_state_feed.is_none() {
-                            let signal = if started {
-                                ah_agent_activity::Signal::SubAgentStarted { id: tool_use_id }
-                            } else {
-                                ah_agent_activity::Signal::SubAgentFinished { id: tool_use_id }
-                            };
-                            apply_activity_and_forward(&activity, signal, true, &hook_feed, hook_events.as_ref()).await;
-                        }
+                    Some(ah_recorder::ipc::IpcCommand::SubAgent { response_tx, .. }) => {
+                        // A sub-agent of the launch started or stopped. The
+                        // transcript ledger keeps the sub-agents, by agent id
+                        // (T1); the hooks' copy, by call id, would count each
+                        // one twice, and without the ledger it does not stand
+                        // in for it: the class is then unobservable, and a
+                        // signal would make it known (operator decision,
+                        // 2026-11-12; Session-Activity-States.md § Where the
+                        // state is computed and how it travels).
                         let _ = response_tx.send(ah_recorder::ipc::Response::success(0, 0, ah_recorder::now_ns()));
                     }
                     Some(ah_recorder::ipc::IpcCommand::TuiInjection { response_tx, .. }) => {
@@ -9484,11 +9545,13 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                 let transcript_usage_tx = transcript_usage_tx.clone();
                 let transcript_session_id = args.session_id.clone();
                 let watcher_state_feed = state_feed.clone();
+                let launch_reported_native_id = launch_reported_native_id.clone();
                 watcher_forward_handle = Some(tokio::spawn(async move {
                     // The native session ids the agent's session-file headers
-                    // named, reported once each (LRC-AREQ2).
+                    // named, reported once each (LRC-AREQ2), and the one the
+                    // hook task reported from the launch's arguments.
                     let mut header_native_ids: std::collections::BTreeSet<Vec<u8>> =
-                        std::collections::BTreeSet::new();
+                        launch_reported_native_id.into_iter().collect();
                     let mut agent_file_writes = ah_agents::AgentFileWrites::default();
                     // M12: the agent's own tool calls, file reads and the
                     // human's turns — the session's loop and thinking-stall
@@ -9510,6 +9573,21 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                         let ev = tokio::select! {
                             event = session_file_event_rx.recv() => match event { Some(event) => event, None => break },
                             _ = tick.tick() => {
+                                // T0: the ledger's classes, once the watcher
+                                // follows the transcript and every line it
+                                // sent has been applied here.
+                                let drained = session_file_event_rx.is_empty();
+                                let state_events = apply_to_state_feed(
+                                    watcher_state_feed.as_deref(),
+                                    &codex_activity,
+                                    |feed, _| feed.observe_followed(drained),
+                                );
+                                forward_state_feed_events(
+                                    &feed_tx,
+                                    structured_event_tx.as_ref(),
+                                    state_events,
+                                )
+                                .await;
                                 if let Some(events) = settle.as_mut().and_then(|s| s.settled(std::time::Instant::now())) {
                                     for event in events {
                                         if let Err(error) = forward_passthrough_activity(&feed_tx, structured_event_tx.as_ref(), event).await {
@@ -9750,6 +9828,14 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                     slot: handover_slot.clone(),
                 }
             });
+        // A runner that adopted a session can be asked to stand down until it
+        // has confirmed the resume of its agent.
+        #[cfg(unix)]
+        if args.adoption.adopted.is_some() {
+            if let Some(parts) = &handover {
+                spawn_stand_down_listener(parts.signal.clone(), parts.shutdown.clone())?;
+            }
+        }
         // A runner that adopted a session confirms the resume of its agent.
         let resume = args.adoption.adopted.as_ref().zip(handover_context.as_ref()).and_then(
             |(_, context)| {
@@ -9769,6 +9855,11 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                         .unwrap_or_else(|| crate::runner_upgrade::UNKNOWN_VERSION.to_string()),
                     state_dir,
                     session_id: context.session_id.clone(),
+                    rollback_reason: args
+                        .adoption
+                        .adopted
+                        .as_ref()
+                        .and_then(|adopted| adopted.rollback_reason.clone()),
                 })
             },
         );
@@ -9900,6 +9991,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         return complete_handover(
             handover_context,
             handover_slot,
+            handover_signal.clone(),
             event_forwarder,
             runner_files.as_mut(),
         )
@@ -11756,7 +11848,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 args.follow_native_session.as_deref(),
                 args.resume_native_session.as_deref(),
             )?
-            .map(|plan| listing_recorded_native_sessions(plan, &args)),
+            .map(|plan| listing_recorded_native_sessions(plan, &args))
+            .map(|plan| plan.continuing_launch(ah_agents::launch_resume(agent_type, &args.args))),
             None => None,
         };
 
@@ -11854,9 +11947,18 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
 
     info!("Command spawned, starting capture");
 
+    // Whether the recorded program has turned bracketed paste on, published by
+    // the main loop while `--initial-input` waits for it (see
+    // `wait_until_ready_for_typed_input`).
+    let mut initial_input_paste_mode: Option<tokio::sync::watch::Sender<bool>> = None;
     if let Some(bytes) = initial_input {
         let inject_tx = tm_inject_tx.clone();
+        let input_mode = recorder.input_mode_probe();
+        let (paste_mode_tx, paste_mode_rx) = tokio::sync::watch::channel(false);
+        initial_input_paste_mode = Some(paste_mode_tx);
         tokio::spawn(async move {
+            wait_until_ready_for_typed_input(&input_mode, paste_mode_rx, INITIAL_INPUT_READY_LIMIT)
+                .await;
             tokio::time::sleep(Duration::from_millis(initial_input_delay_ms)).await;
             let (text_bytes, submit_byte) = split_initial_input_submit(bytes);
             if !text_bytes.is_empty() {
@@ -12277,6 +12379,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     let mut native_stop: Option<crate::runner_handover::StopPlan> = None;
     let mut native_pending: Option<NativePendingStop> = None;
     let mut quit_deadline: Option<tokio::time::Instant> = None;
+    // A request to end the session arrived: a runner that has not confirmed
+    // its resume then ends the session normally instead of standing down.
+    let mut stand_down_cancelled = false;
+    // Asked by the old runner to stand down (`SIGUSR1`): the agent's tree is
+    // being retired and its exit is the failed resume.
+    let mut standing_down = false;
     // A runner that adopted a session confirms the resume of its agent.
     let mut resume_watch: Option<ResumeWatch> = args
         .adoption
@@ -12304,6 +12412,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     .unwrap_or_else(|| crate::runner_upgrade::UNKNOWN_VERSION.to_string()),
                 state_dir,
                 session_id: context.session_id.clone(),
+                rollback_reason: args
+                    .adoption
+                    .adopted
+                    .as_ref()
+                    .and_then(|adopted| adopted.rollback_reason.clone()),
             })
         });
     if let Some(telemetry) = recorder_telemetry.as_ref() {
@@ -12334,7 +12447,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // NI-M3: Claude Code's state, from its hooks and its transcript ledger.
     let mut state_feed = SessionStateFeed::for_launch(
         args.agent_software.as_deref(),
-        session_watcher_plan.is_some(),
+        session_watcher_plan
+            .as_ref()
+            .map(ah_agents::NativeSessionWatchPlan::main_transcript_followed),
     );
     // LU-M5: the supervisor's process tree feeds the record's tool executions
     // (the agent's command relays, where the shim runs them under the takeover
@@ -12350,8 +12465,6 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         args.agent_software.as_deref(),
         &tree_feed,
         state_feed.is_some(),
-        // The native recorder refuses the sub-agent hooks (`IpcCommand::SubAgent`).
-        false,
     );
     let (tree_tx, mut tree_rx) = mpsc::unbounded_channel::<Vec<ah_agent_activity::Signal>>();
     #[cfg(target_os = "linux")]
@@ -12751,6 +12864,18 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     #[cfg(unix)]
     let mut sighup = signal::unix::signal(signal::unix::SignalKind::hangup())
         .context("Failed to set up SIGHUP handler")?;
+    // The old runner's request to stand down (`SIGUSR1`): only a runner that
+    // adopted a session reads it, so a plain runner keeps the default
+    // disposition.
+    #[cfg(unix)]
+    let mut sigusr1 = if args.adoption.adopted.is_some() {
+        Some(
+            signal::unix::signal(signal::unix::SignalKind::user_defined1())
+                .context("Failed to set up the stand-down (SIGUSR1) handler")?,
+        )
+    } else {
+        None
+    };
     // On Windows, SIGHUP doesn't exist. Use a channel that never sends
     // so the select! branch compiles but never fires.
     #[cfg(windows)]
@@ -12759,6 +12884,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     let (_sigint_tx, mut sigint) = tokio::sync::mpsc::unbounded_channel::<()>();
     #[cfg(not(unix))]
     let (_sigterm_tx, mut sigterm) = tokio::sync::mpsc::unbounded_channel::<()>();
+    #[cfg(not(unix))]
+    let mut sigusr1: Option<tokio::sync::mpsc::UnboundedReceiver<()>> = None;
 
     debug!("Signal handling set up");
 
@@ -12837,6 +12964,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     let mut tui_injection = crate::notification_inject::TuiInjectionHost::default();
     let mut tui_offer_tick = tokio::time::interval(crate::notification_inject::OFFER_INTERVAL);
     tui_offer_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut initial_input_tick = tokio::time::interval(Duration::from_millis(50));
+    initial_input_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     // HL11: a one-shot launch's output watch (`args.one_shot_agent`). A login
     // prompt stops the agent and fails the recording with a message saying how
@@ -12871,8 +13000,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         std::collections::BTreeSet::new();
     // LRC-AREQ2: a launch whose own arguments name the session it continues
     // (`codex resume <uuid>`, `opencode --session <id>`) reports that id now,
-    // marked as coming from the launch arguments; no native session file is
-    // read for it.
+    // marked as coming from the launch arguments, before the agent writes to
+    // the session (the watcher follows it from then on, and does not report
+    // its header again).
     if let Some(report) = crate::lineage::agent_session_report_from_launch(
         &args.command,
         &args.args,
@@ -12944,6 +13074,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 &mut native_pending,
                 &mut native_stop,
                 &mut quit_deadline,
+                &mut stand_down_cancelled,
             );
             force_recorded_child_termination(&mut session, agent_pid, true);
             break;
@@ -12965,6 +13096,23 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             error!(%error, "Failed to flush due AHR recording block");
                         }
                     }
+                    // The old runner asks this runner to stand down.
+                    _ = async {
+                        match sigusr1.as_mut() {
+                            Some(stream) => {
+                                stream.recv().await;
+                            }
+                            None => future::pending::<()>().await,
+                        }
+                    } => {
+                        if resume_watch.is_some() && !stand_down_cancelled {
+                            info!("asked to stand down before the resume was confirmed; retiring the agent");
+                            standing_down = true;
+                            quit_deadline = Some(tokio::time::Instant::now());
+                        } else {
+                            debug!("a request to stand down arrived when it could not apply; ignored");
+                        }
+                    }
                     _ = sigterm.recv() => {
                         info!(agent_pid = ?agent_pid, "Received SIGTERM; terminating recorded process tree");
                         native_cancel_handover(
@@ -12972,8 +13120,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         &mut native_pending,
                         &mut native_stop,
                         &mut quit_deadline,
+                        &mut stand_down_cancelled,
         );
-                        recorder_stop.get_or_insert(RecorderStop::Requested);
+                        recorder_stop.get_or_insert(RecorderStop::for_lifecycle_reason("SIGTERM"));
                         arm_recorded_child_termination(
                             &mut session,
                             agent_pid,
@@ -13163,10 +13312,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                                     &mut key_burst,
                                                 );
                                                 native_cancel_handover(
-                                                handover_context.as_ref(),
-                                                &mut native_pending,
-                                                &mut native_stop,
-                                                &mut quit_deadline,
+                        handover_context.as_ref(),
+                        &mut native_pending,
+                        &mut native_stop,
+                        &mut quit_deadline,
+                        &mut stand_down_cancelled,
         );
                                                 if !exited {
                                                     if let Err(e) = session.kill_child() {
@@ -13530,6 +13680,18 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             input_rx = None;
                         }
                     }
+                    // `--initial-input` waits for the program to turn bracketed
+                    // paste on; tell it, from the screen this loop maintains.
+                    _ = initial_input_tick.tick(), if initial_input_paste_mode.is_some() => {
+                        if let Some(paste_mode) = &initial_input_paste_mode {
+                            if paste_mode.is_closed() {
+                                initial_input_paste_mode = None;
+                            } else if session.term_features().bracketed_paste_2004 {
+                                let _ = paste_mode.send(true);
+                                initial_input_paste_mode = None;
+                            }
+                        }
+                    }
                     // TUI injection (Agent Notification Channel M6): while the gate is
                     // open, offer the injector a chance to deliver (the queue has no
                     // wake-up, so it is polled).
@@ -13653,10 +13815,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 );
                             } else if sig == 1 || sig == 15 {
                                 native_cancel_handover(
-                                handover_context.as_ref(),
-                                &mut native_pending,
-                                &mut native_stop,
-                                &mut quit_deadline,
+                        handover_context.as_ref(),
+                        &mut native_pending,
+                        &mut native_stop,
+                        &mut quit_deadline,
+                        &mut stand_down_cancelled,
         );
                                 task_manager_termination_requested = true;
                                 recorder_stop.get_or_insert(RecorderStop::Requested);
@@ -13677,10 +13840,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 }
                                 if sig == 9 {
                                     native_cancel_handover(
-                                    handover_context.as_ref(),
-                                    &mut native_pending,
-                                    &mut native_stop,
-                                    &mut quit_deadline,
+                        handover_context.as_ref(),
+                        &mut native_pending,
+                        &mut native_stop,
+                        &mut quit_deadline,
+                        &mut stand_down_cancelled,
         );
                                     task_manager_termination_requested = true;
                                     recorder_stop.get_or_insert(RecorderStop::Requested);
@@ -14164,7 +14328,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     }
                     _ = fusion_flush_tick.tick(), if session_watcher_active => {
                         if let Some(feed) = state_feed.as_mut() {
-                            let emitted = feed.step(&mut activity, |feed, now_ms| feed.tick(now_ms).into_iter().collect());
+                            let drained = session_file_event_rx.as_ref().is_none_or(|rx| rx.is_empty());
+                            let emitted = feed.step(&mut activity, |feed, now_ms| {
+                                let mut signals = feed.observe_followed(drained);
+                                signals.extend(feed.tick(now_ms));
+                                signals
+                            });
                             emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, emitted);
                         }
                         if use_settle_heuristic {
@@ -14237,7 +14406,18 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     // Process PTY events directly from the session
                     pty_event = session.next_event() => {
                         match pty_event {
-                            Some(PtyEvent::Exit { code, signaled }) if native_stop.is_some() => {
+                            Some(PtyEvent::Exit { code, signaled })
+                                if native_stop.is_some()
+                                    || (standing_down && !stand_down_cancelled)
+                                    // A runner that has not confirmed its resume: its
+                                    // agent's exit is a failed resume the old runner
+                                    // rolls back, unless a request to end the session
+                                    // came first.
+                                    || (resume_watch.is_some()
+                                        && !stand_down_cancelled
+                                        && recorder_stop.is_none()
+                                        && !task_manager_termination_requested) =>
+                            {
                                 // The agent was asked to quit for an upgrade: its end
                                 // is the hand-over, not the session's. No follower, no
                                 // daemon and no state feed is told the session ended,
@@ -15074,6 +15254,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         &mut native_pending,
                         &mut native_stop,
                         &mut quit_deadline,
+                        &mut stand_down_cancelled,
         );
                         recorder_stop.get_or_insert(RecorderStop::Lost);
                         arm_recorded_child_termination(
@@ -15601,6 +15782,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             &mut native_pending,
             &mut native_stop,
             &mut quit_deadline,
+            &mut stand_down_cancelled,
         );
         if let Some(context) = handover_context.as_ref() {
             context.discard_transition();
@@ -15630,11 +15812,32 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // to confirm the resume (steps 4 to 6 of Stop and resume).
     if handed_over {
         let leftovers = runner_files.as_mut().map(|files| files.hand_over()).unwrap_or_default();
-        let (Some(context), Some(plan)) = (handover_context.as_ref(), native_stop.as_ref()) else {
+        let Some(context) = handover_context.as_ref() else {
             anyhow::bail!("the agent ended as a hand-over, but none was planned");
         };
+        let Some(plan) = native_stop.as_ref() else {
+            // No stop of this runner's own: it adopted a session and its resume
+            // was not confirmed (the agent ended, or the old runner asked it to
+            // stand down). It tells no one the session ended; the old runner
+            // takes the session back.
+            if resume_watch.is_none() {
+                anyhow::bail!("the agent ended as a hand-over, but none was planned");
+            }
+            if let Some(client) = held_daemon_client {
+                let _ = client.close().await;
+            }
+            context
+                .finish_stand_down(last_emitted)
+                .context("writing the final manifest of a runner that stands down")?;
+            warn!(
+                generation = context.generation,
+                "stood down: the resume was not confirmed, so the previous runner takes the session back"
+            );
+            return Ok(());
+        };
         let outcome = run_successor(context, plan, last_emitted, &leftovers).await;
-        return conclude_native_handover(held_daemon_client, outcome).await;
+        return conclude_native_handover(context, plan, &leftovers, held_daemon_client, outcome)
+            .await;
     }
 
     // The agent was stopped at its login prompt, or after a long silence in a
@@ -19869,6 +20072,11 @@ mod daemon_session_client_migration_tests {
     /// does not stop the session while the new runner starts), says why it
     /// failed with a reason code on that connection, and then closes it and
     /// exits `EX_TEMPFAIL`. The daemon is the real aggregator and event writer.
+    ///
+    /// The rollback that follows the failure (§ Failure and rollback) has
+    /// nothing to restore here (no state directory), so it fails at once; the
+    /// daemon is then told why, with the command that resumes the agent's own
+    /// session by hand, and that the session ended `interrupted`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_failed_native_handover_sends_the_failed_event_and_closes_the_daemon_client() {
         let env = InProcDaemon::new();
@@ -19884,8 +20092,35 @@ mod daemon_session_client_migration_tests {
 
         let outcome = super::SuccessorOutcome::Failed(
             crate::runner_handover::HandoverFailure::SuccessorExited,
+            Vec::new(),
         );
-        let error = super::conclude_native_handover(Some(forwarder), outcome)
+        let dir = tempfile::tempdir().unwrap();
+        let context = crate::runner_handover::HandoverContext {
+            session_id: session_id.into(),
+            generation: 1,
+            manifest_path: dir.path().join("s.json"),
+            environment: Vec::new(),
+            session_socket: dir.path().join("s.sock"),
+            recording: None,
+            pty: (80, 24),
+            workspace: None,
+            command: "ah".into(),
+            args: Vec::new(),
+            software: "claude".into(),
+            recorder: Default::default(),
+            resume_launch: None,
+            own_exe: None,
+            rollback: false,
+        };
+        let plan = crate::runner_handover::StopPlan {
+            handoff_file: dir.path().join("s.handoff.json"),
+            quit: Vec::new(),
+            clear_input: Vec::new(),
+            program: "ah".into(),
+            native_session_id: "native-1".into(),
+            previous_agent: None,
+        };
+        let error = super::conclude_native_handover(&context, &plan, &[], Some(forwarder), outcome)
             .await
             .expect_err("a failed hand-over is an error");
         let exit = error
@@ -19921,6 +20156,41 @@ mod daemon_session_client_migration_tests {
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&payload).unwrap(),
             serde_json::json!({ "reason": "successor-exited" })
+        );
+
+        // The rollback could not go on: the daemon is told, and the session
+        // ends `interrupted`.
+        let events = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let events = reconstruct_session_events(&events_path).unwrap_or_default();
+                if events.iter().any(|event| {
+                    matches!(event,
+                    SessionEvent::Status(status) if status.status == SessionStatus::Interrupted)
+                }) {
+                    break events;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the daemon must record that the session ended interrupted");
+        let failed = events
+            .iter()
+            .find_map(|event| match event {
+                SessionEvent::SessionActivityObservation(o)
+                    if o.name == b"session.upgrade.rollback_failed" =>
+                {
+                    Some(o.payload.clone())
+                }
+                _ => None,
+            })
+            .expect("the rollback's failure is recorded");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&failed).unwrap(),
+            serde_json::json!({
+                "reason": "native-files-not-restored",
+                "resume_command": "claude --resume native-1",
+            })
         );
     }
 
@@ -20433,14 +20703,22 @@ mod native_session_lease_tests {
         )]
     }
 
-    /// Two concurrent recorders on one agent home and one workspace: the first
-    /// takes the lease, the second runs WITHOUT native ingestion.
+    /// Two concurrent recorders on one agent home and one workspace never fail
+    /// the second launch.
     ///
     /// `ah implement --loop rigid` fans its reviewers out concurrently into the
     /// same in-place workspace with the same agent, so this is its normal shape,
     /// not an edge case. Failing the second launch failed the whole campaign.
+    ///
+    /// What the second gets depends on the agent's session map
+    /// (`specs/AHR-Event-Fusion.md` § "Native Session Ownership Invariant",
+    /// rule 3; NI-M8, operator decision 2026-11-12): Claude Code declares one,
+    /// so its second recorder joins the first and ingests its own sessions,
+    /// and every recording runs its own ledger; an agent without one (Gemini
+    /// CLI) cannot tell the two recordings' sessions apart, so its second
+    /// recorder declines to ingest rather than mis-attribute.
     #[test]
-    fn a_contended_lease_runs_without_ingestion_rather_than_failing_the_launch() {
+    fn a_contended_lease_never_fails_the_launch() {
         let temp = tempfile::TempDir::new().expect("create lease fixture");
         let workspace = temp.path().join("workspace");
         let home = temp.path().join("claude-home");
@@ -20452,22 +20730,42 @@ mod native_session_lease_tests {
             prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace, None, None)
                 .expect("the first recorder takes the lease");
         assert!(first.is_some(), "the first recorder must ingest natively");
-
         let second =
             prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace, None, None)
                 .expect("a contended lease must not fail the launch");
         assert!(
-            second.is_none(),
-            "the second recorder must decline to ingest rather than mis-attribute"
+            second.is_some(),
+            "Claude Code's second recorder joins the first and ingests its own sessions"
+        );
+
+        let gemini_home = temp.path().join("gemini-home");
+        std::fs::create_dir_all(&gemini_home).expect("create the Gemini home");
+        let gemini_env = vec![(
+            "HOME".to_string(),
+            gemini_home.to_string_lossy().into_owned(),
+        )];
+        let gemini_first =
+            prepare_native_session_lease(&AgentType::Gemini, &gemini_env, &workspace, None, None)
+                .expect("the first recorder takes the lease");
+        assert!(
+            gemini_first.is_some(),
+            "the first recorder must ingest natively"
+        );
+        let gemini_second =
+            prepare_native_session_lease(&AgentType::Gemini, &gemini_env, &workspace, None, None)
+                .expect("a contended lease must not fail the launch");
+        assert!(
+            gemini_second.is_none(),
+            "an agent without a session map declines to ingest rather than mis-attribute"
         );
 
         // Releasing the first lease lets the next recorder ingest again, so the
         // degradation is per-launch and not sticky.
-        drop(first);
-        let third =
-            prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace, None, None)
+        drop(gemini_first);
+        let gemini_third =
+            prepare_native_session_lease(&AgentType::Gemini, &gemini_env, &workspace, None, None)
                 .expect("an uncontended lease is still taken");
-        assert!(third.is_some());
+        assert!(gemini_third.is_some());
     }
 
     /// A different workspace is a different lease, so the common case — two
@@ -20508,6 +20806,11 @@ struct SessionStateFeed {
     publisher: ah_agent_activity::StatePublisher,
     /// When the clock last reached the tracker ([`Self::tick`]).
     last_tick_ms: u64,
+    /// The watcher's [`ah_agents::NativeSessionWatchPlan::main_transcript_followed`].
+    followed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the ledger's classes have been made known: once the watcher
+    /// follows the agent's main transcript (Session-Activity-States.md T0).
+    classes_observed: bool,
 }
 
 /// Names a file holding how many milliseconds the session-state clock runs
@@ -20537,17 +20840,24 @@ fn session_state_clock_ms() -> u64 {
 const SESSION_STATE_TICK_MS: u64 = 1_000;
 
 impl SessionStateFeed {
-    /// The feed of a launch whose watcher runs (OD-19 (c) otherwise).
-    fn for_launch(agent_software: Option<&str>, watcher_runs: bool) -> Option<Self> {
+    /// The feed of a launch whose watcher runs (OD-19 (c) otherwise), given
+    /// the watcher's flag that says it follows the agent's main transcript.
+    fn for_launch(
+        agent_software: Option<&str>,
+        followed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Option<Self> {
         let claude = agent_software
             .and_then(ah_agent_activity::declaration_for_software)
             .is_some_and(|declaration| declaration.agent == "claude-code");
-        (claude && watcher_runs).then(|| Self {
+        let followed = followed.filter(|_| claude)?;
+        Some(Self {
             ledger: ah_agent_activity::ClaudeTaskLedger::default(),
             publisher: ah_agent_activity::StatePublisher::new(
                 ah_agent_activity::StateSource::ClaudeTaskLedger,
             ),
             last_tick_ms: 0,
+            followed,
+            classes_observed: false,
         })
     }
 
@@ -20578,6 +20888,26 @@ impl SessionStateFeed {
         }
         self.last_tick_ms = now_ms;
         Some(ah_agent_activity::Signal::Tick { now_ms })
+    }
+
+    /// Once, the ledger's classes as known, when the watcher has come to
+    /// follow the agent's main transcript (Session-Activity-States.md T0)
+    /// and `drained`: the caller, the one that applies the watcher's events,
+    /// has applied every event it was sent (its receiver is empty), so no
+    /// line read before the watcher caught up is applied after. Until then
+    /// (no transcript taken, or the resumed one left in the pre-spawn
+    /// baseline) they stay unobservable, never empty.
+    fn observe_followed(&mut self, drained: bool) -> Vec<ah_agent_activity::Signal> {
+        if self.classes_observed
+            || !drained
+            || !self.followed.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Vec::new();
+        }
+        self.classes_observed = true;
+        vec![ah_agent_activity::Signal::ClassesObserved(
+            ah_agent_activity::ClaudeTaskLedger::observability(),
+        )]
     }
 
     /// What to emit for the record as it now stands.
@@ -20893,8 +21223,53 @@ mod activity_wiring_tests {
         assert_eq!(checkpoint_events(&mut publisher, &activity, 3_000).len(), 1);
     }
 
+    /// Session-Activity-States.md T0: the feed makes the ledger's classes
+    /// known only once the watcher's flag says it follows the agent's main
+    /// transcript and the caller has applied every event it was sent, and
+    /// only once; until then they stay unobservable. A launch without a
+    /// watcher plan has no feed.
+    #[test]
+    fn the_state_feed_observes_the_ledger_classes_once_the_transcript_is_followed() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        assert!(SessionStateFeed::for_launch(Some("claude"), None).is_none());
+        let followed = std::sync::Arc::new(AtomicBool::new(false));
+        let mut feed = SessionStateFeed::for_launch(Some("claude"), Some(followed.clone()))
+            .expect("Claude Code with a watcher has a feed");
+        let mut tracker =
+            ah_agent_activity::ActivityTracker::new(ah_agent_activity::Observability::none());
+        let observed = |signals: &[ah_agent_activity::Signal]| {
+            signals
+                .iter()
+                .filter(|signal| matches!(signal, ah_agent_activity::Signal::ClassesObserved(_)))
+                .count()
+        };
+        let signals = feed.observe_followed(true);
+        assert_eq!(observed(&signals), 0, "the watcher follows nothing yet");
+        signals.into_iter().for_each(|signal| tracker.apply(signal));
+        assert_eq!(
+            tracker.record().watchers,
+            ah_agent_activity::Observed::Unobservable
+        );
+
+        followed.store(true, Ordering::Relaxed);
+        assert_eq!(
+            observed(&feed.observe_followed(false)),
+            0,
+            "lines are still waiting to be applied"
+        );
+        let signals = feed.observe_followed(true);
+        assert_eq!(observed(&signals), 1, "followed: the classes become known");
+        signals.into_iter().for_each(|signal| tracker.apply(signal));
+        assert_eq!(
+            tracker.record().watchers,
+            ah_agent_activity::Observed::Known(Vec::new())
+        );
+        assert_eq!(observed(&feed.observe_followed(true)), 0, "only once");
+    }
+
     /// A hook boundary reaches the record of an agent without the state feed
     /// (codex, grok, ...): its turn ends and starts with the hooks.
+
     #[test]
     fn hook_boundary_moves_the_turn_without_a_state_feed() {
         let mut activity =

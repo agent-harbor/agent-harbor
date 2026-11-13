@@ -74,6 +74,7 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(unix)]
 mod probe {
+    use ah_process_output::ReliableOutput;
     use std::collections::HashMap;
     use std::io::Write as _;
     use std::net::SocketAddr;
@@ -458,7 +459,7 @@ mod probe {
             .env_remove(PROBE_SENTINEL_ENV)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output()
+            .reliable_output()
         {
             Ok(out) => {
                 for line in String::from_utf8_lossy(&out.stdout).lines() {
@@ -749,7 +750,7 @@ mod probe {
             .env_remove(PROBE_SENTINEL_ENV)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output()
+            .reliable_output()
         {
             Ok(out) => {
                 for line in String::from_utf8_lossy(&out.stdout).lines() {

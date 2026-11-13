@@ -14,6 +14,7 @@
 //! that records the panic and then aborts (as the release profile does), and
 //! panics on a thread. No mock: the child uses the real file logging.
 
+use ah_process_output::ReliableOutput;
 use std::path::Path;
 
 /// Set in the child; names the log file it writes.
@@ -53,6 +54,8 @@ fn a_panic_is_in_the_log_file_although_the_process_aborts() {
     }
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("viewer.log");
+    // Only the unix-only abort-signal check below reads it.
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -60,7 +63,7 @@ fn a_panic_is_in_the_log_file_although_the_process_aborts() {
             "--test-threads=1",
         ])
         .env(CHILD_LOG, &log)
-        .output()
+        .reliable_output()
         .expect("the child runs");
     #[cfg(unix)]
     {

@@ -24,6 +24,7 @@
 
 #![allow(dead_code)]
 
+use ah_process_output::ReliableOutput;
 use std::ffi::OsString;
 use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -476,7 +477,7 @@ impl ExecutorHost {
             .env("HOME", &self.home)
             .env_remove("AH_EXECUTOR_BOOTSTRAP_TOKEN")
             .stdin(Stdio::null())
-            .output()
+            .reliable_output()
             .context("run ah login --bootstrap-token-file")?;
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         ensure!(

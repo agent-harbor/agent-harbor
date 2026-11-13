@@ -4,6 +4,7 @@
 #![cfg(unix)]
 
 use ah_activation_store::{ActivationStore, LiveReference, VersionId};
+use ah_process_output::ReliableOutput;
 use serde_json::Value;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -233,7 +234,7 @@ fn native_linux_launcher_resolves_activation_store_current() {
     let output = Command::new(&launcher)
         .env("AH_ACTIVATION_STORE", &store_root)
         .env("AH_PACKAGE_SOURCE_ROOT", temp.path().join("pkg"))
-        .output()
+        .reliable_output()
         .expect("run launcher through current.json while current symlink exists");
     assert_launcher_env_output(
         &mut log,
@@ -252,7 +253,7 @@ fn native_linux_launcher_resolves_activation_store_current() {
     let output = Command::new(&launcher)
         .env("AH_ACTIVATION_STORE", &store_root)
         .env("AH_PACKAGE_SOURCE_ROOT", temp.path().join("pkg"))
-        .output()
+        .reliable_output()
         .expect("run launcher through current symlink only");
     assert_launcher_env_output(
         &mut log,
@@ -272,7 +273,7 @@ fn native_linux_launcher_resolves_activation_store_current() {
     let output = Command::new(&launcher)
         .env("AH_ACTIVATION_STORE", &store_root)
         .env("AH_PACKAGE_SOURCE_ROOT", temp.path().join("pkg"))
-        .output()
+        .reliable_output()
         .expect("run launcher through current.json root");
     assert_launcher_env_output(
         &mut log,
@@ -303,7 +304,7 @@ fn native_linux_launcher_exports_metadata_for_package_source_fallback() {
         .env("AH_ACTIVATION_STORE", &store_root)
         .env("AH_PACKAGE_SOURCE_ROOT", &package_root)
         .env("AH_RUNTIME_ROOT_CHANNEL", "pre-set-channel")
-        .output()
+        .reliable_output()
         .expect("run launcher through package-source fallback");
     assert_launcher_env_output(
         &mut log,
@@ -572,7 +573,7 @@ fn run_postinstall_sanitized(root: &Path, log: &mut TestLog) {
             "AH_NFPM_SYSTEMD_SERVICE_FILE",
             root.join("missing-systemd-service"),
         )
-        .output()
+        .reliable_output()
         .expect("run sanitized package hook");
     write_output(
         log,
@@ -633,7 +634,7 @@ fn run_hook(
     for (key, value) in extra_env {
         command.env(key, value);
     }
-    let output = command.output().expect("run package hook");
+    let output = command.reliable_output().expect("run package hook");
     write_output(log, &format!("hook {}", script.display()), &output);
     assert!(
         output.status.success(),

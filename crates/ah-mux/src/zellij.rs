@@ -1597,6 +1597,7 @@ impl TestMultiplexer for ZellijMultiplexer {
 #[cfg(all(test, not(windows)))]
 #[allow(clippy::disallowed_methods)]
 mod tests {
+    use ah_process_output::ReliableOutput;
     use ci_skip_tracker::{skip_in_ci, skip_void};
     use std::ffi::OsString;
     use std::{env, thread, time::Duration};
@@ -1757,7 +1758,7 @@ mod tests {
         let uid = unsafe { libc::getuid() };
         let Ok(output) = std::process::Command::new("ps")
             .args(["-U", &uid.to_string(), "-o", "pid=", "-o", "args="])
-            .output()
+            .reliable_output()
         else {
             return Vec::new();
         };

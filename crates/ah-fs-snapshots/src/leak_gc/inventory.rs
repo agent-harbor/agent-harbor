@@ -25,6 +25,7 @@
 
 use super::policy::{Lifecycle, ObjectKind, OwnerProbe, OwnerState, ZfsObject};
 use super::registry::{OwnerIdentity, current_boot_id, current_namespaces};
+use ah_process_output::ReliableOutput;
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime};
 
@@ -46,7 +47,7 @@ impl ZfsQuery for SystemZfsQuery {
         let output = std::process::Command::new("zfs")
             .args(args)
             .stdin(std::process::Stdio::null())
-            .output()
+            .reliable_output()
             .map_err(|error| format!("cannot run zfs {}: {error}", args.join(" ")))?;
         if output.status.success() {
             Ok(String::from_utf8_lossy(&output.stdout).into_owned())

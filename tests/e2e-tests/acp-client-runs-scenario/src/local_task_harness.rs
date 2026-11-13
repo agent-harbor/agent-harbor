@@ -43,6 +43,7 @@ use ah_domain_types::{
     AcpLaunchCommand, AgentChoice, AgentOutputConfig, AgentSoftware, AgentSoftwareBuild, TaskState,
 };
 use ah_mux_core::SplitMode;
+use ah_process_output::ReliableOutput;
 use ah_scenario_format::Scenario;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -74,7 +75,7 @@ fn local_task_harness_pool_config() -> ah_local_db::PoolConfig {
 fn is_git_repo(path: &Path) -> bool {
     Command::new("git")
         .args(["-C", &path.to_string_lossy(), "rev-parse", "--git-dir"])
-        .output()
+        .reliable_output()
         .map(|o| o.status.success())
         .unwrap_or(false)
 }
@@ -87,7 +88,7 @@ pub fn ensure_minimal_git_repo(path: &Path) -> Result<()> {
     let init = Command::new("git")
         .args(["init"])
         .current_dir(path)
-        .output()
+        .reliable_output()
         .context("Failed to run git init")?;
     if !init.status.success() {
         anyhow::bail!("git init failed: {}", String::from_utf8_lossy(&init.stderr));
@@ -97,19 +98,19 @@ pub fn ensure_minimal_git_repo(path: &Path) -> Result<()> {
     Command::new("git")
         .args(["config", "user.email", "test@test.local"])
         .current_dir(path)
-        .output()
+        .reliable_output()
         .context("Failed to set git user.email")?;
     Command::new("git")
         .args(["config", "user.name", "Test User"])
         .current_dir(path)
-        .output()
+        .reliable_output()
         .context("Failed to set git user.name")?;
 
     // Avoid failures when user has global commit signing enabled.
     Command::new("git")
         .args(["config", "commit.gpgsign", "false"])
         .current_dir(path)
-        .output()
+        .reliable_output()
         .context("Failed to disable git commit signing")?;
 
     std::fs::write(path.join("README.md"), "# Test Repository\n")
@@ -118,7 +119,7 @@ pub fn ensure_minimal_git_repo(path: &Path) -> Result<()> {
     Command::new("git")
         .args(["add", "."])
         .current_dir(path)
-        .output()
+        .reliable_output()
         .context("Failed to stage initial files")?;
 
     let commit = Command::new("git")
@@ -130,7 +131,7 @@ pub fn ensure_minimal_git_repo(path: &Path) -> Result<()> {
             "Initial commit",
         ])
         .current_dir(path)
-        .output()
+        .reliable_output()
         .context("Failed to run git commit")?;
     if !commit.status.success() {
         anyhow::bail!(
@@ -142,7 +143,7 @@ pub fn ensure_minimal_git_repo(path: &Path) -> Result<()> {
     let branch = Command::new("git")
         .args(["branch", "-M", "main"])
         .current_dir(path)
-        .output()
+        .reliable_output()
         .context("Failed to rename branch to main")?;
     if !branch.status.success() {
         anyhow::bail!(

@@ -21,6 +21,7 @@
 //! inside the PTY reports the same values used by the `vt100` parser.
 
 use crate::protocol::TestResponse;
+use ah_process_output::ReliableOutput;
 use anyhow::{Context, Result};
 use futures_lite::AsyncReadExt;
 use std::collections::HashMap;
@@ -193,7 +194,7 @@ impl TestedTerminalProgram {
             .stdout(self.stdout.unwrap_or(std::process::Stdio::piped()))
             .stderr(self.stderr.unwrap_or(std::process::Stdio::piped()))
             .stdin(self.stdin.unwrap_or(std::process::Stdio::inherit()))
-            .output()?)
+            .reliable_output()?)
     }
 }
 

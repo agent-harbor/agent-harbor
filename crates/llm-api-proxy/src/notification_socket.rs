@@ -1913,9 +1913,11 @@ mod tests {
     }
 
     /// The log records of one test, captured from its own subscriber.
+    #[cfg(unix)]
     #[derive(Clone, Default)]
     struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
+    #[cfg(unix)]
     impl io::Write for CapturedLog {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             self.0
@@ -1930,6 +1932,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
         type Writer = CapturedLog;
 
@@ -1938,6 +1941,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl CapturedLog {
         fn text(&self) -> String {
             String::from_utf8_lossy(&self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))

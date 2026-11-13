@@ -40,6 +40,7 @@
 
 #![allow(clippy::disallowed_methods)]
 
+use ah_process_output::ReliableOutput;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -197,7 +198,7 @@ impl ChildrenFixture {
     fn ah(&mut self, args: &[&str]) -> std::process::Output {
         let mut command = self.command();
         command.args(args);
-        let output = command.output().expect("run ah");
+        let output = command.reliable_output().expect("run ah");
         self.log.record(format!(
             "ah {args:?} -> {:?}\nstdout: {}\nstderr: {}",
             output.status,

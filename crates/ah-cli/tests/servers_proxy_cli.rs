@@ -19,6 +19,7 @@
 //! checked over real HTTP with the minted service token (introspection and
 //! the registration push a proxy makes).
 
+use ah_process_output::ReliableOutput;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -70,7 +71,7 @@ impl Cli {
             .env("AH_HOME", &self.ah_home)
             .env_remove("AH_API_KEY")
             .stdin(Stdio::null())
-            .output()
+            .reliable_output()
             .expect("run ah");
         log.line(format!(
             "ah {args:?}: {} stdout={} stderr={}",

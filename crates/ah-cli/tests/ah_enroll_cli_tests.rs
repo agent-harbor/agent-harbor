@@ -18,6 +18,7 @@
 
 #![allow(clippy::disallowed_methods)] // Tests print diagnostics.
 
+use ah_process_output::ReliableOutput;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -52,7 +53,7 @@ fn ah_enroll_install_writes_toml_entry() {
         ])
         .env("XDG_STATE_HOME", xdg_state.path())
         .env("XDG_RUNTIME_DIR", xdg_runtime.path())
-        .output()
+        .reliable_output()
         .expect("the unattended ah login must run");
     assert!(
         output.status.success(),
@@ -104,7 +105,7 @@ fn ah_enroll_install_writes_toml_entry() {
         ])
         .env("XDG_STATE_HOME", xdg_state.path())
         .env("XDG_RUNTIME_DIR", xdg_runtime.path())
-        .output()
+        .reliable_output()
         .expect("the unattended ah login (update) must run");
     assert!(output.status.success(), "second install failed");
 
@@ -141,7 +142,7 @@ fn ah_enroll_uninstall_wipes_identity_materials() {
             ])
             .env("XDG_STATE_HOME", xdg_state.path())
             .env("XDG_RUNTIME_DIR", xdg_runtime.path())
-            .output()
+            .reliable_output()
             .expect("the unattended ah login must run");
         assert!(
             output.status.success(),
@@ -166,7 +167,7 @@ fn ah_enroll_uninstall_wipes_identity_materials() {
         .args(["logout", "--enrollment", "x"])
         .env("XDG_STATE_HOME", xdg_state.path())
         .env("XDG_RUNTIME_DIR", xdg_runtime.path())
-        .output()
+        .reliable_output()
         .expect("ah logout --enrollment must run");
     assert!(
         output.status.success(),
@@ -244,7 +245,7 @@ fn ah_enroll_list_tags_row_provenance_at_the_cli_boundary() {
         ])
         .env("XDG_STATE_HOME", xdg_state.path())
         .env("XDG_RUNTIME_DIR", xdg_runtime.path())
-        .output()
+        .reliable_output()
         .expect("the unattended ah login must run");
     assert!(
         output.status.success(),
@@ -280,7 +281,7 @@ fn ah_enroll_list_tags_row_provenance_at_the_cli_boundary() {
         .args(["login", "list"])
         .env("XDG_STATE_HOME", xdg_state.path())
         .env("XDG_RUNTIME_DIR", xdg_runtime.path())
-        .output()
+        .reliable_output()
         .expect("ah login list must run");
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     assert!(
@@ -537,6 +538,7 @@ async fn test_enroll_share_widens_owner_scoped_executor_to_team() {
 /// route, and a stand-in for the tenant middleware — does not leak into the
 /// other tests in this file.
 mod share_fixture {
+    use ah_process_output::ReliableOutput;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
@@ -656,7 +658,7 @@ mod share_fixture {
                 .env("XDG_STATE_HOME", &self.xdg_state)
                 .env("XDG_RUNTIME_DIR", &self.xdg_runtime)
                 .env("AH_HOME", &self.ah_home)
-                .output()
+                .reliable_output()
                 .expect("run ah");
             log.record(args, &output);
             output

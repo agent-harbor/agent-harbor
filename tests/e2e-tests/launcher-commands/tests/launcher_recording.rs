@@ -17,6 +17,7 @@
 //! proxy variable points at a local tripwire so a request that tries to leave
 //! for anywhere but the mock fails the test.
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -35,7 +36,7 @@ fn test_codex_wrappable_by_record() {
 
     let output = Command::new(&ah_bin)
         .args(["codex", "--help"])
-        .output()
+        .reliable_output()
         .expect("Failed to run ah codex --help");
 
     assert!(
@@ -78,7 +79,7 @@ fn test_grok_wrappable_by_record() {
 
     let output = Command::new(&ah_bin)
         .args(["grok", "--help"])
-        .output()
+        .reliable_output()
         .expect("Failed to run ah grok --help");
 
     assert!(
@@ -119,7 +120,7 @@ fn test_agy_wrappable_by_record() {
 
     let output = Command::new(&ah_bin)
         .args(["agy", "--help"])
-        .output()
+        .reliable_output()
         .expect("Failed to run ah agy --help");
 
     assert!(
@@ -161,7 +162,7 @@ fn test_muse_wrappable_by_record() {
 
     let output = Command::new(&ah_bin)
         .args(["muse", "--help"])
-        .output()
+        .reliable_output()
         .expect("Failed to run ah muse --help");
 
     assert!(
@@ -204,7 +205,7 @@ fn test_all_agent_launchers_exist() {
     for agent in agents {
         let output = Command::new(&ah_bin)
             .args([agent, "--help"])
-            .output()
+            .reliable_output()
             .unwrap_or_else(|e| panic!("Failed to run ah {} --help: {}", agent, e));
 
         assert!(

@@ -847,9 +847,9 @@ forker included (review pass): =DEFAULT_VERSION= and
 =impl Default for ClaudeCodeSessionWriter= are deleted, so no code path can
 stamp a placeholder. The writer has two constructors:
 =ClaudeCodeSessionWriter::new(version)= (conversions: the version the CLI
-resolved) and =ClaudeCodeSessionWriter::for_forks()=, which both forker
-registries now use (=register_production_session_writers= and the REST
-server's =register_default_writers=). A fork writer stamps, in order, the
+resolved) and =ClaudeCodeSessionWriter::for_forks()=, which the one forker
+registry uses (=register_production_session_writers=, which the REST
+server's resume machinery registers too). A fork writer stamps, in order, the
 version the forked session recorded (=SessionMetadata::agent_version= of the
 timeline being forked, set when the timeline's builder knows it),
 else the version of the Claude Code the fork launches

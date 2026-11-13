@@ -66,6 +66,7 @@
 
 #![cfg(target_os = "linux")]
 
+use ah_process_output::ReliableOutput;
 use std::fs::File;
 use std::io::Write;
 use std::os::unix::process::CommandExt;
@@ -857,7 +858,7 @@ fn a_stray_setup_request_is_refused_before_main() {
             .arg("--list")
             .env("AH_SANDBOX_CORE_SETUP_FD", value)
             .stdin(std::process::Stdio::null())
-            .output()
+            .reliable_output()
             .expect("run the test binary");
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);

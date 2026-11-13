@@ -1,0 +1,47 @@
+#+TITLE: A live-upgrade resume strips Claude Code's conversation options from every agent, including Codex's -c config overrides
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-12
+  :observed_in: agent-harbor @ eafee17406
+  :area: crates/ah-cli/src/resume_launch.rs (without_conversation_selection)
+  :END:
+
+* Observed
+
+  =resume_args= rebuilds a runner's =ah <agent> --no-record … -- <agent args>=
+  launch for a hand-over and passes the agent's own arguments through
+  =without_conversation_selection=, which drops Claude Code's
+  conversation-selection options (=--continue=/=-c=, =--resume=/=-r=,
+  =--session-id=, =--fork-session=, =--from-pr=). It does so for every agent,
+  not only Claude Code. For Codex, =-c= is the config override
+  (=codex -c key=value=): =ah codex --no-record -- -c 'model="m"'= is resumed
+  as =… -- 'model="m"' resume <id>=, so the override's value becomes a stray
+  positional and the override is lost. =-r= and =--session-id= have other
+  meanings in other agents too (Qwen's =-r <id>= is its resume, which is
+  harmless; goose's =--session-id= requires =--resume=).
+
+* Expected
+
+  [[file:../specs/Live-Upgrades.md][Live-Upgrades.md § Stop and resume]],
+  step 4: the resumed launch is the recorded launch without its prompt, plus
+  the agent's own resume. Nothing in the spec removes an agent's unrelated
+  options. The removal list is Claude Code's
+  (<https://code.claude.com/docs/en/cli-reference>) and should apply to
+  Claude Code only; for other agents the earlier selection to replace is the
+  one their registry recipe renders
+  (=ah_recovery_capability::LaunchRecipe::passthrough_args=).
+
+* Evidence
+
+  - =without_conversation_selection= has no agent parameter; =resume_args_with=
+    calls it for whatever launcher word the launch names.
+  - Since Agent Session Supervision M2 P2 the appended resume is the
+    registry's per-agent recipe (Codex: =resume <id>=), so for Codex only the
+    stripping is still Claude-specific.
+
+* Related
+
+  - The Live-upgrades work of session nixos-ci-bare-004:lu-m6c owns
+    =resume_launch.rs=; P2 changed only the appended resume.

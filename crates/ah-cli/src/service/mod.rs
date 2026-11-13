@@ -30,6 +30,8 @@
 //! [`crate::server::service_activator::WindowsScmActivator`] wakes up
 //! when a dispatch would otherwise return `503 executor_unreachable`.
 
+#[cfg(unix)]
+use ah_process_output::ReliableOutput;
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -411,7 +413,7 @@ pub(crate) fn running_as_root() -> bool {
 pub(crate) fn run_tool(program: &str, args: &[String]) -> Result<(bool, String, String)> {
     let out = std::process::Command::new(program)
         .args(args)
-        .output()
+        .reliable_output()
         .map_err(|e| anyhow::anyhow!("spawn `{program}`: {e}"))?;
     Ok((
         out.status.success(),

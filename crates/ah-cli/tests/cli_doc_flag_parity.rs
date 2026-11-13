@@ -47,6 +47,7 @@
 //! without blinding the test, while a heading that is *deleted* or duplicated
 //! still fails loudly.
 
+use ah_process_output::ReliableOutput;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -459,7 +460,7 @@ fn accepted_flags(bin: &str, argv: &[&str]) -> BTreeSet<String> {
     let mut cmd = Command::new(bin);
     cmd.args(argv).arg("--help");
     let out = cmd
-        .output()
+        .reliable_output()
         .unwrap_or_else(|e| panic!("running `ah {} --help` failed: {e}", argv.join(" ")));
     assert!(
         out.status.success(),
@@ -617,7 +618,7 @@ fn every_command_the_specs_document_is_a_command_the_binary_accepts() {
         let accepted = std::process::Command::new(&bin)
             .args(&argv)
             .arg("--help")
-            .output()
+            .reliable_output()
             .map(|out| out.status.success())
             .unwrap_or(false);
         let known_gap = DOCUMENTED_BUT_UNIMPLEMENTED.contains(&heading.as_str());
@@ -699,7 +700,7 @@ fn every_flag_cli_md_documents_is_accepted_and_every_flag_accepted_is_documented
             let out = Command::new(&bin)
                 .args(command.argv)
                 .arg(flag)
-                .output()
+                .reliable_output()
                 .unwrap_or_else(|e| panic!("running `ah {name} {flag}` failed: {e}"));
             let stderr = String::from_utf8_lossy(&out.stderr);
             if out.status.success() || !stderr.contains(&format!("unexpected argument '{flag}'")) {
@@ -777,7 +778,7 @@ fn both_spellings_of_the_resident_mode_switches_resolve() {
             for group in ["server", "daemon"] {
                 let out = Command::new(&bin)
                     .args([group, mode, verb, "--help"])
-                    .output()
+                    .reliable_output()
                     .unwrap_or_else(|e| panic!("running `ah {group} {mode} {verb} --help`: {e}"));
                 assert!(
                     out.status.success(),

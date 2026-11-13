@@ -35,6 +35,7 @@
 //!    already come within one report of publishing a broken probe as the
 //!    strongest result available.
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -90,7 +91,7 @@ fn build_probe(features: &str) -> (bool, String, Option<PathBuf>) {
         // `--offline` is deliberately absent: the workspace is already
         // vendored/locked, and forcing offline would turn a registry state into
         // a verdict about the feature gate.
-        .output()
+        .reliable_output()
         .expect("cargo runs");
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let mut combined = stdout.clone();
@@ -200,7 +201,10 @@ fn t_the_native_root_fixture_is_not_in_a_default_build() {
     // about: an arbitrary string in, an `ExternalMeasurement` out.
     let chosen = "abcdfghijklmnpqrsvwxyz0123456789";
     assert_eq!(chosen.len(), 32, "a nixbase32 store hash is 32 characters");
-    let run = Command::new(&binary).arg(chosen).output().expect("the probe binary runs");
+    let run = Command::new(&binary)
+        .arg(chosen)
+        .reliable_output()
+        .expect("the probe binary runs");
     let stdout = String::from_utf8_lossy(&run.stdout).to_string();
     assert!(
         run.status.success(),

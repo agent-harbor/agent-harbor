@@ -4,17 +4,21 @@
 #
 # `just voice-gemini-key-setup`: get a Gemini API key for the voice PoC's
 # cloud talker (VMP-M8), verify it with one request to the Gemini API, and
-# seal it in the macOS login Keychain, where the bench reads it back
-# (with-gemini-key, conductor/run.sh). keys/README.md documents the flow and
-# why the Keychain is the store; the operator's decision is VMP-M8 in
+# seal it into metacraft-labs/infra's dev-credentials set agent-harbor-voice
+# with infra's sealing script, from which ~/dotfiles deploys it to the
+# standard location the bench reads (gemini-key.sh, with-gemini-key,
+# conductor/run.sh). `--store local-file` writes it to that location
+# directly instead, for a developer without infra access. keys/README.md
+# documents the flow; the operator's decisions are VMP-M8 in
 # milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org.
 #
 # Modelled on infra's scripts/cloudflare-ci-token-setup: explain, let the
-# operator create the credential, read it with hidden input, verify it, then
-# seal it. The key never appears in argv (visible to every user in `ps`), on
-# stdout or stderr, in a log or in a file: it moves only through bash
-# variables, builtins (`read`, `printf`) and pipes into curl's and
-# security's stdin. Bash 3.2 compatible (macOS's /bin/bash).
+# operator create (or reuse) the credential, read it with hidden input,
+# verify it, then seal it. The key never appears in argv (visible to every
+# user in `ps`), on stdout or stderr, or in a log: it moves only through bash
+# variables, builtins (`read`, `printf`) and pipes into curl's stdin and the
+# sealing script's stdin. The only file it is written to is the key file of
+# `--store local-file`, mode 0600. Bash 3.2 compatible (macOS's /bin/bash).
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=gemini-key.sh
@@ -22,29 +26,99 @@ source "$HERE/gemini-key.sh"
 
 AISTUDIO_URL="https://aistudio.google.com/apikey"
 API_SERVICE="generativelanguage.googleapis.com"
+# The display name of every key this recipe creates, and the prefix by which
+# it finds one again instead of creating a second.
+KEY_DISPLAY_NAME="Agent Harbor voice PoC (VMP-M8)"
+KEY_DISPLAY_PREFIX="Agent Harbor voice PoC"
+# infra's sealing script for the set, relative to an infra checkout
+# (metacraft-labs/infra#2305). Its contract: no arguments (it refuses any);
+# the key is the first line of stdin, a trailing newline allowed; it must
+# match ^AIza[0-9A-Za-z_-]{35}$; it seals the bare key with age to the set's
+# PUBLIC recipients (lib/dev-credentials.nix), so no identity is needed, as
+# secrets/dev-credentials/agent-harbor-voice/gemini-api-key.age; it prints
+# only that path and the key's length; it refuses an existing .age before
+# reading anything unless FORCE=1; and it needs age, jq and nix-instantiate
+# on PATH. It works from any directory. The infra checkout defaults to ~/m/dev/infra, where the metacraft
+# workspace keeps its development checkout of metacraft-labs/infra (the
+# path ~/dotfiles' AGENTS.md and docs cite for infra); MCL_INFRA_DIR names
+# any other.
+SEAL_SCRIPT_REL="scripts/dev-credentials/seal-agent-harbor-voice.sh"
+infra_dir="${MCL_INFRA_DIR:-$HOME/m/dev/infra}"
+seal_script="${infra_dir}/${SEAL_SCRIPT_REL}"
+# What the sealing script writes, relative to the infra checkout.
+SEALED_REL="secrets/dev-credentials/agent-harbor-voice/gemini-api-key.age"
+# The tools the sealing script runs (seal-api-key.sh, lib.sh). This recipe
+# does not enter infra's dev shell, so they must already be on PATH.
+SEAL_TOOLS="age jq nix-instantiate"
 
 usage() {
-  cat <<'EOF'
+  sed -e "s|SEAL_SCRIPT_REL|${SEAL_SCRIPT_REL}|" -e "s|SEALED_REL|${SEALED_REL}|" -e "s|DISPLAY_PREFIX|${KEY_DISPLAY_PREFIX}|" \
+    -e "s|KEY_PATH|$(voice_gemini_key_path)|" <<'EOF'
 Usage:
   just voice-gemini-key-setup [options]
   PoC/voice-mode/keys/gemini-key-setup [options]
 
 Options:
   --route <gcloud|url>   Skip the route question.
-                         gcloud: create a key with `gcloud services api-keys
-                         create` in the project below, restricted to the
-                         Gemini API (generativelanguage.googleapis.com).
+                         gcloud: reuse this recipe's existing key in the
+                         project below, or create one with `gcloud services
+                         api-keys create`, restricted to the Gemini API
+                         (generativelanguage.googleapis.com).
                          url: open Google AI Studio's API key page, create a
                          key there and paste it here.
   --project <ID>         Google Cloud project for the gcloud route
                          (default: zahary-sandbox).
+  --key-id <ID>          gcloud route: reuse this key of the project (its
+                         key ID, e.g. ah-voice-poc-gemini-20261112180407).
+  --new-key              gcloud route: create a key even when the project
+                         already has one this recipe made.
   --no-open              Print the AI Studio URL instead of opening a browser.
+  --store <infra|local-file>
+                         Where the verified key goes (default: infra).
+                         infra: piped on stdin into metacraft-labs/infra's
+                         sealing script
+                           $MCL_INFRA_DIR/SEAL_SCRIPT_REL
+                         (MCL_INFRA_DIR defaults to ~/m/dev/infra), which
+                         seals it with age into the dev-credentials set
+                         agent-harbor-voice, as SEALED_REL.
+                         It refuses to replace that file unless FORCE=1 is
+                         set (after a key rotation); FORCE reaches the
+                         sealing script through the environment. Then commit
+                         the file in infra and open a pull request into
+                         live; home-switch deploys it to the key file once
+                         it has merged and ~/dotfiles has the set.
+                         local-file: write the key file itself, mode 0600 in
+                         a 0700 directory, for a developer who cannot seal
+                         into infra. It never replaces an existing file.
+
+The gcloud route first checks, without prompting, that gcloud's login works.
+When it is missing, expired or needs reauthentication, the recipe stops
+before any other gcloud call and asks you to run `gcloud auth login` (or to
+take --route url, which needs no gcloud). It then looks for a key this
+recipe made before (display name starting "DISPLAY_PREFIX")
+and reuses it, reading its string with `gcloud services api-keys
+get-key-string`; it creates a key only when there is none, or with
+--new-key, and asks first.
+
+The key file the bench reads (AGENT_HARBOR_VOICE_CREDENTIALS_DIR replaces
+its directory):
+  KEY_PATH
+
+Exit status:
+  0  a verified key was sealed (infra) or written (local-file)
+  1  any other failure; nothing was sealed or written (with --store infra
+     this includes an existing SEALED_REL without FORCE=1,
+     refused before getting a key)
+  3  gcloud's login is missing, expired or needs reauthentication; nothing
+     was created, sealed or written
+  4  --store infra, and infra's sealing script was not found, or a tool
+     it needs (age, jq, nix-instantiate) is not on PATH; the recipe stops
+     before getting a key and prints what to run
 
 The key is read with hidden input (the gcloud route takes it straight from
 gcloud), verified by listing one model with it in the x-goog-api-key header,
-and only then sealed in your login Keychain as the generic password
-"agent-harbor.voice-poc.gemini-api-key". A key Google rejects is not sealed.
-Read it back for one command with PoC/voice-mode/keys/with-gemini-key.
+and only then sealed or written. A key Google rejects is neither. The key
+never reaches the screen, a log or a command line.
 EOF
 }
 
@@ -60,6 +134,9 @@ need() {
 route=""
 project="zahary-sandbox"
 open_browser=1
+store="infra"
+reuse_key_id=""
+new_key=0
 # Overrides for the tests' local stub server and impatient retries; the
 # defaults are the real Gemini API and a minute for a new key to activate.
 api_base="${VOICE_GEMINI_API_BASE:-https://${API_SERVICE}}"
@@ -89,6 +166,26 @@ while (($#)); do
     open_browser=0
     shift
     ;;
+  --store)
+    store="${2:-}"
+    shift 2 || fail "--store requires a value"
+    ;;
+  --store=*)
+    store="${1#--store=}"
+    shift
+    ;;
+  --key-id)
+    reuse_key_id="${2:-}"
+    shift 2 || fail "--key-id requires a value"
+    ;;
+  --key-id=*)
+    reuse_key_id="${1#--key-id=}"
+    shift
+    ;;
+  --new-key)
+    new_key=1
+    shift
+    ;;
   -h | --help)
     usage
     exit 0
@@ -104,6 +201,17 @@ case "$route" in
 *) fail "--route must be gcloud or url" ;;
 esac
 [[ "$project" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]] || fail "--project is not a Google Cloud project ID: $project"
+case "$store" in
+infra | local-file) ;;
+*) fail "--store must be infra or local-file" ;;
+esac
+# The key ID rule of `gcloud services api-keys create --key-id`.
+[[ -z "$reuse_key_id" || "$reuse_key_id" =~ ^[a-z][a-z0-9-]{0,61}[a-z0-9]$ ]] ||
+  fail "--key-id is not an API key ID: $reuse_key_id"
+[[ -z "$reuse_key_id" || "$new_key" == 0 ]] || fail "--key-id and --new-key exclude each other"
+if [[ -n "$reuse_key_id" || "$new_key" == 1 ]] && [[ "$route" == url ]]; then
+  fail "--key-id and --new-key belong to the gcloud route"
+fi
 # The key is sent to api_base, so anything but HTTPS or this host's loopback
 # (the tests' stub) is refused.
 [[ "$api_base" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ || "$api_base" =~ ^http://(127\.0\.0\.1|localhost)(:[0-9]+)?$ ]] ||
@@ -114,8 +222,78 @@ esac
 # A key piped in would sit in shell history or a file; hidden input needs a
 # terminal.
 [[ -t 0 ]] || fail "run this from a terminal: the key is read with hidden input"
-voice_gemini_key_store_available || fail "the key store is the macOS Keychain (security); this host has none"
 need curl
+
+# Exit status when --store infra cannot find infra's sealing script or the
+# tools it runs. Checked before any key is created, read or pasted, so
+# nothing is left half done.
+EXIT_NO_SEAL_SCRIPT=4
+
+# The command that reruns this recipe with the same options, for messages.
+rerun_command() {
+  local cmd="just voice-gemini-key-setup"
+  [[ -z "$route" ]] || cmd="$cmd --route $route"
+  [[ "$project" == zahary-sandbox ]] || cmd="$cmd --project $project"
+  [[ -z "$reuse_key_id" ]] || cmd="$cmd --key-id $reuse_key_id"
+  [[ "$new_key" == 0 ]] || cmd="$cmd --new-key"
+  [[ "$open_browser" == 1 ]] || cmd="$cmd --no-open"
+  printf '%s\n' "$cmd"
+}
+
+if [[ "$store" == infra && ! -x "$seal_script" ]]; then
+  cat >&2 <<EOF
+error: infra's sealing script for the dev-credentials set ${VOICE_GEMINI_KEY_SET}
+was not found, or is not executable:
+
+  ${seal_script}
+
+Nothing was created, read or sealed. Check out metacraft-labs/infra at a
+revision that has the set (lib/dev-credentials.nix) and its sealing script,
+then run this again with MCL_INFRA_DIR naming that checkout:
+
+  MCL_INFRA_DIR=<path to your metacraft-labs/infra checkout> $(rerun_command)
+
+Without access to infra's dev-credentials, write the key file for this host
+only instead:
+
+  $(rerun_command) --store local-file
+EOF
+  exit "$EXIT_NO_SEAL_SCRIPT"
+fi
+
+if [[ "$store" == infra ]]; then
+  missing_tools=""
+  for tool in $SEAL_TOOLS; do
+    command -v "$tool" >/dev/null 2>&1 || missing_tools="${missing_tools} ${tool}"
+  done
+  if [[ -n "$missing_tools" ]]; then
+    cat >&2 <<EOF
+error: infra's sealing script needs${missing_tools} on PATH, and this shell
+does not have them. Nothing was created, read or sealed. Run this again from
+infra's dev shell, which provides them:
+
+  nix develop ${infra_dir} -c $(rerun_command)
+EOF
+    exit "$EXIT_NO_SEAL_SCRIPT"
+  fi
+  # The sealing script refuses an existing file before it reads the key;
+  # refusing here, before a key is fetched or pasted, saves the round trip.
+  if [[ (-e "${infra_dir}/${SEALED_REL}" || -L "${infra_dir}/${SEALED_REL}") && "${FORCE:-0}" != 1 ]]; then
+    cat >&2 <<EOF
+error: the key is already sealed in this infra checkout:
+
+  ${infra_dir}/${SEALED_REL}
+
+Nothing was created, read or sealed. If that file is the key you want, commit
+it and open a pull request into infra's live (if it is not there already).
+To replace it after rotating the key, run this again with FORCE=1, which the
+sealing script honours:
+
+  FORCE=1 $(rerun_command)
+EOF
+    exit 1
+  fi
+fi
 
 # gcloud logs everything it prints, the key string included, to its log
 # files under ~/.config/gcloud/logs/ (googlecloudsdk/core/log.py,
@@ -184,8 +362,8 @@ read_key() {
       continue
     fi
     # The charset of Google API keys; it also keeps quotes, spaces and
-    # backslashes out of the curl config and the `security -i` line below.
-    if [[ ! "$value" =~ ^[A-Za-z0-9._-]{20,255}$ ]]; then
+    # backslashes out of the curl config below.
+    if ! voice_gemini_key_well_formed "$value"; then
       echo "That does not look like an API key (20 or more letters, digits, '-', '_' or '.'). Paste it again, or press Ctrl-C." >&2
       continue
     fi
@@ -195,32 +373,64 @@ read_key() {
   done
 }
 
-# Seal $key as the Keychain item gemini-key.sh names, replacing any earlier
-# one (-U). `security -i` reads its command from stdin, so the key is in no
-# argv. Then read it back and compare.
-seal_key() {
-  local route_used="$1" replaced=0 err stored
-  if voice_gemini_key_read >/dev/null; then
-    replaced=1
+# Seal $key with infra's sealing script: the key on its stdin, one line,
+# a trailing newline, nothing on its command line (the contract above). It
+# runs in the infra checkout by its path relative to it, so a relative
+# MCL_INFRA_DIR works too; the script itself works from any directory. FORCE
+# reaches it through the environment. Its output, the .age path and the
+# key's length (not a secret: every Gemini key has 39 characters), is
+# captured and shown with any copy of the key replaced, so even a script
+# that echoed its input could not print the key.
+seal_into_infra() {
+  local out status=0
+  out="$(cd "$infra_dir" && printf '%s\n' "$key" | "./${SEAL_SCRIPT_REL}" 2>&1)" || status=$?
+  if [[ -n "$out" ]]; then
+    print_redacted "$out"
   fi
-  if ! err="$(
-    printf 'add-generic-password -U -s %s -a %s -l "%s" -j "%s" -w %s\n' \
-      "$VOICE_GEMINI_KEY_SERVICE" "$VOICE_GEMINI_KEY_ACCOUNT" "$VOICE_GEMINI_KEY_LABEL" \
-      "Sealed by just voice-gemini-key-setup on $(date -u +%Y-%m-%dT%H:%MZ), route ${route_used}" "$key" |
-      security -i 2>&1 >/dev/null
-  )"; then
-    echo "Sealing the key in the Keychain failed:" >&2
-    print_redacted "$err"
+  if [[ "$status" != 0 ]]; then
+    echo "infra's sealing script failed (exit status ${status}), its message above: ${seal_script}" >&2
+    return 1
+  fi
+  cat <<EOF
+Sealed into metacraft-labs/infra's dev-credentials set ${VOICE_GEMINI_KEY_SET}
+by ${seal_script}.
+
+Next step (nothing here does it for you): the sealed file exists only in
+your infra working tree. infra's live branch is PR-gated, so commit
+  ${infra_dir}/${SEALED_REL}
+on a branch and open a pull request into live. After it merges, ~/dotfiles
+needs the set in mcl.devCredentials.sets and its mcl-infra input moved to
+that revision; home-switch then deploys the key to
+  $(voice_gemini_key_path)
+EOF
+}
+
+# Write $key to the key file for this host only (--store local-file): the
+# set directory 0700, the file 0600, through a temporary file in the same
+# directory and a rename, so a reader never sees half a key. It never
+# replaces an existing file or link, above all a link infra's module
+# deployed. Then read it back through the bench's own reader and compare.
+write_local_file() {
+  local dir path tmp stored
+  dir="$(voice_gemini_key_dir)"
+  path="$(voice_gemini_key_path)"
+  if [[ -e "$path" || -L "$path" ]]; then
+    echo "${path} already exists; it was left as it is. Remove it first to replace it." >&2
+    return 1
+  fi
+  (umask 077 && mkdir -p "$dir") || return 1
+  chmod 700 "$dir" || return 1
+  tmp="$(mktemp "${dir}/.${VOICE_GEMINI_KEY_FILE_NAME}.XXXXXX")" || return 1
+  if ! chmod 600 "$tmp" || ! printf '%s\n' "$key" >"$tmp" || ! mv "$tmp" "$path"; then
+    rm -f "$tmp"
+    echo "Writing ${path} failed." >&2
     return 1
   fi
   if ! stored="$(voice_gemini_key_read)" || [[ "$stored" != "$key" ]]; then
-    echo "The Keychain item does not read back as the key just sealed." >&2
+    echo "${path} does not read back as the key just written." >&2
     return 1
   fi
-  if [[ "$replaced" == 1 ]]; then
-    echo "Replaced the Gemini API key sealed before."
-  fi
-  echo "Sealed in your login Keychain as \"${VOICE_GEMINI_KEY_SERVICE}\" (account ${VOICE_GEMINI_KEY_ACCOUNT})."
+  echo "Wrote the key to ${path} (mode 0600, directory 0700)."
 }
 
 route_url() {
@@ -245,7 +455,7 @@ EOF
   fi
   echo
   for ((attempt = 1; attempt <= paste_attempts; attempt++)); do
-    read_key || fail "input closed before a key was given; nothing was sealed"
+    read_key || fail "input closed before a key was given; nothing was sealed or written"
     status=0
     verify_key || status=$?
     if [[ "$status" == 0 ]]; then
@@ -256,15 +466,165 @@ EOF
       echo "The key was not accepted. Paste a fresh copy, or press Ctrl-C to abort." >&2
     fi
   done
-  fail "no key passed verification after ${paste_attempts} attempts; nothing was sealed"
+  fail "no key passed verification after ${paste_attempts} attempts; nothing was sealed or written"
+}
+
+# Exit status when gcloud's login is missing, expired or needs
+# reauthentication. Distinct from 1 so a caller can tell "log in again, or
+# take the url route" from every other failure; nothing was created or
+# sealed when it is returned.
+EXIT_GCLOUD_LOGIN=3
+
+# Status 0 when gcloud's error output ($1) says its login cannot be used.
+# The phrases are gcloud's own: every error that asks for a new login
+# (googlecloudsdk/core/credentials/exceptions.py, AuthenticationException
+# and ReauthenticationException; store.py, PrintTokenAuthenticationException)
+# ends with "$ gcloud auth login"; a reauthentication gcloud cannot prompt for
+# is "Reauthentication failed. cannot prompt during non-interactive
+# execution." (core/credentials/google_auth_credentials.py); no account at
+# all is "You do not currently have an active account selected.". A
+# here-string, not `printf | grep -q`: under pipefail, grep -q quitting at
+# the first match could leave printf with SIGPIPE and turn a match into a
+# failure.
+gcloud_login_problem() {
+  grep -Eq 'gcloud auth login|Reauthentication failed|cannot prompt during non-interactive|do not currently have an active account|does not have any valid credentials' <<<"$1"
+}
+
+# Stop with EXIT_GCLOUD_LOGIN and say what to do. $1 is the account (may be
+# empty), $2 the step that found the problem, $3 gcloud's error output (may
+# be empty), of which the first line is shown, key strings redacted.
+gcloud_login_stop() {
+  local who="${1:+ for $1}" rerun="just voice-gemini-key-setup --route gcloud" said
+  if [[ "$project" != zahary-sandbox ]]; then
+    rerun="$rerun --project $project"
+  fi
+  # A here-string, not `printf | sed`: sed quits at the first non-blank line,
+  # and under pipefail a printf still writing a long error (gcloud's debug
+  # verbosity, say) would die of SIGPIPE, failing the assignment so that
+  # set -e exits with 141 instead of EXIT_GCLOUD_LOGIN.
+  said="$(sed -n '/[^[:space:]]/{p;q;}' <<<"${3:-}" | redact_key_strings)"
+  if [[ -n "$said" ]]; then
+    printf 'gcloud: %s\n' "$said" >&2
+  fi
+  cat >&2 <<EOF
+
+gcloud cannot use its login${who}: it is missing, has expired or needs
+reauthentication, and this recipe does not prompt for it. Stopped while
+${2}; nothing was created and nothing was sealed. Either log in again
+and run the recipe again:
+
+  gcloud auth login
+  ${rerun}
+
+or take the url route, which needs no gcloud (Google AI Studio):
+
+  just voice-gemini-key-setup --route url
+EOF
+  exit "$EXIT_GCLOUD_LOGIN"
+}
+
+# Check, before any gcloud call that could need a login, that gcloud can get
+# an access token for the active account without prompting
+# (https://cloud.google.com/sdk/gcloud/reference/auth/print-access-token).
+# `gcloud auth list` cannot tell: it reads only the local credential store
+# and shows an account as active after its login has expired or needs
+# reauthentication. print-access-token does what every later call does,
+# loading the credential and refreshing it when the cached access token has
+# expired, so it fails exactly when they would. It cannot prompt: --quiet
+# disables prompts (https://cloud.google.com/sdk/gcloud/reference#--quiet),
+# and stdin is /dev/null, which gcloud's console_io.CanPrompt also requires
+# to be a terminal. The token goes to /dev/null and only stderr is
+# captured, so it never reaches a variable, the screen or a file.
+gcloud_login_check() {
+  local err
+  if err="$(gcloud auth print-access-token --quiet </dev/null 2>&1 >/dev/null)"; then
+    return 0
+  fi
+  if gcloud_login_problem "$err"; then
+    gcloud_login_stop "$1" "checking gcloud's login" "$err"
+  fi
+  printf '%s\n' "$err" >&2
+  fail "gcloud could not get an access token, so its login could not be checked; nothing was created (or choose --route url)"
+}
+
+# Find a key this recipe made before in $project: one whose display name
+# starts with KEY_DISPLAY_PREFIX. Sets found_key_name to its resource name
+# when there is exactly one; leaves it empty when there is none; stops when
+# there are several, listing their IDs and asking for --key-id. `api-keys
+# list` returns key metadata, never key strings
+# (https://cloud.google.com/sdk/gcloud/reference/services/api-keys/list), and
+# leaves out deleted keys unless --show-deleted is given.
+found_key_name=""
+find_existing_key() {
+  local account="$1" listing line name display matches=0 ids=""
+  if ! listing="$(gcloud services api-keys list --project "$project" \
+    --format='value(name,displayName)' 2>&1)"; then
+    gcloud_login_problem "$listing" && gcloud_login_stop "$account" "listing project ${project}'s API keys" "$listing"
+    printf '%s\n' "$listing" | redact_key_strings >&2
+    fail "could not list the API keys of project ${project}"
+  fi
+  while IFS= read -r line; do
+    [[ "$line" == *$'\t'* ]] || continue
+    name="${line%%$'\t'*}"
+    display="${line#*$'\t'}"
+    if [[ "$display" == "$KEY_DISPLAY_PREFIX"* ]]; then
+      matches=$((matches + 1))
+      found_key_name="$name"
+      ids="${ids}  ${name##*/} (${display})"$'\n'
+    fi
+  done <<<"$listing"
+  if ((matches > 1)); then
+    found_key_name=""
+    printf 'Project %s has %d keys this recipe made:\n%s' "$project" "$matches" "$ids" >&2
+    fail "choose one with --key-id <ID> (or create another with --new-key); nothing was created"
+  fi
+}
+
+# Read the string of the key named $1 into $key, piped from gcloud and never
+# printed. Returns 1, with $key empty, when gcloud fails or returns something
+# that is not one well-formed key (it would go into curl's config).
+read_key_string() {
+  if ! key="$(gcloud services api-keys get-key-string "$1" --format='value(keyString)' 2>/dev/null)" ||
+    ! voice_gemini_key_well_formed "$key"; then
+    key=""
+    return 1
+  fi
+}
+
+# Verify $key, retrying for a key that is not active yet. Returns 1 when
+# every attempt failed.
+verify_with_retries() {
+  local attempt status
+  for ((attempt = 1; attempt <= verify_attempts_gcloud; attempt++)); do
+    status=0
+    verify_key || status=$?
+    if [[ "$status" == 0 ]]; then
+      return 0
+    fi
+    if ((attempt < verify_attempts_gcloud)); then
+      echo "A new key can take a minute to work; retrying in ${verify_delay} s (${attempt}/${verify_attempts_gcloud})." >&2
+      sleep "$verify_delay"
+    fi
+  done
+  return 1
 }
 
 route_gcloud() {
-  local account billing billing_state enabled answer key_id key_name out status attempt
+  local account billing billing_state enabled answer key_id key_name out
   need gcloud
   account="$(gcloud config get-value account 2>/dev/null || true)"
-  [[ -n "$account" ]] || fail "gcloud has no active account (gcloud auth login), or choose --route url"
-  billing="$(gcloud billing projects describe "$project" --format='value(billingEnabled)' 2>/dev/null || true)"
+  [[ -n "$account" ]] || gcloud_login_stop "" "reading gcloud's active account (there is none)"
+  gcloud_login_check "$account"
+  # The billing state is informational: a failure to read it (no permission
+  # on the billing account, say) shows "unknown", but a login failure stops
+  # here the same way as the check above. stdout and stderr are both
+  # captured, so the state is the line that is exactly True or False.
+  if billing="$(gcloud billing projects describe "$project" --format='value(billingEnabled)' 2>&1)"; then
+    billing="$(printf '%s\n' "$billing" | grep -Ex 'True|true|False|false' | head -n 1 || true)"
+  else
+    gcloud_login_problem "$billing" && gcloud_login_stop "$account" "reading project ${project}'s billing state" "$billing"
+    billing=""
+  fi
   case "$billing" in
   True | true) billing_state="ENABLED" ;;
   False | false) billing_state="not enabled" ;;
@@ -272,7 +632,7 @@ route_gcloud() {
   esac
   cat <<EOF
 
-gcloud route: create an API key restricted to the Gemini API.
+gcloud route: an API key restricted to the Gemini API.
   Active gcloud account: ${account}
   Project:               ${project}
   Billing:               ${billing_state}
@@ -283,6 +643,7 @@ Gemini API free tier applies only to projects without billing.
 EOF
   if ! enabled="$(gcloud services list --enabled --project "$project" \
     --filter="config.name=${API_SERVICE}" --format='value(config.name)' 2>&1)"; then
+    gcloud_login_problem "$enabled" && gcloud_login_stop "$account" "listing project ${project}'s enabled services" "$enabled"
     echo "$enabled" >&2
     fail "could not list the enabled services of project ${project}"
   fi
@@ -296,6 +657,29 @@ yourself, then run the recipe again (or choose --route url):
 EOF
     exit 1
   fi
+
+  # Reuse before create: the operator's decision of 2026-11-12 is that the
+  # key that exists is read again, not duplicated. --key-id names it; without
+  # it, a key this recipe made is found by its display name.
+  key_name=""
+  if [[ -n "$reuse_key_id" ]]; then
+    key_name="projects/${project}/locations/global/keys/${reuse_key_id}"
+  elif [[ "$new_key" == 0 ]]; then
+    find_existing_key "$account"
+    key_name="$found_key_name"
+  fi
+  if [[ -n "$key_name" ]]; then
+    echo "Reusing the existing API key ${key_name##*/} in project ${project}; no new key is created (--new-key creates one)."
+    read_key_string "$key_name" ||
+      fail "could not read the string of key ${key_name##*/} with gcloud services api-keys get-key-string; nothing was created, sealed or written"
+    echo "Read the key from gcloud (${#key} characters). Verifying it with the Gemini API..."
+    if ! verify_with_retries; then
+      key=""
+      fail "the existing key ${key_name##*/} did not pass verification; nothing was sealed or written. Check its API restriction: gcloud services api-keys describe ${key_name}"
+    fi
+    return 0
+  fi
+
   if ! read -r -p "Create a Gemini API key in project ${project} as ${account}? Type yes to continue: " answer; then
     echo >&2
     fail "aborted without confirmation; nothing was created"
@@ -312,45 +696,45 @@ EOF
   # PrintOperationWithResponse), so its output is captured and shown only
   # on failure, redacted.
   if ! out="$(gcloud services api-keys create --project "$project" --key-id "$key_id" \
-    --display-name "Agent Harbor voice PoC (VMP-M8)" \
+    --display-name "$KEY_DISPLAY_NAME" \
     --api-target="service=${API_SERVICE}" 2>&1)"; then
+    # gcloud refreshes the login before it sends the request, so a login
+    # failure here means the key was not created.
+    gcloud_login_problem "$out" && gcloud_login_stop "$account" "creating the key" "$out"
     printf '%s\n' "$out" | redact_key_strings >&2
     fail "gcloud could not create the key"
   fi
   out=""
   echo "Created API key ${key_id} in project ${project}, restricted to ${API_SERVICE}."
-  if ! key="$(gcloud services api-keys get-key-string "$key_name" --format='value(keyString)' 2>/dev/null)" ||
-    [[ ! "$key" =~ ^[A-Za-z0-9._-]{20,255}$ ]]; then
-    key=""
-    fail "could not read the new key's string; nothing was sealed. Delete the key if you do not want it: gcloud services api-keys delete ${key_name}"
-  fi
+  read_key_string "$key_name" ||
+    fail "could not read the new key's string; nothing was sealed or written. Delete the key if you do not want it: gcloud services api-keys delete ${key_name}"
   echo "Read the new key from gcloud (${#key} characters). Verifying it with the Gemini API..."
-  for ((attempt = 1; attempt <= verify_attempts_gcloud; attempt++)); do
-    status=0
-    verify_key || status=$?
-    if [[ "$status" == 0 ]]; then
-      return 0
-    fi
-    if ((attempt < verify_attempts_gcloud)); then
-      echo "A new key can take a minute to work; retrying in ${verify_delay} s (${attempt}/${verify_attempts_gcloud})." >&2
-      sleep "$verify_delay"
-    fi
-  done
-  key=""
-  fail "the new key did not pass verification; nothing was sealed. It still exists in ${project}; delete it with: gcloud services api-keys delete ${key_name}"
+  if ! verify_with_retries; then
+    key=""
+    fail "the new key did not pass verification; nothing was sealed or written. It still exists in ${project}; delete it with: gcloud services api-keys delete ${key_name}"
+  fi
 }
 
+if [[ "$store" == infra ]]; then
+  store_text="sealed with infra's ${SEAL_SCRIPT_REL} (in ${infra_dir})
+into the dev-credentials set ${VOICE_GEMINI_KEY_SET}; after it lands in infra,
+home-switch deploys it to the file the bench reads:"
+else
+  store_text="written for this host only (--store local-file, mode 0600) to the
+file the bench reads:"
+fi
 cat <<EOF
 Gemini API key for the voice PoC's cloud talker (VMP-M8)
 
 This gets a Gemini API key, checks it with one request to the Gemini API
-(listing one model), and seals it in your macOS login Keychain as
-"${VOICE_GEMINI_KEY_SERVICE}". The bench reads it from there
+(listing one model), and then has it ${store_text}
+  $(voice_gemini_key_path)
 (PoC/voice-mode/keys/with-gemini-key; conductor/run.sh --talker gemini).
-The key is never printed, logged, written to a file or put on a command line.
+The key is never printed, logged or put on a command line.
 
 Two ways to get the key:
-  1) gcloud: create one in project ${project}, restricted to the Gemini API
+  1) gcloud: reuse the key this recipe made in project ${project}, or create
+             one there, restricted to the Gemini API
   2) url:    create one yourself at ${AISTUDIO_URL}
 EOF
 
@@ -366,17 +750,25 @@ if [[ -z "$route" ]]; then
   *) fail "aborted: choose 1 (gcloud) or 2 (url)" ;;
   esac
 fi
+if [[ "$route" == url && (-n "$reuse_key_id" || "$new_key" == 1) ]]; then
+  fail "--key-id and --new-key belong to the gcloud route"
+fi
 
 case "$route" in
 gcloud) route_gcloud ;;
 url) route_url ;;
 esac
 echo "Gemini API key verified."
-seal_key "$route" || fail "the key was verified but not sealed"
+if [[ "$store" == infra ]]; then
+  seal_into_infra || fail "the key was verified but not sealed"
+else
+  write_local_file || fail "the key was verified but not written"
+fi
 key=""
 cat <<EOF
 
-Done. Run a command with the key in its environment:
+Done. The bench reads the key from $(voice_gemini_key_path)
+once it is there; run a command with it in its environment:
   PoC/voice-mode/keys/with-gemini-key <command>
 conductor/run.sh --talker gemini loads it by itself.
 EOF

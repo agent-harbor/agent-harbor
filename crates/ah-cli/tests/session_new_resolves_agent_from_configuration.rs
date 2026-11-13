@@ -25,6 +25,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableWaitWithOutput;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -78,7 +79,7 @@ fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Output {
             None => std::thread::sleep(Duration::from_millis(100)),
         }
     }
-    child.wait_with_output().expect("collect output")
+    child.reliable_wait_with_output().expect("collect output")
 }
 
 /// An initialized git checkout, because `ah session new` prepares a workspace.

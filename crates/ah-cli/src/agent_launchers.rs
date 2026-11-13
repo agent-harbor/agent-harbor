@@ -3746,7 +3746,10 @@ impl AgentLaunch {
         // (`specs/CLI/session.md` § `ah session report`). A detached child's
         // report is its launcher's, settled by `run_detachable`.
         let settlement = if foreground {
-            let registration = crate::detach::register_launch_session(
+            // This launch settles its row through the registration's own
+            // handle, so it starts its agent without waiting out the whole
+            // Git baseline of a large workspace (#672).
+            let registration = crate::detach::register_foreground_launch_session(
                 &launch_session,
                 &session_id,
                 crate::detach::FOREGROUND_LAUNCH_ROLE,
@@ -3966,6 +3969,8 @@ define_agent_launcher!(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use ah_process_output::ReliableOutput;
 
     use std::path::{Path, PathBuf};
 
@@ -5199,7 +5204,7 @@ mod tests {
     fn process_is_live(pid: libc::pid_t) -> bool {
         let output = std::process::Command::new("ps")
             .args(["-o", "stat=", "-p", &pid.to_string()])
-            .output()
+            .reliable_output()
             .expect("ps should run");
         if !output.status.success() {
             return false;

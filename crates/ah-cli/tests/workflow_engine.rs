@@ -22,8 +22,12 @@
 //! been run (a bare `cargo nextest`), the tests record a skip rather than
 //! failing on a missing artifact.
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+#[path = "common/user_profile.rs"]
+mod user_profile;
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -51,7 +55,7 @@ fn workflows_available(test_name: &str) -> bool {
         );
         return false;
     }
-    if Command::new("node").arg("--version").output().is_err() {
+    if Command::new("node").arg("--version").reliable_output().is_err() {
         ci_skip_tracker::record_skipped_test(test_name, "no node interpreter on PATH");
         return false;
     }
@@ -65,7 +69,7 @@ fn run_node(script: &Path, args: &[&str], env: &[(&str, &Path)]) -> (String, Str
     for (key, value) in env {
         cmd.env(key, value);
     }
-    let out = cmd.output().expect("run node");
+    let out = cmd.reliable_output().expect("run node");
     (
         String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
@@ -643,7 +647,7 @@ fn a_design_target_without_a_playbook_is_refused() {
 fn design_help_documents_the_campaign_knobs() {
     let out = Command::new(ah_bin())
         .args(["design", "--help"])
-        .output()
+        .reliable_output()
         .expect("run ah design --help");
     assert!(out.status.success());
     let help = String::from_utf8_lossy(&out.stdout);
@@ -669,10 +673,12 @@ fn design_help_documents_the_campaign_knobs() {
 fn exec_names_the_build_step_when_a_workflow_is_missing() {
     // A missing `ah-lib/dist` is the most common `ah exec` failure; the error
     // must say how to fix it instead of reporting a bare spawn failure.
+    let profile = tempfile::tempdir().expect("tempdir");
     let out = Command::new(ah_bin())
+        .envs(user_profile::user_profile_env(profile.path()))
         .args(["exec", "no-such-workflow-xyz"])
         .current_dir(repo_root())
-        .output()
+        .reliable_output()
         .expect("run ah exec");
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);

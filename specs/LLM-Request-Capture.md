@@ -335,13 +335,26 @@ adapter consults it too, because it moves an API-key Grok launch to the
 A captured launch must look the same to its caller as an uncaptured one, in
 which the agent replaces the launcher process. The wrapper adds two processes
 between them: `ah agent start` waits for `llm-api-proxy`, and the proxy waits
-for the agent. On Linux each of them runs its child as a stand-in
+for the agent. On Linux and macOS each of them runs its child as a stand-in
 (`ah_proc_contain::forward_signals::run_as_stand_in`). `SIGTERM`, `SIGHUP`
 and `SIGINT` addressed to the launcher reach the agent. The terminal's own
-Ctrl-C, which the agent already received, is not sent a second time. The
-child is killed when its parent dies (`PR_SET_PDEATHSIG`), and the launcher
-exits with the agent's code. A session stop, a closed terminal or a killed
-launcher therefore ends the agent as it did before capture was on by default.
+Ctrl-C, which the agent already received, is not sent a second time, and
+neither is a stop the command supervisor sent the whole tree. The child is
+killed when its parent dies, and the launcher exits with the agent's code. A
+session stop, a closed terminal or a killed launcher therefore ends the agent
+as it did before capture was on by default.
+
+The two platforms tell these cases apart differently. Linux reports where a
+signal came from (`si_code`): the kernel's Ctrl-C, a `kill(2)`, or a queued
+signal marked as the supervisor's. It kills the child with the parent-death
+signal (`PR_SET_PDEATHSIG`). Darwin reports only the sender's pid, so on macOS
+a `SIGINT` is read as the terminal's Ctrl-C, which a child in the launcher's
+process group already received. A `SIGTERM` or `SIGHUP` is passed on unless
+it came from the supervisor the launcher runs under, which the supervisor
+names in `AH_TREE_SIGNAL_SENDER`. Each launcher reads that variable for
+itself, and the agent does not inherit it. macOS has no parent-death signal,
+so a watchdog process forked from the launcher watches both the launcher and
+the child with `kqueue` and kills the child if the launcher exits first.
 For the same reason the command-trace shim that the wrapper loads into the agent
 does not log to the agent's stderr unless its log is asked for: `AH_CMDTRACE_LOG`
 set to `1`, `true`, `yes` or `on` turns on the shim's own diagnostics, and
@@ -451,8 +464,8 @@ and the terminal is going away. A `SIGINT` the wrapper outlives is not one:
 when the agent survives it (an interactive agent reads Ctrl-C as "interrupt
 the turn") and later exits normally, the kept notices go to stderr after the
 agent's exit, as without a signal.
-On Linux the local launch and the device relay pass the stop on to the agent
-and outlive it (see above), then exit with the agent's code; the relay runs
+On Linux and macOS the local launch and the device relay pass the stop on to
+the agent and outlive it (see above), then exit with the agent's code; the relay runs
 its clean-up after the agent's exit (the final traffic report, the
 refused-tunnel summary) after a stop too. The wrapper exits because of the
 stop when it received a `SIGTERM` or `SIGHUP` while the agent ran
@@ -464,9 +477,8 @@ ended on a stop too, so that the wrapper exits with `128 + N` for `SIGHUP`,
 `SIGINT` or `SIGTERM` (the agent killed by one, or exiting with the code a
 shell reports for that); 137 is then an exit like any other, as is every
 code with no stop received. Only then does the reservation end into the
-log file. Every launch on other Unix platforms, local or relay (issue
-`2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent`),
-does not pass stops on, so the signal ends the wrapper at once: there it always
+log file. Every launch on another Unix platform than Linux and macOS, local
+or relay, does not pass stops on, so the signal ends the wrapper at once: there it always
 exits because of the stop. While the agent runs, such a wrapper handles the
 three signals (`KeptNoticesOnStop`): it writes the kept
 notices to the log file (`ah_logging::write_kept_notices_to_log_file`), then
@@ -2503,8 +2515,8 @@ rate history is kept in 1-minute buckets over the session's life, for the
   becomes the session's `agent_session_report` event
   (`SessionAgentSessionReportEvent`, appended to the `SessionEvent` union),
   stamped with whether the launch resumed a conversation (`--resume`, `-r`,
-  `--continue`, `-c`, `codex resume`, OpenCode's `--continue`, `-c`,
-  `--session` and `-s`). The viewer
+  `--continue`, `-c`, `codex resume`, `codex exec resume`, OpenCode's
+  `--continue`, `-c`, `--session` and `-s`). The viewer
   (`ah_tui::lineage`) searches the local daemon's durable session events for
   the earlier sessions that reported one of the session's native ids,
   follows the native ids those reported in turn (a `/clear` starts a new
@@ -2520,22 +2532,29 @@ rate history is kept in 1-minute buckets over the session's life, for the
   a session watcher report no native id yet
   (issues/2026-11-10-grok-and-unwatched-agents-report-no-native-session-id-for-the-lineage-total.org).
   A continued Codex rollout or OpenCode session predates the launch, so the
-  recorder's watcher never reads it
+  recorder's watcher reads it only under rule 4's exception for a session
+  the launch's own arguments continue
   ([AHR-Event-Fusion.md § Native Session Ownership Invariant](AHR-Event-Fusion.md#native-session-ownership-invariant),
-  rule 4). When the launch's own arguments name it (`codex resume <uuid>`,
-  `codex exec resume <uuid>`, `opencode --session <id>` / `-s <id>` /
-  `--session=<id>`), the recorder reports that id when the launch starts,
-  with `source: launch-arguments` (`SessionAgentSessionReportEvent::source`;
-  the others are `status-line` and `session-file`), stamped resumed. No
-  native session file is read for it: the lineage only matches the id
-  against the earlier Agent Harbor sessions that reported it, so nothing of
-  another process's session enters the recording. A launch that continues
-  "the most recent session" (`codex resume --last`, `opencode --continue` /
-  `-c`) names no id, and which session it continues is decided by the
-  agent's native home, which rule 4 keeps the recorder from reading for it;
-  such a launch reports no native id
-  (issues/2026-11-10-the-recorder-cannot-name-the-session-a-codex-last-or-opencode-continue-launch-continues.org,
-  blocked on the operator).
+  rule 4, approved 2026-11-11). When the arguments name it
+  (`codex resume <uuid>`, `codex exec resume <uuid>`,
+  `opencode --session <id>` / `-s <id>` / `--session=<id>`), the recorder
+  reports that id when the launch starts, with `source: launch-arguments`
+  (`SessionAgentSessionReportEvent::source`; the others are `status-line`
+  and `session-file`), stamped resumed. A launch that continues "the most
+  recent session" (`codex resume --last`, `codex exec resume --last`,
+  `opencode --continue` / `-c`) names no id in its arguments: the recorder
+  names the session before spawn, as the agent picks it, from the sessions
+  its native home held before the launch (none on a tie). Both kinds are
+  then followed from their state at launch once the agent writes to them,
+  so only the turns of this launch are ingested, and the followed session's
+  header reports its id with `source: session-file`, stamped resumed. That
+  is the only report of a `--last` / `--continue` launch, and it is made
+  only once the named session is written to after the launch started: when
+  the recorder's pick is not the session the agent continues (Codex also
+  filters by account and model provider, which the recorder does not read),
+  nothing is reported unless another process continues the named session
+  during the recording, the trade-off rule 4 states. For an explicit id, it repeats the launch's report of
+  the same id and is not recorded again.
 - **The agent's own total** (Claude Code's `cost.total_cost_usd`, from the same
   report) is shown in the cost popup as the cross-check, never as a figure.
 - **Spending rate**: a request's span is from its response's first usage
@@ -2628,13 +2647,12 @@ request differ shows the last request.
 
 #### LRC-AREQ4: The context breakdown is computed on demand where the plaintext is
 
-(Operator, 2026-11-05; amended 2026-11-11, approved by the operator on
-2026-11-11. The amendment replaces the 2026-11-05 text, which emitted a
-breakdown beside each usage record. The operator decided that the breakdown
-is **not an event**, that its primary content is **which files are still in
-the context, with their line ranges**, and that its counts come from
-**real tokenizers run offline** (never a provider endpoint). The endpoint, the format and the error cases below were
-delegated to the specification.)
+(Operator, 2026-11-05; approved by the operator on 2026-11-11.) The operator
+decided that the breakdown is **not an event**, that its primary content is
+**which files are still in the context, with their line ranges**, and that its
+counts come from **real tokenizers run offline** (never a provider endpoint).
+The endpoint, the format and the error cases below were delegated to the
+specification.
 
 When the viewer asks for it (the operator clicks `N% ctx` or opens the Agent
 Activity view's `F2` sidebar), the component that holds the plaintext of the

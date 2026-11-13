@@ -45,6 +45,7 @@
 //! Each test writes its own log under `target/test-logs/ah-cli/<suite>/` and
 //! names it (with its size) in every failure message.
 
+use ah_process_output::ReliableOutput;
 #[path = "common/attach_quic_harness.rs"]
 mod attach_quic_harness;
 #[path = "common/oss_hub_harness.rs"]
@@ -179,7 +180,7 @@ fn place_session(hub: &Hub, root: &Path, executor_id: &str, log: &mut TestLog) -
         .env_remove("AH_REST_BASE_URL")
         .env_remove("AH_SERVERS_CONFIG")
         .stdin(Stdio::null())
-        .output()
+        .reliable_output()
         .context("run ah agent start")?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     log.record(format!(
@@ -622,7 +623,7 @@ async fn test_session_attach_brokered_through_local_daemon() -> Result<()> {
         .ah(&mut log, "session-stop")
         .args(["session", "stop", &session_id])
         .stdin(Stdio::null())
-        .output()
+        .reliable_output()
         .context("run ah session stop")?;
     let stdout = String::from_utf8_lossy(&stop.stdout).into_owned();
     log.record(format!(

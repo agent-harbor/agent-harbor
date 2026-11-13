@@ -150,6 +150,7 @@
 //! written down here, and `tryCreateV5Backend` growing a body is the thing
 //! to re-check.
 
+use ah_process_output::ReliableOutput;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -378,7 +379,7 @@ fn search_preference_domain(
         .arg(plist)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .output();
+        .reliable_output();
     let reason = match converted {
         Ok(output) if output.status.success() => {
             document_env_keys(&String::from_utf8_lossy(&output.stdout), wanted)

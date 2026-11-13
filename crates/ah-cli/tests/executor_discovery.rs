@@ -41,6 +41,7 @@
 
 #![allow(clippy::disallowed_methods)]
 
+use ah_process_output::ReliableOutput;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
@@ -277,7 +278,7 @@ impl Stub {
             .env_remove("AH_REMOTE_SERVER")
             .env_remove("AH_REST_BASE_URL")
             .current_dir(scratch);
-        command.output().expect("run ah")
+        command.reliable_output().expect("run ah")
     }
 
     async fn stop(self) {

@@ -10,7 +10,7 @@
 
 * Observed
 
-  With the Switch Account picker (SVSB-AREQ7, amended 2026-11-12) the
+  With the Switch Account picker (SVSB-AREQ7) the
   operator either names an account or chooses an Auto entry with a
   strategy. § Operator-initiated switch says the capture session and its
   affinity record are re-bound "as for switch above", and that only a
@@ -27,7 +27,7 @@
   Not specified. Proposed, and what the specs now imply: (a) a chosen
   account is an ordinary affinity, not a pin: only =--account= at launch
   pins; (b) a strategy applies to the one choice it was made for, and later
-  automatic switches use =auto=. If the operator wants a chosen account or
+  automatic switches use =balanced=. If the operator wants a chosen account or
   strategy to stick, ASTR-AREQ1 and § Operator-initiated switch need a rule,
   and the proxy needs to record it with the session.
 

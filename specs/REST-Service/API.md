@@ -1584,23 +1584,23 @@ the machine and its last-seen time).
 
 #### Switch Session Account
 
-Approved 2026-11-05 (operator). Amended 2026-11-12 (operator): the switch can
-name an automatic strategy, because the account picker offers one **Auto** entry
-per strategy ([ASTR-AREQ1](../Remote-LLM-Proxy-Account-Selection.md#astr-areq1)).
+Approved 2026-11-05 (operator); the strategy field approved by the operator on
+2026-11-12. The switch can name an automatic strategy, because the account
+picker offers one **Auto** entry per strategy
+([ASTR-AREQ1](../Remote-LLM-Proxy-Account-Selection.md#astr-areq1)).
 
 - `POST /api/v1/sessions/{id}/account-switch` with
   `{ "target_account"?: string, "strategy"?: string }`
   → `200 { "previous_account", "account", "strategy"? }`. Switches the session's
   LLM account now. `target_account` names the account; `strategy` names the
   automatic strategy that chooses it (`strategy` is echoed when the choice was
-  automatic); with neither, the strategy is `auto`. Both together, or a
-  `strategy` the proxy host does not serve, is `400` (`unknown_strategy` lists
-  the names it serves).
+  automatic); with neither, the strategy is `balanced`, the default. `auto` is
+  accepted as an alias of `balanced` and echoed as `balanced`. Both together,
+  or a `strategy` the proxy host does not serve, is `400` (`unknown_strategy`
+  lists the names it serves, `balanced`, `highest-limit` and `round-robin`).
   `409 { "reason": "pinned" | "no_alternate" | "target_not_permitted" }`.
   Semantics in
   [Remote-LLM-Proxy-Account-Selection.md § Operator-initiated switch](../Remote-LLM-Proxy-Account-Selection.md#operator-initiated-switch).
-  The request body of a client built before this amendment (`target_account`
-  alone, or empty) means what it did.
 
 #### Account Picker Items
 
@@ -1625,7 +1625,24 @@ WebUI ([Credentials-Management.md § Account picker](../Credentials-Management.m
   "agent": "claude",
   "pinned": false,
   "strategies": [
-    { "name": "auto", "title": "Auto", "description": "Scored selection", "default": true }
+    {
+      "name": "balanced",
+      "title": "Balanced (default)",
+      "description": "Prefers preferred accounts, then weighs load, health and usage windows",
+      "default": true
+    },
+    {
+      "name": "highest-limit",
+      "title": "Highest limit",
+      "description": "The account with the most headroom first",
+      "default": false
+    },
+    {
+      "name": "round-robin",
+      "title": "Round robin",
+      "description": "The least recently used account first",
+      "default": false
+    }
   ],
   "accounts": [
     {
@@ -1655,8 +1672,7 @@ WebUI ([Credentials-Management.md § Account picker](../Credentials-Management.m
 ```
 
 - `strategies` lists the strategies the serving component offers, the default
-  first; a strategy that is only proposed is not listed until the operator
-  approves it. `accounts` lists every account of the agent the caller may
+  first, then `highest-limit` and `round-robin`. `accounts` lists every account of the agent the caller may
   see, in the order of the account limits page
   ([Account-Limits-Dashboard.md](../Account-Limits-Dashboard.md)).
 - `headroom` is the account's binding window (the one with the least remaining
@@ -1678,9 +1694,17 @@ Approved 2026-11-12 (operator). An entry of `agents[]` may carry the launch's
 account choice in its `settings` map: `account` (an account name, the REST
 counterpart of `--account NAME`, which pins the launch to it) or
 `accountsStrategy` (a strategy name, the counterpart of `--accounts-strategy`);
-at most one of them. Neither means `auto`. The choice is per entry, so a task
+at most one of them. Neither means `balanced`; `accountsStrategy: "auto"` is
+accepted as an alias of `balanced`. The choice is per entry, so a task
 with several agents can name several accounts. How the choice binds is
 [Credentials-Management.md § Account Selection in `ah agent start`](../Credentials-Management.md#account-selection-in-ah-agent-start).
+
+A task's agent gets its account from the same selection as every other mode
+(approved 2026-11-12 by Zahary Karadjov;
+[ACP.md § Credentials](../ACP.md#credentials)): the executor starts the agent
+with `ah <agent>` (`ah acp client` for `acp`, `ah agent start` for the
+internal types), which runs the selection, remote or local, before the agent
+process starts and binds the choice to the task's session.
 
 #### Context Breakdown
 
@@ -2128,7 +2152,8 @@ loop's decision point and an agentic campaign manager all claim here.
   decision is delivered or it defers. It is idempotent: releasing a claim the
   claimant does not hold (it lapsed, was released, or another Manager holds
   it) changes nothing and still answers `204`. A claim lapses on its own after
-  10 minutes (operator decision, 2026-11-11).
+  `manager.claim-lifetime`, 10 minutes by default (operator decisions,
+  2026-11-11 and 2026-11-12).
 - The item ids are the ones `GET /api/v1/inbox` lists for this server's own
   items; claims are kept in memory, so a server restart, which ends every
   evaluation in flight, ends every claim too.
@@ -4180,9 +4205,43 @@ Response `200 OK`:
 {
   "online": true,
   "uptime": 3600,
-  "version": "0.5.0"
+  "version": "0.5.0",
+  "evaluation": {
+    "running": false,
+    "reason": {
+      "code": "manager_agent_not_installed",
+      "agent": "codex",
+      "message": "`manager.agent` names codex, whose CLI is not installed on this host; no item is evaluated"
+    }
+  }
 }
 ```
+
+`evaluation` says whether the evaluation scheduler runs
+([Manager-Agent.md → The evaluation scheduler](../Manager-Agent.md#the-evaluation-scheduler)).
+When it does not, `reason` says why, the same reason the server logs
+(operator decision, 2026-11-12): the operator sees it in the status, not
+only in the log. `reason` is absent while `running` is `true`. `code` is one
+of:
+
+- `no_manager_agent`: `manager.agent` is not set and no `default-agents`
+  entry is installed;
+- `manager_agent_invalid`: `manager.agent` is not a spelling `--agent`
+  accepts (operator decision, 2026-11-12, approving this code). ☐ Proposed,
+  for the operator: also when the `[manager]` configuration cannot be read (a
+  layer does not load, or sets `manager.agent` or `manager.model` to a value
+  of the wrong type);
+- `manager_agent_not_installed`: `manager.agent` names an agent whose CLI is
+  not installed on this host (`agent` names it);
+- ☐ Proposed, for the operator: `manager_session_unavailable`: the agent resolves (`agent` names it), but
+  the server starts no Manager session for it, or the server was started
+  without a Manager configuration (the standalone server). Until the
+  Manager session is wired
+  ([Manager-Agent.md → The evaluation scheduler](../Manager-Agent.md#the-evaluation-scheduler),
+  "What it decides with"), this is what a server whose `manager.agent`
+  resolves reports.
+
+`message` is the human-readable text the log carries.
 
 ##### List Channels
 
@@ -5568,6 +5627,7 @@ The workspace catalog ([Workspace Repositories → Identity](../Workspace-Reposi
 - `DELETE /api/v1/workspaces/{id}` → `200` with the deleted `Workspace` as it was. Removes the catalog row; needs `AdministerWorkspaces` (`403` otherwise); another team's workspace is `404`. Every task and session that referenced the workspace keeps its row and names the workspace by identity (`workspace_uid`; a session's integer `workspace_id` reference is released). Once the deletion has committed, the server emits a **workspace-deleted event** (`WorkspaceEvent::Deleted { org_id, team_id, workspace_id }`) to its in-process subscribers, so server state keyed by the workspace (EP5's owned schedules) is retired. The event is best-effort — a subscriber that lags, or another replica, misses it — so such state is also reconciled against the catalog periodically. The integer id is never issued again.
 - `GET /api/v1/workspaces/{id}/configuration` → `WorkspaceConfiguration { workspace, fragments: [{ fragmentName, document, enforced }] }`: a workspace of the caller's team and its DB workspace configuration layer, keyed by its identity. `ah` merges the fragments at the DB workspace scope when this server is the one the invoking user named, and records the `workspace` entry as this machine's enrollment record ([Workspaces → Where enrollment state lives](../Workspaces.md#where-enrollment-state-lives)). Any team member; another team's workspace is `404`.
 - `GET /api/v1/workspaces/{id}/org-chart` → `WorkspaceOrgChartResponse { workspaceId, orgName?, templateName?, templateTitle?, autonomyMode, questionAutomation, roles, people, escalationChains, oracles, heartbeats, circuitBreaker, liveSources }`: the workspace's organizational topology, persistent agents, recurring heartbeats and spend circuit-breaker, a deterministic projection of its resolved database configuration (org, team and workspace layers) joined with the scheduler's state for the declared schedules ([Workspace Templates → REST API Contract](../Workspace-Templates.md#rest-api-contract-get-apiv1workspacesidorg-chart)). Any team member; another team's workspace is `404`; a resolved configuration that does not validate (a dangling role, an unknown mode, a schedule without a `cron`) is `422`. A workspace with no live state still answers its structure and declared cadences; `liveSources` says which of `scheduledTasks`, `oracleSessions` and `spendLedger` were consulted, and the matching `live` and spend fields are omitted, never zero-filled, when one was not.
+- `POST /api/v1/workspaces/{id}/template` (`ApplyWorkspaceTemplateRequest { template, overrides?, connectors?, dryRun? }`) → `ApplyWorkspaceTemplateResponse { dryRun, plan, applied }`: the server-side `ah workspace init --template [--set k=v]… [--with c]… [--dry-run]` for a checkout the server hosts, writing `.agents/workspace.toml`, the template's directories and starter READMEs through the CLI's own planner and merge, and idempotent; `dryRun: true` returns the plan and writes nothing. `plan` and `applied` are the documents `ah workspace init --json` prints (snake_case keys), with `plan.root` `.` and `plan.configuration.path` `.agents/workspace.toml` so no host path leaves the server. The request names no path: the workspace is `{id}` and the server resolves its checkout itself, only when it hosts one whose `.ah-workspace` identity is `{id}` (a single-user server's `workspace_root`). Needs `AdministerWorkspaces` on the workspace's team (an organization owner or operator, the local owner, with no team); `403` otherwise, `400` for a malformed identity, a blank `template` or an override key that is empty or contains `=`, `404` for a workspace that is not the caller's team's (another team's or organization's is never revealed), `409` when the server does not host the workspace's checkout (always, in a multi-tenant deployment), `422` when the planner refuses the request (unknown template, refused override or connector, pinned key, a symlinked `.agents` / `.agents/workspace.toml` / `.ah-workspace` / template directory, an invalid merged organization), in which case nothing was written. It does not create `.ah-workspace`, enroll the workspace or read a vault. Full rules: [Workspace Templates → Server-Side Template Apply](../Workspace-Templates.md#server-side-template-apply).
 - `POST /api/v1/workspaces/prepare` → Prepare a writable workspace on this REST server's executor side. The request/response bodies reuse `ah_core::workspace_prep` (`repoPath`, `startingPoint`, `workingCopyMode`, optional `fsSnapshots`, optional `taskId`) and return a prepared workspace with a remote host handle.
 - `POST /api/v1/workspaces/cleanup` → Clean up a workspace prepared by the REST endpoint using its cleanup token and execution path.
 
@@ -6473,6 +6533,14 @@ SHA-256 of a token; its value appears once, in the issue response.
   `unknown`. Every other credential (no header, a user session, an API key,
   a device token, a revoked or expired service token) gets `401`
   `llm_proxy_service_token_required`.
+  Introspection, and the service-token check of both service routes, only
+  read, and read through the database's read pool (`Database::read_pool`):
+  on a SQLite database, read-only connections that no writer holds, which
+  under WAL see every committed write and never wait for a writer. The proxy
+  fails closed when introspection stalls, so it must not queue behind the
+  server's writes: a session import's index writes once left the shared pool
+  with no idle connection and stalled introspection for seconds
+  (Fleet-Session-Archive FSA13).
 - `PUT /api/v1/llm-proxy/registration` (**proxy service token only**) → `200`
   `LlmProxyRegistration`. Body `{ "url": "https://...", "sha256": "<CA DER
 SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {

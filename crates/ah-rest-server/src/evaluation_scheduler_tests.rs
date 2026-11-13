@@ -157,9 +157,10 @@ fn test_the_first_evaluation_is_the_acting_point() {
 
 /// The acting point's lifetime is capped at `manager.acting-lifetime`
 /// (operator decision, 2026-11-11): an estimate longer than it acts as the
-/// cap would, a shorter one keeps its own lifetime. The cap is the acting
-/// point's only: a cache deadline evaluation keeps the estimate's own fire
-/// margin.
+/// cap would, a shorter one keeps its own lifetime. A cache deadline
+/// evaluation keeps the estimate's own fire margin, but under every timing
+/// mode it comes first only when it is no later than the acting point
+/// (operator decision, 2026-11-12).
 ///
 /// @tag inbox-prioritization
 /// @spec specs/Manager-Agent.md#the-evaluation-scheduler
@@ -190,10 +191,16 @@ fn test_the_acting_point_caps_the_estimate_at_the_acting_lifetime() {
         first(Some(deadline(5 * MIN, DeadlineConfidence::Exact))),
         Some((4 * MIN, EvaluationReason::Elapsed))
     );
-    // The deadline evaluation of a 2-hour cache is planned on its own
-    // lifetime: 2 h minus max(60 s, 12 min), not minus the cap's 6 min.
+    // The cap holds under cache-deadline too (operator decision,
+    // 2026-11-12): a 2-hour cache's deadline comes after the acting point,
+    // so the item is first evaluated at the acting point, as under elapsed.
     let mut timer = ItemTimer::new(ENTERED, AutoAnswerTiming::CacheDeadline);
     timer.plan(&schedule(), Some(long(2)));
+    assert_eq!(at(&timer), Some((ACTING, EvaluationReason::Elapsed)));
+    // The later deadline is still evaluated if the item still waits, planned
+    // on its own lifetime: 2 h minus max(60 s, 12 min), not minus the cap's
+    // 6 min.
+    defer(&mut timer, Some(long(2)));
     assert_eq!(
         at(&timer),
         Some((2 * HOUR - 12 * MIN, EvaluationReason::CacheDeadline))
@@ -403,10 +410,12 @@ fn test_a_replan_inside_the_reach_margin_keeps_the_judged_deadline() {
         request_id: None,
         status: ah_rest_api_contract::SessionStatus::Running,
         warmth: Some(warmth(state)),
+        manager_role: None,
     };
     let mut entry = Tracked::new(
         item(WarmthState::Warm),
         AutoAnswerTiming::CacheDeadline,
+        None,
         &schedule(),
         &selector,
     );
@@ -455,4 +464,55 @@ fn test_an_evaluation_that_did_not_decide_keeps_its_point() {
     // When it is decided and deferred, the point is used up as usual.
     defer(&mut timer, None);
     assert_eq!(at(&timer), Some((2 * HOUR, EvaluationReason::Elapsed)));
+}
+
+/// A timer's record taken up by the timer of the same item after a restart
+/// (`specs/Manager-Agent.md` § The evaluation scheduler, "Across a
+/// restart"): a point evaluated before is not planned again; a hold under
+/// way at the restart still holds, and when it is released the time held,
+/// before the restart and after it, does not count on the elapsed schedule;
+/// and a delivered item plans nothing.
+#[test]
+fn test_a_resumed_timer_keeps_what_it_evaluated_and_how_long_it_was_held() {
+    let mut before = ItemTimer::new(ENTERED, AutoAnswerTiming::Elapsed);
+    before.plan(&schedule(), None);
+    defer(&mut before, None);
+    let after_deferral = at(&before);
+    // The operator looks at the item from 2 h to 2 h 10 min; the server
+    // restarts at 2 h 5 min, with the hold under way.
+    before.hold(ENTERED + 2 * HOUR);
+    let record = before.record();
+
+    let mut after = ItemTimer::new(ENTERED, AutoAnswerTiming::Elapsed);
+    after.resume(record);
+    after.plan(&schedule(), None);
+    assert!(after.is_held(), "the hold under way is still a hold");
+    assert_eq!(
+        at(&after),
+        after_deferral,
+        "the deferred point is not planned again"
+    );
+    after.release(ENTERED + 2 * HOUR + 10 * MIN);
+    assert_eq!(
+        after.elapsed_at(ENTERED + 3 * HOUR),
+        Duration::from_millis(3 * HOUR - 10 * MIN),
+        "the 10 minutes held do not count"
+    );
+
+    let mut delivered = ItemTimer::new(ENTERED, AutoAnswerTiming::Elapsed);
+    delivered.plan(&schedule(), None);
+    let planned = delivered.planned().expect("planned");
+    delivered.start();
+    delivered.finished(
+        delivered.elapsed_at(planned.evaluation.at_ms),
+        planned,
+        true,
+    );
+    let mut resumed = ItemTimer::new(ENTERED, AutoAnswerTiming::Elapsed);
+    resumed.resume(delivered.record());
+    assert_eq!(
+        resumed.plan(&schedule(), None),
+        None,
+        "a delivered item plans nothing"
+    );
 }

@@ -462,10 +462,16 @@ impl ItemTimer {
             let elapsed = Some(on_schedule(
                 lifetime.saturating_sub(fire_margin(lifetime, schedule.decision_p90)),
             ));
+            // The acting point caps the first evaluation in every mode
+            // (operator decision, 2026-11-12): under cache-deadline a
+            // deadline later than it is not waited for, so the first
+            // evaluation is whichever comes first, as under earliest. A later
+            // deadline not evaluated yet is planned after it, below.
             return match self.mode {
                 AutoAnswerTiming::Elapsed => elapsed,
-                AutoAnswerTiming::CacheDeadline => at_deadline.or(elapsed),
-                AutoAnswerTiming::Earliest => earliest(at_deadline, elapsed),
+                AutoAnswerTiming::CacheDeadline | AutoAnswerTiming::Earliest => {
+                    earliest(at_deadline, elapsed)
+                }
             };
         };
         // After an evaluation that delivered nothing: the next point on the
@@ -528,6 +534,45 @@ impl ItemTimer {
             self.delivered = true;
             self.planned = None;
         }
+    }
+}
+
+/// What an [`ItemTimer`] keeps across a restart (`specs/Manager-Agent.md`
+/// § The evaluation scheduler, "Across a restart"): what it already
+/// evaluated, how long the item was held and since when it is held now, and
+/// whether a decision was delivered. What is planned is not kept: it is
+/// planned again from this.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TimerRecord {
+    pub held_total_ms: u64,
+    /// When the hold under way began, if the item is held.
+    pub held_since_ms: Option<u64>,
+    pub evaluated_position: Option<Duration>,
+    pub evaluated_deadlines: Vec<u64>,
+    pub delivered: bool,
+}
+
+impl ItemTimer {
+    /// The timer's record, to keep across a restart.
+    pub fn record(&self) -> TimerRecord {
+        TimerRecord {
+            held_total_ms: self.held_total_ms,
+            held_since_ms: self.held_since_ms,
+            evaluated_position: self.evaluated_position,
+            evaluated_deadlines: self.evaluated_deadlines.clone(),
+            delivered: self.delivered,
+        }
+    }
+
+    /// Take up `record`, kept by this item's timer before a restart. A hold
+    /// under way then is a hold still: it ends at the next release, so the
+    /// time down counts as held. The caller re-plans.
+    pub fn resume(&mut self, record: TimerRecord) {
+        self.held_total_ms = record.held_total_ms;
+        self.held_since_ms = record.held_since_ms;
+        self.evaluated_position = record.evaluated_position;
+        self.evaluated_deadlines = record.evaluated_deadlines;
+        self.delivered = record.delivered;
     }
 }
 
@@ -644,6 +689,15 @@ pub(crate) struct ManagerItemEvaluator {
     claimant: String,
 }
 
+/// When an evaluation runs: the server's time it fired at, how far into the
+/// item's elapsed schedule, and when the claim it took expires.
+#[derive(Debug, Clone, Copy)]
+struct Evaluating {
+    now_ms: u64,
+    elapsed: Duration,
+    claim_expires_at_ms: u64,
+}
+
 /// What an evaluation made, and how long the Manager's decision took when it
 /// was asked for one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -686,17 +740,27 @@ impl ManagerItemEvaluator {
         // evaluation scheduler). The claim is released when the evaluation
         // ends, delivered, deferred or not.
         let claims = &self.state.config.inbox_claims;
-        if let Err(held) = claims.claim(&item.id, &self.claimant, now_ms) {
-            return Evaluated {
-                outcome: EvaluationOutcome::NotEvaluated(format!("claimed by {}", held.claimant)),
-                decision_time,
-            };
-        }
-        let outcome =
-            match self.try_evaluate(item, planned, now_ms, elapsed, &mut decision_time).await {
-                Ok(outcome) => outcome,
-                Err(error) => EvaluationOutcome::NotEvaluated(format!("failed: {error}")),
-            };
+        let claim = match claims.claim(&item.id, &self.claimant, now_ms) {
+            Ok(claim) => claim,
+            Err(held) => {
+                return Evaluated {
+                    outcome: EvaluationOutcome::NotEvaluated(format!(
+                        "claimed by {}",
+                        held.claimant
+                    )),
+                    decision_time,
+                };
+            }
+        };
+        let evaluating = Evaluating {
+            now_ms,
+            elapsed,
+            claim_expires_at_ms: claim.expires_at_ms,
+        };
+        let outcome = match self.try_evaluate(item, planned, evaluating, &mut decision_time).await {
+            Ok(outcome) => outcome,
+            Err(error) => EvaluationOutcome::NotEvaluated(format!("failed: {error}")),
+        };
         claims.release(&item.id, &self.claimant);
         Evaluated {
             outcome,
@@ -708,10 +772,14 @@ impl ManagerItemEvaluator {
         &self,
         item: &WaitingItem,
         planned: PlannedEvaluation,
-        now_ms: u64,
-        elapsed: Duration,
+        evaluating: Evaluating,
         decision_time: &mut Option<Duration>,
     ) -> anyhow::Result<EvaluationOutcome> {
+        let Evaluating {
+            now_ms,
+            elapsed,
+            claim_expires_at_ms,
+        } = evaluating;
         let Some(stored) = self.state.session_store.get_session(&item.session_id).await? else {
             return Ok(EvaluationOutcome::NotEvaluated(
                 "the session is gone".into(),
@@ -780,7 +848,28 @@ impl ManagerItemEvaluator {
             confidence: deadline.confidence,
         });
         let deciding = Instant::now();
-        let decided = self.framework.decide(&decision_point, &context, &consent).await;
+        // The scheduler waits for the Manager's reply for exactly the claim
+        // lifetime (`manager.claim-lifetime`; operator decision,
+        // 2026-11-12): until the claim it took expires, on the same server
+        // clock the claim is measured on, so the two cannot disagree. At
+        // expiry the evaluation is cancelled and retried as one that did not
+        // decide. Dropping the Manager's future ends it: an LLM request ends,
+        // and a Manager session's fork is discarded
+        // (`crate::manager_session::SessionForkManagerLlm`).
+        let clock = self.state.cache_warmth.clock();
+        let claim_expiry = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+            i64::try_from(claim_expires_at_ms).unwrap_or(i64::MAX),
+        )
+        .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC);
+        let decided = tokio::select! {
+            biased;
+            decided = self.framework.decide(&decision_point, &context, &consent) => decided,
+            () = clock.sleep_until(claim_expiry) => {
+                return Ok(EvaluationOutcome::NotEvaluated(
+                    "the Manager did not reply within the claim lifetime".into(),
+                ));
+            }
+        };
         *decision_time = Some(deciding.elapsed());
         let mut outcome = decided?;
         // `deadline_step`'s rule holds at every evaluation, elapsed or at a
@@ -818,7 +907,8 @@ impl ManagerItemEvaluator {
             ));
         }
         // The claim may have lapsed while the Manager decided (it lasts
-        // 10 minutes) and another Manager taken the item: then it is theirs
+        // `manager.claim-lifetime`, measured on the server's clock) and
+        // another Manager taken the item: then it is theirs
         // to decide, and delivering too would decide the wait twice.
         if self
             .state
@@ -950,14 +1040,19 @@ struct Tracked {
 }
 
 impl Tracked {
-    /// Start tracking `item`, evaluated under `mode`, and plan it.
+    /// Start tracking `item`, evaluated under `mode`, resuming `record`
+    /// when its timer kept one before a restart, and plan it.
     fn new(
         item: WaitingItem,
         mode: AutoAnswerTiming,
+        record: Option<TimerRecord>,
         schedule: &Schedule,
         selector: &SelectorConfig,
     ) -> Self {
         let mut timer = ItemTimer::new(unix_ms(item.entered_at), mode);
+        if let Some(record) = record {
+            timer.resume(record);
+        }
         let judged = deadline_of(&item, selector);
         timer.plan(schedule, judged);
         Self {
@@ -1014,11 +1109,135 @@ impl Drop for FinishedReport {
     }
 }
 
-/// Start the scheduler when the server was given a Manager LLM; `None`
-/// otherwise.
+/// Whether the evaluation scheduler runs, and when it does not, why: the
+/// `evaluation` field of `GET /api/v1/manager/status`
+/// (`specs/REST-Service/API.md` § Manager Status; operator decision,
+/// 2026-11-12: the operator sees the reason in the status, not only in the
+/// log).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct EvaluationStatus {
+    /// Whether the scheduler runs.
+    pub running: bool,
+    /// Why it does not; absent while it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<EvaluationStatusReason>,
+}
+
+/// Why the evaluation scheduler does not run.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct EvaluationStatusReason {
+    /// `no_manager_agent`, `manager_agent_invalid`,
+    /// `manager_agent_not_installed` or `manager_session_unavailable`.
+    pub code: String,
+    /// The agent the reason is about, as `--agent` spells it, when there is
+    /// one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// The text the server logs.
+    pub message: String,
+}
+
+impl EvaluationStatusReason {
+    fn new(code: &str, agent: Option<String>, message: String) -> Self {
+        Self {
+            code: code.to_string(),
+            agent,
+            message: format!("{message}; no item is evaluated"),
+        }
+    }
+}
+
+/// Why the server's configuration gives it no Manager agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManagerAgentUnresolved {
+    /// The configuration was read, and resolves to no usable agent.
+    NoAgent(ah_core::agent_selection::NoManagerAgent),
+    /// The configuration could not be read: a layer did not load, or set
+    /// `manager.agent` or `manager.model` to a value of the wrong type.
+    /// Reported as `manager_agent_invalid`, with the loader's message.
+    Unreadable(String),
+}
+
+/// Whether this server's evaluation scheduler runs: it does when a Manager
+/// is installed ([`ManagerEvaluationSlot`]). Otherwise the reason is what the
+/// server's configuration resolved `manager.agent` to
+/// ([`ServerConfig::manager_agent`](crate::config::ServerConfig::manager_agent)):
+/// no agent, an agent `--agent` does not accept, or one whose CLI is not
+/// installed. An agent that resolves is still no Manager while the server
+/// does not start a Manager session for it.
+pub fn evaluation_status(state: &AppState) -> EvaluationStatus {
+    use ah_core::agent_selection::NoManagerAgent;
+    if state.config.manager_evaluation.get().is_some() {
+        return EvaluationStatus {
+            running: true,
+            reason: None,
+        };
+    }
+    let reason = match &state.config.manager_agent {
+        Some(Err(ManagerAgentUnresolved::Unreadable(error))) => EvaluationStatusReason::new(
+            "manager_agent_invalid",
+            None,
+            format!("the `[manager]` configuration could not be read: {error}"),
+        ),
+        Some(Err(ManagerAgentUnresolved::NoAgent(
+            no_agent @ NoManagerAgent::NoDefaultAgent(_),
+        ))) => EvaluationStatusReason::new("no_manager_agent", None, no_agent.to_string()),
+        Some(Err(ManagerAgentUnresolved::NoAgent(no_agent @ NoManagerAgent::Invalid(_)))) => {
+            EvaluationStatusReason::new("manager_agent_invalid", None, no_agent.to_string())
+        }
+        Some(Err(ManagerAgentUnresolved::NoAgent(
+            no_agent @ NoManagerAgent::NotInstalled { agent },
+        ))) => EvaluationStatusReason::new(
+            "manager_agent_not_installed",
+            Some(agent.cli_arg().to_string()),
+            no_agent.to_string(),
+        ),
+        Some(Ok(choice)) => EvaluationStatusReason::new(
+            "manager_session_unavailable",
+            Some(choice.agent.cli_arg().to_string()),
+            format!(
+                "`manager.agent` resolves to {}, but this server does not start a Manager \
+                 session yet",
+                choice.agent.cli_arg()
+            ),
+        ),
+        None => EvaluationStatusReason::new(
+            "manager_session_unavailable",
+            None,
+            "this server was started without a Manager configuration".to_string(),
+        ),
+    };
+    EvaluationStatus {
+        running: false,
+        reason: Some(reason),
+    }
+}
+
+/// Start the scheduler when the server was given a Manager; `None`
+/// otherwise, after logging why ([`evaluation_status`]).
 pub fn start_evaluation_scheduler(state: &AppState) -> Option<tokio::task::JoinHandle<()>> {
     let Some(setup) = state.config.manager_evaluation.get() else {
-        tracing::info!("no Manager LLM is configured: the evaluation scheduler does not run");
+        if let Some(reason) = evaluation_status(state).reason {
+            // A configuration the operator can fix is a warning; a server
+            // that starts no Manager session for a valid agent is how every
+            // server runs until that session is wired, which no operator can
+            // act on.
+            if reason.code == "manager_session_unavailable" {
+                tracing::info!(
+                    code = %reason.code,
+                    agent = reason.agent.as_deref().unwrap_or(""),
+                    "the evaluation scheduler does not run: {}",
+                    reason.message
+                );
+            } else {
+                tracing::warn!(
+                    code = %reason.code,
+                    agent = reason.agent.as_deref().unwrap_or(""),
+                    "the evaluation scheduler does not run: {}",
+                    reason.message
+                );
+            }
+        }
         return None;
     };
     let evaluator = Arc::new(ManagerItemEvaluator::new(state.clone(), &setup));
@@ -1034,6 +1253,10 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
     let mut times = DecisionTimes::default();
     let (finished_tx, mut finished_rx) = tokio::sync::mpsc::unbounded_channel::<Finished>();
     let mut estimates = state.cache_warmth.subscribe();
+    // The records the timers kept before a restart, taken up by each item's
+    // new timer (`sync`); those of items no longer waiting are deleted after
+    // the first read.
+    let mut resumed = load_records(&state).await;
     loop {
         // Subscribe before reading, so a change during the read wakes the
         // next wait.
@@ -1064,11 +1287,28 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
                 // answer ends the item and the claim with it. Only the items
                 // this read covers are judged; claims on items outside its
                 // scope are left to lapse.
-                for left in tracked.keys().filter(|id| !items.iter().any(|item| &item.id == *id)) {
+                let left: Vec<String> = tracked
+                    .keys()
+                    .chain(resumed.keys())
+                    .filter(|id| !items.iter().any(|item| &item.id == *id))
+                    .cloned()
+                    .collect();
+                for left in &left {
                     state.config.inbox_claims.end(left);
+                    // Its wait ended: its record goes with it.
+                    delete_record(&state, left).await;
                 }
                 state.config.inbox_claims.prune_lapsed(unix_ms(read_at));
-                sync(&mut tracked, items, &state, &schedule, &selector).await;
+                sync(
+                    &mut tracked,
+                    &mut resumed,
+                    items,
+                    &state,
+                    &schedule,
+                    &selector,
+                )
+                .await;
+                resumed.clear();
                 Some(unix_ms(read_at))
             }
             Err(error) => {
@@ -1084,6 +1324,7 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
             let held = in_process || viewed;
             if held && !entry.timer.is_held() {
                 entry.timer.hold(now_ms);
+                store_record(&state, &entry.item, entry.timer.record()).await;
             } else if !held && entry.timer.is_held() {
                 // A viewing lease that ran out before this read released the
                 // item when it ran out, not when the scheduler woke to see it:
@@ -1097,6 +1338,7 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
                 };
                 entry.timer.release(released_at);
                 entry.replan(&schedule);
+                store_record(&state, &entry.item, entry.timer.record()).await;
             }
             entry.held_in_process = in_process;
         }
@@ -1113,6 +1355,16 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
             entry.timer.start();
             evaluating.insert(id.clone());
             let elapsed = entry.timer.elapsed_at(now_ms);
+            // Kept as evaluated before it runs: a server that stops while the
+            // Manager decides, or after it delivered, does not decide this
+            // point again when it restarts. An evaluation that reaches no
+            // decision writes the record back as it was.
+            let mut used_up = entry.timer.record();
+            used_up.evaluated_position = Some(elapsed);
+            if let Some(deadline) = planned.deadline {
+                used_up.evaluated_deadlines.push(deadline.deadline_ms);
+            }
+            store_record(&state, &entry.item, used_up).await;
             let item = entry.item.clone();
             let item_id = id.clone();
             let evaluator = evaluator.clone();
@@ -1201,16 +1453,19 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
                 match &done.evaluated.outcome {
                     EvaluationOutcome::Delivered => {
                         entry.timer.finished(done.fired_at, done.planned, true);
+                        store_record(&state, &entry.item, entry.timer.record()).await;
                     }
                     EvaluationOutcome::Deferred(why) => {
                         tracing::info!(item = %done.item_id, %why, "evaluation scheduler: deferred");
                         entry.timer.finished(done.fired_at, done.planned, false);
                         entry.replan(&schedule);
+                        store_record(&state, &entry.item, entry.timer.record()).await;
                     }
                     EvaluationOutcome::NotEvaluated(why) => {
                         tracing::warn!(item = %done.item_id, %why, "evaluation scheduler: not evaluated; retrying");
                         let retry_at = unix_ms(clock.now()).saturating_add(millis(EVALUATION_RETRY));
                         entry.timer.interrupted(done.planned, retry_at);
+                        store_record(&state, &entry.item, entry.timer.record()).await;
                     }
                 }
             }
@@ -1223,6 +1478,7 @@ async fn run(state: AppState, setup: ManagerEvaluationSetup, evaluator: Arc<Mana
 /// whose estimate changed (beyond its timed moves) is re-planned.
 async fn sync(
     tracked: &mut HashMap<String, Tracked>,
+    resumed: &mut HashMap<String, TimerRecord>,
     items: Vec<WaitingItem>,
     state: &AppState,
     schedule: &Schedule,
@@ -1235,23 +1491,90 @@ async fn sync(
         // The Manager cannot log in for the operator. A wait refines in
         // place, so an item already tracked as an ended turn that turned out
         // to be a login request keeps its id: its timer is dropped here.
+        //
+        // Nor are the Manager's own sessions' waits evaluated (§ The
+        // Manager's own waits): their questions go to the operator, an
+        // evaluation fork's ended turn is not an item at all, and whether
+        // the canonical session's ended turns are evaluated is not decided.
         if matches!(
             item.kind,
             InboxItemKind::LoginRequest | InboxItemKind::AsyncFeedback
-        ) {
-            tracked.remove(&item.id);
+        ) || item.manager_role.is_some()
+        {
+            let was_tracked = tracked.remove(&item.id).is_some();
+            if resumed.remove(&item.id).is_some() || was_tracked {
+                delete_record(state, &item.id).await;
+            }
             continue;
         }
         match tracked.get_mut(&item.id) {
             Some(entry) => entry.observe(item, schedule, selector),
             None => {
                 let mode = timing_mode(state, &item.session_id).await;
+                let record = resumed.remove(&item.id);
                 tracked.insert(
                     item.id.clone(),
-                    Tracked::new(item, mode, schedule, selector),
+                    Tracked::new(item, mode, record, schedule, selector),
                 );
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Across a restart (`specs/Manager-Agent.md` § The evaluation scheduler,
+// "Across a restart"): each item's [`TimerRecord`], kept in
+// `manager_item_evaluations` by the item's id. A record that cannot be
+// written or read is logged: the scheduler goes on with what it has in
+// memory, as it did before records were kept.
+
+/// Every record kept before this start, by item id.
+async fn load_records(state: &AppState) -> HashMap<String, TimerRecord> {
+    match ah_local_db::ManagerItemEvaluations::all(state.db.pool()).await {
+        Ok(records) => records
+            .into_iter()
+            .map(|record| {
+                let timer = TimerRecord {
+                    held_total_ms: record.held_total_ms,
+                    held_since_ms: record.held_since_ms,
+                    evaluated_position: record.evaluated_position_ms.map(Duration::from_millis),
+                    evaluated_deadlines: record.evaluated_deadlines,
+                    delivered: record.delivered,
+                };
+                (record.item_id, timer)
+            })
+            .collect(),
+        Err(error) => {
+            tracing::warn!(%error, "evaluation scheduler: could not read its records");
+            HashMap::new()
+        }
+    }
+}
+
+/// Keep `record` as `item`'s.
+async fn store_record(state: &AppState, item: &WaitingItem, record: TimerRecord) {
+    let stored = ah_local_db::ManagerItemEvaluationRecord {
+        item_id: item.id.clone(),
+        session_id: item.session_id.clone(),
+        held_total_ms: record.held_total_ms,
+        held_since_ms: record.held_since_ms,
+        evaluated_position_ms: record.evaluated_position.map(millis),
+        evaluated_deadlines: record.evaluated_deadlines,
+        delivered: record.delivered,
+    };
+    let (org_id, _) = crate::inbox::default_inbox_scope(state);
+    if let Err(error) =
+        ah_local_db::ManagerItemEvaluations::upsert(state.db.pool(), &org_id, &stored).await
+    {
+        tracing::warn!(%error, item = %stored.item_id, "evaluation scheduler: could not keep its record");
+    }
+}
+
+/// Forget the record of `item_id`, whose wait ended.
+async fn delete_record(state: &AppState, item_id: &str) {
+    if let Err(error) = ah_local_db::ManagerItemEvaluations::delete(state.db.pool(), item_id).await
+    {
+        tracing::warn!(%error, item = %item_id, "evaluation scheduler: could not delete its record");
     }
 }
 

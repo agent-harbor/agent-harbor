@@ -36,10 +36,14 @@
 
 #![allow(clippy::disallowed_methods)] // tests print diagnostics (repo convention)
 
+use ah_process_output::ReliableOutput;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+#[path = "common/user_profile.rs"]
+mod user_profile;
 
 use serde_json::Value;
 
@@ -174,7 +178,10 @@ impl Fixture {
     /// command's configuration.
     fn ah(&self, log: &mut TestLog, args: &[&str]) -> (bool, String, String) {
         let mut command = Command::new(env!("CARGO_BIN_EXE_ah"));
-        command.current_dir(&self.repo).env("AH_HOME", &self.home);
+        command
+            .current_dir(&self.repo)
+            .env("AH_HOME", &self.home)
+            .envs(user_profile::user_profile_env(&self.home.join("profile")));
         if args.first() != Some(&"agent") {
             command.arg("--repo").arg(&self.repo);
         }
@@ -194,7 +201,7 @@ impl Fixture {
         for key in git {
             command.env_remove(key);
         }
-        let output = command.output().expect("run the ah binary");
+        let output = command.reliable_output().expect("run the ah binary");
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         log.record(format!(

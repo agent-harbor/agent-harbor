@@ -2,11 +2,11 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M5: Desktop / WebUI Login-First Onboarding Wizard and E2E Verification (M1 to M4 and M6 are complete). A human decision is pending on issues/2026-11-08-login-unless-enrolled-never-promotes-a-same-named-automatic-enrollment.org (a declarative enrollment named like a signed-in hub stays automatic under --unless-enrolled).
-  :last_updated: 2026-11-08
-  :current_milestone: M5
+  :next_steps: None in this initiative: M0 to M6 are complete (M5 reviewed and landed 2026-11-12). Outside it, the Electron wizard still lacks Step 8 (Manager Name & Voice, planned in User-Onboarding.md § Manager Name and Voice Setup) and the provider-auth window of § Provider Auth Windows. A human decision is pending on issues/2026-11-08-login-unless-enrolled-never-promotes-a-same-named-automatic-enrollment.org (a declarative enrollment named like a signed-in hub stays automatic under --unless-enrolled).
+  :last_updated: 2026-11-12
+  :current_milestone: M5 (M0-M6 completed)
   :executive_summary: Automatic first-use onboarding trigger for CLI and Desktop App, login-first onboarding wizard step order (Connect & Vault Sync -> Run Modes -> Multiplexer/System Setup -> Agents -> Browser Migration), immediate E2E credential vault pull and materialization after sign-in, and smart-skipping of coding-agent credentials and browser sessions already imported and synced in the user's account.
-  :status: active
+  :status: completed
   :END:
 
 * Introduction
@@ -613,40 +613,251 @@
     - crates/ah-cli/src/onboard/backend.rs - Shared import / re-auth helpers and the stored-session vault pull
     - crates/ah-core/src/onboard/types.rs - Detection types compare equal (`PartialEq, Eq`)
 
-** M5: Desktop / WebUI Login-First Onboarding Wizard and E2E Verification
+** M5: Desktop (Electron) Login-First Onboarding Wizard and E2E Verification
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M3, M4
    :complexity: medium
    :END:
 
+   Retargeted by operator decision of 2026-11-12 (relayed by fm-mgr): "target
+   the Electron wizard. Reorder electron-app's onboarding wizard to
+   login-first, add the vault badges, pre-select and skip, add the Browser
+   Migration screen, and poll sign-in status. Move M5's named tests into
+   electron-app Playwright suites, and amend the milestone and spec." The
+   WebUI files this milestone first named (`webui/app/src/routes/onboarding.tsx`
+   and its tests) are the commercial organization sign-up wizard and are not
+   touched.
+
 *** Deliverables
-    - [ ] Update the GUI / WebUI onboarding wizard step machine to place **Connect Account & Sync Vault** (Step 2) and **Run Modes** (Step 3) immediately after **Welcome** (Step 1), ahead of System Setup, FSKit Activation, Agent Setup, and Browser Cookie Migration.
-    - [ ] Update the GUI Agent Setup and Browser Cookie Migration views to render `Synced from Vault ✓` badges, pre-select vault-synced agents, hide/skip the `Import Credentials` action for agents where `already_synced == true`, and skip the Browser Cookie Migration step when all discovered local browser cookies are `already_synced`.
-    - [ ] Add Vitest unit tests and Playwright E2E tests in `webui/app/src/routes/__tests__/onboarding.test.tsx` and `webui/e2e-tests/tests/onboarding-flow.spec.ts` verifying login-first step order, vault sync confirmation, and credential/browser smart-skipping.
+    - [X] Reorder the Electron wizard's step plan (`electron-app/src/main/onboarding-wizard/`) to the login-first sequence: **Welcome** (Step 1) -> **Connect Account & Sync Vault** (Step 2) -> **Run Modes** (Step 3) -> System Setup -> FSKit Activation -> Agent Setup -> Browser Cookie Migration -> Completion, with dynamic step skipping and one "Step X of Y" source for the main process and the renderer's header.
+    - [X] Make the connect step poll `GET /api/onboard/sign-in/status` after `POST /api/onboard/sign-in` until the sign-in is approved and the post-sign-in `vaultSync` summary arrives (showing a "Syncing" state meanwhile), then re-read `GET /api/onboard/status` and `GET /api/onboard/browser-profiles`, recompute the plan, and show the account and the synced vault counts.
+    - [X] Update Agent Setup to render `Synced from Vault ✓` / `Authenticated ✓` badges, pre-select vault-synced agents while keeping the user's deselections, offer `Import Credentials` only for `credential_source == "system-importable"` (never for `already_synced == true`) and `Authenticate` through `POST /api/onboard/reauth-provider`.
+    - [X] Add the Browser Cookie Migration screen (unsynced services only, a note naming the synced ones, `POST /api/onboard/migrate-cookies`), skipped when every discovered local browser session is `already_synced`; the completion screen reports the account and the vault counts.
+    - [X] Add the named tests to the electron-app Playwright suites: the `unit` project (`src/main/onboarding-wizard/__tests__/`) for the step order, vault counts and smart-skipping, and the `electron` project (`tests/e2e/`) for first-use launch, sign-in with vault sync, pre-selected synced agents and persisted completion against a real `ah server`.
+
+*** Spec Changes
+    - spec: specs/User-Onboarding.md
+      sections: GUI Onboarding (Electron Wizard): Wizard Module Structure; Wizard Flow; Progress Indicator; Step 2: Connect Account & Sync Vault; Step 6: Agent Setup; Step 7: Browser Credential Migration; Step 9: Completion Screen; State Management; Testing Strategy: GUI Onboarding Tests
+      summary: Names the Electron wizard (main and renderer directories, the plan and decision modules) as this section's implementation, distinct from the WebUI's organization sign-up wizard; the connect step is not offered when the status carries no platformConnection; Step 8 (Manager Name & Voice) is noted as not yet in the wizard, so counts are one lower; the plan is decided per run and only steps ahead of the current one are re-decided, and Back passes over a successful connect step; the sign-in poll is bounded (10 minutes for approval, then up to 30 s for the vault pull, showing "Syncing" meanwhile) and is followed by a status re-read; the vault line counts browser profiles; system-importable agents are selectable but not pre-selected, re-reads keep deselections, Authenticate uses account and browser profile `default`; the browser step chooses nothing up front and never sends a fully synced profile; the completion account line and a failed completion keeping the wizard open; WizardState carries the plan; the GUI tests are the electron-app Playwright suites. Review (2026-11-12) corrected why platformConnection can be absent (no backend, or the connection could not be resolved, as get_status documents), made a selection the run's agent step already confirmed stand on Back, and extended the e2e description with the browser step and the config.toml record.
+      commits: the commit that lands M5 (feat(electron): login-first onboarding wizard with vault sync)
+      approval: approved 2026-11-12 by operator, relayed by fm-mgr
 
 *** Verification
     - test_name: onboarding wizard runs connect and vault sync before agent and browser setup
-      file: webui/app/src/routes/__tests__/onboarding.test.tsx
-      description: Verifies that the GUI onboarding wizard presents Connect Account as Step 2 and Run Modes as Step 3, displays synced vault counts after login, and skips importing already-synced agent and browser credentials
-      status: pending
+      file: electron-app/src/main/onboarding-wizard/__tests__/login-first-wizard.test.ts
+      description: Verifies that the GUI onboarding wizard presents Connect Account as Step 2 and Run Modes as Step 3 with a header that agrees with the step count, polls sign-in through the Syncing state and displays synced vault counts after login, skips importing already-synced agent and browser credentials, and drops the Browser Migration step when all local browser services are synced
+      status: passing
 
     - test_name: e2e onboarding flow auto-launches on first use and skips vault-synced credentials
-      file: webui/e2e-tests/tests/onboarding-flow.spec.ts
-      description: Playwright E2E test verifying first-use automatic redirect to onboarding, sign-in with vault sync, pre-selected synced agents, and persistence of onboarding_completed
-      status: pending
+      file: electron-app/tests/e2e/onboarding-login-first.spec.ts
+      description: Electron E2E against a real ah server: the wizard opens on first use, signs in on Step 2 through the device grant and the vault pull, pre-selects the vault-synced agent without an import (offering Import only for the agent with a local login), offers only the local browser session the vault does not hold and migrates it without overwriting the synced one, and onboarding completion persists (`[onboarding].completed` in config.toml, the server's onboarding_completed and the next launch opening no wizard)
+      status: passing
 
 *** Implementation Details
     Bind the GUI wizard step list dynamically to `GET /api/onboard/status` and
     re-fetch `/api/onboard/status` and `/api/onboard/browser-profiles` as soon as
-    `GET /api/onboard/sign-in/status` reports `signed_in: true`, ensuring the
-    remaining step count and agent/browser skip flags update immediately in the
-    UI.
+    `GET /api/onboard/sign-in/status` reports `signedIn: true` (and, for the
+    skip flags, its `vaultSync` summary, which is absent until the post-sign-in
+    pull finishes), ensuring the remaining step count and agent/browser skip
+    flags update immediately in the UI.
+
+    Progress (2026-11-08, implementation agent; GUI work not started):
+    - Prerequisite closed: `GET /api/onboard/browser-profiles` now reports
+      `already_synced` for each service (`ServiceInfo` in
+      `crates/ah-rest-server/src/handlers/onboard.rs`), covered by
+      `vault_sync::test_browser_profiles_reports_already_synced_for_each_service`
+      in `crates/ah-rest-server/tests/onboard_api_test.rs`. The issue
+      `issues/2026-11-07-onboard-browser-profiles-drops-already-synced-from-each-service.org`
+      is resolved (deleted).
+    - Blocked on a decision: the files this milestone names
+      (`webui/app/src/routes/onboarding.tsx`, its test and
+      `webui/e2e-tests/tests/onboarding-flow.spec.ts`) are the commercial
+      post-sign-up organization wizard (Create Organization -> Choose Plan ->
+      Invite Team, `platform/src/onboarding/OnboardingWizard.tsx`, Platform
+      Commercial M3), not machine onboarding; nothing in `webui/` calls
+      `/api/onboard/*`. The GUI wizard this milestone reorders is the Electron
+      one (`electron-app/src/main/onboarding-wizard/`,
+      `electron-app/src/renderer/onboarding/`), which User-Onboarding.md § GUI
+      Onboarding names and whose tests are Playwright (`unit` and `electron`
+      projects), not Vitest. Which wizard M5 targets, and where its named
+      tests live, needs a human decision.
+
+    As built (implementation, 2026-11-12):
+    - Plan: `step-plan.ts` (new, pure) holds `STEP_ORDER`, `computeStepPlan`,
+      `mergeStepPlan`, `nextStepIn` / `previousStepIn` / `stepNumberIn` and
+      `planWizardSteps`. `WizardState` persists the plan (`steps`) and
+      `askConnect`; `WizardStateManager` navigates by it and the renderer's
+      header numbers by it, so the two can no longer disagree (known defect:
+      `getCurrentStepNumber` and the renderer's `stepNumber()` skipped the
+      connect and run-modes steps). `askConnect` is decided once per run, and
+      a re-read re-decides only steps still ahead of the current one. Back
+      passes over a successful connect step.
+    - Connect: `pollSignIn` (`vault-sync-steps.ts`) polls the sign-in status
+      through `wizard:sign-in-status` (known defect: it was never polled),
+      reports the waiting and syncing phases, and ends on `vaultSync`, the
+      approval bound, the sync bound or Cancel. The main process records
+      `signedIn` and the vault summary as soon as they are known.
+      `wizard:sign-in` no longer records `signedIn` from the device-code
+      prompt, which never carries it. A status without `platformConnection`
+      (no onboarding backend, sign-in refused) does not offer the step.
+    - Agents: `agentRowView` decides badges and actions; Import only for
+      `system-importable` (known defect: it was offered for every installed,
+      unauthenticated agent), Authenticate for installed agents Agent Harbor
+      holds nothing for. `initialAgentSelection` / `mergeAgentSelection`
+      pre-select held agents and keep deselections on re-read.
+    - Browser step: `browser-migration-screen.tsx` (new) over
+      `browserProfilesToOffer`; `wizard:migrate-cookies` and
+      `wizard:reauth-provider` IPC and `WizardApiClient.browserProfiles` /
+      `migrateCookies` / `reauthProvider` are new. A server that cannot list
+      browser profiles skips the step.
+    - Renderer: navigation now returns the persisted state, so the
+      completion screen lists the agents Agent Harbor saved (it showed none
+      after a selection, because the renderer kept its first copy); the
+      completion screen reports the account and the vault, marks synced
+      agents, and stays open with the reason if completion is not recorded.
+      The welcome text and the connect step's title and buttons follow
+      § GUI Step 1 and Step 2.
+    - Spec amended (`specs/User-Onboarding.md`, listed under Spec Changes).
+    - Tests. Unit: the named test plus seven focused ones in
+      `login-first-wizard.test.ts`. E2E: `onboarding-login-first.spec.ts`
+      drives the wizard's own screens against a real `ah server`; the other
+      machine's vault and its sealed Claude Code login are made and pushed by
+      the real `ah credentials init` / `mint --from-stdin` / `push`; the
+      device grant and vault relay are a TypeScript stand-in
+      (`tests/helpers/vault-relay-stand-in.ts`, the twin of the Rust suites'),
+      justified in the e2e file's header. `tests/helpers/ah-server.ts` gained a
+      `root` option so a test can stage the wrapped vault key and an agent
+      shim before the server starts. No existing test was changed.
+    - Not built: the provider-auth `BrowserWindow` of § Provider Auth Windows
+      (Authenticate relies on the backend's `BROWSER` wrapper), and Step 8
+      (Manager Name & Voice, planned in its own section).
+    - Verification run (2026-11-12), each inside `./scripts/nix-env.sh -c`
+      with `LD_PRELOAD` and `AH_STATIC_SYSCALL_INTERCEPTION_METHOD` unset, on
+      the final tree after `just electron-build-webui
+      electron-build-mock-server`, `build:dev` and `cargo build -p ah-cli
+      --bin ah`:
+      - `yarn workspace agent-harbor-gui playwright test --project=unit
+        src/main/onboarding-wizard/__tests__/`: 13 passed (the named test
+        among them).
+      - `./scripts/xvfb-run-test.sh yarn workspace agent-harbor-gui
+        playwright test --project=electron tests/e2e/onboarding-wizard.spec.ts
+        tests/e2e/onboarding-fleet-connect.spec.ts
+        tests/e2e/onboarding-login-first.spec.ts`: 9 passed (the named e2e
+        among them).
+      - The whole `unit` project: 1327 passed, 4 failed, 1 flaky, 25 skipped.
+        The four (`automation-rpc.test.ts` cookie priming x2,
+        `background-process-problems.test.ts` SIGABRT,
+        `release-build-recipes.test.ts`) fail identically on the base tree
+        with this change stashed.
+      - `yarn workspace agent-harbor-gui run type-check`: only the two
+        errors in the untouched
+        `src/main/browser-automation/adapters/__tests__/chat-history-gemini.test.ts`.
+        `run lint`: clean. `prek run --files` on every changed file: passed.
+      - `just test-rust-package-focused ah-rest-server -E
+        'binary(onboard_api_test)'`: 14 passed (no Rust changed).
+
+    Review (2026-11-12, review agent):
+    - Named tests verified: both exist under their milestone names, neither is
+      skipped, `fixme`d or `only`, and each asserts real effects. The unit test
+      drives the functions `WizardStateManager` persists and navigates by,
+      with REST bodies shaped as `handlers/onboard.rs` serializes them. The
+      e2e runs the real `ah server` and the real `ah credentials init` / `mint`
+      / `push`, and checks the first-use auto-launch (no click opens the
+      wizard), the next launch opening none, and the completion on the
+      server, in the GUI's store and (added in review) as
+      `[onboarding].completed = true` in `config.toml` on disk. Every stand-in
+      (device grant and vault relay, agent shims, the shared wrapped UMK, and
+      the review's Chromium cookie databases) is justified in the e2e file's
+      header, and the relay's in its own header.
+    - The rule "Connect is not offered without `platformConnection`" is the
+      server's documented meaning, not a device to keep the mock-server specs
+      unchanged: `get_status` leaves the block out "rather than defaulted"
+      precisely so a wizard does not show a sign-in step it cannot judge, and
+      every sign-in endpoint answers 501 without a backend. It does also keep
+      `onboarding-wizard.spec.ts` (mock server, no block) passing unchanged:
+      the old code offered Connect there too, but only after Agent Setup,
+      which that spec never passes, while login-first without the rule would
+      put a sign-in that cannot work at Step 2 of every mock-server run. The spec amendment and the `asksConnect` comment
+      said the block's absence means "no onboarding backend" only; review
+      corrected both (the server also omits it when it cannot resolve the
+      connection).
+    - Browser-step coverage: the milestone's e2e text did not require the
+      browser step, but the screen, its IPC and `WizardApiClient`'s two new
+      browser calls had no test at all. Review extended the named e2e: the
+      other machine pushes a managed `default` profile holding a Claude
+      session, this machine's local Chrome holds a Claude and a ChatGPT
+      session (Chromium `Cookies` databases written with `node:sqlite` in the
+      schema `ChromiumCookieStore` creates), and Codex has a local
+      `~/.codex/auth.json`. The e2e now checks Step 5 of 6 offers only ChatGPT
+      with the "(Claude already synced from vault ✓)" note and nothing chosen
+      up front, migrates "1 cookie", keeps its number, and the managed
+      profile ends with the vault's Claude session and the local ChatGPT one;
+      on Step 4 Codex is offered Import and not pre-selected. The
+      omission of the step when every session is synced stays a unit check.
+    - Fixes:
+      - Defect (medium), `connect-account-screen.tsx`: Cancel followed by a
+        new "Sign in" reset the shared `cancelled` flag, so the abandoned
+        poll loop (asleep between polls) resumed beside the new one, and its
+        `finally` cleared the new attempt's "Syncing…". Each attempt now has
+        a number and the wait belongs to the newest only.
+      - Defect (low), `initialAgentSelection`: going Back to the agent step
+        after confirming it re-ticked a synced agent the user had unticked
+        (§ GUI Step 6 Behavior 3). A selection the run's agent step already
+        confirmed now stands (unit test extended).
+      - Spec (`User-Onboarding.md` § Wizard Flow): the reason the block can be
+        absent, as above; § GUI Onboarding Tests and the e2e description here
+        name the browser step and the `config.toml` record.
+    - Amendments judged faithful, none widening scope beyond the operator's
+      decision: Step 8 noted as not built (counts one lower); the bounded
+      poll (10 min approval, 30 s pull) and its "Syncing" state; K counting
+      browser profiles; a `vaultSync.error` shown as a warning;
+      `system-importable` agents selectable but not pre-selected (matches
+      `detect_agents_in`, which reports them `authenticated`); Authenticate
+      with account and profile `default` (the TUI's `a`); the browser step
+      choosing nothing up front; a failed completion keeping the wizard open.
+      Not built and recorded above: the provider-auth `BrowserWindow`.
+    - Pre-existing failures verified on a clean tree (everything stashed, HEAD
+      1909ba6abc9): the three unit files gave 4 failed, 176 passed, exactly
+      the four this milestone lists, each failing all three attempts; `run
+      type-check` gave the same two `chat-history-gemini.test.ts` errors. The
+      cookie-priming pair is recorded in
+      `issues/2026-11-03-seven-automation-rpc-cookie-priming-tests-fail-on-macos-because-they-expect-linux-only-priming.org`
+      and the type errors in
+      `issues/2026-11-03-the-electron-type-check-fails-on-two-possibly-null-indexes-in-chat-history-gemini-test.org`;
+      the other two are filed separately.
+    - Verification after rebasing onto origin/agents (each item below ran on
+      35cbba86112, 49c931b61b5 and 8d031848ce9, except the whole `unit`
+      project and `prek`, run on 35cbba86112 only; the last rebase, onto
+      17398286e6f, brought no Electron, onboarding or credential change), on the
+      final tree after `cargo build -p ah-cli --bin ah`, `just
+      electron-build-webui electron-build-mock-server` and `build:dev`, each
+      inside `./scripts/nix-env.sh -c` with `LD_PRELOAD` and
+      `AH_STATIC_SYSCALL_INTERCEPTION_METHOD` unset:
+      - `--project=unit src/main/onboarding-wizard/__tests__/`: 13 passed.
+      - `./scripts/xvfb-run-test.sh ... --project=electron` over
+        `onboarding-wizard.spec.ts`, `onboarding-fleet-connect.spec.ts` and
+        `onboarding-login-first.spec.ts`: 9 passed.
+      - `run type-check`: only the two `chat-history-gemini.test.ts` errors.
+        `run lint`: clean.
+      - `just test-rust-package-focused ah-rest-server -E
+        'binary(onboard_api_test)'`: 14 passed.
+      - The whole `unit` project: 1328 passed, 4 failed (the four above), 25
+        skipped. `prek run --files` on every changed file: passed.
 
 *** Key Source Files
-    - webui/app/src/routes/onboarding.tsx - WebUI onboarding route shell
-    - webui/app/src/routes/__tests__/onboarding.test.tsx - Onboarding unit tests
-    - webui/e2e-tests/tests/onboarding-flow.spec.ts - Playwright E2E onboarding test suite
+    - electron-app/src/main/onboarding-wizard/step-plan.ts - Login-first step plan, navigation and step numbering
+    - electron-app/src/main/onboarding-wizard/vault-sync-steps.ts - Sign-in polling, vault-sync wording, agent badges and pre-selection, browser offers
+    - electron-app/src/main/onboarding-wizard/wizard-state.ts - Persisted wizard state and its plan
+    - electron-app/src/main/onboarding-wizard/wizard-window.ts - Wizard IPC (sign-in status, migrate-cookies, reauth-provider)
+    - electron-app/src/main/onboarding-wizard/wizard-api-client.ts - REST client for the onboarding endpoints
+    - electron-app/src/renderer/onboarding/app.tsx - Wizard shell and header
+    - electron-app/src/renderer/onboarding/connect-account-screen.tsx - Step 2 sign-in, polling and confirmation
+    - electron-app/src/renderer/onboarding/agent-setup-screen.tsx - Step 6 badges, import and authenticate
+    - electron-app/src/renderer/onboarding/browser-migration-screen.tsx - Step 7 browser session migration
+    - electron-app/src/renderer/onboarding/completion-screen.tsx - Completion with the account and vault summary
+    - electron-app/tests/helpers/vault-relay-stand-in.ts - Device grant and vault relay stand-in for the e2e
+    - electron-app/tests/helpers/ah-server.ts - Real `ah server` harness (new `root` option)
 
 ** M6: `ah enroll` folded into `ah login`
    :PROPERTIES:
@@ -661,16 +872,16 @@
    unattended.
 
 *** Deliverables
-    - [x] ah login takes the unattended forms: --bootstrap-token[-file], the identity-provider options, --fleet-url, --unless-enrolled; a bootstrap token against a hub with an automatic enrollment promotes it, as ah enroll install does. In the unattended form --api-key-file mints the bootstrap token, as ah enroll install --api-key-file does; alone it stays the OSS sign-in.
+    - [x] ah login takes the unattended forms: --bootstrap-token[-file], the identity-provider options, --fleet-url, --unless-enrolled; a bootstrap token against a hub with an automatic enrollment promotes it, as ah enroll install does. --api-key-file stays the OSS sign-in only; the unattended form refuses it (the API-key mint was removed in favor of daemon-owned headless enrollment, Self-Hosted-Fleet.md §3.2).
     - [x] ah login list, status, pause, resume, set-default, reload and share --team manage enrollments; ah logout --enrollment <NAME> removes an operator enrollment and wipes its identity; ah login service controls the enrollment service unit, gated by the ah-enroll-admin group.
     - [x] ah login status reports each enrollment's dialed address, connection attempt and identity expiry, and answers automatic enrollments from the daemon that owns them.
-    - [x] The NixOS ah-enrollment-daemon module and its fleet test use ah login (both bootstrapTokenFile and apiKeyFile enrollments).
+    - [x] The NixOS ah-enrollment-daemon module and its fleet test use ah login (bootstrapTokenFile enrollments; the apiKeyFile option was removed).
     - [x] Remove ah enroll; update CLI/login.md, CLI/server.md, Executor-Enrollment.md and every spec, doc and test that names it (about 111 occurrences in 16 specs).
 
 *** Spec Changes
     - spec: specs/CLI/login.md
       sections: Planned Changes; ah login; Unattended enrollment and enrollment management; ah logout
-      summary: Every ah enroll capability moves to ah login, with a mapping from each old form to its new one. Phase A specified the unattended form, the enrollment subcommands, ah login status and ah logout --enrollment; the merge with the API-key enrollment work added --api-key-file to the unattended form. Phase B2 marks the move implemented (ah enroll removed), keeps the mapping as a migration table, keeps the --server to --hub rename planned, lists every flag and subcommand in the ah login and ah logout synopses, and takes over the option semantics CLI/server.md § ah enroll used to hold.
+      summary: Every ah enroll capability moves to ah login, with a mapping from each old form to its new one. Phase A specified the unattended form, the enrollment subcommands, ah login status and ah logout --enrollment; the merge with the API-key enrollment work added --api-key-file to the unattended form (later removed: headless enrollment with an API key belongs to the per-user daemon). Phase B2 marks the move implemented (ah enroll removed), keeps the mapping as a migration table, keeps the --server to --hub rename planned, lists every flag and subcommand in the ah login and ah logout synopses, and takes over the option semantics CLI/server.md § ah enroll used to hold.
       commits: ef995810a6 376f45c89a 91ad0b39fb 8217ebae18 5a8c3c818f
       approval: approved 2026-11-04 by operator (decision given in session; the new names are a proposal)
     - spec: specs/CLI/server.md
@@ -743,9 +954,9 @@
       file: crates/ah-cli/tests/login_enroll_m6.rs
       description: ah login --bootstrap-token-file enrolls a host with no interactive sign-in, and a second run with --unless-enrolled changes nothing.
       status: passing
-    - test_name: test_login_m6_an_api_key_file_enrolls_the_host
-      file: crates/ah-cli/tests/login_enroll_m6.rs
-      description: ah login --api-key-file in the unattended form mints a bootstrap token against a real hub, records the minted fleet URL, connects, and a second run with --unless-enrolled keeps the identity; test_login_m6_api_key_* (enroll_install_api_key) pin that an enrolled host makes no mint request and a refused mint writes nothing.
+    - test_name: test_login_m6_api_key_file_is_only_a_sign_in
+      file: crates/ah-cli/src/login/enrollment.rs
+      description: ah login --api-key-file alone is the OSS sign-in, and the unattended form refuses it, so no unattended ah login mints a bootstrap token with an API key.
       status: passing
     - test_name: test_login_m6_an_enrollment_outlives_the_sign_in
       file: crates/ah-cli/tests/login_enroll_m6.rs
@@ -773,10 +984,11 @@
     (`is_unattended`), which refuses the sign-in flags
     (`validate_unattended`) and then calls
     `enroll::install_operator_enrollment`; everything else is the sign-in.
-    `--api-key-file` is the OSS sign-in alone and mints the bootstrap token in
-    the unattended form. `AH_EXECUTOR_BOOTSTRAP_TOKEN` is read only by the
-    unattended form, so an ambient token never turns a sign-in into an
-    operator enrollment. `ah logout --enrollment <NAME>` calls
+    `--api-key-file` is only the OSS sign-in; the unattended form refuses it
+    (its earlier bootstrap-token mint was removed: headless enrollment with an
+    API key belongs to the per-user daemon, Self-Hosted-Fleet.md §3.2).
+    `AH_EXECUTOR_BOOTSTRAP_TOKEN` is read only by the unattended form, so an
+    ambient token never turns a sign-in into an operator enrollment. `ah logout --enrollment <NAME>` calls
     `enroll::remove_enrollment`, which refuses an automatic row (signing out
     removes those).
 
@@ -796,7 +1008,7 @@
     `ah logout --enrollment`. Every hint and message names its `ah login`
     form, the NixOS `ah-enrollment-daemon` module runs
     `ah login --server … --enrollment … --unless-enrolled` (with
-    `--bootstrap-token-file` or `--api-key-file`) before each start, and the
+    `--bootstrap-token-file`) before each start, and the
     fleet-connect guards flag the unattended `ah login` and the enrollment
     subcommands as well as the retired `ah enroll`.
 
@@ -823,14 +1035,13 @@
     - crates/ah-cli/src/login/enrollment.rs - The unattended form, the enrollment subcommands and their validation
     - crates/ah-cli/src/login/mod.rs - LoginArgs: the three forms of ah login and their dispatch
     - crates/ah-cli/src/logout.rs - ah logout --enrollment
-    - crates/ah-cli/src/enroll/mod.rs - Registry operations behind ah login: install_operator_enrollment (promotion, --unless-enrolled, --api-key-file mint), remove_enrollment, status rendering
+    - crates/ah-cli/src/enroll/mod.rs - Registry operations behind ah login: install_operator_enrollment (promotion, --unless-enrolled), remove_enrollment, status rendering
     - crates/ah-cli/src/enroll/control_protocol.rs - Enrollment-agent status fields (connection, dialed address, attempt, identity expiry)
     - crates/ah-core/src/control_plane_wire.rs - GetFleetEnrollments request and reply
     - crates/ah-server/src/rpc/server.rs - The per-user daemon answers GetFleetEnrollments
     - crates/ah-cli/src/fleet/mod.rs - Hand-over of a promoted automatic row from the per-user daemon
     - nix/nixos-modules/ah-enrollment-daemon.nix - Declarative enrollments run the unattended ah login
     - crates/ah-cli/tests/login_enroll_m6.rs - End-to-end tests of the unattended form, logout --enrollment and the removal of ah enroll
-    - crates/ah-cli/tests/enroll_install_api_key.rs - The --api-key-file mint in the unattended form
     - specs/CLI/login.md - The ah login and ah logout contract
     - platform/src/viewmodel/byo-executors-vm.ts - The hosted BYO executor setup command (platform repo)
 

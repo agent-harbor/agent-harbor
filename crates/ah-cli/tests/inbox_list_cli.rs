@@ -10,6 +10,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::io::Write as _;
 use std::process::Output;
 use std::sync::Arc;
@@ -88,7 +89,7 @@ fn ah(home: &std::path::Path, server: &str, args: &[&str], log: &mut TestLog) ->
         .env("AH_HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_RUNTIME_DIR", home)
-        .output()
+        .reliable_output()
         .expect("run ah");
     log.record(format!(
         "ah {args:?}: {}\nstdout:\n{}\nstderr:\n{}",

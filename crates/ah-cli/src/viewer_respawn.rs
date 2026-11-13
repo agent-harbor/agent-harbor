@@ -43,6 +43,8 @@
 
 #![cfg_attr(not(unix), allow(dead_code))]
 
+use ah_process_output::ReliableOutput;
+#[cfg(unix)]
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -368,7 +370,7 @@ fn tmux_output(args: &[&str]) -> Option<String> {
         .args(args)
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .output()
+        .reliable_output()
         .ok()?;
     output
         .status

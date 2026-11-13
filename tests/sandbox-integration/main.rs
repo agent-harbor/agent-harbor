@@ -1039,6 +1039,8 @@ fn test_cgroups_manager_direct() {
 /// anything. Build them with `just build-sandbox-isolation-tests`.
 #[cfg(all(test, target_os = "linux"))]
 fn run_orchestrator(name: &str) {
+    use ah_process_output::ReliableOutput;
+
     let path = target_dir().join("debug").join(name);
     assert!(
         path.is_file(),
@@ -1047,7 +1049,7 @@ fn run_orchestrator(name: &str) {
     );
     let output = std::process::Command::new(&path)
         .env("RUST_LOG", "info")
-        .output()
+        .reliable_output()
         .unwrap_or_else(|e| panic!("failed to run {name}: {e}"));
     let log_dir = target_dir().join("test-logs").join("sandbox-integration");
     std::fs::create_dir_all(&log_dir).expect("log dir");

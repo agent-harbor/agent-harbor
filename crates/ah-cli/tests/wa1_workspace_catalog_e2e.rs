@@ -38,6 +38,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Once;
@@ -441,7 +442,7 @@ impl Machine {
         for (key, value) in env {
             cmd.env(key, value);
         }
-        let output = cmd.output().expect("run ah");
+        let output = cmd.reliable_output().expect("run ah");
         log.output(
             &format!(
                 "ah {} (in {}, home {}, env {env:?})",

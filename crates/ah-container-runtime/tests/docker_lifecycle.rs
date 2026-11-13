@@ -15,6 +15,7 @@
 //! - Network access to pull `alpine:latest` (or the image already cached)
 //! - For CRIU tests: Docker with experimental features + CRIU installed
 
+use ah_process_output::ReliableOutput;
 use std::collections::HashMap;
 use std::io::Write;
 
@@ -342,7 +343,7 @@ async fn test_docker_container_pause_resume() {
             "sleep",
             "infinity",
         ])
-        .output();
+        .reliable_output();
 
     match &start_output {
         Ok(o) if o.status.success() => {

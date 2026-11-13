@@ -34,6 +34,7 @@
 
 #![cfg(target_os = "linux")]
 
+use ah_process_output::ReliableOutput;
 #[path = "common/host_zfs_isolation.rs"]
 mod host_zfs_isolation;
 
@@ -142,7 +143,7 @@ fn git(repo: &Path, args: &[&str]) {
 fn zfs_value(property: &str, name: &str) -> Option<String> {
     let output = Command::new("zfs")
         .args(["get", "-H", "-o", "value", property, name])
-        .output()
+        .reliable_output()
         .ok()?;
     output
         .status

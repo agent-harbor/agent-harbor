@@ -109,6 +109,7 @@ fn fork_exec_role() {
 
 mod program {
     use super::*;
+    use ah_process_output::ReliableOutput;
     use std::os::fd::AsRawFd;
 
     pub(super) fn run() -> i32 {
@@ -222,7 +223,7 @@ mod program {
             unsafe {
                 command.pre_exec(|| Ok(()));
             }
-            match command.output() {
+            match command.reliable_output() {
                 Ok(output) if output.status.success() => progress.child_finished(),
                 _ => return false,
             }

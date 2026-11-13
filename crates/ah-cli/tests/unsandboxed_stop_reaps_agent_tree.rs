@@ -6,6 +6,8 @@
 //! replaces only the vendor protocol, never AH supervision or OS processes.
 #![cfg(target_os = "linux")]
 
+use ah_process_output::ReliableOutput;
+
 fn run(mode: &str) {
     use std::io::Write;
     let logs = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("unsandboxed-stop");
@@ -18,7 +20,7 @@ fn run(mode: &str) {
             mode,
         ])
         .env("TREE_ARTIFACTS", &logs)
-        .output()
+        .reliable_output()
         .expect("run process-tree integration fixture");
     let log = tempfile::Builder::new()
         .prefix("unsandboxed-stop-")
