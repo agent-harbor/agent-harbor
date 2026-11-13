@@ -349,7 +349,7 @@ interface Cookie {
 
 Error semantics:
 
-- All `browser.*` methods reject with `Error` whose `code` field is one of `TIMEOUT`, `NAVIGATION_FAILED`, `SELECTOR_NOT_FOUND`, `EVAL_ERROR`, `PROFILE_NOT_READY`, `INTERNAL`. The original Playwright error message is preserved on `.cause`.
+- All `browser.*` methods reject with `Error` whose `code` field is one of `TIMEOUT`, `NAVIGATION_FAILED`, `SELECTOR_NOT_FOUND`, `EVAL_ERROR`, `PROFILE_NOT_READY`, `SITE_MODE_REFUSED`, `INTERNAL`. The original Playwright error message is preserved on `.cause`. `SITE_MODE_REFUSED` (see [Site modes](#site-modes)) also carries `.refusal`: `{ url, method, mode, site, host }`.
 - Page-level events that are useful for debugging — `console`, `pageerror`, `dialog`, `permissionrequest` — are tee'd into the run's manifest under `events[]` regardless of whether the script subscribes to them.
 
 ### Profile resolution semantics
@@ -414,6 +414,51 @@ The Electron host enforces a per-invocation maximum:
 - Up to **5 MiB** total artifact output (configurable later; v1 hard-caps).
 - Up to **256 MiB** memory; the host SIGTERMs itself on OOM and the CLI exits with status 137.
 - A single open page; v1 does not allow multi-tab automation. Use the per-service automations when more is needed.
+
+### Site modes
+
+The profile's `siteModes` block
+([Agent-Browser-Profiles § Site modes](../Agent-Browsers/Agent-Browser-Profiles.md#site-modes)
+defines the format and the matching rules) gives each site a mode, BRW-AREQ3:
+`agent`, `read-only` or `operator-only`. `ah browser` enforces it on every
+command that drives a page:
+
+- **Where.** The CLI validates and normalizes the block, then sends it with
+  `sessionOpen` (`options.siteModes`); the Electron host decides every request
+  of the instance's session in `webRequest.onBeforeRequest`, before the
+  request leaves the browser. That covers every way an agent script can reach
+  a site: `browser.goto` and the `--url` of the convenience commands, clicked
+  links and submit buttons, redirects (each hop is decided), script-driven
+  navigation, `window.open` popups, subresources, the page's own
+  `fetch`/XHR/beacons, WebSockets and `browser.fetch`. `browser.goto`,
+  `browser.fetch` and the start URL are also checked before any request is
+  made, so a refused site is never contacted. A navigation of any frame,
+  each of its redirects and a `window.open` popup are also refused before
+  they start (Electron's `will-frame-navigate`, `will-redirect` and window-open
+  handler), because a service worker the site registered in the persistent
+  profile would otherwise answer them without a request reaching the
+  network layer.
+- **What is refused.** `operator-only`: every request to the site.
+  `read-only`: every request whose method is not safe (RFC 9110 §9.2.1), such
+  as a `POST` form submission or a `POST` fetch; a search form submitted with
+  `GET` is a read and is allowed.
+- **How the script learns it.** `browser.goto` and `browser.fetch` reject with
+  `SITE_MODE_REFUSED`. A refused top-level navigation that the script did not
+  start with `goto` (a clicked link or submit button, a redirect, page script)
+  makes the `browser.*` call during or after which it happened reject with
+  `SITE_MODE_REFUSED`; if the script returns first, the run ends with that
+  error (exit `1`, `error.code: "SITE_MODE_REFUSED"`, `error.refusal` in the
+  envelope). Refused subresources and page-initiated requests fail inside the
+  page as network errors and do not fail the run. Every refusal is recorded in
+  `events[]` as `{ "type": "site_mode_refused", "url": …, "text": … }`.
+- **Failing closed.** A malformed `siteModes` block makes `ah browser` refuse
+  the profile (`instance new`, `doctor`'s `profile_metadata` check and every
+  per-page command) and name the bad entry. A host that does not confirm it
+  enforces the modes (`sessionOpen` answers
+  `{ "instance_id": …, "site_modes_enforced": true }` when it was sent
+  `siteModes`) is not driven. The local and Playwright test backends
+  (`AH_BROWSER_SCRIPT_BACKEND`) do not enforce site modes and refuse a profile
+  that restricts any site with `PROFILE_NOT_READY`.
 
 ### Integration with the rest of the platform
 

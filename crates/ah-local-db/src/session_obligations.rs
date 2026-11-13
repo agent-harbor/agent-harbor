@@ -3467,6 +3467,32 @@ fn is_sensitive_option(value: &str) -> bool {
     )
 }
 
+/// Whether the option at `value`, followed by `next`, is an option *named for*
+/// a credential that takes one as its value, whatever its prefix:
+/// `--llm-api-key`, `--auth-token`, `--db-password`.
+///
+/// Two shapes of name are not credentials and stay out of the rule, so a
+/// legitimate argument is never refused or swallowed with its neighbour: a
+/// quantity (`--max-token 4096`; plural names such as `--max-tokens` never end
+/// in the suffix), and a boolean flag (`--show-token --model x`), recognised
+/// by being followed by another long option or by nothing. A credential value
+/// that itself begins with `--` is not a realistic secret; one that begins
+/// with a single `-` is still validated as a value.
+fn is_credential_named_option(value: &str, next: Option<&str>) -> bool {
+    if !value.starts_with('-') {
+        return false;
+    }
+    let normalized = normalized_sensitive_name(value);
+    let quantity = ["max", "min", "num", "limit", "total", "budget", "count"]
+        .iter()
+        .any(|prefix| normalized.starts_with(prefix));
+    !quantity
+        && ["apikey", "token", "password", "passwd", "secret"]
+            .iter()
+            .any(|suffix| normalized.ends_with(suffix))
+        && next.is_some_and(|next| !next.starts_with("--"))
+}
+
 fn validate_sensitive_value(value: &str, context: &str) -> Result<()> {
     if is_safe_sensitive_value(value) {
         Ok(())
@@ -3618,7 +3644,9 @@ fn validate_launch_arguments(arguments: &[String]) -> Result<()> {
             index += 1;
             continue;
         }
-        if is_sensitive_option(argument) {
+        if is_sensitive_option(argument)
+            || is_credential_named_option(argument, arguments.get(index + 1).map(String::as_str))
+        {
             let configured = arguments.get(index + 1).ok_or_else(|| {
                 Error::generic("sensitive launch option is missing its reference")
             })?;
@@ -3637,6 +3665,95 @@ fn validate_launch_arguments(arguments: &[String]) -> Result<()> {
         index += 1;
     }
     Ok(())
+}
+
+/// Project a launch command line onto the form a [`RedactedLaunchCapsule`]
+/// may store: every construct [`validate_launch_arguments`] would refuse as an
+/// inline secret is removed, so the projection is accepted by admission by
+/// construction and is returned unchanged when the input was already safe.
+///
+/// A sensitive option (`--llm-api-key`, `--token`, a `bearer` scheme, an
+/// `Authorization` header, `-u` credentials, ...) is dropped together with its
+/// value unless that value is a credential reference, a digest or an
+/// `env://` reference. An `--env NAME=value` whose value is inline keeps only
+/// `NAME`: the name is recorded, the value never. Any other argument the
+/// embedded-secret scan refuses (URL user-info, capability tokens, ...) is
+/// dropped. This is the one redaction every production launch adapter uses;
+/// secrets must stay out of the capsule by being absent, not by being masked,
+/// because a masked value would fail the validator that guards the ledger.
+pub fn redact_launch_arguments(arguments: &[String]) -> Vec<String> {
+    let mut redacted = Vec::with_capacity(arguments.len());
+    let mut index = 0;
+    while index < arguments.len() {
+        let argument = arguments[index].as_str();
+        let lowered = argument.to_ascii_lowercase();
+        let next = arguments.get(index + 1).map(String::as_str);
+        // Options whose following argument is their value.
+        let separate_value: Option<fn(&str) -> Result<()>> =
+            if lowered == "--header" || argument == "-H" {
+                Some(validate_header_argument)
+            } else if matches!(lowered.as_str(), "--env" | "-e") {
+                Some(validate_environment_argument)
+            } else if matches!(lowered.as_str(), "basic" | "bearer") {
+                Some(|value| validate_sensitive_value(value, "positional authorization credential"))
+            } else if is_sensitive_option(argument) || is_credential_named_option(argument, next) {
+                Some(|value| validate_sensitive_value(value, "sensitive launch option"))
+            } else {
+                None
+            };
+        if let Some(validate) = separate_value {
+            if let Some(value) = next {
+                if validate(value).is_ok() {
+                    redacted.push(argument.to_string());
+                    redacted.push(value.to_string());
+                } else if matches!(lowered.as_str(), "--env" | "-e") {
+                    // Keep the variable's name, never its value.
+                    let name = value.split_once('=').map_or(value, |(name, _)| name);
+                    if is_environment_key(name) {
+                        redacted.push(argument.to_string());
+                        redacted.push(name.to_string());
+                    }
+                }
+            }
+            index += 2;
+            continue;
+        }
+        let compact_ok = if let Some(header) = argument
+            .strip_prefix("--header=")
+            .or_else(|| argument.strip_prefix("--HEADER="))
+        {
+            validate_header_argument(header).is_ok()
+        } else if argument.starts_with("-H") && argument.len() > 2 {
+            validate_header_argument(&argument[2..]).is_ok()
+        } else if lowered.starts_with("-u") && argument.len() > 2 {
+            validate_sensitive_value(&argument[2..], "compact user credential option").is_ok()
+        } else if lowered.starts_with("--env=") {
+            let value = &argument["--env=".len()..];
+            if validate_environment_argument(value).is_ok() {
+                true
+            } else {
+                let name = value.split_once('=').map_or(value, |(name, _)| name);
+                if is_environment_key(name) {
+                    redacted.push(format!("--env={name}"));
+                }
+                index += 1;
+                continue;
+            }
+        } else if let Some((name, configured)) = argument
+            .split_once('=')
+            .filter(|(name, _)| is_sensitive_name(name.trim_start_matches('-')))
+        {
+            let _ = name;
+            validate_sensitive_value(configured, "sensitive launch option").is_ok()
+        } else {
+            validate_embedded_sensitive_text(argument, "launch argument").is_ok()
+        };
+        if compact_ok {
+            redacted.push(argument.to_string());
+        }
+        index += 1;
+    }
+    redacted
 }
 
 fn validate_continuation_redaction(
@@ -5565,5 +5682,113 @@ mod tests {
             )],
             "no intent may be attached to another owner's branch"
         );
+    }
+}
+
+/// `redact_launch_arguments` and the capsule validator are one contract: what
+/// the redactor emits, admission accepts; what admission already accepts, the
+/// redactor returns unchanged; and no inline secret survives it.
+#[cfg(test)]
+mod launch_argument_redaction_tests {
+    use super::*;
+
+    const SECRET: &str = "sk-live-planted-4f3e2d1c0b9a8f7e";
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| value.to_string()).collect()
+    }
+
+    #[test]
+    fn test_session_supervision_launch_arguments_redaction_is_admissible() {
+        let corpus = [
+            args(&["claude", "--llm-api-key", SECRET, "--model", "sonnet"]),
+            args(&["claude", &format!("--api-key={SECRET}"), "--no-sandbox"]),
+            args(&["tool", "--token", SECRET]),
+            args(&[
+                "curl",
+                "--header",
+                &format!("Authorization: Bearer {SECRET}"),
+            ]),
+            args(&["curl", &format!("-HAuthorization: Bearer {SECRET}")]),
+            args(&["curl", "bearer", SECRET]),
+            args(&[
+                "tool",
+                "--env",
+                &format!("API_TOKEN={SECRET}"),
+                "--env",
+                "PLAIN=1",
+            ]),
+            args(&["tool", &format!("--env=API_TOKEN={SECRET}")]),
+            args(&["tool", &format!("-u{SECRET}")]),
+            args(&["tool", &format!("https://user:{SECRET}@example.com/x")]),
+            args(&["tool", "--llm-api-key"]),
+        ];
+        for input in corpus {
+            let output = redact_launch_arguments(&input);
+            assert!(
+                !output.join(" ").contains(SECRET),
+                "a secret survived redaction of {input:?}: {output:?}"
+            );
+            validate_launch_arguments(&output).unwrap_or_else(|error| {
+                panic!("redacted {input:?} -> {output:?} is not admissible: {error}")
+            });
+        }
+    }
+
+    #[test]
+    fn test_session_supervision_launch_non_credential_options_are_kept() {
+        // Quantities and boolean flags that merely end like a credential name
+        // are legitimate launch arguments: kept, and not swallowing the
+        // argument that follows them.
+        let legitimate = args(&[
+            "agent",
+            "--max-tokens",
+            "4096",
+            "--max-token",
+            "4096",
+            "--show-token",
+            "--model",
+            "sonnet",
+            "--secret-shielding",
+            "--require-password",
+        ]);
+        validate_launch_arguments(&legitimate).expect("legitimate arguments are admissible");
+        assert_eq!(redact_launch_arguments(&legitimate), legitimate);
+        // A credential-named option followed by an option is a flag, not a
+        // credential carrier; followed by a value it still is one.
+        let flag_then_secret = args(&[
+            "agent",
+            "--show-token",
+            "--model",
+            "m",
+            "--db-password",
+            SECRET,
+        ]);
+        assert_eq!(
+            redact_launch_arguments(&flag_then_secret),
+            args(&["agent", "--show-token", "--model", "m"])
+        );
+    }
+
+    #[test]
+    fn test_session_supervision_launch_env_option_keeps_name_only() {
+        let output = redact_launch_arguments(&args(&["tool", "--env", "API_TOKEN=abc123xyz"]));
+        assert_eq!(output, args(&["tool", "--env", "API_TOKEN"]));
+    }
+
+    #[test]
+    fn test_session_supervision_launch_safe_arguments_unchanged() {
+        let safe = args(&[
+            "codex",
+            "--model",
+            "gpt-5",
+            "--llm-api-key",
+            "secret://provider/account",
+            "--prompt-snapshot",
+            "/tmp/prompt.json",
+            "prompt:sha256:0123",
+        ]);
+        validate_launch_arguments(&safe).expect("the fixture is admissible");
+        assert_eq!(redact_launch_arguments(&safe), safe);
     }
 }

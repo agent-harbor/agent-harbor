@@ -83,13 +83,24 @@
     =ExecutorSessionAssignment=; =ah-activation-store= pins a
     =SessionObligation= live-reference kind; =ah-cli= maps it in the
     activation path; =ah-rest-server= checks the ledger tables at hosted boot.
-  - Not wired: no production launch path (=ah-cli/src/agent_launchers.rs=,
-    =ah-rest-server/src/executor.rs=) persists the launch capsule before spawn
-    or goes through the store's start fence; no crate depends on
-    =ah-session-supervision=; =ah-core= and =ah-proc-contain= carry no
-    supervision code; there is no coordinator service. M1's capsule
-    deliverable stays open for that reason.
-  - Verification: M1 has 168 entries; 97 are =passing= on the current tree
+  - Wired on 2026-11-13: the REST executor's first launch
+    (=ah-rest-server/src/executor/managed_launch.rs=, called from
+    =TaskExecutor::start_task_inner=) commits the redacted launch capsule,
+    pins the runtime payload, commits the allocation fence, attests an
+    independently re-prepared command, consumes the launch fence and only then
+    spawns, and publishes the Linux process identity. =ah-session-supervision=
+    now owns the redaction and identity helpers (specification section 3.1).
+  - Not wired: launches outside the daemon (=ah claude=, =ah agent start=,
+    =ah ask=, other direct =ah <agent>= launchers in
+    =ah-cli/src/agent_launchers.rs=, sandboxed launches, the hosted
+    PostgreSQL ledger path) are owned by M4 and M5/M11, not by M1; they stay
+    unmanaged or =legacy_unmanaged= and claim no ledger row until routed. The
+    dormant-resume launch is a recovery attempt owned by M5.
+    =ah-core= and =ah-proc-contain= carry only the spawn-observer seam, and
+    there is no coordinator service. M1's capsule deliverable, scoped to
+    launches that run inside the daemon, stays open (Outstanding Tasks, queue
+    item 3).
+  - Verification: M1 has 183 entries; 112 are =passing= on the current tree
     (each records the =just test-rust-package= or =just test-rust-package-focused=
     command that ran it) and 71 are =pending=. 33 of the pending entries name
     tests compiled only for Windows or non-Linux targets; 38 name tests that do
@@ -458,7 +469,7 @@
 
 *** Deliverables
     - [x] Add one canonical =SessionObligation= persistence model with SQLite and PostgreSQL parity; store desired state, observed liveness, terminal proof/action, generation, epoch, attempt, lease, backoff, and blocked reason explicitly rather than replaying unrelated status strings.
-    - [ ] Persist the §3 redacted immutable launch capsule before spawn and pin its AH/agent/runtime activation payload for the entire open obligation, including periods without a process; store credential references and environment key names, never secret values.
+    - [ ] Persist the §3 redacted immutable launch capsule before spawn for every launch that runs through the daemon (the REST first launch is the proof path) and pin its AH/agent/runtime activation payload for the entire open obligation, including periods without a process; store credential references and environment key names, never secret values.
     - [x] Persist stable process/substrate identity: execution id, runner manifest, PID plus birth identity where applicable, Unix process group/cgroup or VM/container id, Windows creation time/Job Object identity, daemon boot id, and host boot id.
     - [x] Add write-ahead =planned → allocated → launching → live= start transitions and durable recovery-attempt/instruction records with idempotency keys; allocation, spawn, and acknowledgement failure leaves a reconcilable intent rather than a duplicate launch/message.
     - [x] Add compare-and-swap claim APIs and indexes for startup/periodic selection so local, fleet, and HA supervisors share one exclusivity contract, including completion-versus-recovery races.
@@ -1296,6 +1307,81 @@
     - test_name: test_detached_daemon_survives_session_launcher_retirement
       description: The real public core process owner and production detached-daemon spawn primitive must not silently combine to kill a deliberately shared service on normal session exit. A bounded same-user TCP fixture proves live-before-exit and freezes absence before private teardown; this is cross-crate lifetime evidence, not a real daemon, VM, vendor, or recovery test. (§4, §9, §12).
       status: pending; no test named test_detached_daemon_survives_session_launcher_retirement exists in this tree. Re-derive it against the production code that exists today, or drop it if that code does not exist
+
+    - test_name: test_session_supervision_rest_launch_persists_capsule_before_spawn
+      file: crates/ah-rest-server/src/executor/tests/managed_launch.rs
+      description: Agent Session Supervision SS-1 and §3.1; real TaskExecutor::start_task over SQLite and the real spawn: the redacted capsule and the consumed launch fence are committed no later than the launcher's own first instruction, and the live identity (pid, process group, start time) matches the spawned process. Only the ah launcher is a shell script.
+      status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_rest) | test(rest_session_releases_its_git_workspace) | test(e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_collector)' (10/10 passed, exit 0)
+
+    - test_name: test_session_supervision_rest_capsule_never_holds_secret_values
+      file: crates/ah-rest-server/src/executor/tests/managed_launch.rs
+      description: Agent Session Supervision §3.1; secret values planted in the executor environment overrides and the request's provider key (argv for a compatibility agent) reach the launched process yet appear in no durable supervision column; only environment key names are recorded and the sensitive option is dropped.
+      status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_rest) | test(rest_session_releases_its_git_workspace) | test(e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_collector)' (10/10 passed, exit 0)
+
+    - test_name: test_session_supervision_rest_launch_pins_installed_runtime_payload
+      file: crates/ah-rest-server/src/executor/tests/managed_launch.rs
+      description: Agent Session Supervision §3; an installed runtime's activation payload is pinned by the open obligation before launch and cannot be cleaned after the current activation advances.
+      status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_rest) | test(rest_session_releases_its_git_workspace) | test(e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_collector)' (10/10 passed, exit 0)
+
+    - test_name: test_session_supervision_rest_launch_refused_when_ledger_unavailable
+      file: crates/ah-rest-server/src/executor/tests/managed_launch.rs
+      description: Agent Session Supervision SS-1; a launch whose obligation cannot be committed starts no process and registers no running task.
+      status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_rest) | test(rest_session_releases_its_git_workspace) | test(e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_collector)' (10/10 passed, exit 0)
+
+    - test_name: test_session_supervision_rest_spawn_failure_leaves_reconcilable_intent
+      file: crates/ah-rest-server/src/executor/tests/managed_launch.rs
+      description: Agent Session Supervision §3.1 rule 4; a spawn that fails after the consumed fence leaves a launching, consumed, outstanding fence, no invented identity and no terminal outcome.
+      status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_rest) | test(rest_session_releases_its_git_workspace) | test(e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_collector)' (10/10 passed, exit 0)
+
+    - test_name: test_session_supervision_local_launch_persists_capsule_before_spawn
+      file: crates/ah-session-supervision/tests/session_supervision_m1.rs
+      description: Agent Session Supervision SS-1 and §3.1; admit_local_launch commits capsule and consumed fence before the spawn callback observes them, redacts a planted credential option, refuses a substituted command before any fence is consumed, and an ambiguous consumed fence never authorizes a second spawn.
+      status: passing 2026-11-13; just test-rust-package ah-session-supervision (26/26 passed, exit 0)
+
+    - test_name: test_session_supervision_launch_arguments_redaction_is_admissible
+      file: crates/ah-local-db/src/session_obligations.rs
+      description: Agent Session Supervision §3.1 rule 1; redact_launch_arguments removes every credential-taking construct of a corpus (options, compact and header forms, bearer, env values, URL user-info) and the result passes the admission validator.
+      status: passing 2026-11-13; just test-rust-package-focused ah-local-db test_session_supervision_launch (5/5 passed, exit 0)
+
+    - test_name: test_session_supervision_launch_env_option_keeps_name_only
+      file: crates/ah-local-db/src/session_obligations.rs
+      description: Agent Session Supervision §3.1 rule 1; an --env NAME=value argument keeps NAME and drops the value.
+      status: passing 2026-11-13; just test-rust-package-focused ah-local-db test_session_supervision_launch (5/5 passed, exit 0)
+
+    - test_name: test_session_supervision_launch_non_credential_options_are_kept
+      file: crates/ah-local-db/src/session_obligations.rs
+      description: Agent Session Supervision §3.1 rule 1; quantities and boolean flags that merely end like a credential option name (--max-token 4096, --show-token, --secret-shielding) are kept and never swallow the argument after them, while a credential-named option followed by a value is still dropped.
+      status: passing 2026-11-13; just test-rust-package-focused ah-local-db test_session_supervision_launch (5/5 passed, exit 0)
+
+    - test_name: test_session_supervision_launch_safe_arguments_unchanged
+      file: crates/ah-local-db/src/session_obligations.rs
+      description: Agent Session Supervision §3.1 rule 1; already-safe arguments and credential references are returned unchanged by the redaction.
+      status: passing 2026-11-13; just test-rust-package-focused ah-local-db test_session_supervision_launch (5/5 passed, exit 0)
+
+    - test_name: test_session_supervision_environment_keys_are_names_only
+      file: crates/ah-session-supervision/src/production_launch.rs
+      description: Agent Session Supervision §3.1 rule 3; environment keys are names only, sorted, de-duplicated and canonical.
+      status: passing 2026-11-13; just test-rust-package ah-session-supervision (26/26 passed, exit 0)
+
+    - test_name: test_session_supervision_prompt_placeholder_is_a_digest
+      file: crates/ah-session-supervision/src/production_launch.rs
+      description: Agent Session Supervision §3.1 rule 2; the capsule records the prompt's SHA-256, never the prompt.
+      status: passing 2026-11-13; just test-rust-package ah-session-supervision (26/26 passed, exit 0)
+
+    - test_name: test_session_supervision_capability_revision_names_classified_entry
+      file: crates/ah-session-supervision/src/production_launch.rs
+      description: Agent Session Supervision §3; the recorded capability revision is the registry entry's revision id.
+      status: passing 2026-11-13; just test-rust-package ah-session-supervision (26/26 passed, exit 0)
+
+    - test_name: test_session_supervision_process_identity_is_anchored_to_boot
+      file: crates/ah-session-supervision/src/production_launch.rs
+      description: Agent Session Supervision §3.1 rule 5; the published identity carries pid, kernel start time, boot id and group, and a missing process has no identity.
+      status: passing 2026-11-13; just test-rust-package ah-session-supervision (26/26 passed, exit 0)
+
+    - test_name: test_session_supervision_rest_acp_launch_without_model_is_admitted
+      file: crates/ah-rest-server/src/executor/tests/managed_launch.rs
+      description: Agent Session Supervision §3.1; an ACP launch that names no model records the agent default instead of an empty explicit model the ledger refuses. Found because four real-ah REST tests (rest_session_releases_its_git_workspace_* and the multi-agent campaign verification) failed with the wiring and passed on origin/agents.
+      status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E 'test(test_session_supervision_rest) | ...' (10/10 passed, exit 0)
 
 *** Implementation Details
     - MSVC transport checkpoint2026-09-18: isolated HEAD =a807fc5f= plus only
@@ -3637,6 +3723,14 @@
       RED/teardown diagnostics; currently unaccepted.
     - =tests/e2e-tests/acp-client-runs-scenario/src/rest_task_harness.rs=
       — Shared isolated parent/child database fixture and its regression.
+    - =crates/ah-rest-server/src/executor/managed_launch.rs= and
+      =crates/ah-rest-server/src/executor/tests/managed_launch.rs= — REST first-launch
+      admission, start fence and live identity; real database, real spawn, stand-in launcher only.
+    - =crates/ah-session-supervision/src/production_launch.rs= — Shared secret-free
+      projection and local process identity helpers.
+    - =crates/ah-core/src/agent_executor.rs= (=prepare_launch_command=,
+      =spawn_agent_process_observed=) — One command assembly for spawn and capsule, and the
+      spawn-observer seam.
     - =crates/ah-local-db/src/session_obligations.rs= — Canonical obligation,
       recovery-claim, continuation, fork, and assignment persistence boundary.
     - =crates/ah-local-db/migrations/20260903000001_add_session_supervision_ledger.up.sql= — SQLite supervision ledger schema.
@@ -3685,13 +3779,28 @@
            additive-fingerprint test and the detached-daemon test. Each needs a manager
            decision: write the test against today's production code, or delete the entry if
            the code is not part of M1.
-      3. Production wiring: persist the redacted launch capsule before spawn through the store's start fence in the production launch paths, pin the activation payload, and add the dependency edges the library needs (=ah-cli=, =ah-rest-server=); no second launch path.
+      3. Production wiring (REST first launch done 2026-11-13). The REST executor now persists the
+         redacted capsule through the start fence before it spawns and pins the payload
+         (=TaskExecutor::spawn_managed_agent=). CLI launchers, sandboxed launches and the hosted
+         PostgreSQL ledger path are not M1 work: M4 owns launch admission for them and M5/M11 own
+         hosted HA; until routed they stay unmanaged or =legacy_unmanaged= and claim no ledger
+         row. Remaining for the daemon launch:
+         - Dormant resume (=launch_resumed_task=) is a recovery attempt under a recovery claim
+           (specification section 3.1, rule 6) and belongs to M5.
+         - macOS and Windows publish no process identity yet, so a REST launch there stays
+           =launching= with a consumed fence (M4m, M4w).
+         - Workspace provisioning still precedes admission: the capsule's working directory is
+           known only afterwards, so the create-before-admit window below is not closed.
+         - A one-off provider key (explicit =--llm-api-key=, key supplied in the environment) is
+           recorded by variable name only and recovery reports a missing credential; the
+           retention policy for a one-off key is still open (see the credential bullet below).
       4. NI-OD5: the ledger already treats =interrupted= as terminal-and-dormant (=session_obligations.rs:2982-2988=); check the rest of the ledger and add the test that a lost execution never closes an obligation.
       5. Gates for the touched crates: =just lint-specs=, =prek=, =just test-rust-package= per crate, and the =ah-session-supervision= TLC suite where =AH_TLA2TOOLS_JAR= is provided.
     - Open M1 requirements, none verified on the current tree (the bullets below):
-    - Route every in-scope production third-party-agent launch entrypoint through
-      one library-owned durable admission/pin/start boundary, and explicitly
-      classify and test any intentionally unmanaged surface.
+    - Every launch that runs inside the daemon goes through the library-owned
+      durable admission/pin/start boundary (the REST first launch is the proof
+      path); launches outside the daemon are classified unmanaged and claim no
+      ledger row until M4 routes them.
     - Complete independent review and fresh full affected/root/platform/lint/hook
       acceptance for the ACP correction; focused local results do not close M1.
       Retain the passing mandatory real-vendor only-LLM integration cell through production
@@ -4010,7 +4119,8 @@
 
 *** Deliverables
     - [ ] Add a reusable supervisor/runner library and daemon RPC that atomically accepts a committed obligation or continuation assignment, verifies operation/profile/checkpoint/epoch identity, spawns the per-session runner, and returns an attachable terminal/event handle; route REST, TUI, task, ask, and continuation-aware executor =LaunchSession= through it.
-    - [ ] Route direct =ah <agent>= launchers through the same boundary while preserving PTY/headless behavior, detach/reattach, AHR recording, question automation, and explicit unmanaged modes.
+    - [ ] Route direct =ah <agent>= launchers through the same boundary while preserving PTY/headless behavior, detach/reattach, AHR recording, question automation, and explicit unmanaged modes. Name the surfaces: =ah claude=, =ah agent start=, =ah ask=, every other direct =ah <agent>= launcher, and sandboxed launches. Until a surface is routed it stays unmanaged or =legacy_unmanaged= and claims no ledger row; no CLI-to-ledger transport exists outside this daemon RPC.
+    - [ ] Admit launches through the hosted PostgreSQL ledger path by the same daemon RPC, with SQLite/PostgreSQL parity; until then hosted launches stay unmanaged or =legacy_unmanaged= and claim no ledger row.
     - [ ] Make the runner survive/reconnect across daemon loss and publish an owner-only, secret-free, write-ahead manifest with obligation/execution/epoch, process birth, socket, runtime, native/remote, and containment identities.
     - [ ] Implement Unix containment and strong termination behind the existing =ProcessContainer= trait (=crates/ah-proc-contain/src/traits.rs=, extended as the contract suite requires): process group/cgroup/pidfd where available and VM/container provider STONITH, each confirming the exact tree is gone before replacement. The macOS (process-group/audit-token equivalent) and Windows (Job Object/process-creation identity, no accidental kill-on-daemon-close) controllers are completed and verified on their own hosts in M4m and M4w against the same contract suite, so M4 builds and passes on Linux.
     - [ ] Send heartbeats and structured lifecycle/completion evidence through the reconnecting protocol, spooling while the daemon is absent and replaying idempotently on reconnect.
@@ -4121,7 +4231,7 @@
     Supervision §4, §5, §7, and §9.
 
 *** Deliverables
-    - [ ] Implement one library-owned =SessionSupervisor= state machine for startup, periodic checks, explicit retry, dormant delivery, fleet takeover, and hosted HA; load obligations before stale-recording finalization and replace the unconditional =Stopped=/=Interrupted= marking of a lost execution (NI-OD5, spec section 2.1) with terminal/adopt/park/recover decisions.
+    - [ ] Implement one library-owned =SessionSupervisor= state machine for startup, periodic checks, explicit retry, dormant delivery, fleet takeover, and hosted HA (including the hosted PostgreSQL ledger path M4 admits launches through); load obligations before stale-recording finalization and replace the unconditional =Stopped=/=Interrupted= marking of a lost execution (NI-OD5, spec section 2.1) with terminal/adopt/park/recover decisions.
     - [ ] For local loss, execute the full order: claim → classify → bump epoch/fence → STONITH exact process/substrate → confirm gone → select last fenced snapshot/history cursor → reserve recovery generation → materialize native/remote continuation → launch/attach → verify same session identity → adopt → publish recovered.
     - [ ] Wire the current crash loop through the real controller, fenced snapshot, =ProductionResumeMachinery=, and adoption path; the resumer consumes the durable launch capsule and M2 strategy rather than short names or ambient configuration.
     - [ ] Reconcile uncertain local resources/processes by stable identity before allocation, and query remote provider state before action so active jobs attach, terminal jobs produce proof, resumable jobs resume, and ambiguity blocks visibly.

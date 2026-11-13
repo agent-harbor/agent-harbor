@@ -662,6 +662,15 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
                 timestamp: 1003,
             }),
         ),
+        (
+            "ApprovalRequired",
+            SessionEvent::ApprovalRequired(SessionApprovalRequiredEvent {
+                request: b"request".to_vec(),
+                category: b"publication.approve".to_vec(),
+                summary: b"summary".to_vec(),
+                timestamp: 1005,
+            }),
+        ),
     ]
 }
 

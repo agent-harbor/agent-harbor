@@ -58,3 +58,14 @@
   Resolve (delete this file) after the first release that contains the fix shows the
   probe's =install-script= line OK. Until then the probe reports =install-script=
   =MACOS= (PKG-AREQ4), which is expected and is not a PRC2 regression.
+
+* Status and decision (2026-11-13)
+
+  Operator decision, 2026-11-13: "it's OK to postpone the x86 fix for the next release".
+  The fix is in the repository (above) and goes live with v0.6.18; the install script was
+  deliberately not republished for v0.6.17. Owner: whoever cuts v0.6.18, which must
+  deploy the install script from its tag. Until then the live script still maps an Intel
+  Mac to the 404 x86_64 DMG and the probe reports =install-script= as =MACOS= (checked
+  2026-11-13 after the v0.6.17 republish: every other channel except the nixpkgs fork
+  package is OK). This issue stays open and is not a regression; delete it when the first
+  release containing the fix shows the probe's =install-script= line OK.

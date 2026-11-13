@@ -465,6 +465,55 @@
               chmod -R u+w "$out/webui/app/dist/client"
       '';
 
+      # The scheduled cleanup of the shared cargo-target root (#692;
+      # specs/Cargo-Target-Lifetime.md CTL-AREQ6..9): scripts/prune-cargo-target-root.sh
+      # and the two scripts and two libraries it runs, wrapped so that a
+      # systemd user timer or a launchd agent can call `ah-cargo-target-prune`
+      # with no checkout and no dev shell. The scripts need GNU coreutils,
+      # findutils, grep, sed and awk (`stat -c`, `find -printf`, `mv -T`,
+      # `rm --one-file-system`, `date -d`) and util-linux's flock(1) on both
+      # systems. Holders are read from /proc on Linux; procps and lsof are
+      # there too for the lsof backend (AH_CARGO_TARGET_HOLDERS=lsof). On macOS
+      # the lsof backend uses the system's lsof, ps and mount, which the
+      # wrapper appends to PATH: they are the ones written against its
+      # kernel (and the ones the backend's ps flags were chosen for).
+      cargoTargetPruneScripts = pkgs.runCommand "cargo-target-prune-scripts" { } ''
+        dir=$out/libexec/ah-cargo-target-prune
+        mkdir -p $dir/lib
+        cp ${../scripts/prune-cargo-target-root.sh} $dir/prune-cargo-target-root.sh
+        cp ${../scripts/sweep-cargo-target-lru.sh} $dir/sweep-cargo-target-lru.sh
+        cp ${../scripts/prune-cargo-target-units.sh} $dir/prune-cargo-target-units.sh
+        cp ${../scripts/lib/cargo-target-holders.sh} $dir/lib/cargo-target-holders.sh
+        cp ${../scripts/lib/cargo-target-root.sh} $dir/lib/cargo-target-root.sh
+        chmod +x $dir/*.sh
+      '';
+      cargo-target-prune = pkgs.writeShellApplication {
+        name = "ah-cargo-target-prune";
+        runtimeInputs = [
+          pkgs.bash
+          pkgs.coreutils
+          pkgs.findutils
+          pkgs.gnugrep
+          pkgs.gnused
+          pkgs.gawk
+          (import ./flock-only.nix { inherit pkgs; })
+        ]
+        ++ pkgs.lib.optionals isLinux [
+          pkgs.procps
+          pkgs.lsof
+        ];
+        text = ''
+          ${pkgs.lib.optionalString isDarwin ''export PATH="$PATH:/usr/sbin:/usr/bin:/sbin:/bin"''}
+          exec bash ${cargoTargetPruneScripts}/libexec/ah-cargo-target-prune/prune-cargo-target-root.sh "$@"
+        '';
+        meta = {
+          description = "Scheduled cleanup of Agent Harbor's shared cargo-target root: evict idle target dirs, prune unused Cargo units";
+          license = pkgs.lib.licenses.agpl3Only;
+          mainProgram = "ah-cargo-target-prune";
+          platforms = pkgs.lib.platforms.linux ++ pkgs.lib.platforms.darwin;
+        };
+      };
+
       # SIP-safe sandbox toolchain bundle (non-SIP binaries for PATH override in mac sandbox)
       sandbox-tools = pkgs.symlinkJoin {
         name = "sandbox-tools";
@@ -3092,6 +3141,8 @@
 
         # Supporting packages (cross-platform)
         sandbox-tools = sandbox-tools;
+        # #692: `nix build .#cargo-target-prune`; what a host timer runs.
+        inherit cargo-target-prune;
         pjdfstest = pjdfstest;
         sosumi-docs-downloader = inputs'.sosumi-docs-downloader.packages.sosumi-docs-downloader;
         doc2dash = doc2dash;

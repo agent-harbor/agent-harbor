@@ -815,7 +815,11 @@ impl ManagerItemEvaluator {
                     recent,
                 )
             }
-            InboxItemKind::LoginRequest | InboxItemKind::AsyncFeedback => {
+            // An approval is a person's decision (APR-AREQ2): no agent, the
+            // Manager included, approves a request an agent raised.
+            InboxItemKind::LoginRequest
+            | InboxItemKind::ApprovalRequest
+            | InboxItemKind::AsyncFeedback => {
                 return Ok(EvaluationOutcome::Deferred(
                     "not a decision for the Manager".into(),
                 ));
@@ -1498,7 +1502,9 @@ async fn sync(
         // the canonical session's ended turns are evaluated is not decided.
         if matches!(
             item.kind,
-            InboxItemKind::LoginRequest | InboxItemKind::AsyncFeedback
+            InboxItemKind::LoginRequest
+                | InboxItemKind::ApprovalRequest
+                | InboxItemKind::AsyncFeedback
         ) || item.manager_role.is_some()
         {
             let was_tracked = tracked.remove(&item.id).is_some();
