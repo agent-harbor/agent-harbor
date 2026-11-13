@@ -670,7 +670,9 @@ commands is [CLI → Workspace](CLI/workspace.md#ah-workspace-init)._
   workspace, dangling, or of the wrong kind (a directory where a file is needed);
   a symlink that stays inside the workspace is accepted for all of them. The
   check runs before anything is read through or written to those paths, in the
-  dry run, and again immediately before writing.
+  dry run, and again immediately before writing; the writes themselves are
+  descriptor-relative and confined to the workspace root (see "Write
+  confinement"), so the check is not what stops a symlink swapped in after it.
 - **Pins.** A key an admin pinned below the workspace-file scope is refused by
   the dry run and the real run alike, as `ah config set` refuses it.
 
@@ -731,7 +733,9 @@ unchanged, to the paths it writes: `.agents`, `.agents/workspace.toml`,
 `.ah-workspace` and every template directory are refused when they are (or pass
 through) a symlink leaving the workspace, dangle, or are of the wrong kind; a
 template directory path with `..` or a leading `/` is refused by manifest
-validation; the checks run at plan time and again immediately before writing. A
+validation; the checks run at plan time and again immediately before writing, and
+the writes are descriptor-relative and confined to the root ("Write confinement"),
+so a swap after the last check cannot redirect them. A
 refusal is `422` and nothing is written. Error text never names a host path (the
 root is replaced by `<workspace>`; the full error is logged).
 
@@ -792,19 +796,56 @@ workspaces to hosted checkouts on a multi-tenant host (for example a per-team
 workspaces directory and its quota and isolation rules). Until one is specified,
 a multi-tenant server answers `409`.
 
-Open (needs a human decision, not decided here): the symlink refusals are
-check-then-write. They run at plan time and again immediately before writing, but
-a process that can modify the hosted checkout (an agent session running in it)
-could replace `.agents` or a template directory with a symlink leaving the
-workspace between the last check and the write, so the write would follow it. The
-configuration file itself is written by temporary file and atomic rename, and the
-README is written with `create_new`, so neither replaces a file in place. Closing
-the window needs descriptor-relative writes (`openat` with `O_NOFOLLOW` per path
-component) in `ah-workspace-template`, which changes the CLI as well; whether to
-require that, or to accept the window because the hosted checkout is already
-writable by the principals who could exploit it, is a security decision.
-Until decided, the endpoint's guarantee is the one stated above: the checks run
-before the write, not atomically with it.
+#### Write confinement
+
+The symlink refusals above are a _validation_, not what keeps a write inside the
+workspace: a check followed by a path-based write is a time-of-check to
+time-of-use race, because a process that can modify the hosted checkout (an agent
+session running in it) could replace `.agents`, a template directory or
+`.ah-workspace` with a symlink between the last check and the write. The shared
+`ah-workspace-template` crate therefore performs every write descriptor-relative,
+for `ah workspace init --template` and the endpoint alike:
+
+- The workspace root is opened once, as a directory handle. It is the only
+  ambient path lookup (it is the CLI argument or the server's canonicalized
+  root); every managed path below it is resolved from a handle, component by
+  component, never from a path string.
+- Resolution is confined to the root (`cap-std`: `openat2` with
+  `RESOLVE_BENEATH` where available, else `openat` with `O_NOFOLLOW` per
+  component; the handle-relative equivalents on other platforms). A symlink that
+  stays inside the workspace is followed, as before; one that would leave it, an
+  absolute one included, is refused by the operating-system call itself at the
+  moment of use, so a swap after any earlier check has no effect. The refusal is
+  the same `422` / non-zero exit with the same text (it names the
+  workspace-relative path only).
+- Directories are created and opened through the held handles. The starter
+  `README.md` and the `.ah-workspace` marker are created with `O_CREAT | O_EXCL`
+  relative to their directory handle, which never follows a symlink at the final
+  component, so a link planted there reads as "already exists" and is kept.
+- `.agents/workspace.toml` is merged by compare-and-swap in its directory: the
+  merged text is written to a temporary file created `O_EXCL` in the same
+  directory and published with `renameat` inside the held handle, so a reader
+  sees the old or the new file, never a partial one. If the file changed since it
+  was read, the staged text is discarded and the merge is re-applied on top of the
+  new content (at most five times, then the apply fails with nothing published).
+  A workspace file that is itself a symlink staying inside the workspace has its
+  final target replaced, not the link. The existing mode is kept.
+- Once a directory handle is held, renaming it away or swapping its name for a
+  symlink cannot redirect later writes made through it; they land in the
+  directory that was opened.
+
+The earlier path-based writer closed the last gap of the compare-and-swap with a
+kernel atomic exchange, which has no handle-relative form in `cap-std`. The
+re-read and the `renameat` are two steps, so an edit landing between exactly those
+two is lost. That is a lost update of the file's own content, not a write outside
+the workspace, and it is the only guarantee the confinement trades.
+
+Scope: this covers the writes. The plan-time read of `.agents/workspace.toml` is
+also confined. The identity read of `.ah-workspace` (`read_marker_identity`,
+`plan_marker`) and the plan-time directory and README probes remain path-based
+checks: they decide whether the apply proceeds and report what it will do, but a
+swap there can only change that decision or the dry-run report, not where a byte
+is written.
 
 ## WebUI Org-Chart and Heartbeat View
 
