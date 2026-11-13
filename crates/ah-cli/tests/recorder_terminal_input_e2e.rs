@@ -107,6 +107,7 @@
 //! recorder and the terminal are real. Every test needs `tmux` and skips
 //! without it.
 
+use ah_process_output::ReliableOutput;
 use std::{
     io::Write as _,
     net::TcpListener,
@@ -918,7 +919,7 @@ fn headless_mirror_leaves_no_alternate_screen_banner_in_the_pane() {
     let alternate_on = tmux
         .command()
         .args(["display-message", "-p", "-t", "t", "#{alternate_on}"])
-        .output()
+        .reliable_output()
         .expect("tmux display-message");
     assert_eq!(
         String::from_utf8_lossy(&alternate_on.stdout).trim(),
@@ -928,7 +929,7 @@ fn headless_mirror_leaves_no_alternate_screen_banner_in_the_pane() {
     let history = tmux
         .command()
         .args(["capture-pane", "-p", "-t", "t", "-S", "-", "-E", "-1"])
-        .output()
+        .reliable_output()
         .expect("tmux capture-pane history");
     let history = String::from_utf8_lossy(&history.stdout);
     log.line(format!("== the pane's history\n{history}"));
@@ -2015,7 +2016,7 @@ impl AttachedClient {
         std::mem::forget(pair.master);
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let out = server_command(tmux_dir, socket).arg("list-clients").output();
+            let out = server_command(tmux_dir, socket).arg("list-clients").reliable_output();
             if out.is_ok_and(|o| !o.stdout.is_empty()) {
                 break;
             }
@@ -2048,7 +2049,7 @@ fn pane_format(tmux: &TmuxServer, format: &str) -> String {
     let output = tmux
         .command()
         .args(["display-message", "-p", "-t", "t", format])
-        .output()
+        .reliable_output()
         .expect("tmux display-message");
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }

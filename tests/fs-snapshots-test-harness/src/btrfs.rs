@@ -7,6 +7,7 @@
 //! and exposes convenience helpers so tests can exercise the Btrfs snapshot
 //! provider end-to-end in the same way the legacy in-process tests did.
 
+use ah_process_output::ReliableOutput;
 use anyhow::{Context, Result};
 use std::fs;
 use std::path::PathBuf;
@@ -64,7 +65,7 @@ impl BtrfsHarnessEnvironment {
             .arg("--find")
             .arg("--show")
             .arg(image_path)
-            .output()
+            .reliable_output()
             .context("failed to invoke losetup")?;
         if !loop_output.status.success() {
             anyhow::bail!("losetup failed while creating loop device for Btrfs image");
@@ -239,11 +240,20 @@ pub fn btrfs_is_root() -> bool {
 
 /// Check whether the required Btrfs tooling is present on the PATH.
 pub fn btrfs_available() -> bool {
-    Command::new("which").arg("btrfs").output().is_ok_and(|o| o.status.success())
+    Command::new("which")
+        .arg("btrfs")
+        .reliable_output()
+        .is_ok_and(|o| o.status.success())
         && Command::new("which")
             .arg("mkfs.btrfs")
-            .output()
+            .reliable_output()
             .is_ok_and(|o| o.status.success())
-        && Command::new("which").arg("losetup").output().is_ok_and(|o| o.status.success())
-        && Command::new("which").arg("mount").output().is_ok_and(|o| o.status.success())
+        && Command::new("which")
+            .arg("losetup")
+            .reliable_output()
+            .is_ok_and(|o| o.status.success())
+        && Command::new("which")
+            .arg("mount")
+            .reliable_output()
+            .is_ok_and(|o| o.status.success())
 }

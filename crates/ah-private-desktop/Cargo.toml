@@ -14,6 +14,7 @@ publish = false
 [dependencies]
 # Sessions and applications are GuiAssert verbs run through the binding.
 ah-desktop-guiassert = { workspace = true }
+ah-process-output = { workspace = true }
 # A scene whose tools are missing records a skip (or fails under
 # AH_REQUIRE_GUIASSERT_FIXTURE=1), as every GuiAssert test does.
 ci-skip-tracker = { workspace = true }

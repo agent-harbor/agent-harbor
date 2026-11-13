@@ -11,7 +11,27 @@
 use super::*;
 
 const NOW: u64 = 1_800_000_000_000;
+/// `manager.claim-lifetime`'s default, 10 minutes.
 const LAPSE: u64 = 10 * 60_000;
+
+/// The default lifetime is ten minutes (operator decision, 2026-11-11).
+#[test]
+fn test_the_default_claim_lifetime_is_ten_minutes() {
+    assert_eq!(DEFAULT_CLAIM_LIFETIME, Duration::from_millis(LAPSE));
+    assert_eq!(InboxClaims::default().lifetime(), DEFAULT_CLAIM_LIFETIME);
+}
+
+/// A configured lifetime is the one a claim lasts (`manager.claim-lifetime`,
+/// operator decision, 2026-11-12).
+#[test]
+fn test_a_configured_lifetime_is_how_long_a_claim_lasts() {
+    let claims = InboxClaims::with_lifetime(Duration::from_secs(90));
+    let claim = claims.claim("item", "manager-a", NOW).expect("unclaimed");
+    assert_eq!(claim.expires_at_ms, NOW + 90_000);
+    assert!(claims.holder("item", NOW + 89_999).is_some());
+    assert!(claims.holder("item", NOW + 90_000).is_none());
+    assert!(claims.claim("item", "manager-b", NOW + 90_000).is_ok());
+}
 
 /// An unclaimed item is claimed; the same claimant renews it; another
 /// claimant is refused with the live claim.

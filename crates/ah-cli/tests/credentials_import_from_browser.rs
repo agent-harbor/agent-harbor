@@ -34,6 +34,7 @@
 
 #![allow(clippy::disallowed_methods)] // the failure path prints the log file path and size
 
+use ah_process_output::ReliableOutput;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -195,7 +196,7 @@ fn e2e_import_all_profiles_creates_distinct_accounts_and_profiles() {
             "--browser-home",
         ])
         .arg(fixture.path())
-        .output()
+        .reliable_output()
         .expect("run ah");
     let _log = FailureLog::write("all-profiles", &output);
     assert!(output.status.success(), "ah failed: {:?}", output.status);
@@ -291,7 +292,7 @@ fn e2e_import_seals_a_distinct_session_bundle_per_profile_into_the_vault() {
             "--browser-home",
         ])
         .arg(fixture.path())
-        .output()
+        .reliable_output()
         .expect("run ah");
     let _log = FailureLog::write("vault-seal", &output);
     assert!(output.status.success(), "ah failed: {:?}", output.status);
@@ -370,7 +371,7 @@ fn e2e_import_selector_and_refresh_round_trip() {
             "--browser-home",
         ])
         .arg(fixture.path())
-        .output()
+        .reliable_output()
         .expect("run ah");
     let _log = FailureLog::write("selector", &output);
     assert!(output.status.success(), "ah failed: {:?}", output.status);
@@ -402,7 +403,7 @@ fn e2e_import_selector_and_refresh_round_trip() {
             "--refresh",
             "--json",
         ])
-        .output()
+        .reliable_output()
         .expect("run ah");
     let _log = FailureLog::write("refresh", &output);
     assert!(
@@ -470,7 +471,7 @@ fn e2e_imported_and_refreshed_cookies_carry_a_nonzero_creation_time() {
             "--browser-home",
         ])
         .arg(fixture.path())
-        .output()
+        .reliable_output()
         .expect("run ah");
     let _log = FailureLog::write("creation-time-import", &output);
     assert!(
@@ -494,7 +495,7 @@ fn e2e_imported_and_refreshed_cookies_carry_a_nonzero_creation_time() {
 
     let output = ah(decoy.path(), ah_home.path(), profiles.path())
         .args(["credentials", "import", "--from-browser", "--refresh"])
-        .output()
+        .reliable_output()
         .expect("run ah");
     let _log2 = FailureLog::write("creation-time-refresh", &output);
     assert!(
@@ -548,7 +549,7 @@ fn e2e_refresh_attributes_each_sealed_object_to_its_own_profile_not_a_suffix_mat
             "--browser-home",
         ])
         .arg(fixture.path())
-        .output()
+        .reliable_output()
         .expect("run ah");
     let _log = FailureLog::write("suffix-import", &output);
     assert!(
@@ -578,7 +579,7 @@ fn e2e_refresh_attributes_each_sealed_object_to_its_own_profile_not_a_suffix_mat
             "--refresh",
             "--json",
         ])
-        .output()
+        .reliable_output()
         .expect("run ah");
     let _log2 = FailureLog::write("suffix-refresh", &output);
     assert!(
@@ -618,7 +619,7 @@ fn e2e_import_without_selection_errors() {
     let output = ah(decoy.path(), ah_home.path(), profiles.path())
         .args(["credentials", "import", "--from-browser", "--browser-home"])
         .arg(fixture.path())
-        .output()
+        .reliable_output()
         .expect("run ah");
     let _log = FailureLog::write("no-selection", &output);
     assert!(!output.status.success(), "a run with no source must fail");
@@ -685,7 +686,7 @@ fn e2e_import_resolves_names_emails_and_unlocks_the_keystore_once() {
             "--browser-home",
         ])
         .arg(fixture.path())
-        .output()
+        .reliable_output()
         .expect("run ah");
     let _log = FailureLog::write("names-keystore", &output);
     assert!(output.status.success(), "ah failed: {:?}", output.status);

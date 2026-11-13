@@ -83,6 +83,7 @@ use ah_native_root::policy::{
     StoreProvenance,
 };
 use ah_native_root::test_support::{fixture_hash, fixture_policy};
+use ah_process_output::ReliableOutput;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
@@ -116,7 +117,7 @@ fn as_namespace_root(argv: &[&str]) -> std::process::Output {
     let mut cmd = Command::new("unshare");
     cmd.args(["-r", "--map-auto", "--fork", "--"]);
     cmd.args(argv);
-    cmd.output().unwrap_or_else(|err| {
+    cmd.reliable_output().unwrap_or_else(|err| {
         panic!(
             "`unshare -r --map-auto` must be runnable for this fixture; running {argv:?} failed \
              with {err}. This test does not skip: it needs a user namespace with a second \

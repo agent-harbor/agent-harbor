@@ -2267,15 +2267,22 @@ voice-models *args:
     python3 "{{root-dir}}/scripts/provision-voice-local-models.py" {{args}}
 
 # Get a Gemini API key for the voice PoC's cloud talker (VMP-M8), verify it
-# and seal it in the macOS login Keychain, where
-# PoC/voice-mode/keys/with-gemini-key reads it for the bench. Two routes:
-# `gcloud services api-keys create` (shows the account and project and asks
-# first) or Google AI Studio's key page; see PoC/voice-mode/keys/README.md.
-# The operator runs it from a terminal: the key is read with hidden input.
+# and seal it into metacraft-labs/infra's dev-credentials set
+# agent-harbor-voice with infra's sealing script ($MCL_INFRA_DIR, default
+# ~/m/dev/infra; FORCE=1 replaces an existing seal). The .age file it writes
+# must then be committed to infra by a pull request into live; once that and
+# ~/dotfiles have landed, home-switch deploys it to
+# ~/.config/metacraft/dev-credentials/agent-harbor-voice/gemini-api-key,
+# where PoC/voice-mode/keys/with-gemini-key reads it for the bench.
+# `--store local-file` writes that file directly instead. Two routes: gcloud
+# (reuses the key it made before, or creates one after showing the account
+# and project and asking) or Google AI Studio's key page; see
+# PoC/voice-mode/keys/README.md and `--help` for the exit statuses. Run it
+# from a terminal: a pasted key is read with hidden input.
 #
 # A shebang recipe, so it bypasses `set shell` (scripts/nix-env.sh) on
-# purpose: it needs only bash, curl, /usr/bin/security and the operator's
-# own gcloud, and entering the repository's dev shell could start a long
+# purpose: it needs only bash, curl, the operator's own gcloud and infra's
+# sealing script with its tools (age, jq, nix-instantiate), and entering the repository's dev shell could start a long
 # Nix build before the operator is even asked anything.
 [doc("Get, verify and seal the voice PoC's Gemini API key (VMP-M8)")]
 [positional-arguments]
@@ -4686,6 +4693,19 @@ test-release-shell-tools:
 test-collect-windows-artifacts:
     @"{{root-dir}}/tests/collect-windows-artifacts-test"
 
+# Validate that Nix bundler packages never reach the APT/YUM input and that a
+# repository is only built from the release's own package files.
+test-release-linux-repo-packages:
+    @"{{root-dir}}/tests/release-linux-repo-packages-test"
+
+# Validate that the install script refuses an Intel Mac and requests the arm64 DMG on Apple Silicon.
+test-install-script-intel-macos:
+    @"{{root-dir}}/tests/install-script-intel-macos-test"
+
+# Validate that the Homebrew cask is staged for Apple Silicon from the arm64 DMG alone.
+test-stage-homebrew-cask:
+    @"{{root-dir}}/tests/stage-homebrew-tap-release-assets-test"
+
 # Validate Windows CLI staging, including a relocated Cargo target directory.
 test-stage-windows-cli:
     @python3 "{{root-dir}}/tests/stage_windows_cli_test.py"
@@ -4731,6 +4751,16 @@ test-linux-background-artifacts package appimage deb rpm:
 # Validate that CI collects Nix store garbage only when the runner is short of space.
 test-ci-reclaim-nix-store:
     @"{{root-dir}}/tests/ci-reclaim-nix-store-test"
+
+# Validate the public release channel probe against recorded channel responses.
+test-check-public-channels:
+    @"{{root-dir}}/tests/check-public-channels-test"
+
+# Report the version each public release channel serves (default: latest tag).
+# Probes the live channels anonymously; exits non-zero if any lags or is unreadable.
+[positional-arguments]
+check-public-channels *args:
+    @"{{root-dir}}/scripts/check-public-channels.sh" "$@"
 
 # Validate that every Windows ah.exe build compiles whisper.cpp's ggml portably.
 test-windows-ggml-portable:
@@ -4820,11 +4850,15 @@ test-reap-orphan-test-binaries:
 # pruning inside one target dir, on a real two-crate fixture that two
 # revisions build into: within its cap, the current revision rebuilds
 # nothing, and held artifacts, a live session's units and everything outside
-# the root survive.
+# the root survive. Both deleting sweeps also run through the lsof holder
+# backend macOS uses (AH_CARGO_TARGET_HOLDERS=lsof) and with their age rules.
+# Last, the scheduled entry point over a whole root, and its flake package
+# outside the dev shell (`nix build .#cargo-target-prune`).
 test-sweep-cargo-target:
     @bash "{{root-dir}}/tests/sweep-cargo-target-test"
     @bash "{{root-dir}}/tests/sweep-cargo-target-lru-test"
     @bash "{{root-dir}}/tests/prune-cargo-target-units-test"
+    @bash "{{root-dir}}/tests/prune-cargo-target-root-test"
 
 # Validate current executable flake outputs and fail-closed installer evaluation.
 test-nix-flake-output-contract:
@@ -9280,11 +9314,12 @@ sweep-cargo-target *args:
 # Keep the shared Cargo target root under its size cap and /home above its
 # free-space floor by evicting whole per-workspace target dirs, least recently
 # built first. Never touches a dir a live process holds (cwd, exe, fd, mmap,
-# argv, CARGO_TARGET_DIR, or a flock on `.cargo-lock`) or this shell's own.
+# argv, CARGO_TARGET_DIR, or a flock on `.cargo-lock`), a dir whose checkout is
+# in use (a process in it, or a git change within 72h), or this shell's own.
 # The dev shell already runs it detached on entry, at most hourly; this recipe
 # runs it in the foreground. Start with `--dry-run`, which writes nothing.
-# Defaults: cap 40% of the volume, floor 100 GiB, 6h minimum idle above the
-# floor. See scripts/sweep-cargo-target-lru.sh --help and
+# Defaults: cap 40% of the volume; floor 5% of the volume up to 100 GiB, at
+# least the disk guard's + 10 GiB; minimum idle 6h above the floor, 1h below. See scripts/sweep-cargo-target-lru.sh --help and
 # docs/contributors/Cargo-Target-Disk-Policy.md § 6.
 [doc('Evict least-recently-built whole target dirs to keep the cargo-target root under its cap (see --help)')]
 sweep-cargo-target-lru *args:
@@ -9302,6 +9337,20 @@ sweep-cargo-target-lru *args:
 [doc('Prune least-recently-used Cargo units inside one target dir to keep each profile under its cap (see --help)')]
 prune-cargo-target-units *args:
     "{{root-dir}}/scripts/prune-cargo-target-units.sh" {{args}}
+
+# The scheduled entry point for the whole cargo-target root (#692): evict every
+# target dir nobody has built in 3 days (--max-idle-days), then prune every
+# Cargo unit nobody has used in 3 days (--max-unused-days) inside the dirs that
+# remain, and print what went and how much it freed. Held dirs and units, a
+# running suite's units and anything used within the hour stay. Linux reads
+# holders from /proc, macOS from lsof and ps. A timer runs the same script
+# through the flake package: `nix build .#cargo-target-prune` and
+# `ah-cargo-target-prune`. Start with `--dry-run`, which writes nothing. See
+# scripts/prune-cargo-target-root.sh --help and
+# docs/contributors/Cargo-Target-Disk-Policy.md § 8.
+[doc('Scheduled cleanup of the cargo-target root: evict dirs idle 3 days, prune units unused 3 days (see --help)')]
+prune-cargo-target-root *args:
+    "{{root-dir}}/scripts/prune-cargo-target-root.sh" {{args}}
 
 # Evict stale `deps/` artifacts from the shared Cargo target root.
 #

@@ -1,0 +1,78 @@
+#+TITLE: Per Entry Approval Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Complete M1 through the approval gate
+  :last_updated: 2026-11-05
+  :current_milestone: M1
+  :executive_summary: M1 has approved and editorial records; M0 and M2 remain planned.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Exercise per-entry specification approvals
+  :related_specs: ah-lib/specs/Milestones-Files.md
+  :END:
+
+* Milestones
+
+- [ ] M0: Planning remains independent
+
+** M0: Planning remains independent
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Specification planning
+
+*** Verification
+    - test_name: test_planning
+      description: Future planning verification
+      status: pending
+
+** M1: Ready for review
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [x] Implement the approved change
+
+*** Spec Changes
+    - spec: specs/Fixture.md
+      sections: Review: [[file:Fixture.md][links]]; =markup=
+      summary: Preserve [[file:Fixture.md][links]], =markup= and "quotes": exactly.
+      commits: pending
+      approval: approved 2026-11-04 by operator (relayed by fm-mgr)
+    - spec: specs/Editorial.md
+      summary: Correct a link.
+      commits: pending
+      approval: 'editorial'
+
+*** Verification
+    - test_name: test_per_entry_fixture
+      description: Approved and editorial changes are complete
+      status: passed
+
+** M2: Future implementation
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Future change
+
+*** Spec Changes
+    - spec: specs/Future.md
+      summary: A future behavioral change.
+      commits: pending
+      approval: pending
+
+*** Verification
+    - test_name: test_future
+      description: Future behavior
+      status: pending

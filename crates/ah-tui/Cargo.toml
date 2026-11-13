@@ -67,6 +67,7 @@ ah-notification-routing = { workspace = true }
 # host-allocated Rect (behind experimental.plugins). See specs/Plugin-Framework.md.
 ah-plugin-protocol = { workspace = true }
 ah-proc-contain = { workspace = true }
+ah-process-output = { workspace = true }
 ah-recorder = { workspace = true }
 ah-repo = { workspace = true }
 ah-rest-api-contract = { workspace = true }
@@ -97,6 +98,9 @@ nucleo-matcher = "0.3"
 once_cell = "1.0"
 ratatui = "0.29"
 ratatui-image = { version = "8", features = ["crossterm"] }
+# The Scheduled Tasks view's REST-backed API (`scheduled_tasks::RestScheduledTasksApi`)
+# reads a refusal's body, which the typed client folds into its own error.
+reqwest = { workspace = true }
 # The one authority on which tool caches a sandbox grants a session, so the
 # removal policy's writable set cannot drift from the sandbox's own table.
 sandbox-fs = { workspace = true }
@@ -163,7 +167,6 @@ nix = { workspace = true, features = ["fs", "ioctl", "term", "process"] }
 portable-pty = "0.8"
 proptest = "1.6"
 regex = "1.0"
-reqwest = { workspace = true }
 serde_yaml = { workspace = true }
 # `session_safety`'s cwd test moves the process into a directory of its own;
 # nextest already isolates it, and this keeps a plain `cargo test` honest.

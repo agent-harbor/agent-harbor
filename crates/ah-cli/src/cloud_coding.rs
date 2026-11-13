@@ -14,6 +14,7 @@ use agent_browser_profiles::{
 };
 use ah_config_types::research::{ResearchConfig, ResearchService};
 use ah_core::nodejs_interpreter::{ElectronLaunchConfig, find_electron_for_automation};
+use ah_process_output::ReliableOutput;
 use anyhow::{Context, Result, anyhow};
 use clap::{Args, Subcommand, ValueEnum};
 use serde::de::DeserializeOwned;
@@ -1487,6 +1488,29 @@ mod electron_rpc_timeout_tests {
         assert!(format!("{err}").contains("did not contain an instance id"));
         std::fs::write(&log_path, "session_open result shapes ok\n").expect("log");
     }
+
+    /// A host that ignores `siteModes` (an older build returns the bare
+    /// instance id) must not be driven with a restricted profile.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn session_open_without_site_mode_confirmation_fails_closed() {
+        let log_path = test_log_path("session_open_without_site_mode_confirmation_fails_closed");
+        for unconfirmed in [
+            serde_json::json!("inst-1"),
+            serde_json::json!({"instance_id": "inst-1"}),
+            serde_json::json!({"instance_id": "inst-1", "site_modes_enforced": false}),
+            serde_json::json!({"instance_id": "inst-1", "site_modes_enforced": "true"}),
+        ] {
+            let err = ElectronRpcClient::ensure_site_modes_enforced(&unconfirmed)
+                .expect_err("unconfirmed site modes must fail closed");
+            assert!(format!("{err}").contains("site modes"), "{err}");
+        }
+        ElectronRpcClient::ensure_site_modes_enforced(
+            &serde_json::json!({"instance_id": "inst-1", "site_modes_enforced": true}),
+        )
+        .expect("confirmed");
+        std::fs::write(&log_path, "site mode confirmation ok\n").expect("log");
+    }
 }
 
 /// Result of the interactive `awaitLogin` handoff.
@@ -2355,6 +2379,19 @@ impl ElectronRpcClient {
         }
     }
 
+    /// Fail closed unless the `sessionOpen` result confirms that the host
+    /// enforces the site modes it was sent (`site_modes_enforced: true`).
+    fn ensure_site_modes_enforced(result: &serde_json::Value) -> Result<()> {
+        if result.get("site_modes_enforced").and_then(serde_json::Value::as_bool) == Some(true) {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "the Electron automation host did not confirm that it enforces the profile's site \
+             modes (siteModes); it is older than this `ah`. Update the Agent Harbor app (or \
+             rebuild electron-app) before driving this profile"
+        )
+    }
+
     /// Extract the instance id from a `sessionOpen` result, which the Electron
     /// side returns either as a bare string or as `{ "instance_id": "…" }`.
     fn instance_id_from_session_open_result(result: serde_json::Value) -> Result<String> {
@@ -2380,6 +2417,10 @@ impl ElectronRpcClient {
         eval_options: serde_json::Value,
         timeout: Duration,
     ) -> Result<serde_json::Value> {
+        // Per-site modes (BRW-AREQ3) only protect anything if the host
+        // enforces them. A host that predates them would accept and ignore
+        // the option, so it must confirm, or the run is refused.
+        let requires_site_modes = open_options.get("siteModes").is_some();
         let open_id = self.send_rpc_request(
             "sessionOpen",
             serde_json::json!({
@@ -2400,6 +2441,9 @@ impl ElectronRpcClient {
             };
             trace!(line = %line, "Received from Electron");
             if let Some(result) = Self::match_rpc_response(&line, open_id)? {
+                if requires_site_modes {
+                    Self::ensure_site_modes_enforced(&result)?;
+                }
                 break Self::instance_id_from_session_open_result(result)?;
             }
         };
@@ -4090,7 +4134,7 @@ async fn execute_cli_wrapper<T: for<'de> Deserialize<'de>>(args: &[String]) -> R
     let output = Command::new(npx)
         .arg("tsx")
         .args(&cmd_args)
-        .output()
+        .reliable_output()
         .context("Failed to execute npx tsx. Is Node.js installed?")?;
 
     // Parse stdout as JSON

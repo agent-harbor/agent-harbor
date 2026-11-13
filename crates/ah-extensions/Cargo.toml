@@ -18,6 +18,7 @@ repository.workspace = true
 # an isolated run's Extra writes and publish-audit appends outside its home
 # (and `/tmp` is not a real location on Windows).
 ah-core = { workspace = true }
+ah-process-output = { workspace = true }
 
 # The MCP `type` field reuses the shared transport enum so an Extra's MCP
 # server declaration parses identically to the rest of the codebase.

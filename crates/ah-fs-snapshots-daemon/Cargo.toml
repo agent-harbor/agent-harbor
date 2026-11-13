@@ -10,6 +10,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+ah-process-output = { workspace = true }
 anyhow = { workspace = true }
 
 # SSZ serialization (TODO: implement proper SSZ)

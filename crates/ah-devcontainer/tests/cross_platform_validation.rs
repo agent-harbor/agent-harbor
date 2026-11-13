@@ -41,6 +41,7 @@
 //!   cgroup v2 must be enabled for resource limits; FUSE inside containers
 //!   needs `/dev/fuse` passthrough.
 
+use ah_process_output::ReliableOutput;
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -156,7 +157,7 @@ fn start_alpine_container(
             "sleep",
             "infinity",
         ])
-        .output();
+        .reliable_output();
 
     match &start_output {
         Ok(o) if o.status.success() => {
@@ -206,7 +207,7 @@ fn clear_container_id(manager: &mut DevcontainerManager) {
 fn collect_runtime_info(bin: &str, log_file: &mut std::fs::File) -> String {
     let output = std::process::Command::new(bin)
         .arg("info")
-        .output()
+        .reliable_output()
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_else(|e| format!("(failed to collect info: {e})"));
 
@@ -544,7 +545,7 @@ async fn test_devcontainer_macos() {
     writeln!(log_file, "Validating Docker socket connectivity...").ok();
     let version_output = std::process::Command::new(bin)
         .arg("version")
-        .output()
+        .reliable_output()
         .expect("should execute docker version");
     assert!(
         version_output.status.success(),
@@ -798,7 +799,7 @@ async fn test_devcontainer_windows() {
     writeln!(log_file, "Validating Docker connectivity...").ok();
     let version_output = std::process::Command::new(bin)
         .arg("version")
-        .output()
+        .reliable_output()
         .expect("should execute docker version");
     assert!(
         version_output.status.success(),
@@ -911,7 +912,7 @@ async fn test_devcontainer_linux() {
         // Check effective UID via the `id -u` command (available on all Linux).
         let uid_output = std::process::Command::new("id")
             .arg("-u")
-            .output()
+            .reliable_output()
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .unwrap_or_default();
         uid_output != "0"

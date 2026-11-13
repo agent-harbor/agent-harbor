@@ -23,6 +23,7 @@
 // `cargo test -- --nocapture`.
 #![allow(clippy::disallowed_methods)]
 
+use ah_process_output::ReliableOutput;
 use std::ffi::CString;
 use std::fs;
 use std::io::Read;
@@ -83,7 +84,7 @@ fn build_static_target(dir: &Path) -> Option<PathBuf> {
         ])
         .arg(&bin)
         .arg(&src)
-        .output();
+        .reliable_output();
 
     match out {
         Ok(o) if o.status.success() => Some(bin),
@@ -124,7 +125,7 @@ fn locate_or_build_shim_so() -> Option<PathBuf> {
     eprintln!("SBI-M1 .so not found at {}; building it…", so.display());
     let out = Command::new(env!("CARGO"))
         .args(["build", "--release", "-p", "ah-command-trace-shim-static"])
-        .output();
+        .reliable_output();
     match out {
         Ok(o) if o.status.success() && so.exists() => Some(so),
         Ok(o) => {
@@ -144,7 +145,7 @@ fn locate_or_build_shim_so() -> Option<PathBuf> {
 /// Assert (and log) that the shim `.so` really is a zero-DT_NEEDED ET_DYN. Best
 /// effort via readelf; skips the assertion if readelf is unavailable.
 fn assert_so_is_self_contained(so: &Path) {
-    if let Ok(out) = Command::new("readelf").arg("-d").arg(so).output() {
+    if let Ok(out) = Command::new("readelf").arg("-d").arg(so).reliable_output() {
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(
             !text.contains("(NEEDED)"),

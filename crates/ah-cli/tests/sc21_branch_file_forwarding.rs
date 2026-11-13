@@ -16,6 +16,7 @@
 //! encode/route/respond logic against the real `InVmLocalServices`
 //! without spinning up QUIC.
 
+use ah_process_output::ReliableOutput;
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::Duration;
@@ -123,7 +124,7 @@ fn git(cwd: &std::path::Path, args: &[&str]) {
         .arg("-C")
         .arg(cwd)
         .args(args)
-        .output()
+        .reliable_output()
         .expect("run git");
     assert!(
         out.status.success(),

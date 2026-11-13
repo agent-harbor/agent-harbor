@@ -44,6 +44,7 @@
 
 #![allow(clippy::disallowed_methods)] // Tests print diagnostics.
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -126,7 +127,7 @@ fn run_bootstrap_with_extra_args(
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    cmd.output().expect("spawn `ah server bootstrap-from-carrier`")
+    cmd.reliable_output().expect("spawn `ah server bootstrap-from-carrier`")
 }
 
 #[cfg(unix)]
@@ -1397,7 +1398,7 @@ fn bootstrap_detects_second_stage_descriptor_in_carrier() {
         .env_remove("AH_BOOTSTRAP_CARRIER_TART")
         .env_remove("AH_BOOTSTRAP_CARRIER_NOCLOUD_ISO")
         .env_remove("AH_BOOTSTRAP_CARRIER_WINDOWS");
-    let out = cmd.output().expect("spawn `ah server bootstrap-from-carrier`");
+    let out = cmd.reliable_output().expect("spawn `ah server bootstrap-from-carrier`");
 
     assert!(
         !out.status.success(),

@@ -13,6 +13,7 @@
 
 use super::{ReviewCleanupArgs, ReviewCleanupOrphansArgs};
 use ah_mux_core::Multiplexer;
+use ah_process_output::ReliableOutput;
 use anyhow::Context as _;
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -1258,7 +1259,7 @@ pub(crate) async fn close_review_windows(run_dir: &Path, dry_run: bool) -> anyho
             .args(["kill-window", "-t", &window])
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .output()
+            .reliable_output()
             .with_context(|| format!("failed to close review tmux window {window}"))?;
         if !output.status.success() {
             failures.push(format!(
@@ -1494,6 +1495,7 @@ pub(crate) async fn cleanup_review_workspaces(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
 
     #[test]
     #[serial_test::parallel(env)]
@@ -1677,7 +1679,7 @@ mod tests {
         let output = std::process::Command::new("git")
             .args(args)
             .current_dir(dir)
-            .output()
+            .reliable_output()
             .expect("run git");
         assert!(
             output.status.success(),
@@ -1727,7 +1729,7 @@ mod tests {
                 .args(["worktree", "add", "-b", &branch])
                 .arg(&worktree)
                 .arg("HEAD");
-            let output = cmd.output().expect("git worktree add");
+            let output = cmd.reliable_output().expect("git worktree add");
             assert!(
                 output.status.success(),
                 "git worktree add failed\nstdout:\n{}\nstderr:\n{}",
@@ -1765,7 +1767,7 @@ mod tests {
         let output = std::process::Command::new("git")
             .args(["branch", "--format=%(refname:short)"])
             .current_dir(repo)
-            .output()
+            .reliable_output()
             .expect("git branch");
         assert!(output.status.success());
         String::from_utf8_lossy(&output.stdout)

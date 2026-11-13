@@ -55,8 +55,9 @@ fn ptrace_scope() -> i32 {
 
 /// A musl-gcc that can produce a static-pie aarch64 ELF, or `None`.
 fn find_musl_gcc() -> Option<String> {
+    use ah_process_output::ReliableOutput;
     if let Ok(cc) = std::env::var("MUSL_CC") {
-        if Command::new(&cc).arg("--version").output().is_ok() {
+        if Command::new(&cc).arg("--version").reliable_output().is_ok() {
             return Some(cc);
         }
     }
@@ -67,7 +68,7 @@ fn find_musl_gcc() -> Option<String> {
     ] {
         if Command::new(cand)
             .arg("--version")
-            .output()
+            .reliable_output()
             .map(|o| o.status.success())
             .unwrap_or(false)
         {
@@ -78,7 +79,8 @@ fn find_musl_gcc() -> Option<String> {
 }
 
 fn assert_static_pie(bin: &Path) {
-    if let Ok(out) = Command::new("readelf").arg("-l").arg(bin).output() {
+    use ah_process_output::ReliableOutput;
+    if let Ok(out) = Command::new("readelf").arg("-l").arg(bin).reliable_output() {
         let t = String::from_utf8_lossy(&out.stdout);
         assert!(
             !t.contains("INTERP"),
@@ -90,6 +92,7 @@ fn assert_static_pie(bin: &Path) {
 /// Build the aarch64 hybrid shim `.so` (same recipe as `hybrid_notifier_aarch64`),
 /// `-nostdlib` → zero DT_NEEDED / zero undefined dynsym, ET_DYN.
 fn build_shim(dir: &Path) -> Option<PathBuf> {
+    use ah_process_output::ReliableOutput;
     let csrc = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("csrc");
     let so = dir.join("libah_fu1_shim.so");
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
@@ -110,7 +113,7 @@ fn build_shim(dir: &Path) -> Option<PathBuf> {
         .arg(csrc.join("stackable_linux_bodypatch_aarch64.c"))
         .arg(csrc.join("h3_backstop_aarch64.c"))
         .arg(csrc.join("h1_freestanding.c"))
-        .output();
+        .reliable_output();
     match out {
         Ok(o) if o.status.success() => Some(so),
         Ok(o) => {
@@ -129,11 +132,12 @@ fn build_shim(dir: &Path) -> Option<PathBuf> {
 
 /// Assert the shim is a zero-DT_NEEDED / zero-undefined-dynsym ET_DYN.
 fn assert_shim_self_contained(so: &Path) {
-    if let Ok(out) = Command::new("readelf").arg("-d").arg(so).output() {
+    use ah_process_output::ReliableOutput;
+    if let Ok(out) = Command::new("readelf").arg("-d").arg(so).reliable_output() {
         let t = String::from_utf8_lossy(&out.stdout);
         assert!(!t.contains("(NEEDED)"), "aarch64 shim has DT_NEEDED:\n{t}");
     }
-    if let Ok(out) = Command::new("readelf").arg("--dyn-syms").arg(so).output() {
+    if let Ok(out) = Command::new("readelf").arg("--dyn-syms").arg(so).reliable_output() {
         let t = String::from_utf8_lossy(&out.stdout);
         let undef: Vec<&str> = t
             .lines()
@@ -180,6 +184,7 @@ fn accept_within(listener: &TcpListener, dur: Duration) -> bool {
 /// `mov x8,#203; svc #0` shape, LEFT UNPATCHED — the deliberate scan miss). The
 /// destination is baked in; the notifier rewrites it per AH_H5_CONNECT_REDIRECT.
 fn build_connect_fixture(dir: &Path, musl: &str, from_port: u16) -> Option<PathBuf> {
+    use ah_process_output::ReliableOutput;
     let src = dir.join("fu1_connect_fixture.c");
     let bin = dir.join("fu1_connect_fixture");
     let source = format!(
@@ -236,7 +241,7 @@ int main(void){{
         .args(["-static-pie", "-fPIE", "-O0", "-fno-stack-protector", "-o"])
         .arg(&bin)
         .arg(&src)
-        .output();
+        .reliable_output();
     match out {
         Ok(o) if o.status.success() => Some(bin),
         Ok(o) => {
@@ -386,6 +391,7 @@ fn fu1_notifier_rewrites_unpatched_connect_aarch64() {
 /// (O_WRONLY|O_CREAT|O_TRUNC), writes `payload`, closes, exits 0. The openat and
 /// write sites use the classified `mov x8,#<nr>; svc #0` shape, LEFT UNPATCHED.
 fn build_write_fixture(dir: &Path, musl: &str, target: &str, payload: &str) -> Option<PathBuf> {
+    use ah_process_output::ReliableOutput;
     let src = dir.join("fu1_write_fixture.c");
     let bin = dir.join("fu1_write_fixture");
     let plen = payload.len();
@@ -437,7 +443,7 @@ int main(void){{
         .args(["-static-pie", "-fPIE", "-O0", "-fno-stack-protector", "-o"])
         .arg(&bin)
         .arg(&src)
-        .output();
+        .reliable_output();
     match out {
         Ok(o) if o.status.success() => Some(bin),
         Ok(o) => {

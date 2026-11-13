@@ -80,6 +80,13 @@ pub struct AgentInitConfig {
     /// Used for command tracing and other platform integrations.
     pub env_vars: Vec<(String, String)>,
 
+    /// Variables the agent subprocess must not inherit from this process,
+    /// removed after [`Self::env_vars`] are applied. A launch that selected an
+    /// account removes every other spelling of the account's credential here,
+    /// so an ambient credential cannot displace it (`specs/ACP.md`
+    /// § "Credentials").
+    pub env_remove: Vec<String>,
+
     /// Optional working directory for the agent subprocess.
     ///
     /// When set, the agent subprocess will be spawned with this directory
@@ -119,6 +126,7 @@ impl AgentInitConfig {
             }),
             request_id: None,
             env_vars: Vec::new(),
+            env_remove: Vec::new(),
             working_dir: None,
         }
     }
@@ -144,6 +152,13 @@ impl AgentInitConfig {
     /// Set environment variables to pass to the agent subprocess.
     pub fn env_vars(mut self, vars: Vec<(String, String)>) -> Self {
         self.env_vars = vars;
+        self
+    }
+
+    /// Set the variables the agent subprocess must not inherit
+    /// ([`Self::env_remove`]).
+    pub fn env_remove(mut self, names: Vec<String>) -> Self {
+        self.env_remove = names;
         self
     }
 
@@ -304,8 +319,11 @@ pub async fn spawn_and_initialize(
         use std::os::unix::process::CommandExt as _;
         cmd.as_std_mut().arg0(argv0);
     }
-    cmd.args(&launch.args)
-        .envs(config.env_vars.iter().cloned())
+    cmd.args(&launch.args).envs(config.env_vars.iter().cloned());
+    for name in &config.env_remove {
+        cmd.env_remove(name);
+    }
+    cmd
         // The command-trace passthrough skip-guard (`AH_CMDTRACE_SKIP_REWRITE`)
         // may be set on THIS wrapper process (`ah tui acp-client`) so the shim
         // does not rewrite/consume the one-shot passthrough on OUR launch of the

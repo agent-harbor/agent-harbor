@@ -87,6 +87,7 @@
 #![cfg(unix)]
 #![allow(clippy::disallowed_methods)]
 
+use ah_process_output::ReliableOutput;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -123,7 +124,10 @@ fn ah_bin() -> PathBuf {
 
 /// The real `git`, resolved once so a shim can exec it.
 fn which_git() -> PathBuf {
-    let output = Command::new("sh").args(["-c", "command -v git"]).output().expect("resolve git");
+    let output = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .reliable_output()
+        .expect("resolve git");
     assert!(output.status.success(), "git is not on PATH");
     PathBuf::from(String::from_utf8_lossy(&output.stdout).trim())
 }
@@ -137,7 +141,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
         .env("GIT_COMMITTER_NAME", "fixture")
         .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| panic!("failed to run git {args:?} in {}: {error}", dir.display()));
     assert!(
         output.status.success(),
@@ -296,7 +300,7 @@ async fn an_external_cleanup_still_refuses_a_detached_runs_workspaces() {
             ah_cli::review::cleanup::WORKSPACE_RELEASER_TEST_ENV,
             &releaser,
         )
-        .output()
+        .reliable_output()
         .expect("run ah review cleanup");
     let combined = format!(
         "{}{}",
@@ -336,7 +340,7 @@ async fn an_external_cleanup_still_refuses_a_detached_runs_workspaces() {
             ah_cli::review::cleanup::WORKSPACE_RELEASER_TEST_ENV,
             &releaser,
         )
-        .output()
+        .reliable_output()
         .expect("run ah review cleanup again");
     let combined = format!(
         "{}{}",
@@ -1265,7 +1269,7 @@ impl E2eFixture {
             .arg(&self.config)
             .args(args);
         self.daemon.configure(&mut command);
-        command.output().expect("run ah")
+        command.reliable_output().expect("run ah")
     }
 
     /// `ah review changes`, with or without an agent shell around it, launched
@@ -1322,7 +1326,7 @@ impl E2eFixture {
             command.env_remove("IN_AGENT_SHELL");
         }
         self.daemon.configure(&mut command);
-        command.output().expect("run ah review changes")
+        command.reliable_output().expect("run ah review changes")
     }
 
     /// Wait for the detached run to reach a terminal state, and return its

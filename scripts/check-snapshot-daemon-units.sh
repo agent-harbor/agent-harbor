@@ -94,6 +94,13 @@ if ! grep -q -E "^ExecStart=.* --socket-path $system_socket( |\$)" "$UNITS_DIR/$
   fail "the service does not pass --socket-path $system_socket"
 fi
 
+# Package upgrades never stop the daemon; it is replaced by exiting when idle
+# (specs/Daemon-Hot-Upgrades.md, "Privileged Snapshot Daemon Replacement").
+# Without the flag an upgraded host runs the old daemon until it reboots.
+if ! grep -q -E "^ExecStart=.* --idle-exit-after [0-9]+(s|m|min|h)?( |\$)" "$UNITS_DIR/$SOCKET_NAME.service"; then
+  fail "the service does not pass --idle-exit-after, so upgrades never replace the daemon"
+fi
+
 if ((failures > 0)); then
   echo "$failures snapshot daemon unit check(s) failed" >&2
   exit 1

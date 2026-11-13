@@ -872,16 +872,16 @@
    unattended.
 
 *** Deliverables
-    - [x] ah login takes the unattended forms: --bootstrap-token[-file], the identity-provider options, --fleet-url, --unless-enrolled; a bootstrap token against a hub with an automatic enrollment promotes it, as ah enroll install does. In the unattended form --api-key-file mints the bootstrap token, as ah enroll install --api-key-file does; alone it stays the OSS sign-in.
+    - [x] ah login takes the unattended forms: --bootstrap-token[-file], the identity-provider options, --fleet-url, --unless-enrolled; a bootstrap token against a hub with an automatic enrollment promotes it, as ah enroll install does. --api-key-file stays the OSS sign-in only; the unattended form refuses it (the API-key mint was removed in favor of daemon-owned headless enrollment, Self-Hosted-Fleet.md §3.2).
     - [x] ah login list, status, pause, resume, set-default, reload and share --team manage enrollments; ah logout --enrollment <NAME> removes an operator enrollment and wipes its identity; ah login service controls the enrollment service unit, gated by the ah-enroll-admin group.
     - [x] ah login status reports each enrollment's dialed address, connection attempt and identity expiry, and answers automatic enrollments from the daemon that owns them.
-    - [x] The NixOS ah-enrollment-daemon module and its fleet test use ah login (both bootstrapTokenFile and apiKeyFile enrollments).
+    - [x] The NixOS ah-enrollment-daemon module and its fleet test use ah login (bootstrapTokenFile enrollments; the apiKeyFile option was removed).
     - [x] Remove ah enroll; update CLI/login.md, CLI/server.md, Executor-Enrollment.md and every spec, doc and test that names it (about 111 occurrences in 16 specs).
 
 *** Spec Changes
     - spec: specs/CLI/login.md
       sections: Planned Changes; ah login; Unattended enrollment and enrollment management; ah logout
-      summary: Every ah enroll capability moves to ah login, with a mapping from each old form to its new one. Phase A specified the unattended form, the enrollment subcommands, ah login status and ah logout --enrollment; the merge with the API-key enrollment work added --api-key-file to the unattended form. Phase B2 marks the move implemented (ah enroll removed), keeps the mapping as a migration table, keeps the --server to --hub rename planned, lists every flag and subcommand in the ah login and ah logout synopses, and takes over the option semantics CLI/server.md § ah enroll used to hold.
+      summary: Every ah enroll capability moves to ah login, with a mapping from each old form to its new one. Phase A specified the unattended form, the enrollment subcommands, ah login status and ah logout --enrollment; the merge with the API-key enrollment work added --api-key-file to the unattended form (later removed: headless enrollment with an API key belongs to the per-user daemon). Phase B2 marks the move implemented (ah enroll removed), keeps the mapping as a migration table, keeps the --server to --hub rename planned, lists every flag and subcommand in the ah login and ah logout synopses, and takes over the option semantics CLI/server.md § ah enroll used to hold.
       commits: ef995810a6 376f45c89a 91ad0b39fb 8217ebae18 5a8c3c818f
       approval: approved 2026-11-04 by operator (decision given in session; the new names are a proposal)
     - spec: specs/CLI/server.md
@@ -954,9 +954,9 @@
       file: crates/ah-cli/tests/login_enroll_m6.rs
       description: ah login --bootstrap-token-file enrolls a host with no interactive sign-in, and a second run with --unless-enrolled changes nothing.
       status: passing
-    - test_name: test_login_m6_an_api_key_file_enrolls_the_host
-      file: crates/ah-cli/tests/login_enroll_m6.rs
-      description: ah login --api-key-file in the unattended form mints a bootstrap token against a real hub, records the minted fleet URL, connects, and a second run with --unless-enrolled keeps the identity; test_login_m6_api_key_* (enroll_install_api_key) pin that an enrolled host makes no mint request and a refused mint writes nothing.
+    - test_name: test_login_m6_api_key_file_is_only_a_sign_in
+      file: crates/ah-cli/src/login/enrollment.rs
+      description: ah login --api-key-file alone is the OSS sign-in, and the unattended form refuses it, so no unattended ah login mints a bootstrap token with an API key.
       status: passing
     - test_name: test_login_m6_an_enrollment_outlives_the_sign_in
       file: crates/ah-cli/tests/login_enroll_m6.rs
@@ -984,10 +984,11 @@
     (`is_unattended`), which refuses the sign-in flags
     (`validate_unattended`) and then calls
     `enroll::install_operator_enrollment`; everything else is the sign-in.
-    `--api-key-file` is the OSS sign-in alone and mints the bootstrap token in
-    the unattended form. `AH_EXECUTOR_BOOTSTRAP_TOKEN` is read only by the
-    unattended form, so an ambient token never turns a sign-in into an
-    operator enrollment. `ah logout --enrollment <NAME>` calls
+    `--api-key-file` is only the OSS sign-in; the unattended form refuses it
+    (its earlier bootstrap-token mint was removed: headless enrollment with an
+    API key belongs to the per-user daemon, Self-Hosted-Fleet.md §3.2).
+    `AH_EXECUTOR_BOOTSTRAP_TOKEN` is read only by the unattended form, so an
+    ambient token never turns a sign-in into an operator enrollment. `ah logout --enrollment <NAME>` calls
     `enroll::remove_enrollment`, which refuses an automatic row (signing out
     removes those).
 
@@ -1007,7 +1008,7 @@
     `ah logout --enrollment`. Every hint and message names its `ah login`
     form, the NixOS `ah-enrollment-daemon` module runs
     `ah login --server … --enrollment … --unless-enrolled` (with
-    `--bootstrap-token-file` or `--api-key-file`) before each start, and the
+    `--bootstrap-token-file`) before each start, and the
     fleet-connect guards flag the unattended `ah login` and the enrollment
     subcommands as well as the retired `ah enroll`.
 
@@ -1034,14 +1035,13 @@
     - crates/ah-cli/src/login/enrollment.rs - The unattended form, the enrollment subcommands and their validation
     - crates/ah-cli/src/login/mod.rs - LoginArgs: the three forms of ah login and their dispatch
     - crates/ah-cli/src/logout.rs - ah logout --enrollment
-    - crates/ah-cli/src/enroll/mod.rs - Registry operations behind ah login: install_operator_enrollment (promotion, --unless-enrolled, --api-key-file mint), remove_enrollment, status rendering
+    - crates/ah-cli/src/enroll/mod.rs - Registry operations behind ah login: install_operator_enrollment (promotion, --unless-enrolled), remove_enrollment, status rendering
     - crates/ah-cli/src/enroll/control_protocol.rs - Enrollment-agent status fields (connection, dialed address, attempt, identity expiry)
     - crates/ah-core/src/control_plane_wire.rs - GetFleetEnrollments request and reply
     - crates/ah-server/src/rpc/server.rs - The per-user daemon answers GetFleetEnrollments
     - crates/ah-cli/src/fleet/mod.rs - Hand-over of a promoted automatic row from the per-user daemon
     - nix/nixos-modules/ah-enrollment-daemon.nix - Declarative enrollments run the unattended ah login
     - crates/ah-cli/tests/login_enroll_m6.rs - End-to-end tests of the unattended form, logout --enrollment and the removal of ah enroll
-    - crates/ah-cli/tests/enroll_install_api_key.rs - The --api-key-file mint in the unattended form
     - specs/CLI/login.md - The ah login and ah logout contract
     - platform/src/viewmodel/byo-executors-vm.ts - The hosted BYO executor setup command (platform repo)
 

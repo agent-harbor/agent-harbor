@@ -51,13 +51,13 @@
 //! Prerequisites
 //! -------------
 //!
-//! Both tests require an existing AgentHarborFS WinFsp mount whose control
-//! file is reachable via the `AGENTHARBORFS_CONTROL_PATH` env var (or the
-//! default mount point from `ah-domain-types::get_default_mount_point()`).
-//! When neither is available the tests skip with a clear message
-//! rather than fail — the AgentHarborFS daemon is part of the host
-//! environment, not something this crate's tests can stand up
-//! on their own.
+//! The tests need an AgentHarborFS WinFsp mount: the one whose control file
+//! the `AGENTHARBORFS_CONTROL_PATH` env var names, else a private host this
+//! test process starts on a mount point of its own and that stops when the
+//! process exits (`process_host`). The per-user default mount point
+//! (`ah-domain-types::get_default_mount_point()`) is never used. When no
+//! mount can be had (WinFsp missing) the tests skip with a clear message
+//! rather than fail.
 
 #[path = "common/env_snapshot.rs"]
 mod env_snapshot;
@@ -88,23 +88,13 @@ fn ah_binary_path() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ah"))
 }
 
-/// Resolve an AgentHarborFS WinFsp control endpoint, spawning a detached host
-/// at the canonical default mount point if none is already available.
+/// Resolve an AgentHarborFS WinFsp control endpoint: the one
+/// `AGENTHARBORFS_CONTROL_PATH` names (e.g. CI's
+/// `start-agentharborfs-winfsp-host-ci.ps1` step), else this test process's
+/// own host ([`process_host`]).
 ///
-/// Mirrors the Linux/macOS pattern in
-/// `tests/e2e-tests/acp-client-runs-scenario/src/test_filesystem_detection.rs::
-///  ensure_test_agentharborfs_daemon` — fslock-coordinated cross-process
-/// spawn that leaves a long-lived daemon serving the well-known
-/// socket / mount.  WinFsp's user-mode host doesn't need elevation
-/// (unlike `ah-fs-snapshots-daemon` which `just start-ah-fs-snapshots-daemon`
-/// runs under `sudo`), so a fresh dev box that has never run the suite
-/// before still gets a working mount without manual setup.
-///
-/// Returns `None` only when host-binary location or the WinFsp mount
-/// itself fail — in that case the test prints a clear diagnostic and
-/// skips with `tracing::warn`.  Tests that pass an explicit
-/// `AGENTHARBORFS_CONTROL_PATH` (e.g. CI's `start-agentharborfs-winfsp-host-ci.ps1`
-/// step) still honor the override.
+/// Returns `None` only when host-binary location or the WinFsp mount itself
+/// fail — in that case the test prints a clear diagnostic and skips.
 fn resolve_agentharborfs_control_path() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("AGENTHARBORFS_CONTROL_PATH") {
         let candidate = PathBuf::from(p);
@@ -112,32 +102,66 @@ fn resolve_agentharborfs_control_path() -> Option<PathBuf> {
             return Some(candidate);
         }
     }
-    let default = ah_domain_types::get_default_mount_point()
-        .join(".agentharborfs")
-        .join("control");
-    if default.exists() {
-        return Some(default);
-    }
+    process_host().map(|host| host.host.control_path())
+}
 
-    // Lazy auto-spawn — matches the Linux `ensure_test_agentharborfs_daemon` pattern.
-    // The detached spawn function takes care of fslock and re-checking,
-    // so concurrent test processes all land on a single shared host.
-    match ah_fs_snapshots::winfsp_host::WinFspHost::spawn_detached_for_tests_at_default() {
-        Ok(()) => {
-            if default.exists() {
-                return Some(default);
+/// The AgentHarborFS host this test process owns: a private host on a mount
+/// point inside a temporary directory of its own, with its session backstore
+/// beside it, started on first use and shared by every test of the process.
+///
+/// It used to be a detached host at the per-user default mount point
+/// (`%LOCALAPPDATA%\AgentHarbor\agentharborfs`), which nothing ever
+/// stopped: a plain `cargo test` mounted the developer's own profile, and the
+/// host outlived the run. This one runs in the kill-on-close job object of a
+/// [`WinFspHost`] that this process alone holds (in a `static`, never
+/// dropped), so the operating system stops it when the process exits —
+/// normally, by a panic or killed. Every `ah sandbox` a test starts is handed
+/// its control path (`AGENTHARBORFS_CONTROL_PATH`), and a child given one
+/// neither spawns nor joins a host of its own.
+fn process_host() -> Option<&'static ProcessHost> {
+    static HOST: std::sync::OnceLock<Option<ProcessHost>> = std::sync::OnceLock::new();
+    HOST.get_or_init(|| {
+        let root = match tempfile::Builder::new().prefix("ah-afs-test-host-").tempdir() {
+            Ok(root) => root,
+            Err(e) => {
+                tracing::warn!("[skip] no directory for the test's AgentHarborFS host: {e}");
+                return None;
             }
-            tracing::warn!(
-                "[skip] WinFsp host spawn reported success but {} is not present",
-                default.display()
-            );
-            None
+        };
+        // The overlay's lower root the per-user host derived from this
+        // process's working directory: the repository.
+        let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .canonicalize()
+            .ok()?;
+        let backstore = root.path().join("backstore");
+        let args = [
+            std::ffi::OsString::from("--workspace-root"),
+            workspace.into_os_string(),
+            std::ffi::OsString::from("--backstore-root"),
+            backstore.into_os_string(),
+        ];
+        match ah_fs_snapshots::winfsp_host::WinFspHost::start_with_args(
+            &root.path().join("mount"),
+            ah_fs_snapshots::winfsp_host::DEFAULT_READY_TIMEOUT,
+            &args,
+        ) {
+            Ok(host) => Some(ProcessHost { host, _root: root }),
+            Err(e) => {
+                tracing::warn!("[skip] WinFsp host start failed: {e:#}");
+                None
+            }
         }
-        Err(e) => {
-            tracing::warn!("[skip] WinFsp host auto-spawn failed: {e:#}");
-            None
-        }
-    }
+    })
+    .as_ref()
+}
+
+/// [`process_host`]'s host and the directory holding its mount point and
+/// backstore.
+struct ProcessHost {
+    host: ah_fs_snapshots::winfsp_host::WinFspHost,
+    _root: tempfile::TempDir,
 }
 
 /// Create a fresh git repo in a temp dir and return its absolute path.
@@ -232,9 +256,10 @@ fn write_sandbox_capture_log(test_name: &str, stdout: &str, stderr: &str) -> Pat
 /// voided.  See `sandbox_path_classes::resolve_test_bash` for the sibling
 /// suite's identical guard.
 fn resolve_test_bash() -> String {
+    use ah_process_output::ReliableOutput;
     let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
     let wsl_bash = PathBuf::from(&system_root).join("System32").join("bash.exe");
-    if let Ok(git_out) = Command::new("git").arg("--exec-path").output() {
+    if let Ok(git_out) = Command::new("git").arg("--exec-path").reliable_output() {
         if git_out.status.success() {
             if let Ok(exec_path) = String::from_utf8(git_out.stdout) {
                 let git_libexec = PathBuf::from(exec_path.trim());
@@ -267,7 +292,7 @@ fn resolve_test_bash() -> String {
             }
         }
     }
-    if let Ok(out) = Command::new("where").arg("bash.exe").output() {
+    if let Ok(out) = Command::new("where").arg("bash.exe").reliable_output() {
         if out.status.success() {
             for line in String::from_utf8_lossy(&out.stdout).lines() {
                 let cand = PathBuf::from(line.trim());
@@ -2320,16 +2345,30 @@ fn rand_u64() -> u64 {
 /// (agent-harbor-pm
 /// `issues/2026-10-08-a-dedicated-winfsp-host-reports-ready-when-another-host-owns-its-drive-letter.md`).
 ///
+/// The host's session backstore is under a temporary directory of the test's
+/// own (`--backstore-root`), removed after the host has stopped; left to the
+/// host it went under `%LOCALAPPDATA%\AgentHarbor\agentharborfs-backstores`.
+///
 /// Returns `None`, after recording a skip, only when no drive letter is free.
 fn start_dedicated_winfsp_host(
     test: &str,
     extra_args: &[std::ffi::OsString],
-) -> Option<ah_fs_snapshots::winfsp_host::WinFspHost> {
+) -> Option<DedicatedHost> {
     use ah_fs_snapshots::winfsp_host::{
         DEFAULT_READY_TIMEOUT, WinFspHost, is_no_free_drive_letter,
     };
-    match WinFspHost::start_on_free_drive_letter(DEFAULT_READY_TIMEOUT, extra_args) {
-        Ok(host) => Some(host),
+    let backstore = tempfile::Builder::new()
+        .prefix("ah-afs-backstore-")
+        .tempdir()
+        .expect("the dedicated host's backstore directory");
+    let mut args = extra_args.to_vec();
+    args.push(std::ffi::OsString::from("--backstore-root"));
+    args.push(backstore.path().as_os_str().to_os_string());
+    match WinFspHost::start_on_free_drive_letter(DEFAULT_READY_TIMEOUT, &args) {
+        Ok(host) => Some(DedicatedHost {
+            host,
+            _backstore: backstore,
+        }),
         Err(err) if is_no_free_drive_letter(&err) => {
             skip(
                 test,
@@ -2340,6 +2379,21 @@ fn start_dedicated_winfsp_host(
         Err(err) => {
             panic!("{test}: failed to start a dedicated agentharborfs-winfsp-host: {err:#}")
         }
+    }
+}
+
+/// A host from [`start_dedicated_winfsp_host`] and its backstore directory,
+/// which is removed after the host is stopped (fields drop in order).
+struct DedicatedHost {
+    host: ah_fs_snapshots::winfsp_host::WinFspHost,
+    _backstore: tempfile::TempDir,
+}
+
+impl std::ops::Deref for DedicatedHost {
+    type Target = ah_fs_snapshots::winfsp_host::WinFspHost;
+
+    fn deref(&self) -> &Self::Target {
+        &self.host
     }
 }
 
@@ -2620,6 +2674,7 @@ fn e2e_windows_sandbox_interpose_hook_coverage_complete() {
 #[test]
 #[serial_test::parallel(env)]
 fn e2e_windows_sandbox_interpose_loader_can_find_runtime_dlls() {
+    use ah_process_output::ReliableOutput;
     let Some(control_path) = resolve_agentharborfs_control_path() else {
         tracing::warn!(
             "[skip] AgentHarborFS WinFsp mount not available — set AGENTHARBORFS_CONTROL_PATH \
@@ -2634,7 +2689,7 @@ fn e2e_windows_sandbox_interpose_loader_can_find_runtime_dlls() {
     // available on stock Windows.
     let bash_check = Command::new("where")
         .arg("bash")
-        .output()
+        .reliable_output()
         .map(|o| o.status.success())
         .unwrap_or(false);
     if !bash_check {
@@ -15996,12 +16051,13 @@ fn zero_extended_id128(id: &str) -> Option<String> {
 /// `os.stat` asks `GetFileInformationByName` — from `AH_TEST_PYTHON` or
 /// `PATH`, or `None`.
 fn python_312_or_later() -> Option<PathBuf> {
+    use ah_process_output::ReliableOutput;
     let candidate = std::env::var_os("AH_TEST_PYTHON")
         .map(PathBuf::from)
         .or_else(|| which::which("python").ok())?;
     let output = Command::new(&candidate)
         .args(["-I", "-c", "import sys; print(sys.version_info >= (3, 12))"])
-        .output()
+        .reliable_output()
         .ok()?;
     (String::from_utf8_lossy(&output.stdout).trim() == "True").then_some(candidate)
 }

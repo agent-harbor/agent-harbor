@@ -7,7 +7,7 @@
 //! [`SessionForker`] on REST/time-travel launch paths so all supported agents
 //! can generate forked session files.
 
-use ah_core::{AgentType, SessionForker};
+use ah_core::{AgentSessionWriter, AgentType, SessionForker};
 use ah_fs_snapshots_traits::FsSnapshotProvider;
 use std::sync::Arc;
 
@@ -22,34 +22,54 @@ use crate::qwen_session::QwenSessionWriter;
 #[cfg(feature = "grok-build")]
 use crate::grok_session::GrokSessionWriter;
 
+/// The production session writers, one per [`AgentType`]: the single list
+/// [`register_production_session_writers`] registers and
+/// [`has_production_session_writer`] answers from.
+fn production_session_writers() -> Vec<(AgentType, Arc<dyn AgentSessionWriter>)> {
+    // A fork is stamped with the forked session's Claude Code version (Codex
+    // `cli_version`), else the installed one; never a placeholder.
+    #[cfg_attr(not(feature = "grok-build"), allow(unused_mut))]
+    let mut writers: Vec<(AgentType, Arc<dyn AgentSessionWriter>)> = vec![
+        (
+            AgentType::ClaudeCode,
+            Arc::new(ClaudeCodeSessionWriter::for_forks()),
+        ),
+        (AgentType::Codex, Arc::new(CodexSessionWriter::for_forks())),
+        (AgentType::Goose, Arc::new(GooseSessionWriter::new())),
+        (AgentType::OpenCode, Arc::new(OpenCodeSessionWriter::new())),
+        (AgentType::Gemini, Arc::new(GeminiSessionWriter::new())),
+        (AgentType::Qwen, Arc::new(QwenSessionWriter::new())),
+        // `agy` cannot resume a fork, so the forker restores it by prompt
+        // replay (`ah_core::agent_restore_support`); the transcript it writes
+        // keeps the history readable by Agent Harbor.
+        (
+            AgentType::AntiGravity,
+            Arc::new(AntiGravitySessionWriter::new()),
+        ),
+    ];
+    #[cfg(feature = "grok-build")]
+    writers.push((AgentType::Grok, Arc::new(GrokSessionWriter::new())));
+    writers
+}
+
 /// Register all production session writers on the given [`SessionForker`].
 ///
 /// This is the canonical registration site for REST/time-travel session
-/// branching. Each supported [`AgentType`] gets an [`ah_core::AgentSessionWriter`]
-/// implementation used to synthesize trimmed `chat_history.jsonl` (or equivalent)
-/// files at snapshot boundaries.
+/// branching and dormant-session resume. Each supported [`AgentType`] gets an
+/// [`ah_core::AgentSessionWriter`] implementation used to synthesize trimmed
+/// `chat_history.jsonl` (or equivalent) files at snapshot boundaries.
 pub fn register_production_session_writers(forker: &mut SessionForker) {
-    // A fork is stamped with the forked session's Claude Code version (Codex
-    // `cli_version`), else the installed one; never a placeholder.
-    forker.register_writer(
-        AgentType::ClaudeCode,
-        Arc::new(ClaudeCodeSessionWriter::for_forks()),
-    );
-    forker.register_writer(AgentType::Codex, Arc::new(CodexSessionWriter::for_forks()));
-    forker.register_writer(AgentType::Goose, Arc::new(GooseSessionWriter::new()));
-    forker.register_writer(AgentType::OpenCode, Arc::new(OpenCodeSessionWriter::new()));
-    forker.register_writer(AgentType::Gemini, Arc::new(GeminiSessionWriter::new()));
-    forker.register_writer(AgentType::Qwen, Arc::new(QwenSessionWriter::new()));
-    // `agy` cannot resume a fork, so the forker restores it by prompt replay
-    // (`ah_core::agent_restore_support`); the transcript it writes keeps the
-    // history readable by Agent Harbor.
-    forker.register_writer(
-        AgentType::AntiGravity,
-        Arc::new(AntiGravitySessionWriter::new()),
-    );
+    for (agent_type, writer) in production_session_writers() {
+        forker.register_writer(agent_type, writer);
+    }
+}
 
-    #[cfg(feature = "grok-build")]
-    forker.register_writer(AgentType::Grok, Arc::new(GrokSessionWriter::new()));
+/// Whether [`register_production_session_writers`] registers a writer for
+/// `agent_type` in this build (Grok's only with the `grok-build` feature).
+pub fn has_production_session_writer(agent_type: &AgentType) -> bool {
+    production_session_writers()
+        .iter()
+        .any(|(registered, _)| registered == agent_type)
 }
 
 /// Construct a production [`SessionForker`] with every supported writer registered.
@@ -412,7 +432,7 @@ mod tests {
             Some("queued turn")
         );
 
-        let args = forked.launch_config.to_cli_args();
+        let args = forked.launch_config.to_cli_args().unwrap();
         assert_eq!(args[..2], ["resume".to_string(), thread_id.clone()]);
         // The launcher carries the rollout into the CODEX_HOME Codex runs with
         // (`crate::resumed_session`); the launch names no home of its own.

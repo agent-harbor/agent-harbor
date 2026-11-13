@@ -274,6 +274,10 @@ main() {
   # Parse arguments
   parse_args "$@"
 
+  # An Intel Mac has nothing to install: stop before the banner, the prompts
+  # and any download (PKG-AREQ4).
+  require_apple_silicon_on_macos
+
   # Print banner
   print_banner
 

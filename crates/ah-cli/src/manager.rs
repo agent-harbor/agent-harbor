@@ -119,6 +119,26 @@ pub enum ManagerCommands {
     Heartbeat(ManagerHeartbeatArgs),
 }
 
+/// The `evaluation` line of `ah manager status`: whether the evaluation
+/// scheduler runs, and when it does not, the server's reason, its message
+/// then its code in parentheses (`specs/CLI/manager.md`). `None` for a server
+/// that does not report it.
+fn evaluation_status_line(evaluation: &serde_json::Value) -> Option<String> {
+    let running = evaluation.get("running")?.as_bool()?;
+    if running {
+        return Some("evaluation: running".to_string());
+    }
+    let reason = &evaluation["reason"];
+    Some(
+        match (reason["message"].as_str(), reason["code"].as_str()) {
+            (Some(message), Some(code)) => format!("evaluation: not running: {message} ({code})"),
+            (Some(message), None) => format!("evaluation: not running: {message}"),
+            (None, Some(code)) => format!("evaluation: not running ({code})"),
+            (None, None) => "evaluation: not running".to_string(),
+        },
+    )
+}
+
 #[derive(Args)]
 pub struct ManagerStatusArgs {
     #[command(flatten)]
@@ -742,6 +762,9 @@ pub async fn run(
                     "online: {}",
                     response["online"].as_bool().unwrap_or_default()
                 );
+                if let Some(line) = evaluation_status_line(&response["evaluation"]) {
+                    println!("{line}");
+                }
             }
         }
         ManagerCommands::Join {
@@ -1269,6 +1292,37 @@ mod tests {
     #[derive(clap::Subcommand)]
     enum TestCommands {
         Manager(ManagerArgs),
+    }
+
+    /// `ah manager status` prints whether the evaluation scheduler runs and,
+    /// when it does not, the server's message then its code; a server that
+    /// does not report it gets no line.
+    ///
+    /// @tag inbox-prioritization
+    /// @spec specs/CLI/manager.md
+    #[test]
+    fn test_manager_status_prints_why_evaluation_does_not_run() {
+        let line = |evaluation: serde_json::Value| evaluation_status_line(&evaluation);
+        assert_eq!(
+            line(serde_json::json!({"running": true})).as_deref(),
+            Some("evaluation: running")
+        );
+        assert_eq!(
+            line(serde_json::json!({
+                "running": false,
+                "reason": {
+                    "code": "manager_agent_not_installed",
+                    "agent": "codex",
+                    "message": "`manager.agent` names codex, whose CLI is not installed on this host; no item is evaluated"
+                }
+            }))
+            .as_deref(),
+            Some(
+                "evaluation: not running: `manager.agent` names codex, whose CLI is not installed \
+                 on this host; no item is evaluated (manager_agent_not_installed)"
+            )
+        );
+        assert_eq!(line(serde_json::Value::Null), None);
     }
 
     fn parse_manager_run(args: &[&str]) -> ManagerRunArgs {

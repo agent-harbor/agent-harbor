@@ -21,6 +21,8 @@ use ah_fs_snapshots::{
 };
 #[cfg(target_os = "macos")]
 use ah_fs_snapshots_daemon::client::{DaemonClient, MacosLaunchRequest};
+#[cfg(target_os = "linux")]
+use ah_process_output::ReliableOutput;
 #[cfg(target_os = "macos")]
 use ah_sandbox_macos::SbplBuilder;
 use anyhow::{Context, Result};
@@ -893,7 +895,7 @@ fn wait_for_delegated_scope_collection(systemctl: &Path, scope: &str) -> Result<
 fn delegated_scope_is_collected(systemctl: &Path, scope: &str) -> Result<bool> {
     let output = std::process::Command::new(systemctl)
         .args(["--user", "show", "--property=LoadState", "--value", scope])
-        .output()
+        .reliable_output()
         .with_context(|| format!("failed to inspect delegated scope {scope}"))?;
     if !output.status.success() {
         return Err(anyhow::anyhow!(
@@ -911,7 +913,7 @@ fn delegated_scope_is_collected(systemctl: &Path, scope: &str) -> Result<bool> {
 fn delegated_scope_is_active(systemctl: &Path, scope: &str) -> Result<bool> {
     let output = std::process::Command::new(systemctl)
         .args(["--user", "show", "--property=ActiveState", "--value", scope])
-        .output()
+        .reliable_output()
         .with_context(|| format!("failed to inspect delegated scope {scope}"))?;
     if !output.status.success() {
         return Err(anyhow::anyhow!(
@@ -2787,7 +2789,20 @@ impl SandboxRunArgs {
             let mut daemon_chroot_root: Option<PathBuf> = None;
             let mut launcher_chroot_root: Option<PathBuf> = None;
             let mut extra_rw: Vec<PathBuf> = Vec::new();
-            let sandbox_tmp_dir = if is_agentharborfs_interpose {
+            // MACSB-AREQ1 (specs/Sandboxing/Local-Sandboxing-on-macOS.md):
+            // under Approach 2 the launch gets a private temporary directory
+            // in the user's temporary root, removed when the command ends
+            // (the local launcher then runs the command as its stand-in).
+            // The chroot-based Approach 1 keeps its `.ah-tmp-<pid>` in the
+            // workspace, which its chroot mirrors.
+            let mut private_tmp: Option<ah_core::launch_temp_dir::PrivateLaunchTempDir> = None;
+            let sandbox_tmp_dir = if use_approach_2 {
+                let created = ah_core::launch_temp_dir::PrivateLaunchTempDir::create()
+                    .context("failed to create the sandbox's private temporary directory")?;
+                let path = created.path().to_path_buf();
+                private_tmp = Some(created);
+                path
+            } else if is_agentharborfs_interpose {
                 exec_dir.join(format!(".ah-tmp-{}", std::process::id()))
             } else {
                 process_workdir.join(format!(".ah-tmp-{}", std::process::id()))
@@ -2806,7 +2821,7 @@ impl SandboxRunArgs {
                     }
                 }
                 let sandbox_tmp_value = sandbox_tmp_dir.to_string_lossy().into_owned();
-                for key in ["TMPDIR", "TEMP", "TMP"] {
+                for key in ah_core::launch_temp_dir::TEMP_DIR_ENV_VARS {
                     env_vars.retain(|(k, _)| k != key);
                     env_vars.push((key.to_string(), sandbox_tmp_value.clone()));
                     std::env::set_var(key, &sandbox_tmp_value);
@@ -3277,9 +3292,12 @@ impl SandboxRunArgs {
             // over this process as it does for every other workspace.
             let owns_git_worktree =
                 crate::agent::launch_worktree::is_launch_owned_git_worktree(&prepared_workspace);
+            // A launch with a private temporary directory removes it after the
+            // command too, so it also runs the command as its stand-in.
+            let outlives_command = owns_git_worktree || private_tmp.is_some();
             let result = if use_approach_2 {
                 tracing::info!("Approach 2: Using local launcher directly (no daemon needed)");
-                launch_locally(fallback_launcher_config, owns_git_worktree).await
+                launch_locally(fallback_launcher_config, outlives_command).await
             } else {
                 // The macOS daemon can occasionally misbehave (e.g., stale EAGAIN on non-blocking sockets)
                 // causing the request to hang. Guard the daemon path with a short timeout so tests remain
@@ -3322,7 +3340,7 @@ impl SandboxRunArgs {
                     Ok(()) => Ok(()),
                     Err(err) => {
                         tracing::warn!(error = %ErrorChain(&err), "Daemon launch unavailable; falling back to local launcher");
-                        launch_locally(fallback_launcher_config, owns_git_worktree).await
+                        launch_locally(fallback_launcher_config, outlives_command).await
                     }
                 }
             };
@@ -3334,6 +3352,16 @@ impl SandboxRunArgs {
                 success = result.is_ok(),
                 "Command execution finished"
             );
+            if let Some(private_tmp) = private_tmp {
+                let path = private_tmp.path().to_path_buf();
+                if let Err(error) = private_tmp.remove() {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %ErrorChain(&error),
+                        "failed to remove the sandbox's private temporary directory"
+                    );
+                }
+            }
 
             let workspace_cleanup = prepared_workspace.cleanup_after_session(&workspace_path).await;
 
@@ -5937,20 +5965,15 @@ pub fn configure_macos_launcher(
         }
     }
 
-    // Add Unix socket permissions for temp directories.
-    // This is required for command tracing which creates sockets in temp directories,
-    // as well as other internal communication using Unix domain sockets.
-    // On macOS, temp directories are typically in /var/folders or /private/var/folders.
-    config = config
-        .allow_unix_socket("/tmp")
-        .allow_unix_socket("/private/tmp")
-        .allow_unix_socket("/var/folders");
-    // Also add the canonical form of /var/folders
-    if let Ok(canonical) = std::fs::canonicalize("/var/folders") {
-        if let Some(s) = canonical.to_str() {
-            config = config.allow_unix_socket(s);
-        }
-    }
+    // No AF_UNIX allowance for whole directories: `allow_unix_socket` emits
+    // `(remote unix-socket (path …))`, which matches the one path it names,
+    // so a directory such as `/tmp` matched no socket beneath it and the
+    // allowances that used to be here admitted nothing. A subpath form would
+    // admit every socket under the shared temporary roots (another user's
+    // agent sockets included), so each socket a launch needs is named by its
+    // exact path in `unix_connect_paths` instead
+    // (issue `2026-10-26-seatbelt-unix-socket-allowances-are-overridden-by-the-later-network-deny`,
+    // closed).
 
     // Add extra exec allowlist paths (e.g., for development environments or test shims).
     // These are typically paths like target/debug/deps that are needed for shim libraries
@@ -5970,6 +5993,60 @@ pub fn configure_macos_launcher(
     }
 
     config
+}
+
+/// The directories a macOS-sandboxed launch of `agent` must be allowed to
+/// `exec` from besides the launched program's own: the agent executable's,
+/// because the launched program is often one of Agent Harbor's wrappers
+/// (the prompt-stdin `sh`, the request-capture wrapper) rather than the agent
+/// itself; and the running `ah`'s, where those wrappers (`llm-api-proxy`)
+/// live and from which the agent runs `ah` itself (`ah agent issue …`,
+/// sub-sessions). `specs/CLI/direct-launchers.md`, responsibility 3: the
+/// default sandbox is meant to let the agent run.
+///
+/// The agent executable is the one the launch resolves
+/// (`ah_agents::binary_resolver`, from the override variable, the user's
+/// preferred directories and `PATH`), found without running anything; for an
+/// agent whose launch ranks several `PATH` candidates by running them
+/// (Codex), every candidate's directory. Each directory is given as found
+/// and canonical (Seatbelt matches the resolved path, and a symlinked install
+/// such as Claude Code's native `~/.local/bin/claude` lives elsewhere).
+#[cfg(target_os = "macos")]
+pub(crate) fn agent_exec_dirs(agent: ah_domain_types::AgentSoftware) -> Vec<PathBuf> {
+    use ah_agents::binary_resolver as resolver;
+    let mut executables: Vec<PathBuf> = Vec::new();
+    if let Some(resolution) = resolver::launch_resolution(agent) {
+        let path = std::env::var_os("PATH");
+        if let Some(found) = resolver::resolve_launch_executable_without_running(
+            &resolution,
+            std::env::var_os(resolution.override_env_var),
+            ah_core::resolve_real_user_home(),
+            path.clone(),
+        ) {
+            executables.push(found);
+        }
+        if resolver::ranks_path_candidates_by_running(&resolution) {
+            executables.extend(resolver::path_candidates_without_running(&resolution, path));
+        }
+    }
+    if let Ok(current) = std::env::current_exe() {
+        executables.push(current);
+    }
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push = |dir: &Path| {
+        if dir.is_absolute() && dir != Path::new("/") && !dirs.iter().any(|known| known == dir) {
+            dirs.push(dir.to_path_buf());
+        }
+    };
+    for executable in &executables {
+        if let Some(dir) = executable.parent() {
+            push(dir);
+        }
+        if let Some(dir) = executable.canonicalize().ok().as_deref().and_then(Path::parent) {
+            push(dir);
+        }
+    }
+    dirs
 }
 
 /// Discover a SIP-safe tools directory for sandbox PATH overrides: the
@@ -6080,16 +6157,13 @@ fn current_winsize() -> Option<(u16, u16)> {
 /// Run the sandboxed command with the local launcher. The launcher applies
 /// the Seatbelt profile and `exec`s the command over this process
 /// (`ah_macos_launcher::launch_in_sandbox`, which does not return on
-/// success); a launch that owns the Git worktree it prepared
-/// (`owns_git_worktree`) must outlive the command to remove it, so it runs
-/// the command as its stand-in instead, under the same profile
-/// (`ah_macos_launcher::stand_in_command`): it forwards a `SIGHUP` or
-/// `SIGTERM` addressed to it to the command, survives a `SIGINT` (Ctrl-C
-/// reaches the command through the terminal's foreground process group,
-/// which the command shares with this process; a second copy would turn one
-/// Ctrl-C into two), waits for the command, and reports its failure the way
-/// the Linux launch reports a failed command — the same trade `ah agent
-/// start` made for its plain launch (`run_prepared_command_and_exit`).
+/// success); a launch that has work to do after the command ends
+/// (`outlives_command`: removing the Git worktree it prepared, or its
+/// private temporary directory) runs the command as its stand-in instead,
+/// under the same profile ([`run_seatbelt_stand_in`]), and reports its
+/// failure the way the Linux launch reports a failed command — the same
+/// trade `ah agent start` made for its plain launch
+/// (`run_prepared_command_and_exit`).
 ///
 /// A configuration with a root (the privileged launcher's chroot) cannot be
 /// run as a child; it keeps the `exec`, and its worktree, like every other
@@ -6098,13 +6172,72 @@ fn current_winsize() -> Option<(u16, u16)> {
 #[cfg(target_os = "macos")]
 async fn launch_locally(
     config: ah_macos_launcher::LauncherConfig,
-    owns_git_worktree: bool,
+    outlives_command: bool,
 ) -> Result<()> {
-    if !owns_git_worktree || config.root.is_some() {
+    if !outlives_command || config.root.is_some() {
         return ah_macos_launcher::launch_in_sandbox(config);
     }
-    let command = ah_macos_launcher::stand_in_command(config)
+    let status = run_seatbelt_stand_in(config, &[]).await?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!(
+            "Failed to execute command inside sandbox: the command ended with {status}"
+        ))
+    }
+}
+
+/// Run `config`'s command under its Seatbelt profile as a child of this
+/// process (`ah_macos_launcher::stand_in_command`) and wait for it, for a
+/// launcher that has work to do once the command ends (removing the Git
+/// worktree or the launch's private temporary directory it prepared).
+///
+/// This process stays the launcher its callers know: it forwards a `SIGHUP`
+/// or `SIGTERM` addressed to it to the command and survives a `SIGINT`
+/// (Ctrl-C reaches the command through the terminal's foreground process
+/// group, which the command shares with this process; a second copy would
+/// turn one Ctrl-C into two). The command inherits this process's standard
+/// streams and environment, and each of `inherited_fds` at the descriptor
+/// number paired with it (the capture wrapper's loopback listener,
+/// MACSB-AREQ2); every other descriptor of this process is close-on-exec. A
+/// configuration with a root cannot run this way (`stand_in_command`
+/// refuses it).
+#[cfg(target_os = "macos")]
+pub(crate) async fn run_seatbelt_stand_in(
+    config: ah_macos_launcher::LauncherConfig,
+    inherited_fds: &[(std::os::fd::BorrowedFd<'_>, i32)],
+) -> Result<std::process::ExitStatus> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::process::CommandExt as _;
+    let mut command = ah_macos_launcher::stand_in_command(config)
         .context("failed to prepare the sandboxed command")?;
+    let mappings: Vec<(i32, i32)> =
+        inherited_fds.iter().map(|(fd, target)| (fd.as_raw_fd(), *target)).collect();
+    if !mappings.is_empty() {
+        // SAFETY: the closure runs in the forked child before `exec` and
+        // calls only async-signal-safe functions (`dup2`, `fcntl`); the
+        // descriptors it reads stay open in this process until the child
+        // has been spawned (the caller borrows them for this call).
+        unsafe {
+            command.pre_exec(move || {
+                for &(source, target) in &mappings {
+                    if source == target {
+                        let flags = libc::fcntl(target, libc::F_GETFD);
+                        if flags < 0
+                            || libc::fcntl(target, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0
+                        {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    } else if libc::dup2(source, target) < 0 {
+                        // `dup2` leaves the new descriptor without
+                        // close-on-exec, so the command inherits it.
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
     let mut child = tokio::process::Command::from(command)
         .spawn()
         .context("failed to spawn the sandboxed command")?;
@@ -6126,14 +6259,21 @@ async fn launch_locally(
     let status = child.wait().await.context("failed to wait for the sandboxed command");
     handle.close();
     let _ = forwarder.join();
-    let status = status?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!(
-            "Failed to execute command inside sandbox: the command ended with {status}"
-        ))
-    }
+    status
+}
+
+/// The exit code a stand-in launcher reports for its command's `status`: the
+/// command's own code, or `128 + N` for a command killed by signal `N`, the
+/// shell convention, as if the command had replaced the launcher. (The same
+/// rule as `ah_proc_contain::forward_signals::stand_in_exit_code`, which is
+/// built on Linux only.)
+#[cfg(target_os = "macos")]
+pub(crate) fn stand_in_exit_code(status: std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt as _;
+    status
+        .code()
+        .or_else(|| status.signal().map(|signal| 128 + signal))
+        .unwrap_or(1)
 }
 
 #[cfg(target_os = "macos")]
@@ -8842,9 +8982,11 @@ mod tests {
     /// its launch registered, by the rule every re-run site shares
     /// (`crate::agent::launch_wait::RerunOutcome`): the relaunched command's
     /// code or signal is the wait status the launch ends by, and only a stop
-    /// this launch was sent (and terminated the scope with) is a stop — the
-    /// relaunched copy dying by a signal of its own lost its execution and is
-    /// `interrupted` (NI-OD5), as the recorder reads the same death.
+    /// signal this launch was sent (and terminated the scope with) is a stop
+    /// — the relaunched copy dying by a signal of its own lost its execution
+    /// and is `interrupted` (NI-OD5), as the recorder reads the same death,
+    /// and so does a `SIGTERM` this launch was sent (a reboot or a logout,
+    /// NI-M7 (1)).
     ///
     /// @tag inbox-prioritization
     /// @tag unit
@@ -8877,11 +9019,20 @@ mod tests {
                 None,
                 AdoptedRunEnd::Interrupted,
             ),
+            // NI-M7 (1): a `SIGTERM` (a reboot, a logout) is a lost
+            // execution; the sandbox's `SIGQUIT` and a `SIGINT` are stops.
             (
                 RelaunchEnded::Stopped(libc::SIGTERM),
                 Some(libc::SIGTERM),
                 None,
                 Some(libc::SIGTERM),
+                AdoptedRunEnd::Interrupted,
+            ),
+            (
+                RelaunchEnded::Stopped(libc::SIGQUIT),
+                Some(libc::SIGQUIT),
+                None,
+                Some(libc::SIGQUIT),
                 AdoptedRunEnd::Stopped,
             ),
         ] {
@@ -10130,6 +10281,7 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn test_sandbox_workspace_agentharborfs() {
+        use ah_process_output::ReliableOutput;
         // Test the new --fs-provider and --agentharborfs-socket flags
         // This test exercises the end-to-end sandbox command with AgentHarborFS provider
         use std::process::Command;
@@ -10170,7 +10322,9 @@ mod tests {
             "agentharborfs test",
         ]);
 
-        let output = cmd.output().expect("Failed to run ah sandbox with agentharborfs command");
+        let output = cmd
+            .reliable_output()
+            .expect("Failed to run ah sandbox with agentharborfs command");
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -10221,8 +10375,9 @@ mod tests {
             "disable test",
         ]);
 
-        let output_disable =
-            cmd_disable.output().expect("Failed to run ah sandbox with disable command");
+        let output_disable = cmd_disable
+            .reliable_output()
+            .expect("Failed to run ah sandbox with disable command");
         let stdout_disable = String::from_utf8_lossy(&output_disable.stdout);
         let stderr_disable = String::from_utf8_lossy(&output_disable.stderr);
 

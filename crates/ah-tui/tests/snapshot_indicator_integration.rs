@@ -47,6 +47,7 @@
 //! AH_TEST_RESOURCE_GUARD=1 cargo test -p ah-tui --test snapshot_indicator_integration -- --nocapture
 //! ```
 
+use ah_process_output::ReliableOutput;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -155,8 +156,9 @@ enum WorkspaceBinarySourceScope {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InitialRecorderInput {
-    /// Inject bytes through `ah record --initial-input`, after the recorder has
-    /// spawned the child PTY. This reaches the agent TUI directly; outer viewer
+    /// Inject bytes through `ah record --initial-input`, once the agent's
+    /// prompt takes keys as typed (raw terminal, bracketed paste on); the
+    /// delay counts from then. This reaches the agent TUI directly; outer viewer
     /// keystrokes can be swallowed by the viewer path before they reach Claude.
     ChildPty { text: &'static str, delay_ms: u64 },
 }
@@ -550,7 +552,7 @@ fn require_binary_path(name: &str) -> anyhow::Result<PathBuf> {
 fn copilot_help_text(binary: &Path) -> anyhow::Result<String> {
     let output = std::process::Command::new(binary)
         .arg("--help")
-        .output()
+        .reliable_output()
         .with_context(|| format!("run `{}` --help", binary.display()))?;
 
     let mut text = String::new();
@@ -1028,6 +1030,11 @@ fn prompt_fragment_visible(screen: &str, prompt: &str) -> bool {
     let tail = words[words.len().saturating_sub(4)..].join(" ");
     screen.contains(&head) && screen.contains(&tail)
 }
+
+/// How long a typed initial prompt may stay unsubmitted before the harness
+/// sends one more submit key itself. Longer than every config's
+/// `AH_RECORD_INITIAL_INPUT_SUBMIT_DELAY_MS` (Claude's is 10 s).
+const INITIAL_PROMPT_FALLBACK_SUBMIT_AFTER: Duration = Duration::from_secs(15);
 
 fn screen_shows_unsubmitted_initial_prompt(screen: &str, prompt: &str) -> bool {
     // Zero recorded changes on the SessionViewer status bar (Session-Analytics
@@ -2394,6 +2401,8 @@ struct TestHarness {
     initial_prompt: Option<&'static str>,
     /// Whether the live-screen fallback submit has already been sent.
     initial_prompt_submit_retry_sent: bool,
+    /// When the prompt was first seen typed but not submitted.
+    initial_prompt_unsubmitted_since: Option<Instant>,
     /// Unique per-run snapshot trace log used by structural shim assertions.
     trace_log_path: Option<PathBuf>,
     /// Opt-in AHR path used by replay-based placement assertions.
@@ -2546,7 +2555,7 @@ impl TestHarness {
             .current_dir(&workspace)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .output()?;
+            .reliable_output()?;
         std::process::Command::new("git")
             .args([
                 "-c",
@@ -2561,7 +2570,7 @@ impl TestHarness {
             .current_dir(&workspace)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .output()?;
+            .reliable_output()?;
 
         // Create a notification socket path for expected event forwarding.
         // The mock proxy broadcasts tool_use blocks over this socket, and the
@@ -2865,6 +2874,7 @@ impl TestHarness {
             agent_name: snapshot_name.to_string(),
             initial_prompt: config.initial_recorder_input.is_some().then_some(config.test_prompt),
             initial_prompt_submit_retry_sent: false,
+            initial_prompt_unsubmitted_since: None,
             trace_log_path,
             recording_path,
             proxy_request_log,
@@ -3136,11 +3146,26 @@ impl TestHarness {
             return true;
         };
         if !screen_shows_unsubmitted_initial_prompt(screen, prompt) {
+            self.initial_prompt_unsubmitted_since = None;
+            return true;
+        }
+        // The recorder types the prompt and sends its own submit key
+        // (`--initial-input-submit-delay-ms`) after it; a fallback sent as
+        // soon as the prompt shows would race that key and hide whether it
+        // worked. Only a prompt left unsubmitted for a while gets one. The
+        // check cannot tell the composer from the transcript, so an agent
+        // still on its first turn (no tool has completed, no change is
+        // recorded) gets one too; an Enter on its empty composer does
+        // nothing.
+        let since = *self.initial_prompt_unsubmitted_since.get_or_insert_with(Instant::now);
+        if since.elapsed() < INITIAL_PROMPT_FALLBACK_SUBMIT_AFTER {
             return true;
         }
 
         eprintln!(
-            "Initial PTY prompt is still visible with zero snapshots; sending fallback submit"
+            "Initial PTY prompt is still visible with zero snapshots after {:?}; sending fallback submit. Screen:\n{}",
+            INITIAL_PROMPT_FALLBACK_SUBMIT_AFTER,
+            screen_prefix(screen, 2000)
         );
         self.initial_prompt_submit_retry_sent = true;
         match self.recorder.send("\r").await {

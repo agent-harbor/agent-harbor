@@ -20,6 +20,7 @@
 //! @tag cli
 //! @spec specs/Agent-Notification-Channel.md
 
+use ah_process_output::ReliableOutput;
 use std::fs::{File, metadata};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -219,7 +220,7 @@ impl Fixture {
     }
 
     fn run(&mut self, session: Option<&str>, args: &[&str]) -> std::process::Output {
-        let output = self.ah(session).args(args).output().expect("run ah");
+        let output = self.ah(session).args(args).reliable_output().expect("run ah");
         self.log.record(format!(
             "ah {args:?} (AH_SESSION_ID={session:?}) -> {:?}\nstdout:\n{}\nstderr:\n{}",
             output.status,

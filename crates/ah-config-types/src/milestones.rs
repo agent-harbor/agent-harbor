@@ -33,10 +33,45 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+/// Whether pending specification changes prevent milestone completion.
+///
+/// See `ah-lib/specs/Milestones-Files.md` § "Review Record". This policy does
+/// not change planning-time structural validity or complexity-to-tier selection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum SpecApprovalMode {
+    /// Every non-editorial entry must record an operator approval.
+    #[default]
+    Required,
+    /// Report pending entries while permitting completion.
+    Advisory,
+}
+
+// Configuration modes are strings. Derived unit-enum deserialization also
+// accepts externally tagged objects such as {"advisory": null}; those must not
+// select a completion policy through a typed view independently of its schema.
+impl<'de> Deserialize<'de> for SpecApprovalMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        match value.as_str() {
+            "required" => Ok(Self::Required),
+            "advisory" => Ok(Self::Advisory),
+            _ => Err(serde::de::Error::unknown_variant(
+                &value,
+                &["required", "advisory"],
+            )),
+        }
+    }
+}
+
 /// `[milestones]` — how milestone properties drive execution.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct MilestonesConfig {
+    /// Per-entry specification approval policy (required when absent).
+    #[serde(default)]
+    pub spec_approval: SpecApprovalMode,
+
     /// `:complexity:` value ⇒ tier name, as the operator defines it.
     ///
     /// Keys are matched case-insensitively (`Large` and `large` are the same
@@ -47,6 +82,58 @@ pub struct MilestonesConfig {
     /// `ah_rest_server::placement`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub complexity_tiers: BTreeMap<String, String>,
+}
+
+// Serde's derived struct visitor also accepts sequences. A config section is a
+// table/object, so `[]` must not silently select every default through a typed
+// view that is used independently of JSON Schema validation. Deserialize just
+// the map shape, retaining ordinary Serde enum/map errors and closed fields.
+impl<'de> Deserialize<'de> for MilestonesConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PolicyVisitor;
+        impl<'de> serde::de::Visitor<'de> for PolicyVisitor {
+            type Value = MilestonesConfig;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a milestone policy table")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut spec_approval = None;
+                let mut complexity_tiers = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "spec-approval" => {
+                            if spec_approval.is_some() {
+                                return Err(serde::de::Error::duplicate_field("spec-approval"));
+                            }
+                            spec_approval = Some(map.next_value()?);
+                        }
+                        "complexity-tiers" => {
+                            if complexity_tiers.is_some() {
+                                return Err(serde::de::Error::duplicate_field("complexity-tiers"));
+                            }
+                            complexity_tiers = Some(map.next_value()?);
+                        }
+                        _ => {
+                            return Err(serde::de::Error::unknown_field(
+                                &key,
+                                &["spec-approval", "complexity-tiers"],
+                            ));
+                        }
+                    }
+                }
+                Ok(MilestonesConfig {
+                    spec_approval: spec_approval.unwrap_or_default(),
+                    complexity_tiers: complexity_tiers.unwrap_or_default(),
+                })
+            }
+        }
+        deserializer.deserialize_map(PolicyVisitor)
+    }
 }
 
 impl MilestonesConfig {
@@ -76,6 +163,7 @@ mod tests {
     fn mapping(pairs: &[(&str, &str)]) -> MilestonesConfig {
         MilestonesConfig {
             complexity_tiers: pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            ..Default::default()
         }
     }
 

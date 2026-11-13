@@ -9,20 +9,24 @@
 #
 # Installation: brew install --cask agent-harbor/tap/agent-harbor
 #
+# Apple Silicon only (specs/Packaging.md, PKG-AREQ4): a release carries one
+# arm64 DMG, so the cask has one URL and one checksum and `depends_on arch:
+# :arm64`. scripts/stage-homebrew-tap-release-assets.sh replaces the
+# placeholder version and checksum. Keep any mention of other CPU names out of
+# this file: the channel probe reads the published cask for one.
+#
 # See: https://docs.brew.sh/Cask-Cookbook
 
 cask "agent-harbor" do
-  arch arm: "arm64", intel: "x86_64"
-
   version "0.0.0"
-  sha256 arm:   "0000000000000000000000000000000000000000000000000000000000000000",
-         intel: "0000000000000000000000000000000000000000000000000000000000000000"
+  sha256 "0000000000000000000000000000000000000000000000000000000000000000"
 
-  url "https://downloads.agent-harbor.com/macos/v#{version}/AgentHarbor-#{version}-#{arch}.dmg"
+  url "https://downloads.agent-harbor.com/macos/v#{version}/AgentHarbor-#{version}-arm64.dmg"
   name "Agent Harbor"
   desc "AI coding agent orchestration platform"
   homepage "https://agent-harbor.com"
 
+  depends_on arch: :arm64
   depends_on macos: ">= :sequoia"
 
   app "Agent Harbor.app"

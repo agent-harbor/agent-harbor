@@ -21,6 +21,7 @@
 
 #![cfg(target_os = "linux")]
 
+use ah_process_output::ReliableOutput;
 #[path = "common/oss_hub_harness.rs"]
 mod oss_hub_harness;
 
@@ -51,7 +52,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<()> {
         .current_dir(dir)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()
+        .reliable_output()
         .with_context(|| format!("spawn git {args:?}"))?;
     ensure!(
         output.status.success(),
@@ -234,7 +235,7 @@ impl Machine {
         let output = self
             .ah(&self.work)
             .args(args)
-            .output()
+            .reliable_output()
             .with_context(|| format!("run ah {args:?}"))?;
         log.record(format!(
             "ah {args:?}: {}\nstdout={}\nstderr={}",
@@ -1100,7 +1101,7 @@ fn run_timed(
     command.args(args);
     std::thread::spawn(move || {
         let started = Instant::now();
-        let output = command.output().context("run ah")?;
+        let output = command.reliable_output().context("run ah")?;
         Ok((output, started.elapsed()))
     })
 }

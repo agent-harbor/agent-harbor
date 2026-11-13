@@ -69,34 +69,10 @@ fn percent(key: &str, value: Option<u8>) -> Result<Option<u8>, SpendPolicyError>
     }
 }
 
-/// How subscription-backed traffic (Claude Pro/Max, ChatGPT Plus/Pro, Copilot,
-/// Cursor) counts toward USD caps. Authored as `subscription_accounting`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum SubscriptionAccountingMode {
-    /// Value tokens at API-equivalent prices (the default).
-    #[default]
-    ApiEquivalent,
-    /// Ignore USD caps for subscription accounts; enforce only window
-    /// utilization and token caps.
-    QuotaOnly,
-    /// Enforce both API-equivalent USD caps and subscription window caps.
-    Both,
-}
-
-/// What to do when a request uses a model that is absent from the price table
-/// while a USD cap is active. Authored as `unpriced_model_policy`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum UnpricedModelPolicy {
-    /// Refuse before the upstream send (fail-closed, the default).
-    #[default]
-    Refuse,
-    /// Admit only if a finite token cap is also active on the same scope.
-    AllowIfTokenCapped,
-}
+// The two enumerated modes are shared with the ledger and the enforcer, so
+// they are defined in `ah-domain-types` and re-exported here under the names
+// the configuration has always used.
+pub use ah_domain_types::spend::{SubscriptionAccountingMode, UnpricedModelPolicy};
 
 /// One rolling window's authored caps, shared by every scope that can carry
 /// them. Each field is optional: an absent key means "this layer does not set

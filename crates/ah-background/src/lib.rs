@@ -7,6 +7,8 @@
 //! dismissal behavior, and explicit measurement modes. Later M12 milestones add
 //! the form, tray, and Tier-2 RPC integration.
 
+#[cfg(target_os = "linux")]
+use ah_process_output::ReliableOutput;
 use std::{
     env,
     ffi::{OsStr, OsString},
@@ -3261,12 +3263,13 @@ fn app_handles_url(url: &str) -> bool {
     };
     Command::new("xdg-mime")
         .args(["query", "default", &format!("x-scheme-handler/{scheme}")])
-        .output()
+        .reliable_output()
         .is_ok_and(|output| output.status.success() && !output.stdout.trim_ascii().is_empty())
 }
 
 #[cfg(windows)]
 fn app_handles_url(url: &str) -> bool {
+    use ah_process_output::ReliableOutput;
     let Some((scheme, _)) = url.split_once(':') else {
         return false;
     };
@@ -3275,7 +3278,7 @@ fn app_handles_url(url: &str) -> bool {
     Command::new("reg")
         .args(["query", &format!("HKCR\\{scheme}"), "/v", "URL Protocol"])
         .creation_flags(CREATE_NO_WINDOW)
-        .output()
+        .reliable_output()
         .is_ok_and(|output| output.status.success())
 }
 
@@ -4881,7 +4884,10 @@ fn command_status_ok(command: &mut Command) -> bool {
 
 #[cfg(target_os = "linux")]
 fn run_qdbus<const N: usize>(args: [&str; N]) -> anyhow::Result<()> {
-    let output = Command::new("qdbus").args(args).output().context("failed to execute qdbus")?;
+    let output = Command::new("qdbus")
+        .args(args)
+        .reliable_output()
+        .context("failed to execute qdbus")?;
     if output.status.success() {
         return Ok(());
     }

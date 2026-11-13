@@ -25,6 +25,7 @@
 //!
 //! @tag session-sharing cli
 
+use ah_process_output::ReliableOutput;
 use std::path::PathBuf;
 
 use ah_cli::session_cmd::{SessionCommands, SessionJoinArgs};
@@ -239,7 +240,7 @@ fn remote_share_target_reports_unreachable_server() {
         .env("HOME", home.path())
         .env_remove("AH_REMOTE_SERVER")
         .env_remove("AH_REST_BASE_URL")
-        .output()
+        .reliable_output()
         .expect("run ah session join");
 
     assert!(

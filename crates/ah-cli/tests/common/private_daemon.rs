@@ -106,9 +106,10 @@ impl PrivateDaemon {
     }
 
     /// Point `command` at this namespace's daemon, and at the `ah` binary the
-    /// daemon launches its sessions with. Leaves `AH_DAEMON_DB_PATH` and `AH_BIN`
-    /// to the caller when it already chose them; otherwise pins the database
-    /// inside `home` and the binary to this build's `ah`.
+    /// daemon launches its sessions with. Leaves `AH_DAEMON_DB_PATH`, `AH_BIN`
+    /// and `XDG_STATE_HOME` to the caller when it already chose them; otherwise
+    /// pins the database and the state root inside `home` and the binary to
+    /// this build's `ah`.
     pub fn configure(&self, command: &mut Command) {
         for key in INHERITED_DAEMON_ENDPOINTS {
             command.env_remove(key);
@@ -117,9 +118,21 @@ impl PrivateDaemon {
         let _ = std::fs::create_dir_all(&sockets);
         let chosen =
             |name: &str| command.get_envs().any(|(key, value)| key == name && value.is_some());
-        let (pinned_database, pinned_bin) = (chosen("AH_DAEMON_DB_PATH"), chosen("AH_BIN"));
+        let (pinned_database, pinned_bin, pinned_state) = (
+            chosen("AH_DAEMON_DB_PATH"),
+            chosen("AH_BIN"),
+            chosen("XDG_STATE_HOME"),
+        );
         if !pinned_database {
             command.env("AH_DAEMON_DB_PATH", self.home.join("daemon.sqlite"));
+        }
+        // The daemon's enrollment reconciler keeps its registry under
+        // `$XDG_STATE_HOME/agent-harbor/enrollment-daemon` (else
+        // `~/.local/state/…`), which `AH_HOME` does not move.
+        if !pinned_state {
+            let state_home = self.home.join("xdg-state");
+            let _ = std::fs::create_dir_all(&state_home);
+            command.env("XDG_STATE_HOME", state_home);
         }
         // A case about WHICH `ah` runs names its own.
         if !pinned_bin {

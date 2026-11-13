@@ -7,6 +7,7 @@
 //! This implementation is based on the draft specification and may need updates
 //! as Ghostty's automation capabilities mature.
 
+use ah_process_output::ReliableOutput;
 use std::process::Command;
 
 use ah_mux_core::{
@@ -51,7 +52,7 @@ impl GhosttyMultiplexer {
     fn run_ghostty_command(&self, args: &[&str]) -> Result<String, MuxError> {
         let output = Command::new("ghostty")
             .args(args)
-            .output()
+            .reliable_output()
             .map_err(|e| MuxError::Other(format!("Failed to execute ghostty: {}", e)))?;
 
         if output.status.success() {
@@ -207,6 +208,7 @@ impl Multiplexer for GhosttyMultiplexer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
 
     /// Verifies that version() returns a valid version string when Ghostty is available.
     #[test]
@@ -218,7 +220,7 @@ mod tests {
         let version = mux.version();
 
         // If ghostty is installed, we should get a version
-        if std::process::Command::new("ghostty").arg("--version").output().is_ok() {
+        if std::process::Command::new("ghostty").arg("--version").reliable_output().is_ok() {
             assert!(
                 version.is_some(),
                 "version() should return Some when ghostty is available"

@@ -8,6 +8,8 @@
 
 #[cfg(target_os = "macos")]
 use ah_logging::test_utils::strip_ansi_codes;
+#[cfg(target_os = "linux")]
+use ah_process_output::ReliableOutput;
 // FuseHarness is now available on both Linux and macOS
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use fs_snapshots_test_harness::agentharborfs;
@@ -280,7 +282,7 @@ fn provider_core_behavior_agentharborfs() {
         )
         .env("AGENTHARBORFS_BACKSTORE_MATRIX", "inmemory")
         .env("AGENTHARBORFS_FUSE_ALLOW_OTHER", "0")
-        .output()
+        .reliable_output()
         .expect("failed to execute fs-snapshots harness provider-matrix agentharborfs scenario");
 
     assert!(
@@ -326,6 +328,7 @@ fn provider_core_behavior_agentharborfs() {
 #[serial_test::file_serial(agentharborfs_fuse)]
 #[test]
 fn provider_core_behavior_agentharborfs_fuse() {
+    use ah_process_output::ReliableOutput;
     // macFUSE does not support ioctl for FUSE filesystems, which is required for
     // the AgentHarborFS control plane. Skip this test until an alternative mechanism
     // (xattr-based or socket-based control) is implemented.
@@ -405,7 +408,7 @@ fn provider_core_behavior_agentharborfs_fuse() {
         .arg("--provider")
         .arg("agentharborfs")
         .env(agentharborfs::ENV_TRANSPORT, "fuse")
-        .output()
+        .reliable_output()
         .expect(
             "failed to execute fs-snapshots harness provider-matrix agentharborfs (FUSE) scenario",
         );

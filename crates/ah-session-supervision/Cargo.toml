@@ -13,6 +13,8 @@ repository.workspace = true
 ah-activation-store = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-local-db = { workspace = true }
+ah-process-output = { workspace = true }
+ah-recovery-capability = { workspace = true }
 anyhow = { workspace = true }
 orgize = "0.10.0-alpha.10"
 regex = "1"

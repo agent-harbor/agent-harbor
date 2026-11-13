@@ -38,6 +38,7 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #![allow(clippy::disallowed_methods)]
 
+use ah_process_output::ReliableOutput;
 use std::ffi::CString;
 use std::fs;
 use std::io::{Read, Write};
@@ -61,14 +62,14 @@ fn ptrace_scope() -> i32 {
 /// A musl-gcc that can produce a `-static-pie` ET_DYN, or `None`.
 fn find_musl_gcc() -> Option<String> {
     if let Ok(cc) = std::env::var("MUSL_CC") {
-        if Command::new(&cc).arg("--version").output().is_ok() {
+        if Command::new(&cc).arg("--version").reliable_output().is_ok() {
             return Some(cc);
         }
     }
     for cand in ["x86_64-unknown-linux-musl-gcc", "musl-gcc"] {
         if Command::new(cand)
             .arg("--version")
-            .output()
+            .reliable_output()
             .map(|o| o.status.success())
             .unwrap_or(false)
         {
@@ -78,14 +79,14 @@ fn find_musl_gcc() -> Option<String> {
     let out = Command::new("sh")
         .arg("-c")
         .arg("ls /nix/store/*x86_64-unknown-linux-musl-gcc-wrapper*/bin/x86_64-unknown-linux-musl-gcc 2>/dev/null")
-        .output()
+        .reliable_output()
         .ok()?;
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let p = line.trim();
         if !p.is_empty()
             && Command::new(p)
                 .arg("--version")
-                .output()
+                .reliable_output()
                 .map(|o| o.status.success())
                 .unwrap_or(false)
         {
@@ -117,7 +118,7 @@ fn build_shim(dir: &Path) -> Option<PathBuf> {
         .arg(csrc.join("agentharborfs_fs_client.c"))
         .arg(csrc.join("stackable_linux_bodypatch.c"))
         .arg(csrc.join("h1_freestanding.c"))
-        .output();
+        .reliable_output();
     match out {
         Ok(o) if o.status.success() => Some(so),
         Ok(o) => {
@@ -136,11 +137,11 @@ fn build_shim(dir: &Path) -> Option<PathBuf> {
 
 /// Assert the shim is zero-DT_NEEDED / zero-undefined-dynsym.
 fn assert_shim_self_contained(so: &Path) {
-    if let Ok(out) = Command::new("readelf").arg("-d").arg(so).output() {
+    if let Ok(out) = Command::new("readelf").arg("-d").arg(so).reliable_output() {
         let t = String::from_utf8_lossy(&out.stdout);
         assert!(!t.contains("(NEEDED)"), "H5 shim has DT_NEEDED:\n{t}");
     }
-    if let Ok(out) = Command::new("readelf").arg("--dyn-syms").arg(so).output() {
+    if let Ok(out) = Command::new("readelf").arg("--dyn-syms").arg(so).reliable_output() {
         let t = String::from_utf8_lossy(&out.stdout);
         let undef: Vec<&str> = t
             .lines()
@@ -159,7 +160,7 @@ fn compile_static_pie(musl: &str, src: &Path, bin: &Path) -> bool {
         .args(["-static-pie", "-fPIE", "-O0", "-fno-stack-protector", "-o"])
         .arg(bin)
         .arg(src)
-        .output();
+        .reliable_output();
     match out {
         Ok(o) if o.status.success() => true,
         Ok(o) => {

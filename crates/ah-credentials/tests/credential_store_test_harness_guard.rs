@@ -24,6 +24,7 @@
 //! real home because the guard it is proving never performs any filesystem
 //! I/O of its own (`storage_dir()` only computes a path).
 
+use ah_process_output::ReliableOutput;
 use std::path::Path;
 use std::process::Command;
 
@@ -65,7 +66,7 @@ fn run_probe(home: &Path, vars: &[(&str, &str)]) -> ProbeRun {
     for (key, value) in vars {
         command.env(key, value);
     }
-    let output = command.output().expect("spawn the CRED-AREQ10 test-harness probe");
+    let output = command.reliable_output().expect("spawn the CRED-AREQ10 test-harness probe");
     let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
     combined.push_str(&String::from_utf8_lossy(&output.stderr));
     ProbeRun {

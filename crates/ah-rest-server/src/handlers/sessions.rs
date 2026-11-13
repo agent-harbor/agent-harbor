@@ -789,20 +789,16 @@ impl MaterializedBranchSnapshotProvider {
     }
 }
 
+/// The agent type a branched session's history is forked for: the canonical
+/// agent type of `choice`'s software ([`CoreAgentType::from_software`]), when
+/// the production forker has a session writer for it
+/// (`ah_agents::register_production_session_writers`). Whether the child then
+/// resumes or replays is the recovery capability registry's answer
+/// (`ah_core::agent_restore_support`): `agy`, for one, has a writer for its
+/// transcript and is restored by prompt replay.
 pub(crate) fn native_fork_agent_type(choice: &AgentChoice) -> Option<CoreAgentType> {
-    match choice.agent.software {
-        AgentSoftware::Claude => Some(CoreAgentType::ClaudeCode),
-        AgentSoftware::Codex => Some(CoreAgentType::Codex),
-        AgentSoftware::Goose => Some(CoreAgentType::Goose),
-        AgentSoftware::Opencode => Some(CoreAgentType::OpenCode),
-        AgentSoftware::Grok => Some(CoreAgentType::Grok),
-        AgentSoftware::Gemini => Some(CoreAgentType::Gemini),
-        AgentSoftware::Qwen => Some(CoreAgentType::Qwen),
-        // `agy` cannot resume a fork; the forker writes its transcript and
-        // restores it by prompt replay (`ah_core::agent_restore_support`).
-        AgentSoftware::AntiGravity => Some(CoreAgentType::AntiGravity),
-        _ => None,
-    }
+    CoreAgentType::from_software(choice.agent.software)
+        .filter(ah_agents::session_writer_registry::has_production_session_writer)
 }
 
 /// The native session the forker seeded for a branched session.
@@ -1420,6 +1416,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::Participant(_) => "participant",
         SessionEvent::ContextInjection(_) => "context_injection",
         SessionEvent::LoginRequired(_) => "login_required",
+        SessionEvent::ApprovalRequired(_) => "approval_required",
         SessionEvent::LinkSpans(_) => "link_spans",
         SessionEvent::SessionWaitingForRateLimitReset(_) => "session_waiting_for_rate_limit_reset",
         SessionEvent::SessionRateLimitWaitCompleted(_) => "session_rate_limit_wait_completed",
@@ -1574,6 +1571,10 @@ fn event_label(event: &SessionEvent) -> String {
         SessionEvent::LoginRequired(event) => {
             let provider = String::from_utf8_lossy(&event.provider);
             format!("Login required: sign in to {}", provider.trim())
+        }
+        SessionEvent::ApprovalRequired(event) => {
+            let summary = String::from_utf8_lossy(&event.summary);
+            format!("Approval required: {}", summary.trim())
         }
         SessionEvent::LinkSpans(event) => {
             format!("Link spans: {} span(s)", event.spans.len())
@@ -1889,6 +1890,10 @@ impl LegacySessionEventSummary {
             SessionEvent::LoginRequired(login) => {
                 self.activity.awaiting_input_source =
                     Some(String::from_utf8_lossy(&login.request).into_owned());
+            }
+            SessionEvent::ApprovalRequired(approval) => {
+                self.activity.awaiting_input_source =
+                    Some(String::from_utf8_lossy(&approval.request).into_owned());
             }
             SessionEvent::SessionActivityObservation(observation)
                 if observation.name.as_slice() == ah_agent_activity::STATE_EVENT.as_bytes()
@@ -2451,6 +2456,26 @@ fn session_activity_for_status(
     activity
 }
 
+/// Whether the recording's latest status, `summary`, is the `interrupted` a
+/// recorder reports after an operator's stop the row holds (`persisted`
+/// `stopped` or `cancelled`), which must not relabel that stop.
+///
+/// A daemon that stops or cancels a session whose launch it signals writes
+/// the row before the recorder exits: `stopping`, then `stopped` or
+/// `cancelled`. The recorder reads the stop's `SIGTERM` as a lost execution,
+/// because it cannot tell it from a reboot's, so its `interrupted` lands in
+/// the recording after the row's end. The row's stop is the operator's
+/// (`specs/Session-Activity-States.md` § How an execution ends, decision 1).
+/// Both statuses are dormant: a resumed session's row reads `running` again,
+/// so a later loss of a resumed execution is not hidden by this.
+fn summary_interrupted_echoes_an_operators_stop(
+    persisted: &SessionStatus,
+    summary: Option<&SessionStatus>,
+) -> bool {
+    matches!(persisted, SessionStatus::Stopped | SessionStatus::Cancelled)
+        && summary == Some(&SessionStatus::Interrupted)
+}
+
 fn reconcile_session_with_event_summary(
     session: &mut Session,
     summary: &LegacySessionEventSummary,
@@ -2496,7 +2521,8 @@ fn reconcile_session_with_event_summary_and_recorders(
     let summary_status_is_newer_than_persisted_terminal = persisted_status_was_terminal
         && summary
             .status_at
-            .is_some_and(|status_at| session.ended_at.is_none_or(|ended_at| status_at > ended_at));
+            .is_some_and(|status_at| session.ended_at.is_none_or(|ended_at| status_at > ended_at))
+        && !summary_interrupted_echoes_an_operators_stop(&session.status, summary.status.as_ref());
     let mut adopted_summary_status = false;
     if !persisted_status_was_terminal || summary_status_is_newer_than_persisted_terminal {
         if let Some(status) = summary.status.clone() {
@@ -2832,7 +2858,8 @@ fn select_live_codex_session_file(
 
 #[cfg(not(target_os = "linux"))]
 fn session_has_live_agent_record_process_impl(session_id: &str) -> bool {
-    let Ok(output) = Command::new("ps").args(["-axo", "command="]).output() else {
+    use ah_process_output::ReliableOutput;
+    let Ok(output) = Command::new("ps").args(["-axo", "command="]).reliable_output() else {
         return false;
     };
     if !output.status.success() {
@@ -2847,7 +2874,8 @@ fn session_has_live_agent_record_process_impl(session_id: &str) -> bool {
 
 #[cfg(not(target_os = "linux"))]
 fn live_agent_record_out_file_impl(session_id: &str) -> Option<PathBuf> {
-    let Ok(output) = Command::new("ps").args(["-axo", "command="]).output() else {
+    use ah_process_output::ReliableOutput;
+    let Ok(output) = Command::new("ps").args(["-axo", "command="]).reliable_output() else {
         return None;
     };
     if !output.status.success() {
@@ -2862,7 +2890,8 @@ fn live_agent_record_out_file_impl(session_id: &str) -> Option<PathBuf> {
 
 #[cfg(not(target_os = "linux"))]
 fn live_agent_record_session_ids_impl() -> HashSet<String> {
-    let Ok(output) = Command::new("ps").args(["-axo", "command="]).output() else {
+    use ah_process_output::ReliableOutput;
+    let Ok(output) = Command::new("ps").args(["-axo", "command="]).reliable_output() else {
         return HashSet::new();
     };
     if !output.status.success() {
@@ -17042,6 +17071,47 @@ mod tests {
                 "{status:?}"
             );
             assert_eq!(session.activity.awaiting_input, awaiting, "{status:?}");
+        }
+    }
+
+    /// NI-M7 (1): the daemon's stop of a session whose launch it signals
+    /// writes the row `stopped` (or `cancelled`) before the recorder exits;
+    /// the recorder reads the `SIGTERM` as a lost execution and records
+    /// `interrupted` after the row's end. The session view keeps the
+    /// operator's stop. A newer `interrupted` still decides over a row that
+    /// reads an outcome (a stale row), and over a running one.
+    ///
+    /// @tag session-lifecycle
+    /// @tag unit
+    /// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_ni_m7_1_a_recorders_interrupted_does_not_relabel_an_operators_stop() {
+        let start = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let row_end = DateTime::from_timestamp(1_800_000_010, 0).unwrap();
+        let events = [
+            SessionEvent::status(SessionStatus::Running, 1_800_000_001_000),
+            SessionEvent::status(SessionStatus::Interrupted, 1_800_000_011_000),
+        ];
+        for (row, expected) in [
+            (SessionStatus::Stopped, SessionStatus::Stopped),
+            (SessionStatus::Cancelled, SessionStatus::Cancelled),
+            (SessionStatus::Completed, SessionStatus::Interrupted),
+            (SessionStatus::Running, SessionStatus::Interrupted),
+        ] {
+            let mut session = test_session("stopped-by-operator", row.clone(), start);
+            if row.is_terminal() {
+                session.ended_at = Some(row_end);
+            }
+            reconcile_session_with_event_summary(
+                &mut session,
+                &legacy_session_summary_from_events(&events),
+                AgentConfigAuthority::Persisted,
+            );
+            assert_eq!(session.status, expected, "a row reading {row:?}");
+            if row.is_terminal() && expected == row {
+                assert_eq!(session.ended_at, Some(row_end), "{row:?} keeps its end");
+            }
         }
     }
 

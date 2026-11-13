@@ -53,8 +53,9 @@ fn ptrace_scope() -> i32 {
 
 /// A musl-gcc that can produce a static-pie aarch64 ELF, or `None`.
 fn find_musl_gcc() -> Option<String> {
+    use ah_process_output::ReliableOutput;
     if let Ok(cc) = std::env::var("MUSL_CC") {
-        if Command::new(&cc).arg("--version").output().is_ok() {
+        if Command::new(&cc).arg("--version").reliable_output().is_ok() {
             return Some(cc);
         }
     }
@@ -65,7 +66,7 @@ fn find_musl_gcc() -> Option<String> {
     ] {
         if Command::new(cand)
             .arg("--version")
-            .output()
+            .reliable_output()
             .map(|o| o.status.success())
             .unwrap_or(false)
         {
@@ -77,6 +78,7 @@ fn find_musl_gcc() -> Option<String> {
 
 /// Resolve a real `echo` binary path.
 fn echo_path() -> String {
+    use ah_process_output::ReliableOutput;
     for cand in [
         "/bin/echo",
         "/usr/bin/echo",
@@ -86,7 +88,7 @@ fn echo_path() -> String {
             return cand.to_string();
         }
     }
-    if let Ok(o) = Command::new("sh").arg("-c").arg("command -v echo").output() {
+    if let Ok(o) = Command::new("sh").arg("-c").arg("command -v echo").reliable_output() {
         let p = String::from_utf8_lossy(&o.stdout).trim().to_string();
         if !p.is_empty() && Path::new(&p).exists() {
             return p;
@@ -96,7 +98,8 @@ fn echo_path() -> String {
 }
 
 fn assert_static_pie(bin: &Path) {
-    if let Ok(out) = Command::new("readelf").arg("-l").arg(bin).output() {
+    use ah_process_output::ReliableOutput;
+    if let Ok(out) = Command::new("readelf").arg("-l").arg(bin).reliable_output() {
         let t = String::from_utf8_lossy(&out.stdout);
         assert!(
             !t.contains("INTERP"),
@@ -111,6 +114,7 @@ fn assert_static_pie(bin: &Path) {
 /// `AH_HYBRID_SHIM_SO`; the h3_backstop provides `ah_h3_arm_req` + the untraced
 /// `svc #0; ret` gadget the F3 rewrite runs the routed exec from.
 fn build_shim(dir: &Path) -> Option<PathBuf> {
+    use ah_process_output::ReliableOutput;
     let csrc = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("csrc");
     let so = dir.join("libah_a5c2_shim.so");
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
@@ -131,7 +135,7 @@ fn build_shim(dir: &Path) -> Option<PathBuf> {
         .arg(csrc.join("stackable_linux_bodypatch_aarch64.c"))
         .arg(csrc.join("h3_backstop_aarch64.c"))
         .arg(csrc.join("h1_freestanding.c"))
-        .output();
+        .reliable_output();
     match out {
         Ok(o) if o.status.success() => Some(so),
         Ok(o) => {
@@ -150,11 +154,12 @@ fn build_shim(dir: &Path) -> Option<PathBuf> {
 
 /// Assert the shim is a zero-DT_NEEDED / zero-undefined-dynsym ET_DYN.
 fn assert_shim_self_contained(so: &Path) {
-    if let Ok(out) = Command::new("readelf").arg("-d").arg(so).output() {
+    use ah_process_output::ReliableOutput;
+    if let Ok(out) = Command::new("readelf").arg("-d").arg(so).reliable_output() {
         let t = String::from_utf8_lossy(&out.stdout);
         assert!(!t.contains("(NEEDED)"), "aarch64 shim has DT_NEEDED:\n{t}");
     }
-    if let Ok(out) = Command::new("readelf").arg("--dyn-syms").arg(so).output() {
+    if let Ok(out) = Command::new("readelf").arg("--dyn-syms").arg(so).reliable_output() {
         let t = String::from_utf8_lossy(&out.stdout);
         let undef: Vec<&str> = t
             .lines()
@@ -235,6 +240,7 @@ fn build_exec_fixture_with_env(
     echo: &str,
     env_pairs: &[(&str, &str)],
 ) -> Option<PathBuf> {
+    use ah_process_output::ReliableOutput;
     let src = dir.join("a5c2_exec_env_fixture.c");
     let bin = dir.join("a5c2_exec_env_fixture");
     let env_inits: String =
@@ -271,7 +277,7 @@ int main(void){{
         .args(["-static-pie", "-fPIE", "-O0", "-fno-stack-protector", "-o"])
         .arg(&bin)
         .arg(&src)
-        .output();
+        .reliable_output();
     match out {
         Ok(o) if o.status.success() => Some(bin),
         Ok(o) => {
@@ -452,6 +458,7 @@ fn f3_user_notif_backstop_rewrites_unpatched_execve_aarch64() {
 /// notifier's prefix check + redirect can act on it. The openat/write/close
 /// sites use the classified `movz x8,#<nr>; svc #0` shape, LEFT UNPATCHED.
 fn build_openat_fixture(dir: &Path, musl: &str, target: &str) -> Option<PathBuf> {
+    use ah_process_output::ReliableOutput;
     let src = dir.join("f2_openat_fixture.c");
     let bin = dir.join("f2_openat_fixture");
     // O_WRONLY|O_CREAT|O_TRUNC = 0x1 | 0x40 | 0x200 = 0x241; mode 0644.
@@ -502,7 +509,7 @@ int main(void){{
         .args(["-static-pie", "-fPIE", "-O0", "-fno-stack-protector", "-o"])
         .arg(&bin)
         .arg(&src)
-        .output();
+        .reliable_output();
     match out {
         Ok(o) if o.status.success() => Some(bin),
         Ok(o) => {

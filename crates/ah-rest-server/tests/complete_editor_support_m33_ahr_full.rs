@@ -12,6 +12,7 @@
 // the WinFSP port does not yet cover it, so this suite is gated off on Windows.
 #![cfg(not(target_os = "windows"))]
 
+use ah_process_output::ReliableOutput;
 use std::{
     collections::BTreeSet,
     fs::{self, File, metadata},
@@ -129,7 +130,7 @@ async fn wait_for_health(base_url: &str) {
 }
 
 fn run_git(workspace: &Path, args: &[&str]) -> anyhow::Result<()> {
-    let output = Command::new("git").arg("-C").arg(workspace).args(args).output()?;
+    let output = Command::new("git").arg("-C").arg(workspace).args(args).reliable_output()?;
     anyhow::ensure!(
         output.status.success(),
         "git {:?} failed: {}",

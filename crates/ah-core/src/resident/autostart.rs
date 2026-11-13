@@ -40,6 +40,7 @@
 //! * launchctl(1) `print-disabled` — <https://ss64.com/mac/launchctl.html>
 //! * Run and RunOnce registry keys — <https://learn.microsoft.com/windows/win32/setupapi/run-and-runonce-registry-keys>
 
+use ah_process_output::ReliableOutput;
 use std::{
     env, fs,
     path::{Component, Path, PathBuf},
@@ -784,7 +785,7 @@ impl CommandRunner for SystemCommandRunner {
     fn capture(&self, command: &CommandSpec) -> anyhow::Result<CommandOutput> {
         let output = Command::new(&command.program)
             .args(&command.args)
-            .output()
+            .reliable_output()
             .with_context(|| format!("failed to execute {}", command.rendered()))?;
         Ok(CommandOutput {
             code: output.status.code(),

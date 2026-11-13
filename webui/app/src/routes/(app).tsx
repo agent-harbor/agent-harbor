@@ -11,6 +11,7 @@ import { AppFrame } from '../components/layout/AppFrame';
 import { HostedAuthGate } from '../components/platform/HostedAuthGate';
 import { InboxProvider } from '../contexts/InboxContext';
 import { apiClient } from '../lib/api';
+import { createWorkspaceAndApplyTemplate } from '../viewmodel/workspace-template-submit';
 import type {
   LoadTemplates,
   SubmitWorkspaceTemplate,
@@ -21,19 +22,13 @@ const loadTemplates: LoadTemplates = () => apiClient.listWorkspaceTemplates();
 
 /**
  * Submitting the New Workspace dialog creates the workspace record
- * (`POST /api/v1/workspaces`, name only). Applying the template — writing
- * `.agents/workspace.toml`, the directory skeleton and the schedules — is
- * `ah workspace init --template`, which works on a checkout; no server
- * endpoint applies a template, so the dialog hands the operator that exact
- * command instead of pretending the server did it.
+ * (`POST /api/v1/workspaces`) and asks the server to apply the template to it
+ * (`POST /api/v1/workspaces/{id}/template`). The server applies only to a
+ * checkout it hosts, so a refusal is reported with the CLI command instead
+ * (see `createWorkspaceAndApplyTemplate`).
  */
-const submitTemplate: SubmitWorkspaceTemplate = async request => {
-  const workspace = await apiClient.createWorkspace({ name: request.name });
-  return {
-    workspaceId: workspace.id,
-    notice: `Workspace "${workspace.name}" (${workspace.id}) was created. The ${request.template} template is applied from a checkout by the CLI; the server does not apply templates.`,
-  };
-};
+const submitTemplate: SubmitWorkspaceTemplate = request =>
+  createWorkspaceAndApplyTemplate(apiClient, request);
 
 /**
  * The task details page carries its own top bar (the menu, the priority light,

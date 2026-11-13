@@ -31,7 +31,7 @@ pub struct InboxListArgs {
     #[arg(long, value_name = "STATUS")]
     pub status: Option<String>,
     /// Only items of this kind (repeatable): blocked_question, ended_turn,
-    /// permission_gate, login_request, async_feedback
+    /// permission_gate, login_request, approval_request, async_feedback
     #[arg(long, value_name = "KIND", value_parser = parse_kind)]
     pub kind: Vec<InboxItemKind>,
 }
@@ -40,7 +40,7 @@ fn parse_kind(value: &str) -> Result<InboxItemKind, String> {
     serde_json::from_value(serde_json::Value::String(value.to_string())).map_err(|_| {
         format!(
             "unknown inbox item kind {value:?}: expected blocked_question, ended_turn, \
-             permission_gate, login_request or async_feedback"
+             permission_gate, login_request, approval_request or async_feedback"
         )
     })
 }
@@ -120,6 +120,7 @@ fn kind_label(kind: InboxItemKind) -> &'static str {
         InboxItemKind::EndedTurn => "turn ended",
         InboxItemKind::PermissionGate => "permission",
         InboxItemKind::LoginRequest => "login",
+        InboxItemKind::ApprovalRequest => "approval",
         InboxItemKind::AsyncFeedback => "feedback",
     }
 }

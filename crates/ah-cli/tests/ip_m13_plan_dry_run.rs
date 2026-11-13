@@ -24,9 +24,16 @@ use assert_cmd::prelude::*;
 use std::process::Command;
 use tempfile::TempDir;
 
-/// Get a handle to the `ah` binary built by the workspace.
-fn ah_bin() -> Command {
-    Command::new(assert_cmd::cargo::cargo_bin!("ah"))
+#[path = "common/user_profile.rs"]
+mod user_profile;
+
+/// Get a handle to the `ah` binary built by the workspace, with the per-user
+/// locations it resolves (its log among them) inside the test's directory
+/// `dir`.
+fn ah_bin(dir: &std::path::Path) -> Command {
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin!("ah"));
+    command.envs(user_profile::user_profile_env(&dir.join("profile")));
+    command
 }
 
 /// Expected inferred basename for the fixture goal "Add foo bar baz to
@@ -42,7 +49,7 @@ fn ip_m13_plan_dry_run_parses_and_infers_path() {
     let directory = tmp.path().join("specs").join("Public");
     std::fs::create_dir_all(&directory).expect("mkdir -p specs/Public");
 
-    let mut cmd = ah_bin();
+    let mut cmd = ah_bin(tmp.path());
     cmd.args(["plan", "--iterations=auto", "--dry-run", "--directory"]);
     cmd.arg(&directory);
     cmd.arg(FIXTURE_GOAL);
@@ -77,7 +84,7 @@ fn ip_m13_plan_dry_run_default_iteration_mode_is_auto() {
     let directory = tmp.path().join("specs").join("Public");
     std::fs::create_dir_all(&directory).expect("mkdir -p specs/Public");
 
-    let mut cmd = ah_bin();
+    let mut cmd = ah_bin(tmp.path());
     cmd.args(["plan", "--dry-run", "--directory"]);
     cmd.arg(&directory);
     cmd.arg("Implement zero-downtime migrations");
@@ -111,7 +118,7 @@ fn ip_m13_plan_dry_run_prints_substituted_prompt() {
     let directory = tmp.path().join("specs").join("Public");
     std::fs::create_dir_all(&directory).expect("mkdir -p specs/Public");
 
-    let mut cmd = ah_bin();
+    let mut cmd = ah_bin(tmp.path());
     cmd.args(["plan", "--iterations=3", "--dry-run", "--directory"]);
     cmd.arg(&directory);
     cmd.arg("--related-spec");
@@ -180,7 +187,7 @@ fn ip_m13_plan_dry_run_iterations_one_parses_as_single() {
     let directory = tmp.path().join("specs").join("Public");
     std::fs::create_dir_all(&directory).expect("mkdir -p specs/Public");
 
-    let mut cmd = ah_bin();
+    let mut cmd = ah_bin(tmp.path());
     cmd.args(["plan", "--iterations=1", "--dry-run", "--directory"]);
     cmd.arg(&directory);
     cmd.arg("Add foo");

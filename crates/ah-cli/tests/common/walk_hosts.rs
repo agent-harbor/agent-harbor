@@ -28,6 +28,7 @@
 
 #![allow(dead_code)]
 
+use ah_process_output::ReliableOutput;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -450,7 +451,7 @@ impl RemoteHost {
             // and local word-splitting cannot reinterpret it.
             .arg(script)
             .stdin(Stdio::null())
-            .output()
+            .reliable_output()
             .with_context(|| format!("ssh to host {}", self.label))?;
         Ok(HostOutput {
             code: output.status.code(),

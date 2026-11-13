@@ -1,0 +1,38 @@
+#+TITLE: ah-rest-server hosted_boot_pg tests fail with PlatformMigration after the first test of a run
+
+* Issue
+  :PROPERTIES:
+  :status: filed
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ c2c40253f22
+  :area: crates/ah-rest-server/tests/hosted_boot_pg.rs, crates/ah-migrate (shared crypto executor posture)
+  :END:
+
+* Observed
+
+  On a clean checkout of =origin/agents= (c2c40253f22), run with
+  =just test-rust-package-focused ah-rest-server -j1 rest_server_ test_real_hosted=,
+  =14 tests run: 0 passed, 14 failed=. Each failure reads
+  =product/platform one-shot preparation must succeed: PlatformMigration=.
+  With a temporary eprintln in =platform_migration_failure= the cause was
+  =signed organization-context posture is unsafe: shared crypto executor role
+  privileges or membership drifted=. A single test of the group passes alone.
+  Not investigated further.
+
+* Expected
+
+  Not investigated. The fixture's own comment
+  (=aborted_hosted_fixture_does_not_poison_the_shared_crypto_executor=) says
+  one failing fixture makes every later hosted test fail the same way, so the
+  first failure in a run is the one to find.
+
+* Evidence
+
+  Reproduced on the clean worktree
+  =/home/zahary/ah/fixes/acq-email/agent-harbor-wt-aq1-clean= (origin/agents),
+  command above. The run was made under the command-trace LD_PRELOAD shim; a
+  run without it was not made.
+
+* Related
+
+  None.

@@ -16,11 +16,23 @@
 //!   3. `ah review <id>` closes on pass and refuses on failure — the outer
 //!      loop's single close step — using the same gate.
 
-use std::path::PathBuf;
+use ah_process_output::ReliableOutput;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+#[path = "common/user_profile.rs"]
+mod user_profile;
 
 fn ah_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ah"))
+}
+
+/// `ah`, with the per-user locations it resolves (its log among them) inside
+/// the test's directory `dir`.
+fn ah_command(dir: &Path) -> Command {
+    let mut command = Command::new(ah_bin());
+    command.envs(user_profile::user_profile_env(&dir.join("profile")));
+    command
 }
 
 /// A two-milestone fixture: M1 is fully done (all deliverables `[x]`, tests
@@ -117,7 +129,7 @@ fn agentic_dry_run_renders_driver_prompt_pointed_at_file() {
     // at the temp fixture.
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
 
-    let out = Command::new(ah_bin())
+    let out = ah_command(tmp.path())
         .args([
             "implement",
             "--loop=agentic",
@@ -131,7 +143,7 @@ fn agentic_dry_run_renders_driver_prompt_pointed_at_file() {
             "in-place",
         ])
         .current_dir(&repo_root)
-        .output()
+        .reliable_output()
         .expect("run ah implement");
 
     assert!(
@@ -158,19 +170,19 @@ fn milestone_complete_gate_blocks_incomplete_and_closes_complete() {
     let file = write_fixture(tmp.path());
 
     // M2 is unfinished — the gate must refuse and leave status unchanged.
-    let out = Command::new(ah_bin())
+    let out = ah_command(tmp.path())
         .args(["milestone", "complete", "M2", file.to_str().unwrap()])
         .current_dir(tmp.path())
-        .output()
+        .reliable_output()
         .unwrap();
     assert!(!out.status.success(), "gate must refuse to close M2");
     assert_eq!(status_of(&file, "M2"), "planned", "M2 status unchanged");
 
     // M1 is complete — the gate closes it (flips :status: to completed).
-    let out = Command::new(ah_bin())
+    let out = ah_command(tmp.path())
         .args(["milestone", "complete", "M1", file.to_str().unwrap()])
         .current_dir(tmp.path())
-        .output()
+        .reliable_output()
         .unwrap();
     assert!(
         out.status.success(),
@@ -257,10 +269,10 @@ fn agentic_loop_completes_fixture() {
     // Drive the campaign the way the agentic loop would: for each milestone in
     // dependency order, review → close via the gate. No `:status:` hand-edits.
     for id in ["M1", "M2"] {
-        let out = Command::new(ah_bin())
+        let out = ah_command(tmp.path())
             .args(["review", "milestone", id, file.to_str().unwrap()])
             .current_dir(tmp.path())
-            .output()
+            .reliable_output()
             .unwrap();
         assert!(
             out.status.success(),
@@ -285,19 +297,19 @@ fn review_milestone_closes_on_pass_and_refuses_on_failure() {
     let file = write_fixture(tmp.path());
 
     // `ah review milestone M2` must refuse (unfinished) and leave status alone.
-    let out = Command::new(ah_bin())
+    let out = ah_command(tmp.path())
         .args(["review", "milestone", "M2", file.to_str().unwrap()])
         .current_dir(tmp.path())
-        .output()
+        .reliable_output()
         .unwrap();
     assert!(!out.status.success(), "review must refuse to close M2");
     assert_eq!(status_of(&file, "M2"), "planned");
 
     // `ah review milestone M1` passes the gate and closes M1.
-    let out = Command::new(ah_bin())
+    let out = ah_command(tmp.path())
         .args(["review", "milestone", "M1", file.to_str().unwrap()])
         .current_dir(tmp.path())
-        .output()
+        .reliable_output()
         .unwrap();
     assert!(
         out.status.success(),

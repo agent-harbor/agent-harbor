@@ -16,6 +16,7 @@ remote = ["reqwest"]
 
 [dependencies]
 ah-domain-types = { path = "../ah-domain-types" }
+ah-process-output = { workspace = true }
 ah-repo = { path = "../ah-repo" }
 ah-starting-point = { path = "../ah-starting-point" }
 anyhow = { workspace = true }

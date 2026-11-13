@@ -16,6 +16,7 @@ default = []
 [dependencies]
 agentharborfs-core = { workspace = true }
 agentharborfs-proto = { workspace = true }
+ah-process-output = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 dirs = { workspace = true }

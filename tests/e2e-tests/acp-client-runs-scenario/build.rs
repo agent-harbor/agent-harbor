@@ -35,8 +35,12 @@ use std::path::{Path, PathBuf};
 #[path = "src/install_version.rs"]
 mod install_version;
 
+#[path = "src/resume_cells.rs"]
+mod resume_cells;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/resume_cells.rs");
     println!("cargo:rerun-if-env-changed=AH_INSTALLED_CLAUDE_CODE_VERSIONS");
     println!("cargo:rerun-if-env-changed=AH_INSTALLED_CODEX_VERSIONS");
     println!("cargo:rerun-if-env-changed=AH_INSTALLED_OPENCODE_VERSIONS");
@@ -215,109 +219,28 @@ fn main() {
         },
     );
 
-    // M7 resume arm — same discovery, different test bodies.
-    write_matrix(
-        &out_dir,
-        "claude_code_resume_matrix.rs",
-        Matrix {
-            tool_ident: "claude_code",
-            env_var: "AH_INSTALLED_CLAUDE_CODE_VERSIONS",
-            per_install_fn: "run_resume_from_ahr_claude_code_for_install",
-            fallback_fn: "run_resume_from_ahr_claude_code_via_which",
-            top_level_test_prefix: "resume_from_ahr_claude_code",
-            installs: &claude_code_installs,
-        },
-    );
-
-    write_matrix(
-        &out_dir,
-        "codex_resume_matrix.rs",
-        Matrix {
-            tool_ident: "codex",
-            env_var: "AH_INSTALLED_CODEX_VERSIONS",
-            per_install_fn: "run_resume_from_ahr_codex_for_install",
-            fallback_fn: "run_resume_from_ahr_codex_via_which",
-            top_level_test_prefix: "resume_from_ahr_codex",
-            installs: &codex_installs,
-        },
-    );
-
-    // Agent-Session-Scheme-Support SW1 — goose resume arm. Goose synthesizes a
-    // native SQLite `sessions.db` from an AHR via `GooseSessionWriter` and a real
-    // goose binary resumes from it (one sub-test per installed version, mirroring
-    // the claude/codex resume arms).
-    write_matrix(
-        &out_dir,
-        "goose_resume_matrix.rs",
-        Matrix {
-            tool_ident: "goose",
-            env_var: "AH_INSTALLED_GOOSE_VERSIONS",
-            per_install_fn: "run_resume_from_ahr_goose_for_install",
-            fallback_fn: "run_resume_from_ahr_goose_via_which",
-            top_level_test_prefix: "resume_from_ahr_goose",
-            installs: &goose_installs,
-        },
-    );
-
-    // Agent-Session-Scheme-Support SW2 — opencode resume arm. OpenCode
-    // synthesizes a native SQLite `opencode.db` from an AHR via
-    // `OpenCodeSessionWriter` (schema-templated off the exact installed binary)
-    // and a real opencode binary resumes from it (one sub-test per installed
-    // version, mirroring the goose/claude/codex resume arms).
-    write_matrix(
-        &out_dir,
-        "opencode_resume_matrix.rs",
-        Matrix {
-            tool_ident: "opencode",
-            env_var: "AH_INSTALLED_OPENCODE_VERSIONS",
-            per_install_fn: "run_resume_from_ahr_opencode_for_install",
-            fallback_fn: "run_resume_from_ahr_opencode_via_which",
-            top_level_test_prefix: "resume_from_ahr_opencode",
-            installs: &opencode_installs,
-        },
-    );
-
-    // Agent-Session-Scheme-Support SW3 — gemini resume arm. Gemini synthesizes a
-    // native auto-session (`ConversationRecord` JSONL) from an AHR via
-    // `GeminiSessionWriter` and a real gemini binary resumes from it
-    // non-interactively via `--resume <session-id>` after registering the
-    // project-scoped chats directory (one sub-test per installed version,
-    // mirroring the goose/opencode resume arms). Replaces the M8
-    // `resume_from_ahr_gemini_gap`.
-    write_matrix(
-        &out_dir,
-        "gemini_resume_matrix.rs",
-        Matrix {
-            tool_ident: "gemini",
-            env_var: "AH_INSTALLED_GEMINI_VERSIONS",
-            per_install_fn: "run_resume_from_ahr_gemini_for_install",
-            fallback_fn: "run_resume_from_ahr_gemini_via_which",
-            top_level_test_prefix: "resume_from_ahr_gemini",
-            installs: &gemini_installs,
-        },
-    );
-
-    // Agent-Session-Scheme-Support SW4 — qwen resume arm. STEP-0 empirically
-    // found qwen (a Gemini CLI fork) DIVERGED from gemini: it persists a
-    // claude-code-style parentUuid JSONL at
-    // `~/.qwen/projects/<sanitize(cwd)>/chats/<sessionId>.jsonl` and resumes BY
-    // SESSION ID via `qwen -r <sessionId>` (NOT gemini's `--session-file`).
-    // `QwenSessionWriter` synthesizes that record log from an AHR and a real qwen
-    // binary resumes from it (one sub-test per installed version, mirroring the
-    // goose/opencode/gemini resume arms). Replaces the M8
-    // `resume_from_ahr_qwen_gap`.
-    write_matrix(
-        &out_dir,
-        "qwen_resume_matrix.rs",
-        Matrix {
-            tool_ident: "qwen",
-            env_var: "AH_INSTALLED_QWEN_VERSIONS",
-            per_install_fn: "run_resume_from_ahr_qwen_for_install",
-            fallback_fn: "run_resume_from_ahr_qwen_via_which",
-            top_level_test_prefix: "resume_from_ahr_qwen",
-            installs: &qwen_installs,
-        },
-    );
+    // M7 resume arm — same discovery, different test bodies. The cells are
+    // the recovery capability registry's native resume targets
+    // (`src/resume_cells.rs`): claude-code and codex (M7), goose (SW1),
+    // opencode (SW2), gemini (SW3, `--resume <session-id>`), qwen (SW4,
+    // `-r <sessionId>`), and every agent the registry adds, each with one
+    // sub-test per installed version.
+    let cells = resume_cells::resume_cells().unwrap_or_else(|error| panic!("{error}"));
+    for cell in &cells {
+        let installs = parse_installs(cell.env_var, cell.install_slug);
+        write_matrix(
+            &out_dir,
+            &format!("{}_resume_matrix.rs", cell.tool_ident),
+            Matrix {
+                tool_ident: cell.tool_ident,
+                env_var: cell.env_var,
+                per_install_fn: &format!("run_resume_from_ahr_{}_for_install", cell.tool_ident),
+                fallback_fn: &format!("run_resume_from_ahr_{}_via_which", cell.tool_ident),
+                top_level_test_prefix: &format!("resume_from_ahr_{}", cell.tool_ident),
+                installs: &installs,
+            },
+        );
+    }
 
     // Agent-Test-Matrix-Completion M8 — native-TUI question matrix, LATEST
     // installed version only. Unlike the record/resume arms (one sub-test per

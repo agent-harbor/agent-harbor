@@ -923,6 +923,8 @@ fn print_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use ah_process_output::ReliableOutput;
     use clap::Parser;
 
     /// Test: Verify that basic CLI parsing works without sandbox flags.
@@ -1135,7 +1137,7 @@ mod tests {
         use std::process::Command;
 
         // Skip if `ah` binary is not available
-        let which_result = Command::new("which").arg("ah").output();
+        let which_result = Command::new("which").arg("ah").reliable_output();
         if which_result.is_err() || !which_result.unwrap().status.success() {
             println!("Skipping test: `ah` binary not found in PATH");
             return;

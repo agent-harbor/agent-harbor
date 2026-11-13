@@ -526,7 +526,8 @@ fn check_live_upgrade(entry: &RecoveryCapability, fail: &mut impl FnMut(String))
     let mut prefix = recipe.program.clone();
     for part in &recipe.argv {
         match part {
-            ah_recovery_capability::ArgPart::Lit { value } => {
+            ah_recovery_capability::ArgPart::Lit { value }
+            | ah_recovery_capability::ArgPart::LauncherMode { value } => {
                 prefix.push(' ');
                 prefix.push_str(value);
             }

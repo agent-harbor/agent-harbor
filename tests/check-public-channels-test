@@ -1,0 +1,764 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# cspell:words retar gotv gotd noversion noprimary noparse nomember nolocation nolinks nohead ncli shellcheck
+
+# Test of scripts/check-public-channels.sh and scripts/lib/public-channels.sh,
+# the probe that reads the version every public release channel serves
+# (specs/Packaging.md, "Public Release Channels"; PKG-AREQ1 to PKG-AREQ4).
+#
+# Justification for the fixture-backed fetcher: the probe's job is to read live
+# third-party endpoints (R2, Cloudflare Pages, GitHub, package indexes). A test
+# cannot make those lag or disappear on demand, and must not depend on them
+# being reachable, so the probe's own fetcher is replaced through its
+# CHANNEL_FIXTURES_DIR hook by recorded bytes. Everything above the fetcher is
+# the production code, unchanged: URL construction, redirect, index, tarball
+# and zstd parsing, version comparison, the output line format and the exit
+# status. The fixtures are REAL responses recorded from the live channels
+# (tests/fixtures/public-channels, re-recordable with CHANNEL_RECORD_DIR), not
+# hand-written ones. The live run is covered by running the script itself
+# against the real channels (check_public_channels_live_0_6_17 in the
+# milestones), not here. The scenarios below are made by copying the recorded
+# directory and editing the copy:
+#   recorded   the real state of 2026-11-13: seven channels not current
+#   current    the recorded bytes with each defect repaired: all 14 OK
+#   lagging    one channel at a time moved back to 0.6.16
+#   unreadable one channel at a time made unreadable: fixture missing, HTTP
+#              error, or content that does not parse
+#   macos      one channel at a time made to offer or name an Intel Mac
+# The CLI's default-version path runs against a real local git repository with
+# real tags (no mock). Tests need tar, gzip and zstd, as the probe does.
+#
+# The log of every run goes to a unique file; on success the test prints one
+# line, on failure the path and size of the log.
+
+# The bash -c bodies below are single-quoted on purpose: they expand in the
+# child shell, which sources the library on its own.
+# shellcheck disable=SC2016
+set -uo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+probe="${root}/scripts/check-public-channels.sh"
+recorded="${root}/tests/fixtures/public-channels/v0.6.17-recorded-2026-11-13"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log="$(mktemp "${log_dir}/check-public-channels.XXXXXX.log")"
+work="$(mktemp -d)"
+trap 'rm -rf "${work:?}"' EXIT
+
+# shellcheck source=../scripts/lib/public-channels.sh
+source "${root}/scripts/lib/public-channels.sh"
+
+failures=0
+checks=0
+fail() {
+  printf 'FAIL %s\n' "$1" >>"$log"
+  failures=$((failures + 1))
+}
+pass() {
+  checks=$((checks + 1))
+}
+# check DESCRIPTION CONDITION-COMMAND...
+check() {
+  local what="$1"
+  shift
+  if "$@" >>"$log" 2>&1; then
+    pass
+  else
+    fail "$what"
+  fi
+}
+
+for tool in tar gzip zstd curl git; do
+  command -v "$tool" >/dev/null 2>&1 || {
+    printf 'check_public_channels_fixtures: %s is required\n' "$tool" >&2
+    exit 2
+  }
+done
+
+# --- scenario helpers --------------------------------------------------------
+
+key() { pc_fixture_key "$1"; }
+HEAD_ALIAS_MAC_TAR="$(key "$PC_DOWNLOADS_URL/macos/latest/ah-macos-arm64.tar.gz").head"
+HEAD_ALIAS_DMG="$(key "$PC_DOWNLOADS_URL/macos/latest/AgentHarbor-latest-arm64.dmg").head"
+HEAD_VER_DMG="$(key "$PC_DOWNLOADS_URL/macos/v0.6.17/AgentHarbor-0.6.17-arm64.dmg").head"
+HEAD_ALIAS_LINUX="$(key "$PC_DOWNLOADS_URL/linux/latest/agent-harbor-portable-latest-x86_64-linux.tar.gz").head"
+HEAD_VER_LINUX="$(key "$PC_DOWNLOADS_URL/linux/v0.6.17/agent-harbor-portable-0.6.17-x86_64-linux.tar.gz").head"
+HEAD_INTEL_DMG="$(key "$PC_DOWNLOADS_URL/macos/latest/AgentHarbor-latest-x86_64.dmg").head"
+HEAD_INTEL_TAR="$(key "$PC_DOWNLOADS_URL/macos/v0.6.17/ah-macos-x86_64.tar.gz").head"
+WEBSITE_BODY="$(key "$PC_WEBSITE_URL").body"
+WEBSITE_LINK_HEAD="$(key "https://github.com/agent-harbor/agent-harbor/releases/latest").head"
+REPO_HEAD="$(key "$PC_RELEASE_REPO_LATEST_URL").head"
+APT_BODY="$(key "$PC_APT_URL/dists/stable/main/binary-amd64/Packages").body"
+YUM_REPOMD="$(key "$PC_YUM_URL/repodata/repomd.xml").body"
+YUM_PRIMARY="$(key "$PC_YUM_URL/repodata/25c4223ac8efcd5c2bf10fd692051a15bdb33b74d7a52b8f9db8ebbf8cdf1ca1-primary.xml.zst").body"
+ARCH_BODY="$(key "$PC_ARCH_URL/x86_64/agent-harbor.db.tar.gz").body"
+APK_BODY="$(key "$PC_APK_URL/v3.19/main/x86_64/APKINDEX.tar.gz").body"
+TAP_HEAD="$(key "$PC_TAP_RELEASES_URL").head"
+FORMULA_BODY="$(key "$PC_TAP_RAW_URL/Formula/agent-harbor.rb").body"
+CASK_URL="$PC_TAP_RAW_URL/Casks/agent-harbor.rb"
+CASK_BODY="$(key "$CASK_URL").body"
+CASK_HEAD="$(key "$CASK_URL").head"
+INSTALL_BODY="$(key "$PC_INSTALL_URL").body"
+NIX_BODY="$(key "$PC_NIXPKGS_PACKAGE_URL").body"
+
+# scenario NAME: fresh copy of the recorded fixtures with the real defects
+# repaired (the "current" state), in $W.
+W=""
+scenario() {
+  W="${work}/$1"
+  rm -rf "${W:?}"
+  cp -R "$recorded" "$W"
+  repair_all
+}
+
+# Edit helpers operating on $W.
+sub() { # sub FILE SED-EXPRESSION
+  sed -i.bak -e "$2" "${W}/$1" && rm -f "${W}/$1.bak"
+}
+redirect_head() { # redirect_head FILE TAG: a real-shaped 302 to a release tag
+  printf 'HTTP/2 302 \ncontent-type: text/html; charset=utf-8\nlocation: https://github.com/agent-harbor/x/releases/tag/%s\ncontent-length: 0\n' "$2" >"${W}/$1"
+}
+# Rewrite the members of a gzip tar in place, keeping their names.
+retar_edit() { # retar_edit ARCHIVE-FILE SED-EXPR
+  local d
+  d="$(mktemp -d "${work}/retar.XXXXXX")"
+  (cd "$d" && tar -xzf "${W}/$1" && find . -type f -exec sed -i.bak -e "$2" {} + && find . -name '*.bak' -delete &&
+    find . -mindepth 1 -maxdepth 1 -printf '%P\0' | xargs -0 tar -czf "${W}/$1")
+  rm -rf "${d:?}"
+}
+zst_edit() { # zst_edit FILE SED-EXPR
+  zstd -dc -- "${W}/$1" | sed -e "$2" | zstd -q -f -o "${W}/$1"
+}
+
+# repair_all: bring every recorded defect to its target state so that the
+# whole fixture set is current at 0.6.17 and PKG-AREQ4 clean.
+repair_all() {
+  # website: the release link redirects to the tag, and the page says Apple Silicon
+  redirect_head "$WEBSITE_LINK_HEAD" v0.6.17
+  printf '<p>Agent Harbor for macOS: Apple Silicon only.</p>\n' >>"${W}/${WEBSITE_BODY}"
+  redirect_head "$REPO_HEAD" v0.6.17
+  # APT and YUM: no stale 1.0 packages
+  sub "$APT_BODY" 's/^Version: 1\.0$/Version: 0:0.6.17-1/'
+  zst_edit "$YUM_PRIMARY" 's/ver="1\.0"/ver="0.6.17"/g'
+  # the cask exists and is Apple Silicon only
+  printf 'HTTP/2 200 \ncontent-type: text/plain; charset=utf-8\n' >"${W}/${CASK_HEAD}"
+  printf 'cask "agent-harbor" do\n  version "0.6.17"\n  sha256 "9bc9dd802e6223a114acff2df8c02afea7840645452ffa8e3836ea145c23cbd7"\n  url "https://github.com/agent-harbor/homebrew-tap/releases/download/v#{version}/AgentHarbor-#{version}-arm64.dmg"\n  depends_on arch: :arm64\nend\n' >"${W}/${CASK_BODY}"
+  # install script: no Intel mapping
+  sub "$INSTALL_BODY" 's/x86_64-darwin/unsupported-macos-arch/g'
+  # nixpkgs package at the release
+  sub "$NIX_BODY" 's/^\([[:space:]]*version = "\)0\.6\.16";/\10.6.17";/'
+}
+
+# run_probe VERSION-ARG...: run the CLI on $W; sets out, err, rc.
+out="" err="" rc=0
+run_probe() {
+  local e="${work}/stderr"
+  out="$(CHANNEL_FIXTURES_DIR="$W" "$probe" "$@" 2>"$e")"
+  rc=$?
+  err="$(cat "$e")"
+  {
+    printf '$ check-public-channels.sh %s  (fixtures: %s)  -> exit %s\n' "$*" "$W" "$rc"
+    printf '%s\n' "$out"
+    printf '%s\n' "$err"
+  } >>"$log"
+}
+
+# line CHANNEL: the report line of a channel.
+line() { printf '%s\n' "$out" | grep -E "^$1 \| " | head -n 1; }
+field() { # field CHANNEL N (1 channel, 2 version, 3 url, 4 status+detail)
+  line "$1" | awk -F' \\| ' -v n="$2" '{ print $n }'
+}
+status_of() { field "$1" 4 | sed 's/:.*//'; }
+
+# expect CHANNEL STATUS [VERSION] [DETAIL-SUBSTRING]
+expect() {
+  local ch="$1" st="$2" ver="${3:-}" detail="${4:-}" got gotv gotd
+  got="$(status_of "$ch")"
+  gotv="$(field "$ch" 2)"
+  gotd="$(field "$ch" 4)"
+  if [ "$got" != "$st" ]; then
+    fail "[$CASE] $ch: want $st, got '$got' ($(line "$ch"))"
+    return
+  fi
+  if [ -n "$ver" ] && [ "$gotv" != "$ver" ]; then
+    fail "[$CASE] $ch: want version '$ver', got '$gotv'"
+    return
+  fi
+  if [ -n "$detail" ] && [[ "$gotd" != *"$detail"* ]]; then
+    fail "[$CASE] $ch: detail lacks '$detail': $gotd"
+    return
+  fi
+  pass
+}
+# expect_only CHANNEL STATUS...: CHANNEL has STATUS and every other channel is OK
+CHANNELS="website github-release-repo downloads-macos-tarball downloads-macos-dmg downloads-linux-portable apt yum arch apk homebrew-tap-release homebrew-formula homebrew-cask install-script nixpkgs-fork"
+# An optional fourth argument names a channel that reads the same fixtures
+# (the install script requests the same DMG URLs as downloads-macos-dmg) and so
+# has the same status.
+expect_only() {
+  local ch="$1" st="$2" detail="${3:-}" also="${4:-}" c
+  expect "$ch" "$st" "" "$detail"
+  [ -n "$also" ] && expect "$also" "$st"
+  for c in $CHANNELS; do
+    [ "$c" = "$ch" ] && continue
+    [ "$c" = "$also" ] && continue
+    expect "$c" OK
+  done
+  if [ "$rc" -ne 1 ]; then fail "[$CASE] exit status: want 1, got $rc"; else pass; fi
+}
+CASE=""
+
+# --- 1. the recorded (real) state of 2026-11-13 ----------------------------
+
+CASE=recorded
+W="$recorded"
+run_probe 0.6.17
+if [ "$rc" -ne 1 ]; then fail "[$CASE] a repository with lagging channels must exit 1, got $rc"; else pass; fi
+if [ "$(printf '%s\n' "$out" | grep -c .)" -ne 14 ]; then fail "[$CASE] want exactly one line per channel (14), got: $out"; else pass; fi
+# the order is the table's order, website first (PKG-AREQ2)
+if [ "$(printf '%s\n' "$out" | awk -F' [|] ' '{ printf "%s ", $1 }' | sed 's/ $//')" != "$CHANNELS" ]; then
+  fail "[$CASE] channel order: $(printf '%s\n' "$out" | awk -F' [|] ' '{ printf "%s ", $1 }')"
+else pass; fi
+# every line has the documented shape
+if printf '%s\n' "$out" | grep -qvE '^[a-z0-9-]+ \| [^|]+ \| https://[^ |]+ \| (OK|LAGS|UNREADABLE|MACOS|INFO)(: .+)?$'; then
+  fail "[$CASE] a line does not match '<channel> | <version> | <url> | <STATUS>[: detail]'"
+else pass; fi
+expect website UNREADABLE "not found" "HTTP 404 anonymously"
+expect website UNREADABLE "" "PKG-AREQ4: the page does not say Apple Silicon"
+expect github-release-repo INFO "not found" "not a public channel while agent-harbor-public is internal"
+expect github-release-repo INFO "not found" "HTTP 404"
+expect downloads-macos-tarball OK 0.6.17
+expect downloads-macos-dmg OK 0.6.17
+expect downloads-linux-portable OK 0.6.17
+expect apt LAGS 0.6.17 "agent-harbor=1.0, agent-harbor-fs=1.0"
+expect yum LAGS 0.6.17 "agent-harbor=1.0, agent-harbor-fs=1.0"
+expect arch OK 0.6.17
+expect apk OK 0.6.17
+expect homebrew-tap-release OK 0.6.17
+expect homebrew-formula OK 0.6.17
+expect homebrew-cask UNREADABLE "not found" "HTTP 404"
+expect install-script MACOS 0.6.17 "PKG-AREQ4"
+expect nixpkgs-fork LAGS 0.6.16 "serves 0.6.16"
+if grep -q 'github-release-repo' <<<"$err"; then
+  fail "[$CASE] the internal release repository must not appear in the failure summary: $err"
+else pass; fi
+if ! grep -q 'not current: website(UNREADABLE) apt(LAGS) yum(LAGS) homebrew-cask(UNREADABLE) install-script(MACOS) nixpkgs-fork(LAGS)' <<<"$err"; then
+  fail "[$CASE] the summary on stderr must name every channel that is not current: $err"
+else pass; fi
+# the same bytes against the next version: every readable channel lags
+CASE="recorded-next-version"
+run_probe v0.6.18
+for c in apt yum arch apk homebrew-tap-release homebrew-formula nixpkgs-fork; do
+  expect "$c" LAGS "" ""
+done
+expect arch LAGS 0.6.17 "highest version differs from 0.6.18"
+CASE=recorded
+
+# --- 2. every defect repaired: all channels current -------------------------
+
+CASE=current
+scenario current
+run_probe 0.6.17
+if [ "$rc" -ne 0 ]; then fail "[$CASE] want exit 0, got $rc: $out"; else pass; fi
+for c in $CHANNELS; do expect "$c" OK; done
+if ! grep -q 'all 14 channels serve v0.6.17' <<<"$err"; then fail "[$CASE] success summary missing: $err"; else pass; fi
+# website is checked first and reports the releases link it followed
+if [ "$(printf '%s\n' "$out" | head -n 1 | cut -d' ' -f1)" != website ]; then fail "[$CASE] the website must be probed first"; else pass; fi
+# the version argument may be given with or without "v"
+run_probe v0.6.17
+if [ "$rc" -ne 0 ]; then fail "[$CASE] 'v0.6.17' must be accepted: rc=$rc"; else pass; fi
+
+# --- 2b. the website as PRC2 publishes it: anonymous download links ---------
+# The recorded page is the markup apps/agent-harbor.com renders for the two
+# sections that carry the links (its own test pins that they are equal). Its
+# links are `latest` aliases on downloads.agent-harbor.com, so the website is
+# current exactly when those aliases are the released files (PKG-AREQ2), and the
+# page says Apple Silicon (PKG-AREQ4).
+WEBSITE_RENDERED="${root}/tests/fixtures/public-channels/website-downloads-rendered.html"
+site_scenario() { # site_scenario NAME: the repaired state, with the rendered page as the website
+  scenario "$1"
+  cp "$WEBSITE_RENDERED" "${W}/${WEBSITE_BODY}"
+}
+
+site_scenario site-current
+CASE="site-current"
+run_probe 0.6.17
+if [ "$rc" -ne 0 ]; then fail "[$CASE] want exit 0, got $rc: $out"; else pass; fi
+for c in $CHANNELS; do expect "$c" OK; done
+expect website OK 0.6.17
+# both download links are the website's entry points
+case "$(field website 3)" in
+"${PC_DOWNLOADS_URL}/"*/latest/*) pass ;;
+*) fail "[$CASE] the website's source URL must be a downloads latest alias: $(field website 3)" ;;
+esac
+
+site_scenario site-lag-linux
+CASE="site-lag-linux"
+sub "$HEAD_ALIAS_LINUX" 's/^etag: .*$//I;s/^content-length: .*/content-length: 1/I'
+sub "$HEAD_VER_LINUX" 's/^etag: .*$//I'
+run_probe 0.6.17
+expect website LAGS "" "agent-harbor-portable-latest-x86_64-linux.tar.gz: latest alias is not v0.6.17"
+expect downloads-linux-portable LAGS
+expect downloads-macos-dmg OK
+expect arch OK
+
+site_scenario site-lag-dmg
+CASE="site-lag-dmg"
+sub "$HEAD_ALIAS_DMG" 's/^etag: "/etag: "stale-/I'
+run_probe 0.6.17
+expect website LAGS "" "AgentHarbor-latest-arm64.dmg: latest alias is not v0.6.17"
+
+site_scenario site-unpublished
+CASE="site-unpublished"
+sub "$HEAD_VER_DMG" 's|^HTTP/2 200|HTTP/2 404|'
+run_probe 0.6.17
+expect website LAGS "" "v0.6.17 is not published"
+
+site_scenario site-alias-404
+CASE="site-alias-404"
+sub "$HEAD_ALIAS_DMG" 's|^HTTP/2 200|HTTP/2 404|'
+run_probe 0.6.17
+expect website UNREADABLE "" "alias answers HTTP 404"
+
+site_scenario site-intel-text
+CASE="site-intel-text"
+printf '<p>Also for Intel Macs.</p>\n' >>"${W}/${WEBSITE_BODY}"
+run_probe 0.6.17
+expect website MACOS 0.6.17 "the page names Intel"
+
+site_scenario site-intel-link
+CASE="site-intel-link"
+printf '<a href="https://downloads.agent-harbor.com/macos/latest/AgentHarbor-latest-x86_64.dmg">Download</a>\n' >>"${W}/${WEBSITE_BODY}"
+run_probe 0.6.17
+expect website MACOS "" "links an Intel macOS download"
+
+# "arm64" in a link target is not wording: a page whose visible text never says
+# Apple Silicon fails PKG-AREQ4 even though every link names arm64.
+site_scenario site-no-wording
+CASE="site-no-wording"
+sub "$WEBSITE_BODY" 's/Apple Silicon//g'
+run_probe 0.6.17
+expect website MACOS 0.6.17 "the page does not say Apple Silicon"
+
+# --- 3. lagging, one channel at a time ---------------------------------------
+
+lag_case() { # lag_case CHANNEL DESCRIPTION [ALSO] (the mutation has already been applied)
+  CASE="lagging $1"
+  run_probe 0.6.17
+  expect_only "$1" LAGS "$2" "${3:-}"
+}
+
+scenario lag-website
+redirect_head "$WEBSITE_LINK_HEAD" v0.6.16
+lag_case website "serves 0.6.16"
+if [ "$(field website 2)" != "0.6.16" ]; then fail "[lagging website] version found must be 0.6.16"; else pass; fi
+
+scenario lag-repo
+redirect_head "$REPO_HEAD" v0.6.16
+lag_case github-release-repo "latest release is 0.6.16"
+
+scenario lag-tarball-alias
+sub "$HEAD_ALIAS_MAC_TAR" 's/^etag: "/etag: "stale-/I'
+lag_case downloads-macos-tarball "latest alias is not v0.6.17"
+
+scenario lag-dmg-unpublished
+sub "$HEAD_VER_DMG" 's|^HTTP/2 200|HTTP/2 404|'
+lag_case downloads-macos-dmg "v0.6.17 is not published" install-script
+
+scenario lag-linux-size
+sub "$HEAD_ALIAS_LINUX" 's/^etag: .*$//I;s/^content-length: .*/content-length: 1/I'
+sub "$HEAD_VER_LINUX" 's/^etag: .*$//I'
+lag_case downloads-linux-portable "latest alias is not v0.6.17"
+
+scenario lag-apt
+sub "$APT_BODY" 's/^Version: 0:0\.6\.17-1$/Version: 0:0.6.16-1/'
+lag_case apt "agent-harbor-ai-tools=0.6.16"
+if [ "$(field apt 2)" != "0.6.16" ]; then fail "[lagging apt] version found is agent-harbor-cli's"; else pass; fi
+
+scenario lag-apt-missing-cli
+# the key package gone altogether
+awk 'BEGIN{RS="";ORS="\n\n"} !/Package: agent-harbor-cli/' "${W}/${APT_BODY}" >"${W}/apt.tmp" && mv "${W}/apt.tmp" "${W}/${APT_BODY}"
+lag_case apt "agent-harbor-cli absent"
+
+scenario lag-yum
+zst_edit "$YUM_PRIMARY" 's/ver="0\.6\.17"/ver="0.6.16"/g'
+lag_case yum "0.6.16"
+
+scenario lag-arch
+retar_edit "$ARCH_BODY" 's/0:0\.6\.17-1/0:0.6.16-1/g'
+lag_case arch "agent-harbor-cli=0.6.16"
+
+scenario lag-apk
+retar_edit "$APK_BODY" 's/^V:0\.6\.17-r1/V:0.6.16-r1/'
+lag_case apk "agent-harbor-cli=0.6.16"
+
+scenario lag-tap-release
+redirect_head "$TAP_HEAD" v0.6.16
+lag_case homebrew-tap-release "serves 0.6.16"
+
+scenario lag-formula
+sub "$FORMULA_BODY" 's/RELEASE_VERSION = "0\.6\.17"/RELEASE_VERSION = "0.3.19"/'
+lag_case homebrew-formula "serves 0.3.19"
+if [ "$(field homebrew-formula 2)" != "0.3.19" ]; then fail "[lagging formula] version found"; else pass; fi
+
+scenario lag-cask
+sub "$CASK_BODY" 's/version "0\.6\.17"/version "0.6.16"/'
+lag_case homebrew-cask "serves 0.6.16"
+
+scenario lag-install-alias
+sub "$HEAD_ALIAS_DMG" 's/^etag: "/etag: "stale-/I'
+lag_case install-script "latest alias is not v0.6.17" downloads-macos-dmg
+
+scenario lag-install-store-path
+sub "$INSTALL_BODY" 's/agent-harbor-cli-0\.6\.17}/agent-harbor-cli-0.6.12}/'
+lag_case install-script "baked-in aarch64-darwin Nix store path is version 0.6.12"
+if [ "$(field install-script 2)" != "0.6.12" ]; then fail "[lagging install] version found must be the store path's"; else pass; fi
+
+scenario lag-nixpkgs
+sub "$NIX_BODY" 's/^\([[:space:]]*version = "\)0\.6\.17";/\10.6.16";/'
+lag_case nixpkgs-fork "serves 0.6.16"
+if [ "$(field nixpkgs-fork 2)" != "0.6.16" ]; then fail "[lagging nixpkgs] version found"; else pass; fi
+
+# --- 4. unreadable, one channel at a time ------------------------------------
+
+unreadable_case() { # unreadable_case CHANNEL DETAIL-SUBSTRING [ALSO]
+  CASE="unreadable $1"
+  run_probe 0.6.17
+  expect_only "$1" UNREADABLE "$2" "${3:-}"
+}
+drop() { rm -f "${W:?}/$1"; }
+
+scenario un-website-page
+drop "$WEBSITE_BODY"
+unreadable_case website "no fixture body for GET"
+
+scenario un-website-nolinks
+printf '<html><body>Apple Silicon. No downloads here.</body></html>\n' >"${W}/${WEBSITE_BODY}"
+unreadable_case website "no download entry point"
+
+scenario un-website-404
+sub "$WEBSITE_LINK_HEAD" 's|^HTTP/2 302|HTTP/2 404|'
+unreadable_case website "HTTP 404 anonymously"
+
+# Channel 2 (the internal GitHub release repository) is informational: an
+# unreadable answer is reported as INFO and must neither fail the run nor hide
+# a real failure elsewhere (specs/Packaging.md, "Not a public channel").
+info_case() { # info_case CHANNEL DETAIL-SUBSTRING (every other channel OK, exit 0)
+  CASE="info $1"
+  run_probe 0.6.17
+  expect "$1" INFO "" "$2"
+  local c
+  for c in $CHANNELS; do
+    [ "$c" = "$1" ] && continue
+    expect "$c" OK
+  done
+  if [ "$rc" -ne 0 ]; then fail "[$CASE] an INFO row must not fail the run, got exit $rc: $out"; else pass; fi
+  if ! grep -q 'all 13 channels serve v0.6.17 (1 informational row' <<<"$err"; then
+    fail "[$CASE] the summary must count 13 public channels and 1 informational row: $err"
+  else pass; fi
+}
+
+scenario info-repo-404
+printf 'HTTP/2 404 \n' >"${W}/${REPO_HEAD}"
+info_case github-release-repo "HTTP 404"
+
+scenario info-repo-nolocation
+printf 'HTTP/2 302 \nlocation: https://github.com/login\n' >"${W}/${REPO_HEAD}"
+info_case github-release-repo "names no release tag"
+
+scenario info-repo-503
+printf 'HTTP/2 503 \n' >"${W}/${REPO_HEAD}"
+info_case github-release-repo "HTTP 503"
+
+scenario info-repo-no-fixture
+drop "$REPO_HEAD"
+info_case github-release-repo "no fixture for HEAD"
+
+# An INFO row hides nothing: a lagging public channel still fails the run, and
+# the summary does not name the internal repository.
+scenario info-repo-plus-lag
+printf 'HTTP/2 404 \n' >"${W}/${REPO_HEAD}"
+sub "$APT_BODY" 's/^Version: 0:0\.6\.17-1$/Version: 0:0.6.16-1/'
+CASE="info row does not hide a lagging channel"
+run_probe 0.6.17
+expect github-release-repo INFO
+expect apt LAGS
+if [ "$rc" -ne 1 ]; then fail "[$CASE] want exit 1, got $rc"; else pass; fi
+if ! grep -q 'not current: apt(LAGS)$' <<<"$err"; then fail "[$CASE] summary: $err"; else pass; fi
+
+# Once the repository is public its page is readable and is held to the standard
+# of a public channel: current is OK, another version LAGS (scenario lag-repo).
+scenario info-repo-public-current
+CASE="release repository readable and current"
+run_probe 0.6.17
+expect github-release-repo OK 0.6.17
+
+scenario un-tarball-nohead
+drop "$HEAD_ALIAS_MAC_TAR"
+unreadable_case downloads-macos-tarball "no fixture for HEAD"
+
+scenario un-dmg-5xx
+sub "$HEAD_VER_DMG" 's|^HTTP/2 200|HTTP/2 502|'
+unreadable_case downloads-macos-dmg "HTTP 502" install-script
+
+scenario un-linux-alias-404
+sub "$HEAD_ALIAS_LINUX" 's|^HTTP/2 200|HTTP/2 404|'
+unreadable_case downloads-linux-portable "alias answers HTTP 404"
+
+scenario un-apt-release
+drop "$(key "$PC_APT_URL/dists/stable/Release").body"
+unreadable_case apt "Release: no fixture"
+
+scenario un-apt-packages
+drop "$APT_BODY"
+unreadable_case apt "Packages: no fixture"
+
+scenario un-apt-empty
+: >"${W}/${APT_BODY}"
+unreadable_case apt "no packages found"
+
+scenario un-yum-repomd
+drop "$YUM_REPOMD"
+unreadable_case yum "repomd.xml: no fixture"
+
+scenario un-yum-noprimary
+printf '<repomd><data type="filelists"><location href="repodata/x-filelists.xml.zst"/></data></repomd>\n' >"${W}/${YUM_REPOMD}"
+unreadable_case yum "names no primary metadata"
+
+scenario un-yum-primary-404
+sub "$(key "$PC_YUM_URL/repodata/25c4223ac8efcd5c2bf10fd692051a15bdb33b74d7a52b8f9db8ebbf8cdf1ca1-primary.xml.zst").head" 's|^HTTP/2 200|HTTP/2 404|'
+unreadable_case yum "primary metadata: HTTP 404"
+
+scenario un-yum-corrupt
+printf 'this is not zstd' >"${W}/${YUM_PRIMARY}"
+unreadable_case yum "does not decompress"
+
+scenario un-arch-404
+sub "$(key "$PC_ARCH_URL/x86_64/agent-harbor.db.tar.gz").head" 's|^HTTP/2 200|HTTP/2 404|'
+unreadable_case arch "HTTP 404"
+
+scenario un-arch-corrupt
+printf 'not a tar' >"${W}/${ARCH_BODY}"
+unreadable_case arch "not a readable tar.gz"
+
+scenario un-apk-missing
+drop "$APK_BODY"
+unreadable_case apk "no fixture"
+
+scenario un-apk-nomember
+(cd "${work}" && printf 'x' >decoy && tar -czf "${W}/${APK_BODY}" decoy)
+unreadable_case apk "no readable APKINDEX member"
+
+scenario un-tap-release
+drop "$TAP_HEAD"
+unreadable_case homebrew-tap-release "no fixture for HEAD"
+
+scenario un-formula-noversion
+printf 'class AgentHarbor < Formula\nend\n' >"${W}/${FORMULA_BODY}"
+unreadable_case homebrew-formula "no RELEASE_VERSION"
+
+scenario un-formula-missing
+drop "$FORMULA_BODY"
+unreadable_case homebrew-formula "no fixture body for GET"
+
+scenario un-cask-404
+printf 'HTTP/2 404 \n' >"${W}/${CASK_HEAD}"
+unreadable_case homebrew-cask "HTTP 404"
+
+scenario un-cask-noversion
+printf 'cask "agent-harbor" do\nend\n' >"${W}/${CASK_BODY}"
+unreadable_case homebrew-cask "no version in the cask"
+
+scenario un-install-missing
+drop "$INSTALL_BODY"
+unreadable_case install-script "no fixture body for GET"
+
+scenario un-install-noparse
+printf '#!/bin/sh\necho hi\n' >"${W}/${INSTALL_BODY}"
+unreadable_case install-script "cannot find the macOS DMG URL"
+
+scenario un-install-dmg-5xx
+sub "$HEAD_ALIAS_DMG" 's|^HTTP/2 200|HTTP/2 500|'
+unreadable_case install-script "alias answers HTTP 500" downloads-macos-dmg
+
+scenario un-nix-missing
+drop "$NIX_BODY"
+unreadable_case nixpkgs-fork "no fixture body for GET"
+
+scenario un-nix-noversion
+printf '{ stdenv }: stdenv.mkDerivation { pname = "x"; }\n' >"${W}/${NIX_BODY}"
+unreadable_case nixpkgs-fork "no version attribute"
+
+# --- 5. PKG-AREQ4: no Intel macOS entry, the website says Apple Silicon -------
+
+macos_case() { # macos_case CHANNEL DETAIL
+  CASE="macos $1"
+  run_probe 0.6.17
+  expect_only "$1" MACOS "$2"
+}
+
+scenario mac-website-intel
+printf '<p>Also for Intel Macs.</p>\n' >>"${W}/${WEBSITE_BODY}"
+macos_case website "the page names Intel"
+
+scenario mac-website-silent
+cp "${recorded}/${WEBSITE_BODY}" "${W}/${WEBSITE_BODY}"
+macos_case website "does not say Apple Silicon"
+
+scenario mac-dmg-intel
+sub "$HEAD_INTEL_DMG" 's|^HTTP/2 404|HTTP/2 200|'
+macos_case downloads-macos-dmg "Intel build offered at ${PC_DOWNLOADS_URL}/macos/latest/AgentHarbor-latest-x86_64.dmg"
+
+scenario mac-tarball-intel
+sub "$HEAD_INTEL_TAR" 's|^HTTP/2 404|HTTP/2 200|'
+macos_case downloads-macos-tarball "Intel build offered at ${PC_DOWNLOADS_URL}/macos/v0.6.17/ah-macos-x86_64.tar.gz"
+
+scenario mac-formula-intel
+sub "$FORMULA_BODY" 's/X86_64_SHA256 = ""/X86_64_SHA256 = "0123abcd"/'
+macos_case homebrew-formula "x86_64 (Intel) macOS checksum"
+
+scenario mac-cask-intel
+printf 'cask "agent-harbor" do\n  version "0.6.17"\n  sha256 arm: "aa", intel: "bb"\n  url "https://example.invalid/AgentHarbor-#{version}-x86_64.dmg"\nend\n' >"${W}/${CASK_BODY}"
+macos_case homebrew-cask "names an Intel macOS build"
+
+scenario mac-install-intel
+cp "${recorded}/${INSTALL_BODY}" "${W}/${INSTALL_BODY}"
+macos_case install-script "maps an Intel Mac"
+
+scenario mac-nix-intel
+printf '  x86_64-darwin = {\n    url = "u";\n  };\n' >>"${W}/${NIX_BODY}"
+macos_case nixpkgs-fork "x86_64-darwin"
+
+# a lagging channel outranks a macOS violation, an unreadable one outranks both
+CASE=severity
+scenario severity
+cp "${recorded}/${INSTALL_BODY}" "${W}/${INSTALL_BODY}"
+sub "$INSTALL_BODY" 's/agent-harbor-cli-0\.6\.17}/agent-harbor-cli-0.6.12}/'
+run_probe 0.6.17
+expect install-script LAGS 0.6.12 "PKG-AREQ4"
+
+# --- 6. CLI contract: usage errors and the default version -------------------
+
+CASE=cli
+W="$recorded"
+run_probe 'not-a-version'
+if [ "$rc" -ne 2 ]; then fail "[$CASE] a bad version must exit 2, got $rc"; else pass; fi
+if [ -n "$out" ]; then fail "[$CASE] a usage error prints no channel lines"; else pass; fi
+run_probe 0.6.17 extra
+if [ "$rc" -ne 2 ]; then fail "[$CASE] too many arguments must exit 2, got $rc"; else pass; fi
+run_probe '0.6.17/../x'
+if [ "$rc" -ne 2 ]; then fail "[$CASE] a version with path characters must exit 2, got $rc"; else pass; fi
+run_probe --help
+if [ "$rc" -ne 0 ] || ! grep -q 'check-public-channels.sh \[<version>\]' <<<"$out"; then fail "[$CASE] --help must print the usage and exit 0"; else pass; fi
+
+# default: highest plain vX.Y.Z tag of a real git repository (no mock): v0.6.9
+# < v0.6.17, and a prerelease tag and a non-version tag are ignored.
+CASE=default-version
+repo="${work}/tags-repo"
+git init -q "$repo"
+git -C "$repo" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m init
+for t in v0.6.9 v0.6.17 v0.6.18-rc1 nightly; do git -C "$repo" tag "$t"; done
+W=""
+out="$(AH_RELEASE_REPO_URL="$repo" CHANNEL_FIXTURES_DIR="$recorded" "$probe" 2>"${work}/stderr")"
+rc=$?
+err="$(cat "${work}/stderr")"
+{ printf '$ default version -> exit %s\n%s\n%s\n' "$rc" "$out" "$err"; } >>"$log"
+if [ "$rc" -ne 1 ] || ! grep -q 'probing public channels for v0.6.17$' <<<"$err"; then
+  fail "[$CASE] the default must be the highest plain tag (0.6.17): $err"
+else pass; fi
+# no tag at all: cannot decide what latest is, exit 2 and say how to proceed
+empty="${work}/empty-repo"
+git init -q "$empty"
+out="$(AH_RELEASE_REPO_URL="$empty" CHANNEL_FIXTURES_DIR="$recorded" "$probe" 2>"${work}/stderr")"
+rc=$?
+err="$(cat "${work}/stderr")"
+if [ "$rc" -ne 2 ] || ! grep -q 'Pass the version' <<<"$err" || [ -n "$out" ]; then
+  fail "[$CASE] no tags must exit 2 with advice and no channel lines (rc=$rc): $err"
+else pass; fi
+out="$(AH_RELEASE_REPO_URL="${work}/does-not-exist" CHANNEL_FIXTURES_DIR="$recorded" "$probe" 2>"${work}/stderr")"
+rc=$?
+if [ "$rc" -ne 2 ]; then fail "[$CASE] an unreachable repository must exit 2, got $rc"; else pass; fi
+
+# --- 7. parsers on their own, against recorded bytes -------------------------
+
+CASE=parsers
+check "pc_upstream_version epoch and revision" bash -c '
+  source "$1"
+  [ "$(pc_upstream_version 0:0.6.17-1)" = 0.6.17 ] &&
+  [ "$(pc_upstream_version 0.6.17-r1)" = 0.6.17 ] &&
+  [ "$(pc_upstream_version 1.0)" = 1.0 ] &&
+  [ "$(pc_upstream_version 0.7.0-rc1-1)" = 0.7.0-rc1 ] &&
+  [ "$(pc_upstream_version 0.7.0-rc1)" = 0.7.0-rc1 ]' _ "${root}/scripts/lib/public-channels.sh"
+check "pc_valid_version" bash -c '
+  source "$1"
+  pc_valid_version 0.6.17 && pc_valid_version 1.2.3-rc1 &&
+  ! pc_valid_version v0.6.17 && ! pc_valid_version 0.6 && ! pc_valid_version "0.6.17; rm" && ! pc_valid_version ""' _ "${root}/scripts/lib/public-channels.sh"
+check "pc_parse_apt_packages on the recorded index" bash -c '
+  source "$1"
+  got="$(pc_parse_apt_packages "$2" | sort | tr "\n\t" " ,")"
+  [ "$got" = "agent-harbor,1.0 agent-harbor-ai-tools,0.6.17 agent-harbor-cli,0.6.17 agent-harbor-fs,1.0 " ]' _ "${root}/scripts/lib/public-channels.sh" "${recorded}/${APT_BODY}"
+check "pc_parse_yum_primary on the recorded metadata" bash -c '
+  source "$1"
+  x="$(mktemp)"; zstd -dc -- "$2" >"$x"
+  got="$(pc_parse_yum_primary "$x" | sort | tr "\n\t" " ,")"; rm -f "$x"
+  [ "$got" = "agent-harbor,0.6.17 agent-harbor,0.6.17 agent-harbor,1.0 agent-harbor-ai-tools,0.6.17 agent-harbor-cli,0.6.17 agent-harbor-fs,0.6.17 agent-harbor-fs,1.0 " ]' _ "${root}/scripts/lib/public-channels.sh" "${recorded}/${YUM_PRIMARY}"
+check "pc_parse_repomd_primary on the recorded repomd.xml" bash -c '
+  source "$1"
+  [ "$(pc_parse_repomd_primary "$2")" = "repodata/25c4223ac8efcd5c2bf10fd692051a15bdb33b74d7a52b8f9db8ebbf8cdf1ca1-primary.xml.zst" ]' _ "${root}/scripts/lib/public-channels.sh" "${recorded}/${YUM_REPOMD}"
+check "pc_parse_arch_desc on the recorded database" bash -c '
+  source "$1"
+  got="$(tar -xzOf "$2" --wildcards "*/desc" | pc_parse_arch_desc | sort | tr "\n\t" " ,")"
+  [ "$got" = "agent-harbor,0.6.17 agent-harbor-ai-tools,0.6.17 agent-harbor-cli,0.6.17 agent-harbor-fs,0.6.17 " ]' _ "${root}/scripts/lib/public-channels.sh" "${recorded}/${ARCH_BODY}"
+check "pc_parse_apkindex on the recorded index" bash -c '
+  source "$1"
+  got="$(tar -xzOf "$2" APKINDEX | pc_parse_apkindex | sort | tr "\n\t" " ,")"
+  [ "$got" = "agent-harbor,0.6.17 agent-harbor-ai-tools,0.6.17 agent-harbor-cli,0.6.17 agent-harbor-fs,0.6.17 " ]' _ "${root}/scripts/lib/public-channels.sh" "${recorded}/${APK_BODY}"
+check "version parsers on the recorded formula, nix expression" bash -c '
+  source "$1"
+  [ "$(pc_parse_formula_version "$2")" = 0.6.17 ] && [ "$(pc_parse_nix_version "$3")" = 0.6.16 ]' _ "${root}/scripts/lib/public-channels.sh" "${recorded}/${FORMULA_BODY}" "${recorded}/${NIX_BODY}"
+check "pc_parse_release_links on the recorded website" bash -c '
+  source "$1"
+  [ "$(pc_parse_release_links "$2")" = "https://github.com/agent-harbor/agent-harbor/releases/latest" ]' _ "${root}/scripts/lib/public-channels.sh" "${recorded}/${WEBSITE_BODY}"
+check "pc_parse_download_links on the rendered website" bash -c '
+  source "$1"
+  got="$(pc_parse_download_links "$2" | tr "\n" " ")"
+  [ "$got" = "https://downloads.agent-harbor.com/linux/latest/agent-harbor-portable-latest-x86_64-linux.tar.gz https://downloads.agent-harbor.com/macos/latest/AgentHarbor-latest-arm64.dmg " ]' _ "${root}/scripts/lib/public-channels.sh" "$WEBSITE_RENDERED"
+check "pc_parse_download_links ignores the recorded old website and pinned versions" bash -c '
+  source "$1"
+  [ -z "$(pc_parse_download_links "$2")" ] || exit 1
+  printf "<a href=\"https://downloads.agent-harbor.com/macos/v0.6.17/AgentHarbor-0.6.17-arm64.dmg\">x</a>" >"$3"
+  [ -z "$(pc_parse_download_links "$3")" ]' _ "${root}/scripts/lib/public-channels.sh" "${recorded}/${WEBSITE_BODY}" "${work}/pinned.html"
+check "pc_versioned_download_url maps each latest alias to its versioned file" bash -c '
+  source "$1"
+  [ "$(pc_versioned_download_url https://downloads.agent-harbor.com/macos/latest/AgentHarbor-latest-arm64.dmg 0.6.17)" = https://downloads.agent-harbor.com/macos/v0.6.17/AgentHarbor-0.6.17-arm64.dmg ] &&
+  [ "$(pc_versioned_download_url https://downloads.agent-harbor.com/macos/latest/ah-macos-arm64.tar.gz 0.6.17)" = https://downloads.agent-harbor.com/macos/v0.6.17/ah-macos-arm64.tar.gz ] &&
+  [ "$(pc_versioned_download_url https://downloads.agent-harbor.com/linux/latest/agent-harbor-portable-latest-x86_64-linux.tar.gz 0.6.17)" = https://downloads.agent-harbor.com/linux/v0.6.17/agent-harbor-portable-0.6.17-x86_64-linux.tar.gz ]' _ "${root}/scripts/lib/public-channels.sh"
+check "pc_parse_release_redirect on the recorded redirect and the recorded 404" bash -c '
+  source "$1"
+  h="$(pc_last_header_block <"$2")"
+  [ "$(pc_parse_release_redirect "$h")" = 0.6.17 ] || exit 1
+  h="$(pc_last_header_block <"$3")"
+  r="$(pc_parse_release_redirect "$h")" && exit 1
+  [ "$r" = "HTTP 404 anonymously" ]' _ "${root}/scripts/lib/public-channels.sh" "${recorded}/${TAP_HEAD}" "${recorded}/${REPO_HEAD}"
+check "pc_last_header_block drops the proxy CONNECT response" bash -c '
+  source "$1"
+  [ "$(pc_http_status "$(pc_last_header_block <"$2")")" = 302 ]' _ "${root}/scripts/lib/public-channels.sh" "${recorded}/${TAP_HEAD}"
+check "recorded headers carry no cookie" bash -c '! grep -rilE "set-cookie|_gh_sess" "$1"' _ "$recorded"
+check "pc_packages_verdict takes the highest version per package" bash -c '
+  source "$1"
+  got="$(printf "a\t1.0\na\t0.6.17\ncli\t0.6.17\n" | pc_packages_verdict 0.6.17 cli)"
+  [ "$got" = "$(printf "0.6.17\tLAGS\thighest version differs from 0.6.17: a=1.0")" ] || exit 1
+  got="$(printf "a\t0.6.17\ncli\t0.6.17\n" | pc_packages_verdict 0.6.17 cli)"
+  [ "$got" = "$(printf "0.6.17\tOK\t-")" ]' _ "${root}/scripts/lib/public-channels.sh"
+check "the library never calls exit and sets no shell options" bash -c '! grep -nE "^[[:space:]]*(exit|set -[a-z])" "$1"' _ "${root}/scripts/lib/public-channels.sh"
+
+# --- result ------------------------------------------------------------------
+
+if [ "$failures" -ne 0 ]; then
+  grep '^FAIL' "$log" | head -n 40 >&2
+  printf 'check_public_channels_fixtures: %s of %s checks failed; log: %s (%s bytes)\n' \
+    "$failures" "$((checks + failures))" "$log" "$(wc -c <"$log")" >&2
+  exit 1
+fi
+printf 'check_public_channels_fixtures: %s checks passed (log: %s)\n' "$checks" "$log"

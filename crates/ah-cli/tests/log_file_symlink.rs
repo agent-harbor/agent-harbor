@@ -8,6 +8,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -48,7 +49,7 @@ impl LinkedHome {
             .env("AH_HOME", self.home.path())
             .env("AH_LOG_FILE", self.link.join("agent-harbor/ah.log"))
             .args(["config", "ui", "webui"])
-            .output()
+            .reliable_output()
             .expect("run ah");
         log.output("ah config ui webui", &output);
         output

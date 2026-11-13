@@ -19,6 +19,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 #[path = "common/failure_log.rs"]
 mod failure_log;
 #[path = "common/private_daemon.rs"]
@@ -142,7 +143,7 @@ impl Machine {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         self.daemon.configure(&mut command);
-        let output = command.output().expect("run ah claude");
+        let output = command.reliable_output().expect("run ah claude");
         log.output(label, &output);
         output
     }

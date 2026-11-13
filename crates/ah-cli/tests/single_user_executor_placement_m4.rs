@@ -52,6 +52,7 @@
 //! a placement that ignored the requirement and took the first candidate would
 //! pick the wrong one.
 
+use ah_process_output::ReliableOutput;
 #[path = "common/oss_hub_harness.rs"]
 mod oss_hub_harness;
 
@@ -220,7 +221,7 @@ fn agent_start(hub: &Hub, root: &Path, extra: &[&str], log: &mut TestLog) -> Res
         .env_remove("AH_REMOTE_SERVER")
         .env_remove("AH_REST_BASE_URL")
         .stdin(Stdio::null());
-    let output = command.output().context("run ah agent start")?;
+    let output = command.reliable_output().context("run ah agent start")?;
     let outcome = StartOutcome {
         success: output.status.success(),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -725,7 +726,7 @@ async fn test_placed_session_recording_reaches_oss_hub() -> Result<()> {
             .env_remove("AH_REST_BASE_URL")
             .env_remove("XDG_CONFIG_HOME")
             .stdin(Stdio::null())
-            .output()
+            .reliable_output()
             .with_context(|| format!("run ah {args:?}"))?;
         let outcome = StartOutcome {
             success: output.status.success(),

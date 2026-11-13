@@ -17,13 +17,26 @@ use super::*;
 use std::path::Path;
 
 fn overlay() -> (tempfile::TempDir, FsCore, PID, BranchId) {
+    overlay_with_security(false, 0, 0)
+}
+
+/// An overlay whose core enforces POSIX permissions (as a real branch mount
+/// does) and whose process runs as a non-root user, so the permission checks
+/// a rename performs actually run. The process is NOT associated with the
+/// branch it operates on — exactly as a FUSE client serving `/branches/<id>/`
+/// is, since it was registered against the mount's default branch.
+fn overlay_with_security(
+    enforce_posix: bool,
+    uid: u32,
+    gid: u32,
+) -> (tempfile::TempDir, FsCore, PID, BranchId) {
     let temp = tempfile::TempDir::new().expect("tempdir");
     let lower = temp.path().join("lower");
     std::fs::create_dir_all(lower.join("src/deep")).expect("lower dirs");
     std::fs::write(lower.join("src/lib.rs"), "LOWER").expect("lower file");
     std::fs::create_dir_all(temp.path().join("backstore")).expect("backstore");
-    let core = test_core_with_overlay(&temp);
-    let pid = core.register_process(1000, 1000, 0, 0);
+    let core = test_core_with_overlay_security(&temp, enforce_posix);
+    let pid = core.register_process(1000, 1000, uid, gid);
     let snapshot = core.snapshot_create(None).expect("snapshot");
     let branch = core.branch_create_from_snapshot(snapshot, None).expect("branch");
     (temp, core, pid, branch)
@@ -80,4 +93,194 @@ fn rename_in_branch_into_a_lower_only_directory() {
 
     assert!(core.getattr_in_branch(branch, &pid, p("/src/deep/moved.txt")).is_ok());
     assert!(core.getattr_in_branch(branch, &pid, p("/top.txt")).is_err());
+}
+
+// Regression: `sed -i` (and every atomic-save tool) on a lower-layer file
+// writes a temp *in the file's directory* — a lower-only directory on an
+// overlay — then renames the temp over the target. Through a FUSE host the
+// create succeeded (the fd worked) but the temp was not resolvable by path,
+// so the rename-over failed `ENOENT` and left the temp wedged: readdir listed
+// it, `stat` saw it, but `unlink` answered `ENOENT`. Reproduced on gpu-server-002
+// (issue 2026-11-12-...-undeletable-dirent-after-sed-i-rename). The source
+// parent being lower-only is the case the other rename tests miss: they create
+// at the branch root (always upper) and rename *into* a lower-only directory.
+#[test]
+fn rename_a_file_just_created_in_a_lower_only_directory() {
+    let (_temp, core, pid, branch) = overlay();
+    let p = Path::new;
+
+    // sed's temp, created beside the lower file in the lower-only `/src` dir.
+    let h = core
+        .create_in_branch(branch, &pid, p("/src/sedTMPxx"), &rw_create())
+        .expect("create a temp in a lower-only directory");
+    core.write(&pid, h, 0, b"NEW").expect("write");
+    core.close(&pid, h).expect("close");
+
+    // The just-created temp must be resolvable by path, or rename/unlink/stat
+    // of it all answer `NotFound`/`ENOENT` while readdir still lists it.
+    assert!(
+        core.getattr_in_branch(branch, &pid, p("/src/sedTMPxx")).is_ok(),
+        "a file created in a lower-only directory is not resolvable by path"
+    );
+
+    // sed's rename-over: move the temp onto the existing lower file.
+    core.rename_in_branch(branch, &pid, p("/src/sedTMPxx"), p("/src/lib.rs"))
+        .expect("rename the created temp over a lower file in the same lower-only dir");
+
+    assert!(core.getattr_in_branch(branch, &pid, p("/src/lib.rs")).is_ok());
+    // The temp's old name is gone and leaves no wedged entry behind.
+    assert!(core.getattr_in_branch(branch, &pid, p("/src/sedTMPxx")).is_err());
+}
+
+// The same as above, but through the exact operation sequence a FUSE host runs
+// for `sed -i` on a lower-layer file in a lower-only directory: `create`
+// (create_in_branch + set_mode, as `adapter::create` does), `write`, the
+// `chown`/`chmod` `sed` copies the owner and mode with, then the rename — with
+// the create handle still open, as `sed` keeps it. Reproduces the live
+// gpu-server-002 failure that the back-to-back create+rename above does not.
+#[test]
+fn rename_after_the_full_fuse_create_sequence_in_a_lower_only_directory() {
+    let (_temp, core, pid, branch) = overlay();
+    let p = Path::new;
+
+    // FUSE `create` of /src/sedTMPxx = create_in_branch + set_mode.
+    let h = core
+        .create_in_branch(branch, &pid, p("/src/sedTMPxx"), &rw_create())
+        .expect("create a temp in a lower-only directory");
+    core.set_mode_in_branch(branch, &pid, p("/src/sedTMPxx"), 0o600)
+        .expect("set_mode after create (as adapter::create does)");
+    core.write(&pid, h, 0, b"NEW CONTENT").expect("write");
+
+    // sed copies the target's owner and mode onto the temp. The owner change
+    // may be refused (non-root under enforce_posix_permissions); sed tolerates
+    // that and proceeds, so the filesystem must too.
+    let _ = core.set_owner_in_branch(branch, &pid, p("/src/sedTMPxx"), 1000, 1000);
+    core.set_mode_in_branch(branch, &pid, p("/src/sedTMPxx"), 0o644)
+        .expect("set_mode (chmod) before rename");
+
+    // The created temp must still be resolvable by path for the rename.
+    assert!(
+        core.getattr_in_branch(branch, &pid, p("/src/sedTMPxx")).is_ok(),
+        "the created temp became unresolvable after the create/chmod sequence"
+    );
+
+    // sed renames the temp over the target with the create handle STILL OPEN.
+    core.rename_in_branch(branch, &pid, p("/src/sedTMPxx"), p("/src/lib.rs"))
+        .expect("rename the created temp over a lower file after the full create sequence");
+    core.close(&pid, h).expect("close");
+
+    assert!(core.getattr_in_branch(branch, &pid, p("/src/lib.rs")).is_ok());
+    assert!(core.getattr_in_branch(branch, &pid, p("/src/sedTMPxx")).is_err());
+}
+
+// Root-cause regression: a branch-explicit rename of a file in a lower-only
+// subdirectory, under POSIX-permission enforcement, by a non-root process whose
+// own branch is NOT the operated branch (the state of every FUSE client serving
+// `/branches/<id>/`). `rename_in_branch_with` checked directory permissions on
+// the source/destination parents via `check_dir_permissions`, which resolved
+// the parent node in `branch_for_process(pid)` — the process's (default)
+// branch — not the operated branch. The subdirectory's node exists only in the
+// operated branch, so the lookup answered `NotFound` and the rename failed
+// `ENOENT` (the undeletable-sed-temp bug on gpu-server-002). The branch root
+// worked because its node id is shared across branches; the default branch
+// worked because the process's branch *was* the operated branch.
+#[test]
+fn rename_in_a_lower_only_subdir_under_posix_enforcement_from_another_branch() {
+    let (_temp, core, pid, branch) = overlay_with_security(true, 1000, 1000);
+    let p = Path::new;
+
+    // The process's own branch is the default, not `branch`.
+    assert_ne!(
+        branch,
+        BranchId::DEFAULT,
+        "the test must operate a non-default branch"
+    );
+
+    let h = core
+        .create_in_branch(branch, &pid, p("/src/sedTMPxx"), &rw_create())
+        .expect("create a temp in a lower-only directory");
+    core.write(&pid, h, 0, b"NEW").expect("write");
+
+    // The rename-over must not be refused as `NotFound`: the parent's
+    // permissions must be checked in the operated branch, where it exists.
+    core.rename_in_branch(branch, &pid, p("/src/sedTMPxx"), p("/src/lib.rs"))
+        .expect("rename the created temp over a lower file (permission check must use the operated branch)");
+    core.close(&pid, h).expect("close");
+
+    assert!(core.getattr_in_branch(branch, &pid, p("/src/lib.rs")).is_ok());
+    assert!(core.getattr_in_branch(branch, &pid, p("/src/sedTMPxx")).is_err());
+}
+
+// Regression (dogfood 2026-11-13): a symlink present in the workspace before the
+// session — the `.git -> ../.repo/projects/<repo>.git` gitlink every repo in a
+// `repro` workspace carries — has no node in the branch. `getattr_in_branch`
+// falls through to the lower, so `lstat` correctly reported a symlink of the
+// right size, but `readlink_in_branch` resolved only the branch's own nodes and
+// answered `NotFound`. Through the FUSE host that surfaced as `readlink(2)`
+// returning ENOENT for a link that plainly exists: `ls` printed `cannot read
+// symbolic link '.git': No such file or directory`, and every `realpath()` walk
+// of the link (git's lockfile probe among them) broke. Two concurrent dogfood
+// sessions on gpu-server-002 reported it independently.
+#[cfg(unix)]
+#[test]
+fn readlink_in_branch_reads_a_lower_only_symlink() {
+    let (temp, core, pid, branch) = overlay();
+    let p = Path::new;
+
+    // A relative, gitlink-style symlink that lives only on the lower layer
+    // (added after the core was built — the host lower is read live).
+    std::os::unix::fs::symlink("../.repo/projects/x.git", temp.path().join("lower/.git"))
+        .expect("create a lower-only symlink");
+
+    // lstat already classifies it as a symlink (the getattr lower fallback).
+    let attrs = core
+        .getattr_in_branch(branch, &pid, p("/.git"))
+        .expect("lstat the lower-only symlink");
+    assert!(
+        attrs.is_symlink,
+        "a lower-only link must lstat as a symlink"
+    );
+
+    // readlink must return its target, not ENOENT.
+    assert_eq!(
+        core.readlink_in_branch(branch, &pid, p("/.git"))
+            .expect("readlink a lower-only symlink"),
+        "../.repo/projects/x.git"
+    );
+
+    // A lower-only regular file is not a symlink: readlink(2) says EINVAL, not
+    // ENOENT — the distinction `realpath()` relies on to keep walking.
+    assert!(matches!(
+        core.readlink_in_branch(branch, &pid, p("/src/lib.rs")),
+        Err(FsError::InvalidArgument)
+    ));
+}
+
+// Regression (dogfood 2026-11-13): `listxattr(2)` on a file present only on the
+// lower layer answered ENOENT. The file plainly exists, so POSIX requires an
+// empty list, never ENOENT. Through the FUSE host the wrong errno made GNU `ls`
+// unable to classify the entry, so it printed a `?` after the mode bits of
+// every unmodified file in the workspace (`drwxr-xr-x? …`). `getxattr` for a
+// missing attribute must likewise be ENODATA (NotFound), the same answer an
+// in-branch file with no such attribute gives.
+#[test]
+fn xattr_queries_on_a_lower_only_file_do_not_answer_enoent() {
+    let (_temp, core, pid, _branch) = overlay();
+    let p = Path::new;
+
+    // `/src/lib.rs` is written into the lower by the `overlay()` helper and has
+    // no overlay node, so it is resolved through the lower fallback. The
+    // pid-scoped calls resolve against the process's own (default) branch.
+    let names = core
+        .xattr_list(&pid, p("/src/lib.rs"))
+        .expect("listxattr a lower-only file must not be ENOENT");
+    assert!(names.is_empty(), "a lower file with no xattrs lists none");
+
+    assert!(
+        matches!(
+            core.xattr_get(&pid, p("/src/lib.rs"), "user.absent"),
+            Err(FsError::NotFound)
+        ),
+        "getxattr of a missing attr on a lower-only file is ENODATA (NotFound), not an error"
+    );
 }

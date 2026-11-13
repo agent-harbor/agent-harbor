@@ -26,6 +26,8 @@
 
 #![cfg(target_os = "linux")]
 
+use ah_process_output::ReliableOutput;
+use ah_process_output::ReliableWaitWithOutput;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -127,7 +129,7 @@ impl Harness {
         let listing = Command::new("find")
             .arg(&default_state)
             .args(["-type", "f"])
-            .output()
+            .reliable_output()
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
             .unwrap_or_default();
         let unexpected: Vec<&str> = listing
@@ -189,7 +191,7 @@ impl Harness {
             .spawn()
             .unwrap();
         child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
-        let out = child.wait_with_output().unwrap();
+        let out = child.reliable_wait_with_output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
         self.note(format!(
             "$ ah {}\n-- exit {:?}\n-- stdout:\n{}\n-- stderr:\n{}",
@@ -318,7 +320,7 @@ fn host_branch_snapshots() -> Option<Vec<String>> {
     let out = Command::new("zfs")
         .args(["list", "-H", "-t", "snapshot", "-o", "name"])
         .stderr(Stdio::null())
-        .output()
+        .reliable_output()
         .ok()?;
     out.status.success().then(|| {
         String::from_utf8_lossy(&out.stdout)

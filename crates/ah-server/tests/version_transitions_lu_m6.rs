@@ -718,6 +718,8 @@ async fn a_fence_recorded_before_the_epoch_advanced_is_recovered_without_a_secon
 /// A recording the daemon cannot read leaves a session's fence unknown, not
 /// "never fenced": the adoption decides nothing (it would fence again and
 /// advance the epoch a second time), and decides once the recording reads.
+// Unix-only: the recording is made unreadable with mode 0o000, which has no Windows equivalent.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unreadable_recording_does_not_read_as_never_fenced() {
     use std::os::unix::fs::PermissionsExt;

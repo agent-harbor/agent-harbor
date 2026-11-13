@@ -9,6 +9,8 @@
 // `fs`, `Command`, and `error!` are only used by the unix implementation
 // below; the non-unix `main` just logs an `info!` skip line.
 #[cfg(unix)]
+use ah_process_output::ReliableOutput;
+#[cfg(unix)]
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -44,7 +46,7 @@ fn main() -> anyhow::Result<()> {
             "-enable-kvm", // Use KVM acceleration
             "-version",    // Just print version and exit - tests KVM access without full VM startup
         ])
-        .output();
+        .reliable_output();
 
     // Clean up
     let _ = fs::remove_file(initrd_path);

@@ -18,6 +18,52 @@ The command serves three audiences:
 - [`ah ask`](Codex.md) and the other per-service automations described in this folder (`Codex.md`, future `ChatGPT.md`, `Claude.md`, `Gemini.md`, `Grok.md`) are **production integrations**. They expose narrow, hard-coded behaviors ("submit a research brief", "submit a Codex task") and they own their own DOM selectors. `ah browser` is the **general-purpose** surface those integrations could be prototyped against; it does not replace them.
 - [`ah desktop`](../Computer-Use/Computer-Use.md#cli-interface) drives native GUIs. The two commands share script-execution conventions (file or stdin, JSON output, artifact manifest) but address disjoint targets. They can be combined in a single agent workflow.
 
+### Authoritative requirements (BRW-AREQ1–BRW-AREQ3)
+
+Stated by the operator on 2026-11-12. The motivating case: an agent that
+acquires compute for an organization watches dealer web shops, classifieds and
+a hosting provider's server auction and console, opens each listing's own
+page, captures it and checks it is current, through a browser profile that
+belongs to the organization. None of this has been tried against real sites:
+every test of `ah browser` so far runs against fixtures or stubbed challenge
+pages ([Codex-Testing.md](Codex-Testing.md)).
+
+#### BRW-AREQ1: `ah browser` is validated against real commercial sites `[status:approved]`
+
+A real-site suite runs `ah browser` with a persistent profile and human pacing
+against named live sites of each class the use case needs (dealer web shops,
+classifieds, a hosting provider's console and auction pages), through read-only
+flows: search, open a listing, capture it, read its price and availability. It
+runs on a schedule and reports, per site, whether the flow passed, met a
+challenge or was blocked. A site that starts blocking is reported, not retried
+harder.
+
+#### BRW-AREQ2: A challenge hands the page to the person, and the handoff is measured `[status:approved]`
+
+When a site shows a captcha, a login wall or a bot check, the agent stops and
+raises an inbox request that opens the live page for the person through remote
+view ([README § User Intervention — Remote Display](README.md#user-intervention--remote-display));
+the agent resumes on the same page once the person is done. Agent Harbor
+records, per site and per handoff, the time from the challenge to the person
+taking over, the person's minutes on it, and whether the flow then completed,
+so the cost of a browser path in the person's time is known.
+
+#### BRW-AREQ3: Look like one consistent person; captchas go to a granted solver or to the person; each site has a mode `[status:approved]`
+
+Decided by the operator on 2026-11-12. Agent Harbor removes automation tells and
+keeps each profile's fingerprint, locale, time zone and pacing stable and
+plausible for the person or company it belongs to; it does not spoof or rotate
+fingerprints beyond what Electron provides (Non-Goals below). A captcha is
+solved by a **captcha-solver provider** only when the session holds the
+captcha capability
+([Interactive-Login-Requests.md APR-AREQ4](../Interactive-Login-Requests.md#apr-areq4-the-operator-grants-a-session-capabilities-within-limits-at-two-layers-statusapproved)):
+providers are pluggable, each with a monthly spend cap, and every use is
+audited; none is configured by default. Otherwise the person solves it
+(BRW-AREQ2). Each site has a mode the operator sets in the profile's
+configuration: `agent` (full use within the session's capabilities),
+`read-only`, or `operator-only` (agents only read alert mail about it). A site
+whose terms forbid agents should be set `operator-only`.
+
 ### Non-Goals (v1)
 
 - No process-survival across reboots. Idle-bounded instances (see [Instance Lifecycle](#instance-lifecycle)) live only for the duration of the user's login session and are reaped after 30 min of inactivity. Long-lived session machinery that survives reboots remains a v2 concern; the Rust crate `cloud-automation-core` covers that use case for production integrations.
@@ -303,7 +349,7 @@ interface Cookie {
 
 Error semantics:
 
-- All `browser.*` methods reject with `Error` whose `code` field is one of `TIMEOUT`, `NAVIGATION_FAILED`, `SELECTOR_NOT_FOUND`, `EVAL_ERROR`, `PROFILE_NOT_READY`, `INTERNAL`. The original Playwright error message is preserved on `.cause`.
+- All `browser.*` methods reject with `Error` whose `code` field is one of `TIMEOUT`, `NAVIGATION_FAILED`, `SELECTOR_NOT_FOUND`, `EVAL_ERROR`, `PROFILE_NOT_READY`, `SITE_MODE_REFUSED`, `INTERNAL`. The original Playwright error message is preserved on `.cause`. `SITE_MODE_REFUSED` (see [Site modes](#site-modes)) also carries `.refusal`: `{ url, method, mode, site, host }`.
 - Page-level events that are useful for debugging — `console`, `pageerror`, `dialog`, `permissionrequest` — are tee'd into the run's manifest under `events[]` regardless of whether the script subscribes to them.
 
 ### Profile resolution semantics
@@ -368,6 +414,51 @@ The Electron host enforces a per-invocation maximum:
 - Up to **5 MiB** total artifact output (configurable later; v1 hard-caps).
 - Up to **256 MiB** memory; the host SIGTERMs itself on OOM and the CLI exits with status 137.
 - A single open page; v1 does not allow multi-tab automation. Use the per-service automations when more is needed.
+
+### Site modes
+
+The profile's `siteModes` block
+([Agent-Browser-Profiles § Site modes](../Agent-Browsers/Agent-Browser-Profiles.md#site-modes)
+defines the format and the matching rules) gives each site a mode, BRW-AREQ3:
+`agent`, `read-only` or `operator-only`. `ah browser` enforces it on every
+command that drives a page:
+
+- **Where.** The CLI validates and normalizes the block, then sends it with
+  `sessionOpen` (`options.siteModes`); the Electron host decides every request
+  of the instance's session in `webRequest.onBeforeRequest`, before the
+  request leaves the browser. That covers every way an agent script can reach
+  a site: `browser.goto` and the `--url` of the convenience commands, clicked
+  links and submit buttons, redirects (each hop is decided), script-driven
+  navigation, `window.open` popups, subresources, the page's own
+  `fetch`/XHR/beacons, WebSockets and `browser.fetch`. `browser.goto`,
+  `browser.fetch` and the start URL are also checked before any request is
+  made, so a refused site is never contacted. A navigation of any frame,
+  each of its redirects and a `window.open` popup are also refused before
+  they start (Electron's `will-frame-navigate`, `will-redirect` and window-open
+  handler), because a service worker the site registered in the persistent
+  profile would otherwise answer them without a request reaching the
+  network layer.
+- **What is refused.** `operator-only`: every request to the site.
+  `read-only`: every request whose method is not safe (RFC 9110 §9.2.1), such
+  as a `POST` form submission or a `POST` fetch; a search form submitted with
+  `GET` is a read and is allowed.
+- **How the script learns it.** `browser.goto` and `browser.fetch` reject with
+  `SITE_MODE_REFUSED`. A refused top-level navigation that the script did not
+  start with `goto` (a clicked link or submit button, a redirect, page script)
+  makes the `browser.*` call during or after which it happened reject with
+  `SITE_MODE_REFUSED`; if the script returns first, the run ends with that
+  error (exit `1`, `error.code: "SITE_MODE_REFUSED"`, `error.refusal` in the
+  envelope). Refused subresources and page-initiated requests fail inside the
+  page as network errors and do not fail the run. Every refusal is recorded in
+  `events[]` as `{ "type": "site_mode_refused", "url": …, "text": … }`.
+- **Failing closed.** A malformed `siteModes` block makes `ah browser` refuse
+  the profile (`instance new`, `doctor`'s `profile_metadata` check and every
+  per-page command) and name the bad entry. A host that does not confirm it
+  enforces the modes (`sessionOpen` answers
+  `{ "instance_id": …, "site_modes_enforced": true }` when it was sent
+  `siteModes`) is not driven. The local and Playwright test backends
+  (`AH_BROWSER_SCRIPT_BACKEND`) do not enforce site modes and refuse a profile
+  that restricts any site with `PROFILE_NOT_READY`.
 
 ### Integration with the rest of the platform
 

@@ -193,7 +193,14 @@ pub fn render_modals(
                     selected_index,
                 } = &modal.modal_type
                 {
-                    render_scheduled_tasks_modal(frame, rows, *selected_index, area, theme);
+                    render_scheduled_tasks_modal(
+                        frame,
+                        rows,
+                        *selected_index,
+                        view_model.scheduled_tasks_notice.as_deref(),
+                        area,
+                        theme,
+                    );
                 }
             }
         }
@@ -207,6 +214,7 @@ fn render_scheduled_tasks_modal(
     frame: &mut ratatui::Frame,
     rows: &[crate::scheduled_tasks::ScheduledTaskRow],
     selected_index: usize,
+    notice: Option<&str>,
     area: Rect,
     _theme: &Theme,
 ) {
@@ -221,11 +229,15 @@ fn render_scheduled_tasks_modal(
     frame.render_widget(Clear, pane);
     let layout = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(3), Constraint::Length(3)])
+        // A refusal needs room to name the Extension and the option.
+        .constraints([
+            Constraint::Min(3),
+            Constraint::Length(if notice.is_some() { 5 } else { 3 }),
+        ])
         .split(pane);
     let buf = frame.buffer_mut();
     crate::scheduled_tasks::render_list(rows, selected_index, layout[0], buf);
-    crate::scheduled_tasks::render_help(layout[1], buf);
+    crate::scheduled_tasks::render_footer(notice, layout[1], buf);
 }
 
 fn render_task_search_modal(frame: &mut Frame, view_model: &ViewModel, area: Rect, theme: &Theme) {

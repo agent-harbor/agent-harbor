@@ -1143,6 +1143,7 @@ export type InboxItemKind =
   | 'ended_turn'
   | 'permission_gate'
   | 'login_request'
+  | 'approval_request'
   | 'async_feedback';
 
 /** Why an inbox item is boosted one level. */
@@ -9530,4 +9531,64 @@ export interface WorkspaceTemplateCatalogResponse {
   extensions: WorkspaceTemplateExtension[];
   /** One line per Extension whose manifest could not be read */
   problems: string[];
+}
+
+/**
+ * Body of `POST /api/v1/workspaces/{id}/template`: the server-side
+ * `ah workspace init --template [--set k=v] [--with c] [--dry-run]`. It names
+ * no path; the workspace is the one addressed in the URL.
+ */
+export interface ApplyWorkspaceTemplateRequest {
+  /** The template Extension name */
+  template: string;
+  /** Option overrides by key; a key must not contain `=` */
+  overrides?: Record<string, string>;
+  /** Connector Extensions to enable, in order */
+  connectors?: string[];
+  /** Compute and return the plan and write nothing */
+  dryRun?: boolean;
+}
+
+/**
+ * Answer of `POST /api/v1/workspaces/{id}/template`: the documents
+ * `ah workspace init --template ... --json` prints (snake_case keys), with
+ * `plan.root` `.` and `plan.configuration.path` `.agents/workspace.toml`.
+ */
+export interface ApplyWorkspaceTemplateResponse {
+  dryRun: boolean;
+  plan: WorkspaceTemplatePlan;
+  /** What the apply did; `null` for a dry run */
+  applied: WorkspaceTemplateApplyReport | null;
+}
+
+/** One managed configuration key of a plan. */
+export interface WorkspaceTemplateKeyChange {
+  key: string;
+  change: 'add' | 'update' | 'unchanged';
+  old?: unknown;
+  new: unknown;
+}
+
+/**
+ * The `WorkspaceTemplatePlan` of `ah workspace init --json`: only the parts a
+ * client reads are typed; the rest is carried as the server sent it.
+ */
+export interface WorkspaceTemplatePlan {
+  root: string;
+  configuration: {
+    path: string;
+    exists: boolean;
+    changes: WorkspaceTemplateKeyChange[];
+  };
+  /** Actionable next steps for what could not be resolved */
+  hints: string[];
+  [key: string]: unknown;
+}
+
+/** The `ApplyReport` of `ah workspace init --json`. */
+export interface WorkspaceTemplateApplyReport {
+  marker_written: boolean;
+  configuration_changed: boolean;
+  directories_created: string[];
+  readmes_created: string[];
 }

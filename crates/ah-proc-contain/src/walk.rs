@@ -904,6 +904,40 @@ pub fn command_received_forwarded_signal(
     }
 }
 
+/// [`command_received_forwarded_signal`] on Darwin, which reports no origin
+/// for any of these signals: a `kill(2)`, the terminal's Ctrl-C and its
+/// hangup all arrive with `si_code` 0 and `si_pid` set (to the sender, or to
+/// the process that wrote the `^C` or closed the terminal; measured on
+/// Darwin 25.5,
+/// `issues/2026-10-24-macos-reports-si-code-0-for-kill-so-every-stop-signal-reads-as-unknown.org`).
+/// So the rule reads what it can:
+///
+/// - a signal from `tree_sender` (the command supervisor the launcher runs
+///   under, [`tree_signal_sender`]; 0 for none) is one of a stop sent to
+///   every process of the tree, the command included;
+/// - a `SIGINT` is read as the terminal's Ctrl-C, which reached the command
+///   when it shares the launcher's process group (the terminal sends it to
+///   the whole foreground group), as it almost always is;
+/// - a `SIGTERM` or `SIGHUP` is read as sent to the launcher alone: a stop
+///   addressed to its PID, or a hangup, which Darwin sends to the session
+///   leader.
+///
+/// Pure and async-signal-safe.
+#[cfg(unix)]
+#[must_use]
+pub fn darwin_command_received_forwarded_signal(
+    signal: libc::c_int,
+    sender: libc::pid_t,
+    tree_sender: libc::pid_t,
+    command_group: libc::pid_t,
+    own_group: libc::pid_t,
+) -> bool {
+    if tree_sender > 0 && sender == tree_sender {
+        return true;
+    }
+    signal == libc::SIGINT && command_group == own_group
+}
+
 /// A `siginfo_t` as a queued signal's sender fills it in
 /// (`rt_sigqueueinfo(2)`): the common header, then `_rt`'s `si_pid`,
 /// `si_uid` and `si_value` (8-byte aligned on 64-bit targets).

@@ -63,8 +63,19 @@ Endpoints on `http://127.0.0.1:8787/v1`:
   finished; `{"id", "state", "cancelled"}` (a finished one keeps its state,
   e.g. `completed`, and `cancelled` is false).
 - `GET /brain/trace[?id=]`: per request, its events, its turn's ACP trace
-  (every `session/update`, permission request and cancel, timestamped) and
-  the latency breakdown (`telemetry.py`; below).
+  (every `session/update`, permission request and cancel, timestamped; a
+  failed prompt's ACP error message and `error_kind`, the adapter's
+  `data.errorKind`) and the latency breakdown (`telemetry.py`; below); and
+  `warmup`, the warm-up turn's outcome (its text, stop reason, error and
+  `limit`).
+- A turn the provider refused for its usage limit (`usage_limit()`:
+  claude-agent-acp's `errorKind` `rate_limit`, or Claude Code's "You've hit
+  your … limit · resets …" notice in place of the reply): for the warm-up,
+  `warmup.limit` holds it with the reset time the provider gave, and the log
+  says so; for a request, its trace keeps the text, the error and the
+  `error_kind` that `usage_limit()` reads. The brain still serves (in a live
+  conversation the notice is what the user should hear); the brain bench
+  stops on it (`../latency/README.md`).
 
 Behaviour:
 

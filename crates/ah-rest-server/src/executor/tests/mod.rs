@@ -18,6 +18,7 @@
 
 use super::*;
 use ah_core::agent_executor::AgentProcessOutcome;
+use ah_process_output::ReliableOutput;
 
 /// M10: the executor hands a session's recorder the organization and the
 /// session database its live Anti-Halting Monitor publishes to — the
@@ -467,7 +468,7 @@ fn resumed_runtime_uses_exact_native_resume_args_without_nested_workspace_creati
     .with_resume_identifier(thread_id)
     .with_extra_args(["--model", "gpt-test"]);
 
-    let args = resumed_agent_cli_args(&config);
+    let args = resumed_agent_cli_args(&config).expect("codex resumes by thread id");
     std::fs::write(&log, format!("agent=codex args={args:?}\n")).expect("write test log");
     assert_eq!(resumed_agent_cli_name(&config.agent_type).unwrap(), "codex");
     // The seeded rollout, for the launcher to carry into the CODEX_HOME
@@ -502,22 +503,33 @@ fn resumed_runtime_uses_exact_native_resume_args_without_nested_workspace_creati
     );
 }
 
-/// A dormant session resumes under the agent CLI it was launched with:
-/// the resume machinery's name-to-type mapping and the relaunch's
-/// type-to-name mapping agree for every agent with a session writer.
+/// A dormant session resumes under the agent CLI it was launched with: the
+/// canonical software-to-type conversion and the relaunch's launcher word
+/// (the registry recipe's program) agree for every agent with a session
+/// writer.
 #[test]
 #[serial_test::parallel(env)]
 fn resumed_agent_cli_name_round_trips_the_resume_mapping() {
-    for name in [
-        "claude", "codex", "goose", "opencode", "gemini", "qwen", "grok", "agy",
+    use ah_domain_types::AgentSoftware;
+    for software in [
+        AgentSoftware::Claude,
+        AgentSoftware::Codex,
+        AgentSoftware::Goose,
+        AgentSoftware::Opencode,
+        AgentSoftware::Gemini,
+        AgentSoftware::Qwen,
+        AgentSoftware::Grok,
+        AgentSoftware::AntiGravity,
     ] {
-        let agent_type = crate::resume_machinery::agent_type_for_name(name);
+        let agent_type = AgentType::for_software(software);
         assert_eq!(
             resumed_agent_cli_name(&agent_type).unwrap(),
-            name,
+            software.cli_arg(),
             "{agent_type:?}"
         );
     }
+    assert!(resumed_agent_cli_name(&AgentType::Unknown("custom".into())).is_err());
+    assert!(resumed_agent_cli_name(&AgentType::MockAgent).is_err());
 }
 
 /// A provisioned workspace is handed over to exactly one continuation.
@@ -4487,11 +4499,13 @@ async fn a_resumed_session_relaunches_under_its_tasks_stored_launch_envelope() -
     let plain_session = insert(&plain, None).await?;
 
     let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    // Gemini resumes by its native session id (the registry's recipe).
     let config = ah_core::AgentLaunchConfig::new_for_fork(
         AgentType::Gemini,
         "/workspace/resumed".into(),
         "/workspace/resumed/.gemini/session.json".into(),
-    );
+    )
+    .with_resume_identifier("gemini-session-1");
 
     let inputs = executor.resumed_launch_inputs(&reviewer, &config).await?;
     log.record(format!("{inputs:?}"));
@@ -4538,7 +4552,10 @@ async fn a_resumed_session_relaunches_under_its_tasks_stored_launch_envelope() -
     // No envelope: the relaunch is exactly what it always was, except that
     // no session inherits the daemon's own telemetry variables.
     let inputs = executor.resumed_launch_inputs(&plain_session, &config).await?;
-    assert_eq!(inputs.extra_cli_args, resumed_agent_cli_args(&config));
+    assert_eq!(
+        inputs.extra_cli_args,
+        resumed_agent_cli_args(&config).unwrap()
+    );
     assert_eq!(
         inputs.env_remove,
         ah_otel::LAUNCHER_SCOPED_VARIABLES.to_vec()
@@ -5307,7 +5324,7 @@ async fn a_relaunch_delivers_the_pending_turn_in_the_sessions_output_mode() -> a
         );
         assert_eq!(
             inputs.extra_cli_args,
-            resumed_agent_cli_args(&resumed(None))
+            resumed_agent_cli_args(&resumed(None)).unwrap()
         );
     }
 
@@ -5359,7 +5376,7 @@ fn a_branch_child_launch_resumes_its_seeded_session() -> anyhow::Result<()> {
         "disable".to_string(),
     ];
 
-    append_branch_resume_launch(&mut env_vars, &mut extra_cli_args, &resume);
+    append_branch_resume_launch(&mut env_vars, &mut extra_cli_args, &resume)?;
 
     assert_eq!(
         env_vars, operator_env,
@@ -5406,8 +5423,9 @@ fn resumed_launches_keep_home_and_name_the_seeded_session() {
         ),
         (
             AgentType::Grok,
-            "/ws/.grok/sessions/%2Fws/0199f1c2/chat_history.jsonl",
-            Some("0199f1c2"),
+            "/ws/.grok/sessions/%2Fws/0199f1c2-0000-7000-8000-000000000003/chat_history.jsonl",
+            // Grok resumes by its session UUID (the registry's id format).
+            Some("0199f1c2-0000-7000-8000-000000000003"),
         ),
         (
             AgentType::OpenCode,
@@ -5428,7 +5446,7 @@ fn resumed_launches_keep_home_and_name_the_seeded_session() {
         );
         let mut env_vars = vec![("HOME".to_string(), "/home/operator".to_string())];
         let mut extra_cli_args = Vec::new();
-        append_branch_resume_launch(&mut env_vars, &mut extra_cli_args, &resume);
+        append_branch_resume_launch(&mut env_vars, &mut extra_cli_args, &resume).unwrap();
         assert_eq!(
             env_vars,
             [("HOME".to_string(), "/home/operator".to_string())],
@@ -5445,7 +5463,7 @@ fn resumed_launches_keep_home_and_name_the_seeded_session() {
         );
         assert_eq!(
             extra_cli_args[separator + 1..],
-            resume.to_cli_args()[..extra_cli_args.len() - separator - 1],
+            resume.to_cli_args().unwrap()[..extra_cli_args.len() - separator - 1],
             "{agent:?}: the native resume arguments follow"
         );
     }
@@ -7265,7 +7283,7 @@ async fn legacy_terminal_event_publishes_status_without_ack_or_duplicate_event()
         .arg("-C")
         .arg(workspace.path())
         .args(["init", "-q"])
-        .output()?;
+        .reliable_output()?;
     writeln!(log.file, "git init: {git:?}")?;
     assert!(git.status.success());
     session.session.workspace.mount_path = workspace.path().to_string_lossy().into_owned();
@@ -8719,7 +8737,7 @@ fn process_is_gone(pid: i32) -> bool {
     }
     std::process::Command::new("ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
-        .output()
+        .reliable_output()
         .map(|out| String::from_utf8_lossy(&out.stdout).trim_start().starts_with('Z'))
         .unwrap_or(false)
 }
@@ -10527,7 +10545,7 @@ fn m64_git_command(cwd: Option<&std::path::Path>, args: &[&str]) -> anyhow::Resu
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
-    let output = command.output().with_context(|| {
+    let output = command.reliable_output().with_context(|| {
         format!(
             "run git {}{}",
             args.join(" "),
@@ -14408,6 +14426,7 @@ async fn test_launch_dirty_cross_environment_source_only_delta_fails_closed_with
 }
 
 /// What a stop or cancel after a restart must release.
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug)]
 enum WorkspaceRelease {
     Stop,
@@ -14417,6 +14436,7 @@ enum WorkspaceRelease {
 /// The Git worktrees `cache_root` still holds, and how many worktrees `repo`
 /// registers (`git worktree list --porcelain`): the main one counts, so a
 /// repository whose session worktree was removed registers exactly one.
+#[cfg(unix)]
 fn git_worktree_footprint(cache_root: &Path, repo: &Path) -> anyhow::Result<(Vec<PathBuf>, usize)> {
     let left = std::fs::read_dir(cache_root.join("ah").join("git-worktrees"))
         .map(|entries| entries.filter_map(|entry| entry.ok().map(|entry| entry.path())).collect())
@@ -14948,6 +14968,7 @@ async fn launched_child_environment(
 /// `start_pipeline`, as every `ah` process does at startup) and export one
 /// span named `span` through it, flushed. A process whose environment carries
 /// no table installs nothing and exports nothing.
+#[cfg(unix)]
 async fn export_a_span_as_a_session_process(
     child: &HashMap<String, String>,
     span: &str,
@@ -15046,6 +15067,7 @@ async fn a_session_never_inherits_the_daemons_telemetry_table() -> anyhow::Resul
             workspace.to_path_buf(),
             workspace.join(".gemini/session.json"),
         )
+        .with_resume_identifier("gemini-session-1")
     };
 
     // Repository B: no table anywhere in its configuration.
@@ -15293,5 +15315,167 @@ async fn an_enforced_org_pin_wins_over_the_repositorys_telemetry_endpoint() -> a
     assert_eq!(handed.endpoint.as_deref(), Some("https://otel.org.example"));
     assert!(handed.enabled);
     assert!(handed.include_prompts);
+    Ok(())
+}
+
+/// NI-M7 (1): the daemon's application of a recorder's terminal status event
+/// (`handle_recorder_connection` -> `publish_terminal_recorder_status` ->
+/// `publish_recorder_terminal_status`) keeps an operator's stop in progress.
+/// A daemon stop that signals the session's launch writes `stopping` first;
+/// the recorder reads that `SIGTERM` as a lost execution and reports
+/// `interrupted`, which reaches the `stopping` row and is written `stopped`,
+/// in the row and in the session the store serves. A `running` row (a
+/// reboot or a logout) takes the `interrupted` as reported.
+///
+/// The real recorder connection handler over an in-memory duplex stream and
+/// a real SQLite database; nothing is mocked.
+///
+/// @tag session-lifecycle
+/// @tag unit
+/// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn test_ni_m7_1_a_recorders_interrupted_keeps_a_stop_in_progress() -> anyhow::Result<()> {
+    let mut log = ExecutorFailureLog::new("ni-m7-1-recorder-interrupted-keeps-a-stop");
+    let mut result_log = ExecutorResultLog::new(&log);
+    let database_dir = tempfile::tempdir()?;
+    let database_url = format!(
+        "sqlite:{}?mode=rwc",
+        database_dir.path().join("ni-m7-1.sqlite").display()
+    );
+    let db = Arc::new(Database::open(&database_url, &PoolConfig::default()).await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    for (row, expected) in [
+        (SessionStatus::Stopping, SessionStatus::Stopped),
+        (SessionStatus::Running, SessionStatus::Interrupted),
+    ] {
+        let session_id = store.create_session(&make_request()).await?.pop().unwrap();
+        let mut session = store.get_session(&session_id).await?.unwrap();
+        session.session.status = row.clone();
+        store.update_session(&session_id, &session).await?;
+
+        let (mut client, server) = tokio::io::duplex(1024);
+        let handler = tokio::spawn(handle_recorder_connection(
+            Box::new(server),
+            ah_ipc::PeerProcess::unknown(),
+            RecorderRoutes::for_tests(
+                Arc::new(Mutex::new(HashMap::new())),
+                Arc::new(crate::task_socket::TaskSocketHub::new()),
+            ),
+            PromptSubscriberRegistry::new(),
+            store.clone(),
+            None,
+            None,
+        ));
+        TaskManagerMessage::RegisterRunner(ah_core::task_manager_wire::RegisterRunnerPayload {
+            session_id: session_id.as_bytes().to_vec(),
+            runner_protocol_version: ah_core::task_manager_wire::RUNNER_PROTOCOL_VERSION_CURRENT,
+            last_event_seq: 0,
+        })
+        .write_to(&mut client)
+        .await?;
+        let capability = timeout(
+            Duration::from_secs(1),
+            TaskManagerMessage::read_from(&mut client),
+        )
+        .await
+        .expect("terminal publication capability timeout")?;
+        assert_eq!(capability, TaskManagerMessage::TerminalStatusPublished(0));
+        TaskManagerMessage::SessionEvent(SessionEvent::status(
+            SessionStatus::Interrupted,
+            chrono::Utc::now().timestamp_millis() as u64,
+        ))
+        .write_to(&mut client)
+        .await?;
+        ah_core::task_manager_wire::finish_producer_stream(&mut client).await?;
+        let acknowledgement = timeout(
+            Duration::from_secs(2),
+            TaskManagerMessage::read_from(&mut client),
+        )
+        .await
+        .expect("terminal publication acknowledgement timeout");
+        timeout(Duration::from_secs(2), handler)
+            .await
+            .expect("recorder handler timeout")??;
+
+        let served = store.get_session(&session_id).await?.expect("session").session.status;
+        let tenant = ah_local_db::TenantContext::default();
+        let stored = ah_local_db::SessionStore::new(db.pool(), &tenant)
+            .get(&session_id)
+            .await?
+            .expect("row")
+            .status;
+        let _ = writeln!(
+            log.file,
+            "row={row:?} acknowledgement={acknowledgement:?} served={served:?} stored={stored}"
+        );
+        assert_eq!(
+            served, expected,
+            "a recorder's interrupted over a {row:?} session (served)"
+        );
+        assert_eq!(
+            stored,
+            expected.to_string(),
+            "a recorder's interrupted over a {row:?} session (row)"
+        );
+    }
+    result_log.complete();
+    Ok(())
+}
+
+/// NI-M7 (1): the daemon's stop and its rate-limit park of a session it runs
+/// ask the session's recorder to stop over its task-manager connection
+/// before they retire its process. The recorder reads that frame as a stop
+/// request (`stopped`), and every `SIGTERM` to its own process as a reboot's
+/// or a logout's (`interrupted`), so a deliberate stop that reached it only
+/// as the process group's `SIGTERM` would read as a lost execution.
+///
+/// The real task-manager listener and a real recorder control connection;
+/// the agent task is a pending future standing in for the process this
+/// executor owns, as in `task_executor_cancel_sends_runtime_signal_*`.
+///
+/// @tag session-lifecycle
+/// @tag unit
+/// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn test_ni_m7_1_a_daemon_stop_or_park_asks_the_recorder_to_stop() -> anyhow::Result<()> {
+    for park in [false, true] {
+        let (executor, store, session_id) =
+            create_executor_session_with_status(SessionStatus::Running).await?;
+        let mut recorder = connect_runtime_recorder(&executor, &session_id).await?;
+        let (started_tx, started_rx) = oneshot::channel();
+        let handle = agent_task_fixture(async move {
+            let _ = started_tx.send(());
+            std::future::pending::<AgentProcessOutcome>().await
+        });
+        started_rx.await?;
+        executor.running_tasks.write().await.insert(session_id.clone(), handle);
+
+        if park {
+            assert!(
+                executor.park_task(&session_id).await?,
+                "the executor owns the process"
+            );
+        } else {
+            executor.stop_task(&session_id).await?;
+        }
+        assert_eq!(
+            read_signal(&mut recorder).await?,
+            libc::SIGTERM as u32,
+            "the recorder is asked to stop (park: {park})"
+        );
+        let status = store.get_session(&session_id).await?.expect("session").session.status;
+        assert_eq!(
+            status,
+            if park {
+                SessionStatus::Paused
+            } else {
+                SessionStatus::Stopped
+            },
+            "park: {park}"
+        );
+    }
     Ok(())
 }

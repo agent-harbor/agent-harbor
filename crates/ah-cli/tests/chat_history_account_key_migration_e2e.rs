@@ -35,6 +35,7 @@
 #![cfg(unix)]
 #![allow(clippy::disallowed_methods)] // tests write diagnostics to their logs
 
+use ah_process_output::ReliableOutput;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -192,7 +193,7 @@ impl Device {
     }
 
     fn run_json(&self, log: &mut FailureLog, label: &str, args: &[&str]) -> Value {
-        let output = self.command(args).output().expect("spawn ah");
+        let output = self.command(args).reliable_output().expect("spawn ah");
         log.output(label, &output);
         assert!(output.status.success(), "{label} failed (see the test log)");
         serde_json::from_slice(&output.stdout).expect("JSON output")
@@ -250,7 +251,7 @@ impl Device {
         command
             .env("AH_ELECTRON_PATH", &host.path)
             .env("WAYLAND_DISPLAY", "ah-test-wayland");
-        let output = command.output().expect("spawn ah backfill");
+        let output = command.reliable_output().expect("spawn ah backfill");
         log.output(&format!("backfill {profile}"), &output);
         let report: Value = serde_json::from_slice(&output.stdout).expect("JSON report");
         report["sweeps"][0].clone()
@@ -353,7 +354,7 @@ fn migrate(log: &mut FailureLog, dir: &Path, label: &str, args: &[&str]) -> Outp
         .arg(dir.join("migrate.sh"))
         .args(args)
         .current_dir(dir)
-        .output()
+        .reliable_output()
         .expect("run the migration script");
     log.output(label, &output);
     output
@@ -1175,7 +1176,7 @@ fn e2e_account_key_migration_procedure_migrates_a_store_written_by_ah() {
         )
         .env("P", "chatgpt")
         .env("M", device.metadata_path("p-wrong"))
-        .output()
+        .reliable_output()
         .expect("run jq");
     assert!(jq.status.success(), "the metadata step failed");
 

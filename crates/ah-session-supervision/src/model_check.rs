@@ -7,6 +7,7 @@
 //! suite share this implementation so an expected-failure control cannot be
 //! weakened by a second invocation path.
 
+use ah_process_output::ReliableOutput;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -341,7 +342,7 @@ fn run_case(
         .arg(case.config)
         .arg(model_path.file_name().ok_or_else(|| anyhow!("model path has no filename"))?)
         .current_dir(formal_dir)
-        .output()
+        .reliable_output()
         .with_context(|| format!("launch pinned TLC for {} using {:?}", case.config, java))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);

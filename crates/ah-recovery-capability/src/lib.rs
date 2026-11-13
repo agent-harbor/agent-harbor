@@ -49,5 +49,6 @@ pub use recipe::{
     StructuredLaunch, ValueSlot,
 };
 pub use registry::{
-    Admission, ProbeOutcome, Refusal, Registry, Selection, canonical_software, registry,
+    Admission, ProbeOutcome, Refusal, Registry, ResumeRecipe, Selection, canonical_software,
+    registry, test_only,
 };

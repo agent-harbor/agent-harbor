@@ -8,6 +8,7 @@
 //! the mock server, production server, and REST client implementations.
 
 pub mod account_limits;
+pub mod approvals;
 pub mod bindings;
 pub mod channels;
 pub mod cross_agent_messaging;
@@ -46,6 +47,7 @@ pub use account_limits::*;
 pub use ah_domain_types::{
     AcpLaunchCommand, AgentCatalog, AgentChoice, AgentMetadata, LogLevel, SessionPriority,
 };
+pub use approvals::*;
 pub use bindings::*;
 pub use channels::*;
 pub use cross_agent_messaging::*;
@@ -212,6 +214,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             PermissionOptionKind,
             SessionAgentQuestionEvent,
             SessionLoginRequiredEvent,
+            SessionApprovalRequiredEvent,
             SessionPriorityChangedEvent,
             SessionLlmTrafficEvent,
             SessionLlmTrafficCapReachedEvent,
@@ -424,6 +427,8 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             org::TemplateEscalationNode,
             org::WorkspaceTemplateExtension,
             org::WorkspaceTemplateCatalogResponse,
+            org::ApplyWorkspaceTemplateRequest,
+            org::ApplyWorkspaceTemplateResponse,
             org::OrgRoleNode,
             org::OrgPersonNode,
             org::SpendEnvelopeNode,
@@ -443,6 +448,44 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             org::OrgChartLiveSources,
             org::OrgAutonomyMode,
             suggestions::BatchFailure,
+            // Approval requests and standing approvals (APR-AREQ1-APR-AREQ4)
+            ApprovalStepKind,
+            ApprovalDetail,
+            ApprovalStep,
+            ApprovalEvidence,
+            ApprovalActorKind,
+            ApprovalAuditEvent,
+            ApprovalAuditEntry,
+            ApprovalOutcome,
+            ApprovalDecisionRecord,
+            ApprovalDocument,
+            ApprovalRequestLinks,
+            ApprovalRequest,
+            CreateApprovalRequest,
+            ApprovalVerdict,
+            ApprovalDecisionRequest,
+            WithdrawApprovalRequest,
+            ApprovalRequestList,
+            ApprovalListQuery,
+            PendingGrant,
+            Capability,
+            PeriodCap,
+            CapabilityLimits,
+            GrantSpec,
+            CeilingEntry,
+            PolicyScope,
+            CapabilityPolicyBody,
+            MessageTemplate,
+            CapabilityPolicy,
+            CapabilityPolicyDocument,
+            GrantUse,
+            CapabilityGrantDocument,
+            CapabilityGrantLinks,
+            CapabilityGrant,
+            CreateCapabilityGrants,
+            CapabilityGrantList,
+            CapabilityGrantQuery,
+            RevokeCapabilityGrant,
             // Interactive login request types
             LoginStatus,
             CreateLoginRequest,
