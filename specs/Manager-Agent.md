@@ -1585,15 +1585,20 @@ was given, and so it does not schedule evaluations.
       (operator decision, 2026-11-12, rejecting inbox5's proposal that the
       Manager's ended turns make no item). It is shown in the inbox and,
       read as "like any other's", evaluated as any session's ended turn is.
-      - **An evaluation fork leaves no ended turn.** The scheduler reads
-        the decision from an evaluation fork's reply and discards the fork
-        (the execution model above, operator decision of 2026-11-11), and
-        it discards one whose reply carries no decision it can read too,
-        as an evaluation that did not decide. Were an evaluation fork's
-        reply an item, its evaluation would run in a new fork whose reply
-        would be an item again. The forks whose ended turns are items are
-        the Manager's other forks, such as a conversation with the
-        operator (FM-AREQ25).
+      - **An evaluation fork's ended turn is one too** (the ruling above,
+        restated by the operator on 2026-11-13 after inbox5 had read it as
+        reaching only the Manager's other forks, such as a conversation
+        with the operator, FM-AREQ25). An evaluation fork's turn ends with
+        its reply, which the evaluation reads before it discards the fork
+        (the execution model above, operator decision of 2026-11-11). For
+        that while, the item is listed like any other, and the evaluation
+        that reads it holds it claimed as the fork, so the scheduler passes
+        it over as it passes over any item another Manager holds ("No
+        double decisions", below). Discarding the fork ends its wait, which
+        ends the item and its claim. Unclaimed, the item would be evaluated
+        at once under a curve that acts at once, in a new fork whose turn
+        end would again be an item, and so on while each fork outlives its
+        reply.
       - ☐ Proposed, for the operator: **a fork that defers with questions
         is kept until they are answered.** An evaluation that asks the
         operator (below) ends as a deferral, but its questions are its
@@ -1724,9 +1729,12 @@ These points the decisions above leave to the implementation:
   the claim lifetime, including while the fork is still being made. The
   fork's session carries the task label `ah.manager.role = evaluation-fork`,
   and the canonical session `ah.manager.role = canonical`. An evaluation
-  fork's ended turn is not listed in the inbox, and the scheduler evaluates
-  no wait of a session with a Manager role: their questions go to the
-  operator, and the canonical session's ended turns wait on the open point
+  fork's ended turn is listed in the inbox like any other's; the
+  evaluation reading it claims it with the fork's session id as claimant
+  until the fork is discarded (§ The Manager's own waits). The scheduler
+  evaluates a Manager fork's ended turn, but no question, permission prompt
+  or login of a session with a Manager role, which go to the operator, and
+  not the canonical session's ended turns, which wait on the open point
   above. Starting the canonical session and making a fork with the agent's
   own mechanism are not built yet; until they are, no server installs this
   Manager.
