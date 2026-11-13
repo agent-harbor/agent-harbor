@@ -2500,7 +2500,8 @@ impl TaskExecutor {
 
     /// The `[telemetry.otel]` table of `session`'s own configuration — its
     /// organization's and team's database layers over the file layers of its
-    /// workspace (`resolve_session_config`), their `enforced` pins applied —
+    /// workspace (`resolve_session_config`), their `enforced` pins applied,
+    /// and the export settings honoured only from trusted layers (M6) —
     /// when one is set. `Err`: the configuration cannot be resolved or the
     /// table does not deserialize (the reason).
     async fn session_otel_table(
@@ -2520,6 +2521,20 @@ impl TaskExecutor {
         .await
         .map_err(|error| error.to_string())
         .and_then(|resolved| {
+            // OpenTelemetry M6: the loader kept the repository's export
+            // settings out of the table (`config_core::otel_floor`); say
+            // which, per session, naming keys and never values.
+            if !resolved.otel_floor.is_empty() {
+                let keys: Vec<&str> =
+                    resolved.otel_floor.iter().map(|floored| floored.key.as_str()).collect();
+                warn!(
+                    session_id = %session.id,
+                    ?keys,
+                    "[telemetry.otel] settings from an untrusted layer were ignored; only a \
+                     trusted layer chooses where telemetry is exported and which credentials it \
+                     sends"
+                );
+            }
             resolved
                 .json
                 .get("telemetry")

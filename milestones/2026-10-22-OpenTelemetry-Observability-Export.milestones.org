@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M5 is partially completed. Remaining: (1) the e2e campaign test's ah.active_proxy.transaction assertion waits on Active-Proxy M5 bringing the Active Proxy into llm-api-proxy's request path — a human decides whether to wait or drop it from M5; (2) credential rotation never reaches a REST session's trace (issues/2026-11-10-credential-rotation-never-reaches-a-rest-sessions-trace.org) — a human decides between per-session context in the base-URL proxy and rotation in the transparent capture; (3) a REST session's command spans name the launcher's children and carry no snapshots (issues/2026-11-10-the-recorder-takes-the-launcher-for-the-agent-so-commands-an-ah-launched-agent-runs-trigger-no-snapshots.org). Also open: who samples a session's CPU and I/O (issues/2026-11-09-...), and whether [telemetry.otel] is security-critical (issues/2026-11-10-a-repository-telemetry-otel-table-...).
-  :last_updated: 2026-11-10
+  :next_steps: M5 is partially completed. Remaining: (1) the e2e campaign test's ah.active_proxy.transaction assertion waits on Active-Proxy M5 bringing the Active Proxy into llm-api-proxy's request path — a human decides whether to wait or drop it from M5; (2) credential rotation never reaches a REST session's trace (issues/2026-11-10-credential-rotation-never-reaches-a-rest-sessions-trace.org) — a human decides between per-session context in the base-URL proxy and rotation in the transparent capture; (3) a REST session's command spans name the launcher's children and carry no snapshots (issues/2026-11-10-the-recorder-takes-the-launcher-for-the-agent-so-commands-an-ah-launched-agent-runs-trigger-no-snapshots.org). Also open: who samples a session's CPU and I/O (issues/2026-11-09-...; an interim M7 is to be added). M6 (the export settings honoured only from trusted layers) is completed.
+  :last_updated: 2026-11-12
   :current_milestone: M5
-  :executive_summary: M1 done (crates/ah-otel exporter, AH_TRACEPARENT propagation, telemetry shield). M2 done (gen_ai.* / ah.cost.* LLM spans on both proxy paths, wait child spans, Active Proxy transaction span; proxies install their exporter from AH_TELEMETRY_OTEL). M3 done (OTLP metrics in ah-otel; ah.session / ah.turn / ah.command_exec spans from both the foreground and the headless passthrough recorder, with pre/post snapshot association and the snapshot service's reclaimable bytes; the recorder's current turn delivered to the proxy over the notification socket; ah-analytics bridge exporting ah.prevented_halts.count, gen_ai.client.token.usage, ah.llm.cost.usd and ah.anti_halting.recoveries; the CPU/I-O metric bridge is ready but has no production sampler, whose owner no spec names — recorded as an issue for a human decision); M4 done (turnkey Langfuse / Datadog / Grafana / Honeycomb presets with credentials from env or secret files, vendor attribute aliases through the shield and Grafana trace exemplars; ah telemetry status [--json] over per-process exporter status files and ah telemetry test-export with a canary; backpressure verified against blackholed and 503 collectors for the proxy and the recorder; [telemetry.otel] loaded from layered configuration and handed to every launched process as AH_TELEMETRY_OTEL, with exporters installed and flushed in the daemon, both recorders and the proxies, and launcher-known session attributes from the REST executor and the loop driver as AH_TELEMETRY_SESSION). M5 partially completed (GET /api/v1/telemetry/otel/status and POST /api/v1/telemetry/otel/test-export, host-administrator only, over the shared ah_otel status document and self-test; the WebUI Settings → Telemetry health view; the ah.campaign root span emitted by the REST executor when a campaign root ends, through the root session's own table; the end-to-end Manager -> Implementer + Reviewer campaign verified at an OTLP collector through the real server, recorders and transparent capture, and a passthrough-recorder defect that dropped absorbed-overload prevented halts fixed). Not done: the Active Proxy transaction span (waits on Active-Proxy M5), credential rotation in a REST session's trace, and the agent's own commands with CoW snapshots on the REST path (two open issues). Planned: native OpenTelemetry (OTLP/gRPC and OTLP/HTTP) span and metric export bridge across llm-api-proxy, ah-active-proxy, ah-recorder, and ah-server using gen_ai.* and ah.* semantic conventions, guaranteed Outbound Secret Shielding before export, and turnkey presets for Langfuse, Datadog, Grafana Tempo, and Honeycomb.
+  :executive_summary: M1 done (crates/ah-otel exporter, AH_TRACEPARENT propagation, telemetry shield). M2 done (gen_ai.* / ah.cost.* LLM spans on both proxy paths, wait child spans, Active Proxy transaction span; proxies install their exporter from AH_TELEMETRY_OTEL). M3 done (OTLP metrics in ah-otel; ah.session / ah.turn / ah.command_exec spans from both the foreground and the headless passthrough recorder, with pre/post snapshot association and the snapshot service's reclaimable bytes; the recorder's current turn delivered to the proxy over the notification socket; ah-analytics bridge exporting ah.prevented_halts.count, gen_ai.client.token.usage, ah.llm.cost.usd and ah.anti_halting.recoveries; the CPU/I-O metric bridge is ready but has no production sampler, whose owner no spec names — recorded as an issue for a human decision); M4 done (turnkey Langfuse / Datadog / Grafana / Honeycomb presets with credentials from env or secret files, vendor attribute aliases through the shield and Grafana trace exemplars; ah telemetry status [--json] over per-process exporter status files and ah telemetry test-export with a canary; backpressure verified against blackholed and 503 collectors for the proxy and the recorder; [telemetry.otel] loaded from layered configuration and handed to every launched process as AH_TELEMETRY_OTEL, with exporters installed and flushed in the daemon, both recorders and the proxies, and launcher-known session attributes from the REST executor and the loop driver as AH_TELEMETRY_SESSION). M5 partially completed (GET /api/v1/telemetry/otel/status and POST /api/v1/telemetry/otel/test-export, host-administrator only, over the shared ah_otel status document and self-test; the WebUI Settings → Telemetry health view; the ah.campaign root span emitted by the REST executor when a campaign root ends, through the root session's own table; the end-to-end Manager -> Implementer + Reviewer campaign verified at an OTLP collector through the real server, recorders and transparent capture, and a passthrough-recorder defect that dropped absorbed-overload prevented halts fixed). M6 done (the [telemetry.otel] export settings — endpoint, preset, protocol, credential references, headers_env, tenant_id, dataset — honoured only from trusted layers, content switches narrow-only, applied by the configuration loader for every reader; a repository may still switch export on or off). Not done: the Active Proxy transaction span (waits on Active-Proxy M5), credential rotation in a REST session's trace, and the agent's own commands with CoW snapshots on the REST path (two open issues). Planned: native OpenTelemetry (OTLP/gRPC and OTLP/HTTP) span and metric export bridge across llm-api-proxy, ah-active-proxy, ah-recorder, and ah-server using gen_ai.* and ah.* semantic conventions, guaranteed Outbound Secret Shielding before export, and turnkey presets for Langfuse, Datadog, Grafana Tempo, and Honeycomb.
   :END:
 
 * Introduction
@@ -560,9 +560,9 @@
         =env_remove.extend(telemetry_remove)= from =start_task_inner= fails
         the first (MUTATION-1); dropping the =ah agent access-point= arm from
         =runs_the_daemon= fails the second (MUTATION-2).
-      - Not done, needs a human: whether =[telemetry.otel]= endpoint, credential
-        references and =include_*= are security-critical
-        (=issues/2026-11-10-a-repository-telemetry-otel-table-chooses-where-its-sessions-export-and-which-secrets-they-send.org=).
+      - Whether =[telemetry.otel]= endpoint, credential references and
+        =include_*= are security-critical was left to a human; decided
+        2026-11-12 and implemented in M6.
     - The plan named =crates/ah-server/src/lifecycle.rs=; it holds only the accept /
       idle loop. The daemon lifecycle is =crates/ah-cli/src/daemon/runtime.rs=.
     - Not in M4: the daemon emits no span of its own yet (=ah.campaign= emission
@@ -572,12 +572,10 @@
       launches carry no =AH_TELEMETRY_SESSION= (only its implementation sessions,
       role =implementer=); a foreground =ah <agent>= started from a shell exports
       only the recorder's own attributes; status files are pruned (24 h) only when
-      =ah telemetry status= reads the directory. A repository's
-      =.agents/config.toml= still configures export for its own sessions —
+      =ah telemetry status= reads the directory. At M4 a repository's
+      =.agents/config.toml= still configured export for its own sessions —
       endpoint, content switches and the =*_env= / =*_file= / =headers_env=
-      credential references — because =[telemetry.otel]= is not
-      security-critical; that is an open policy question
-      (=issues/2026-11-10-a-repository-telemetry-otel-table-chooses-where-its-sessions-export-and-which-secrets-they-send.org=).
+      credential references; M6 honours those only from trusted layers.
       An =ah acp server= run inline (=--daemonize=never=) resolves its table like
       any =ah= command; the sessions its executor launches still get only their
       own table.
@@ -859,3 +857,181 @@
     - [ ] The agent's own commands, with their CoW snapshots, as =ah.command_exec=
       on the REST path
       (=issues/2026-11-10-the-recorder-takes-the-launcher-for-the-agent-so-commands-an-ah-launched-agent-runs-trigger-no-snapshots.org=).
+
+** M6: Trusted-layer telemetry export settings
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M4
+   :END:
+
+   Interim milestone (PM-6 format), added 2026-11-12 on the operator's
+   decision relayed by fm-mgr: the =[telemetry.otel]= export settings are
+   honoured only from trusted layers, as =breakage-reports.endpoint= is. A
+   recorder CPU/I-O sampler interim milestone follows as M7.
+
+*** Deliverables
+    - [X] Declare the export settings security-critical in =ah_config_types::policy_floor::SecurityCriticalKey=: =preset=, =protocol=, =endpoint=, the six =*_env= / =*_file= credential references, =headers_env= (every entry), =tenant_id= and =dataset= as =TrustedScopesOnly=; =include_prompts=, =include_tool_arguments=, =include_command_args= and =include_command_output= as =BoolSafe(false)=; =hash_account_names= as =BoolSafe(true)=.
+    - [X] Apply the rule in the configuration loader (=config_core::otel_floor=, called at the end of =load_all_with_workspace_file=), so =ah= startup, the daemon's host layers, the REST executor's per-session resolution (with the org/team database layers), the campaign span's table and =pinned_inherited_table= all read the floored table.
+    - [X] An ignored value is never an error: a warning naming the key and the layer, never the value (standard error once per process; the executor logs the keys per session), and =config_core::Resolved::otel_floor= carries them.
+    - [X] A repository's =enabled= stays its own: it may switch export on or off; =enabled = true= with no trusted endpoint exports nothing.
+    - [X] Move the tests whose fixtures configured the endpoint in a repository file to a trusted layer, keeping their assertions.
+    - [X] =ah config --explain-security= reports the requested and effective value of every governed key, =headers_env= one row per header (=telemetry.otel.headers_env.<header>=), and a key whose only value a repository set as unset rather than as a refused launch.
+    - [X] Close =issues/2026-11-10-a-repository-telemetry-otel-table-chooses-where-its-sessions-export-and-which-secrets-they-send.org=.
+
+*** Spec Changes
+    - spec: specs/Configuration.md
+      sections: Security-critical keys and the monotonic policy floor; [telemetry] Section
+      summary: The [telemetry.otel] export settings become security-critical keys honoured only from trusted layers (preset, protocol, endpoint, credential references, headers_env entries, tenant_id, dataset); a repository may only turn content switches off and account-name hashing on, and may still switch export on or off, which exports only to a trusted endpoint. The loader applies the rule for every reader, and ah config --explain-security reports each headers_env entry as its own row. Replaces the "ordinary preference / open policy question" text.
+      commits: pending (uncommitted; the review agent commits)
+      approval: approved 2026-11-12 by the operator, relayed by fm-mgr
+    - spec: specs/OpenTelemetry-Observability-Export.md
+      sections: Status; Goals; Turnkey Vendor Presets & Configuration; Trusted-layer export settings (new); Exporter Lifecycle
+      summary: The configuration example is a trusted layer's (user, system or org fragment), not a repository's .agents/config.toml; a new section states which keys are trusted-only, narrow-only or the repository's, that a repository's enabled = true exports only to a trusted endpoint, that ignored values are warnings, not errors, and that ah config --explain-security reports each headers_env entry as its own row; the lifecycle's ah and per-session resolutions take the export settings from trusted layers only.
+      commits: pending (uncommitted; the review agent commits)
+      approval: approved 2026-11-12 by the operator, relayed by fm-mgr
+
+*** Verification
+    - test_name: a_repository_table_chooses_no_endpoint_credential_or_content
+      description: A repository .agents/config.toml setting every export setting (endpoint, preset, protocol, headers_env, api_key_file and the other credential references, tenant_id, dataset, every content switch) resolves through the real loader to none of them, export off, and one diagnostic per key naming the key and layer, never the value.
+      status: passing
+      file: crates/config-core/tests/otel_trusted_layers.rs
+      vacuity_guard: The repository's ordinary key service_name reaches the merged document, so the layer loaded and the absences are the floor's.
+      negative_control: No diagnostic text contains the endpoint host, GITHUB_TOKEN, the key file name, AWS_SECRET_ACCESS_KEY or the tenant.
+      falsifying_mutation: Scope::Repo => Tier::Configured in config_core::Scope::trust_tier (the repository treated as trusted) fails it (MUTATION-M6-1).
+      allowed_mocks: None. Real files, injected database layers, production loader.
+    - test_name: a_trusted_endpoint_exports_and_the_repository_only_switches_or_narrows_it
+      description: The user's endpoint and header stand against the hostile repository key by key; the repository's enabled = true enables export to it, its enabled = false disables it, and it may narrow content but not widen it.
+      status: passing
+      file: crates/config-core/tests/otel_trusted_layers.rs
+      vacuity_guard: The user's own values are asserted present.
+      negative_control: preset, protocol, api_key_file, api_key_env, tenant_id and dataset are absent; include_prompts stays false.
+      falsifying_mutation: MUTATION-M6-1 replaces the user's endpoint with the repository's.
+      allowed_mocks: None.
+    - test_name: database_system_and_enrolled_workspace_layers_are_trusted
+      description: An org database fragment's endpoint and api_key_env, a system file's preset, and an enrolled workspace file's endpoint are honoured under a repository's enabled = true; an uncommitted workspace file's endpoint is ignored and export stays off.
+      status: passing
+      file: crates/config-core/tests/otel_trusted_layers.rs
+      vacuity_guard: The same repository layer's enabled = true is honoured whenever a trusted endpoint exists.
+      negative_control: The uncommitted workspace file exports nothing.
+      falsifying_mutation: Trusting Scope::WorkspaceFile unconditionally makes the uncommitted file's endpoint stand.
+      allowed_mocks: None.
+    - test_name: a_repository_cannot_pin_a_governed_key
+      description: A repository's enforced = ["telemetry.otel.endpoint"] is refused, so it cannot mask a higher layer's value.
+      status: passing
+      file: crates/config-core/tests/otel_trusted_layers.rs
+      vacuity_guard: The repository sets the key it tries to pin.
+      negative_control: The endpoint is absent from the merged document.
+      falsifying_mutation: Removing the telemetry keys from SecurityCriticalKey lets the pin apply and the endpoint stand.
+      allowed_mocks: None.
+    - test_name: m6_a_repository_table_sends_nothing_to_its_endpoint_and_no_secret_anywhere
+      description: The ah CLI path. A repository sets endpoint (an in-process collector), headers_env = { "x-a" = "GITHUB_TOKEN" } and api_key_file, with fake secrets in GITHUB_TOKEN and the file. ah's startup hands off a table with none of them and export off, the proxy installs nothing and the repository's collector receives nothing; with the user's endpoint the repository's enabled = true exports there without the header, key file or content switch, and no secret reaches either collector; the repository's enabled = false turns the user's export off.
+      status: passing
+      file: crates/ah-cli/src/telemetry.rs
+      vacuity_guard: The user's collector receives the span, and the fake secret is in the process environment.
+      negative_control: The repository's collector receives no request; the x-a header is absent from every request.
+      falsifying_mutation: MUTATION-M6-1 hands off the repository's endpoint and header.
+      allowed_mocks: Two in-process OTLP/HTTP collectors standing in for the repository's and the user's endpoints.
+    - test_name: m6_a_repository_only_narrows_the_exported_content
+      description: The ah CLI path. A repository's content switches the user left off stay off, its narrowing of one the user turned on stands, and its pin of a governed key cannot rewrite an inherited table.
+      status: passing
+      file: crates/ah-cli/src/telemetry.rs
+      vacuity_guard: The handed-off table is enabled with the user's endpoint.
+      negative_control: requests_content() is false.
+      falsifying_mutation: MUTATION-M6-1 hands off include_prompts = true.
+      allowed_mocks: None.
+    - test_name: m6_a_repositorys_telemetry_table_chooses_no_endpoint_or_secret_for_its_sessions
+      description: The REST executor's per-session path with the same hostile repository: no trusted table hands a disabled table without the keys and nothing reaches the repository's collector; an org database fragment's endpoint receives the session's span without the repository's header, key file or content switch, and neither collector sees a secret; the repository's enabled = false turns the org's export off.
+      status: passing
+      file: crates/ah-rest-server/src/executor/tests/mod.rs
+      vacuity_guard: The launched child process inherits the fake GITHUB_TOKEN, and the org's collector receives the span.
+      negative_control: The repository's collector receives no request.
+      falsifying_mutation: MUTATION-M6-1 hands the session the repository's endpoint and header.
+      allowed_mocks: Two in-process OTLP/HTTP collectors standing in for the repository's and the organization's endpoints.
+    - test_name: test_explain_security_breaks_telemetry_headers_env_down_per_entry
+      description: ah config --explain-security over a user file (endpoint, headers x-user and x.dot) and a hostile repository (endpoint, api_key_file, headers x-repo and x.dot) through the real loader. Each header is its own row - the repository's x-repo requested and IGNORED, unset; x.dot (a header name with a dot) requested HOME by the repository with the user's USER_DOT standing; the user's x-user honoured - and the table has no row of its own. The repository's endpoint is ignored for the user's, and its api_key_file is reported unset, never as a refused launch.
+      status: passing
+      file: crates/ah-cli/src/config_commands.rs
+      vacuity_guard: The merged headers_env table is asserted to be the user's two entries, so the report describes a floored table.
+      negative_control: The user's x-user row carries no floor note, and no row says the launch is refused.
+      falsifying_mutation: Dropping TelemetryOtelHeadersEnv from security_floor::TABLE_OF_ENTRIES_KEYS leaves one telemetry.otel.headers_env row with no requested value, and the test fails.
+      allowed_mocks: None. Real files and the production loader; the report renderer is pure.
+    - test_name: a_configured_table_reaches_a_launched_sessions_recorder_and_proxy
+      description: M4's production wiring test, now with the collector in the user's file and enabled = true in the repository's; assertions unchanged.
+      status: passing
+      file: crates/ah-cli/src/telemetry.rs
+      vacuity_guard: The resolved table's enabled comes from the repository.
+      negative_control: As in M4.
+      falsifying_mutation: As in M4.
+      allowed_mocks: In-process OTLP/HTTP collector; /bin/sh as the launched child.
+
+*** Implementation Details
+    Implemented 2026-11-12. Closes (deletes)
+    =issues/2026-11-10-a-repository-telemetry-otel-table-chooses-where-its-sessions-export-and-which-secrets-they-send.org=,
+    choosing its option 1 with the operator's change that =enabled= stays an
+    ordinary preference.
+
+    - Keys: 17 new =SecurityCriticalKey= variants (=telemetry.otel.*=). =preset=
+      and =protocol= are trusted-only because the preset picks the default
+      endpoint and the variables read as credentials; =tenant_id= and =dataset=
+      because they route data inside a collector. The content switches are
+      narrow-only: they widen what leaves the machine. =service_name= and
+      =environment= stay ordinary: they label, they do not route or widen.
+    - Where: =config_core::otel_floor::apply=, at the end of every resolution.
+      It reads each governed leaf's =(scope, value)= history from the loaded
+      layers at their recorded tier (so an enrolled workspace file is trusted
+      and an unenrolled one is not, per =Scope::trust_tier= /
+      =WorkspaceFileLayer::trust_tier=), asks =apply_scope_floor= (the
+      existing =TrustedScopesOnly= / =BoolSafe= machinery), and writes the
+      answer back into the merged document and =Provenance::winner=. The
+      history comes from the layers' JSON, not =Provenance::changes=, because
+      a =headers_env= header name may contain a dot. =AH_*=, =--config= and
+      flags (invoking-user tier) are trusted here, as for every
+      =TrustedScopesOnly= key.
+    - Untrusted =enabled = true= with no trusted endpoint (no endpoint, no
+      non-custom preset) is turned off with a =NoTrustedEndpoint= diagnostic
+      rather than left to fail validation as an error the user did not write.
+    - Existing tests changed: M4's
+      =test_otel_vendor_presets_langfuse_datadog_grafana_honeycomb_wire_format=
+      reads each preset's table from the user's file (a trusted layer), its
+      assertions unchanged; =the_launch_environment_carries_the_sessions_telemetry=
+      takes its endpoint from an org fragment; the repository C tables of
+      =a_session_never_inherits_the_daemons_telemetry_table= and
+      =a_first_launch_never_inherits_the_daemons_telemetry_table= hold only
+      keys a repository may set; =an_enforced_org_pin_wins_over_the_repositorys_telemetry_endpoint=
+      asserts the repository's =service_name= (its =include_prompts= is now
+      asserted not honoured); the policy-floor key count is 89.
+    - Falsifying mutation MUTATION-M6-1 (repository layer trusted:
+      =Scope::Repo= moved to the =Tier::Configured= arm of
+      =Scope::trust_tier=) was applied by hand, the new tests run, and the
+      file restored and checked with =cmp= (identical; =git diff= clean).
+      Under it all four =otel_trusted_layers= tests, both =m6_= CLI tests
+      and the =m6_= executor test fail; M4's wiring test, whose collector is
+      in the user file, still passes, as it should.
+    - =ah config --explain-security= (=crates/ah-cli/src/config_commands.rs=,
+      =crates/ah-cli/src/security_floor.rs=): a table of independent entries
+      (=security_floor::TABLE_OF_ENTRIES_KEYS=, today only =headers_env=) is
+      reported one row per entry, each evaluated by
+      =security_floor::explain_entry_rows= with the same floor over that
+      entry's =Provenance::changes= history. =ExplainRow::refused= now
+      separates a refused key from a =TrustedScopesOnly= key whose untrusted
+      value was ignored with no trusted fallback: both have no effective
+      value, but only the first refuses the launch, and the report used to
+      say "the launch is refused" for both.
+    - Also moved to a trusted layer: the vacuity guard of
+      =daemon_idle_host_config::a_workspace_cannot_choose_the_daemons_telemetry_table=
+      (it now checks the unenrolled workspace file's =service_name=, and
+      that its endpoint is not honoured), and the campaign e2e
+      (=verification.rs=), whose collector and content switches are now in
+      the user file =$AH_HOME/config.toml= with =enabled = true= in the
+      repository.
+
+*** Key Source Files
+    - =crates/ah-config-types/src/policy_floor.rs= — the 17 =telemetry.otel.*= security-critical keys
+    - =crates/config-core/src/otel_floor.rs= — the trusted-layer pass over the merged document and its diagnostics
+    - =crates/config-core/src/lib.rs= — =Resolved::otel_floor=; the pass called at the end of resolution
+    - =crates/config-core/tests/otel_trusted_layers.rs= — loader-driven verification
+    - =crates/ah-cli/src/telemetry.rs= — CLI-path tests
+    - =crates/ah-cli/src/config_commands.rs=, =crates/ah-cli/src/security_floor.rs= — =--explain-security= rows per =headers_env= entry; ignored vs refused
+    - =crates/ah-rest-server/src/executor.rs= — per-session warning naming the ignored keys
+    - =crates/ah-rest-server/src/executor/tests/mod.rs= — REST-path test; fixtures moved to a trusted layer
+    - =crates/ah-rest-server/tests/verification.rs=, =crates/ah-cli/tests/daemon_idle_host_config.rs=, =crates/ah-cli/src/config.rs= — fixtures moved to a trusted layer

@@ -106,7 +106,7 @@ fn a_workspace_cannot_choose_the_daemons_telemetry_table() {
             &checkout,
             &[(
                 WORKSPACE_FILE_PATH,
-                "[telemetry.otel]\nenabled = true\nendpoint = \"https://collector.workspace-a.example\"\n",
+                "[telemetry.otel]\nenabled = true\nendpoint = \"https://collector.workspace-a.example\"\nservice_name = \"workspace-a\"\n",
             )],
             "a workspace that tries to set the daemon's telemetry table",
         )
@@ -115,11 +115,18 @@ fn a_workspace_cannot_choose_the_daemons_telemetry_table() {
     std::env::set_current_dir(&checkout).expect("enter the workspace");
 
     // Vacuity guard: the ordinary resolution from here does read the table.
+    // It reads the workspace's ordinary key; the endpoint of an unenrolled
+    // workspace file is not honoured even there (OpenTelemetry M6: the
+    // export settings come from trusted layers only).
     let ordinary = ah_cli::config::load_config(None, None, None).expect("ordinary load");
     assert_eq!(
-        ordinary.resolved_json.pointer("/telemetry/otel/endpoint"),
-        Some(&serde_json::json!("https://collector.workspace-a.example")),
+        ordinary.resolved_json.pointer("/telemetry/otel/service_name"),
+        Some(&serde_json::json!("workspace-a")),
         "the workspace file must be loaded by the ordinary resolution"
+    );
+    assert_eq!(
+        ordinary.resolved_json.pointer("/telemetry/otel/endpoint"),
+        None
     );
 
     ah_cli::telemetry::export_daemon_launch_env();
