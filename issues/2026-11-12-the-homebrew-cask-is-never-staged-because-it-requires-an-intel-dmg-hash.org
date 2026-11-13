@@ -37,3 +37,19 @@
 * Related
 
   specs/Public/Packaging.md (Authoritative Requirements PKG-AREQ1..4, Public Release Channels). Campaign milestones: public-release-channels PRC2 (bring lagging channels current).
+
+* Fix prepared (2026-11-13, PRC2)
+
+  =packaging/homebrew/agent-harbor.rb.cask= is Apple Silicon only (one =sha256=, an
+  arm64 URL, =depends_on arch: :arm64=), and =scripts/stage-homebrew-tap-release-assets.sh=
+  stages it from the arm64 DMG alone and fails, naming the file, when the DMG is missing
+  or the template does not take the version and checksum. Test:
+  =tests/stage-homebrew-tap-release-assets-test= (real script, real bare git repository
+  as the tap).
+
+  This was not the only reason the tap has no cask: the tap's own workflow never copies a
+  staged cask to =main=. See
+  [[file:2026-11-13-the-homebrew-tap-publish-workflow-copies-only-the-formula-so-a-staged-cask-never-reaches-main.org]],
+  which carries the tap patch. Resolve (delete this file) after the tap patch has
+  landed, v0.6.17 has been restaged with =republish_tag=, and the probe's =homebrew-cask=
+  line is OK.

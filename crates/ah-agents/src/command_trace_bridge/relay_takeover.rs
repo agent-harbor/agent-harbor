@@ -171,3 +171,17 @@ pub fn find_relay_binary() -> Option<PathBuf> {
         .find(|candidate| candidate.is_file());
     found
 }
+
+#[cfg(all(test, unix))]
+mod supervisor_marker_tests {
+    /// The shim's exclusion of the command supervisor's re-execution
+    /// (`ah_command_trace_proto::command_relay::is_command_supervisor`) names the
+    /// same argument the supervisor is started with and the monitor recognises.
+    #[test]
+    fn the_supervisor_argument_is_the_one_the_shim_excludes() {
+        assert_eq!(
+            ah_command_trace_proto::command_relay::COMMAND_SUPERVISOR_ARGUMENT,
+            ah_proc_contain::command_supervisor::ARGUMENT
+        );
+    }
+}
