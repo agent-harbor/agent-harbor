@@ -9363,6 +9363,7 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::RunnerReplacing(_) => "RunnerReplacing",
         TaskManagerMessage::UpgradePrepared(_) => "UpgradePrepared",
         TaskManagerMessage::RunnerReplacingAborted(_) => "RunnerReplacingAborted",
+        TaskManagerMessage::PtyExitSignal(_) => "PtyExitSignal",
         TaskManagerMessage::RegisterRecorderControl(_) => "RegisterRecorderControl",
         TaskManagerMessage::RecorderControlVerdict(_) => "RecorderControlVerdict",
     }
@@ -10327,6 +10328,11 @@ async fn handle_recorder_connection(
             }
             Ok(TaskManagerMessage::RecorderControlVerdict(_)) => {
                 debug!(session = %session_id, "Received a recorder-control verdict on REST executor socket; ignoring");
+            }
+            Ok(TaskManagerMessage::PtyExitSignal(_)) => {
+                // Only the remote-session daemon's command-exec channel
+                // carries it, to the recorder that reads that channel.
+                debug!(session = %session_id, "Received a PtyExitSignal frame on REST executor socket; ignoring");
             }
             Ok(
                 TaskManagerMessage::PrepareUpgrade(_)

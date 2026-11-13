@@ -37,7 +37,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ah_core::task_manager_wire::TaskManagerMessage;
+use ah_core::task_manager_wire::{PtyExitSignalPayload, TaskManagerMessage};
 use ah_recorder::command_exec::{SpawnAck, SpawnRequest};
 use ah_recorder::{PtyEvent, PtyRecorder, PtyRecorderConfig};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -761,10 +761,21 @@ async fn relay_pty_events<W>(
                     break;
                 }
             }
-            PtyEvent::Exit { code, .. } => {
+            PtyEvent::Exit { code, signaled } => {
                 let code = code.unwrap_or(u32::MAX);
                 let mut w = writer.lock().await;
-                let _ = TaskManagerMessage::PtyExit(code).write_to(&mut *w).await;
+                // `PtyExit` first, then how the child ended: a recorder that
+                // predates `PtyExitSignal` stops reading at `PtyExit`, so the
+                // frame after it costs that recorder nothing
+                // (`specs/Session-Activity-States.md` § How an execution
+                // ends, decision 4). The channel closes after both, when the
+                // connection's writer is dropped at teardown.
+                if TaskManagerMessage::PtyExit(code).write_to(&mut *w).await.is_ok() {
+                    let _ =
+                        TaskManagerMessage::PtyExitSignal(PtyExitSignalPayload::for_exit(signaled))
+                            .write_to(&mut *w)
+                            .await;
+                }
                 break;
             }
             PtyEvent::Error(err) => {
@@ -778,6 +789,46 @@ async fn relay_pty_events<W>(
 mod tests {
     use super::*;
     use ah_recorder::{PtyEvent, PtyRecorder, PtyRecorderConfig};
+
+    /// NI-M7 (4), `specs/Session-Activity-States.md` § How an execution
+    /// ends, decision 4: the relay writes the exit as `PtyExit` (the code)
+    /// and then `PtyExitSignal` (whether it was a signal), in that order, so
+    /// a recorder that stops reading at `PtyExit`, as one predating the
+    /// frame does, still reads the exit and never sees the frame.
+    #[tokio::test]
+    async fn test_ni_m7_4_the_relay_sends_the_signal_after_the_exit() {
+        use ah_core::task_manager_wire::PTY_EXIT_SIGNAL_VERSION_CURRENT;
+        for signaled in [true, false] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            tx.send(PtyEvent::Data(b"out".to_vec())).unwrap();
+            tx.send(PtyEvent::Exit {
+                code: Some(1),
+                signaled,
+            })
+            .unwrap();
+            let writer = Arc::new(tokio::sync::Mutex::new(Vec::<u8>::new()));
+            relay_pty_events(&mut rx, &writer).await;
+            let bytes = writer.lock().await.clone();
+            let mut frames = Vec::new();
+            let mut cursor = std::io::Cursor::new(bytes);
+            while let Ok(frame) = TaskManagerMessage::read_from(&mut cursor).await {
+                frames.push(frame);
+            }
+            assert_eq!(
+                frames,
+                vec![
+                    TaskManagerMessage::PtyData(b"out".to_vec()),
+                    TaskManagerMessage::PtyExit(1),
+                    TaskManagerMessage::PtyExitSignal(PtyExitSignalPayload {
+                        version: PTY_EXIT_SIGNAL_VERSION_CURRENT,
+                        signaled: u8::from(signaled),
+                        signal: 0,
+                    }),
+                ],
+                "signaled = {signaled}"
+            );
+        }
+    }
 
     #[test]
     fn command_cwd_uses_remote_default_namespace() {
