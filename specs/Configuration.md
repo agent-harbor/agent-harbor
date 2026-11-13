@@ -2132,7 +2132,7 @@ key named.
 [credentials]
 storage-path = "credentials"     # registry directory
 default-accounts = { codex = "work", claude = "personal" }  # agent type -> account
-selection-strategy = "default"   # default | round-robin | highest-limit | auto
+selection-strategy = "default"   # default | round-robin | highest-limit | balanced (alias: auto)
 proxy-auto-switch = false        # proxy retries another account on 401/403/429
 
 [credentials.auto-verify]
@@ -2164,7 +2164,10 @@ on-demand-accounts = []          # accounts this device's daemon may mint in una
   ([Credentials-Management.md](Credentials-Management.md) § Account Resolution
   Algorithm).
 - **`selection-strategy`** is a closed set; a misspelling fails the layer rather than
-  reading as `default`. `--accounts-strategy` overrides it for one invocation.
+  reading as `default`. `balanced` is the scored selection, and `auto` is accepted as
+  its alias
+  ([Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md) ASTR-AREQ1).
+  `--accounts-strategy` overrides it for one invocation.
 - **`[credentials.minting] on-demand-accounts`** entries are `<agent>:<name>` or a bare
   `<name>` ([Vault-Account-Credentials-Operations.md](Vault-Account-Credentials-Operations.md)).
 - Every `[credentials.auto-verify]`, `[credentials.crypto]` and

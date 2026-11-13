@@ -1,0 +1,44 @@
+#+TITLE: The account picker's repo query names a URL, but a repository's LLM policy lives in its own checkout and in workspace layers
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-12
+  :observed_in: agent-harbor @ 067db468b01
+  :area: crates/ah-rest-server/src/handlers/account_picker.rs, specs/REST-Service/API.md (Account Picker Items)
+  :END:
+
+* Observed
+
+  =GET /api/v1/account-picker?repo=<url>= is specified as "the repository whose
+  LLM policy applies" for a launch with no session yet. The policy of a
+  repository comes from the =[repo.llm-policy]= of its in-tree
+  =.agents/config.toml= (untrusted tier), from =[repositories.<id>.llm-policy]=
+  in a workspace layer, and from =[credentials.routing]= rules that match its
+  remote. A server that is given only a URL has the organization's and the
+  team's configuration layers and the routing rules (which match the URL); it
+  cannot read the checkout, and the workspace layer is keyed by repository id,
+  not by URL. The handler therefore judges =repo= by the layers it has and
+  treats the URL as the governed repository's remote.
+
+* Expected
+
+  Not specified. Proposed: the REST contract says which layers a =repo= is
+  judged by (the organization and team layers, the routing rules matched
+  against the URL, and a workspace entry whose remote is that URL), and that the
+  in-tree policy of an unread checkout is the launching client's to enforce at
+  credential selection, as admission already says
+  (=admission.rs=: "the launching client enforces the policy at credential
+  selection").
+
+* Evidence
+
+  - =crates/ah-rest-server/src/handlers/account_picker.rs=, =repo_policy=.
+  - =crates/ah-rest-server/tests/account_picker_items.rs=,
+    =account_picker_items_of_a_repository_apply_the_policy_a_launch_is_judged_by= (an organization-level
+    =repo.llm-policy= is honoured; an in-tree one cannot be).
+
+* Related
+
+  - specs/REST-Service/API.md § Account Picker Items
+  - specs/Credentials-Management.md RAR-AREQ1

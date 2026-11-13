@@ -65,7 +65,7 @@ pub fn render_modals(
                     view_model,
                     theme,
                     hit_registry,
-                    crate::view_model::MouseAction::ActivateRepositoryModal,
+                    Some(crate::view_model::MouseAction::ActivateRepositoryModal),
                 );
             }
         }
@@ -79,7 +79,7 @@ pub fn render_modals(
                     view_model,
                     theme,
                     hit_registry,
-                    crate::view_model::MouseAction::ActivateBranchModal,
+                    Some(crate::view_model::MouseAction::ActivateBranchModal),
                 );
             }
         }
@@ -159,6 +159,20 @@ pub fn render_modals(
                             theme,
                             hit_registry,
                         );
+                        // The account picker opens over the launch options
+                        // (ACCP-AREQ2); it is the topmost dialog, so its zones
+                        // are registered last.
+                        if let Some(state) = &view_model.account_picker {
+                            render_picker_dialog(
+                                frame,
+                                &state.picker,
+                                area,
+                                view_model,
+                                theme,
+                                hit_registry,
+                                None,
+                            );
+                        }
                     }
                     crate::view_model::ModalType::EnumSelection {
                         title,
@@ -700,8 +714,9 @@ fn render_task_info_modal(
 /// The style is the user's `tui.selection-dialog-style` (the dashboard's draft
 /// controls prescribe the modal style when it is `default`). The inline style
 /// covers the control that opened the dialog, whose rectangle is the hit zone
-/// the dashboard registered for `opener`; without one the dialog is drawn as a
-/// modal.
+/// the dashboard registered for `opener`; without one (the account picker's
+/// opener, a row of the launch options list, has no zone) the dialog is drawn
+/// as a modal.
 fn render_picker_dialog(
     frame: &mut Frame,
     picker: &crate::view_model::PickerViewModel,
@@ -709,7 +724,7 @@ fn render_picker_dialog(
     view_model: &ViewModel,
     theme: &Theme,
     hit_registry: &mut crate::view::HitTestRegistry<crate::view_model::MouseAction>,
-    opener: crate::view_model::MouseAction,
+    opener: Option<crate::view_model::MouseAction>,
 ) {
     use crate::view_model::MouseAction;
 
@@ -721,7 +736,7 @@ fn render_picker_dialog(
         .zones()
         .iter()
         .rev()
-        .find(|zone| zone.action == opener)
+        .find(|zone| Some(&zone.action) == opener.as_ref())
         .map(|zone| zone.rect);
     let layout = render_picker(
         frame,

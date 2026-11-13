@@ -2210,6 +2210,16 @@ impl AgentChoice {
             .clone()
             .unwrap_or_else(|| format!("{:?} {}", self.agent.software, self.model))
     }
+
+    /// The account this entry's launch chose (`settings.account` pins it,
+    /// `settings.accountsStrategy` names a strategy; neither is the default
+    /// `balanced`). See [`crate::launch_account`].
+    pub fn account_choice(
+        &self,
+    ) -> Result<crate::launch_account::AccountChoice, crate::launch_account::AccountChoiceError>
+    {
+        crate::launch_account::AccountChoice::from_settings(&self.settings)
+    }
 }
 
 /// Specific capabilities that agents can have

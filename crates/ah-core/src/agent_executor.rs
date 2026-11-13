@@ -937,6 +937,24 @@ impl AgentExecutor {
             }
         }
 
+        // The account of the launch (ACCP-AREQ2): the entry's
+        // `settings.account` pins it (`--account NAME`), `settings.accountsStrategy`
+        // names a strategy other than the default (`--accounts-strategy NAME`),
+        // and the default `balanced` adds nothing. The same rule the REST
+        // server's launcher applies (`ah_domain_types::launch_account`).
+        let account_choice = model.account_choice().map_err(|error| error.to_string())?;
+        let account_args = account_choice.cli_args();
+        if agent_cli_arg == ah_domain_types::AgentSoftware::Acp.cli_arg()
+            && !account_args.is_empty()
+        {
+            // `ah acp client` has no account flags: refuse rather than start
+            // the agent on an account the operator did not choose.
+            return Err(
+                "an account choice is not supported for an agent launched over ACP".to_string(),
+            );
+        }
+        agent_args.extend(account_args);
+
         // HD-AREQ2: tell the RECORDER, not only the agent, that this launch
         // is unattended.
         //

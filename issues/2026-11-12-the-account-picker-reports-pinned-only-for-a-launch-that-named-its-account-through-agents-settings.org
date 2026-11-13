@@ -1,0 +1,43 @@
+#+TITLE: The account picker's pinned is known only for a session launched with agents[].settings.account
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-12
+  :observed_in: agent-harbor @ 067db468b01
+  :area: crates/ah-rest-server/src/handlers/account_picker.rs, crates/ah-domain-types/src/session_account.rs
+  :END:
+
+* Observed
+
+  =AccountPickerItems.pinned= is "whether the session was launched with a named
+  account". The hub's session record keeps the launch's =agents[]= entry, so a
+  session created through =POST /api/v1/tasks= with =settings.account= reads
+  =pinned: true=. A session launched on the command line (=ah claude --account
+  work=) or by another client reaches the hub with no record of the pin: its
+  account affinity says which account it is bound to, not that the binding was
+  named (=AccountLineageReason= has no =named= reason; the proxy host's
+  capture session records =selection_reason= =named= but the hub does not read
+  it). Such a session reads =pinned: false=, so the picker would let the
+  operator start a switch that the proxy then refuses with =409 pinned=.
+
+* Expected
+
+  Not specified how the hub learns it. Proposed: the first lineage entry of a
+  session launched with a named account carries a =named= reason (or the
+  affinity a =pinned= flag), written by whichever component binds it, so the
+  picker, the account popup's Switch Account button (M7b) and the switch
+  endpoint's =409 pinned= read one fact.
+
+* Evidence
+
+  - =account_picker.rs=: =pinned= is read from the session's stored agent
+    settings.
+  - =account_picker_items.rs=,
+    =account_picker_items_of_a_session_mark_its_account_apply_its_policy_and_say_whether_it_is_pinned=.
+
+* Related
+
+  - specs/Credentials-Management.md ACCP-AREQ3 (a pinned session's button is
+    disabled with the reason pinned)
+  - milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org (M7, M7b)

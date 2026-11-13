@@ -5846,6 +5846,145 @@ async fn task_executor_launch_args_carry_the_tool_allow_list_and_sandbox_posture
     Ok(())
 }
 
+/// The account a task's agent entry chose (`settings.account`,
+/// `settings.accountsStrategy`; ACCP-AREQ2) survives the session store and
+/// reaches the `ah claude` launcher as `--account NAME` or `--accounts-strategy
+/// NAME`, which the real launcher parses into exactly that. The default
+/// strategy, `auto` (its alias) and no choice at all add no flag, so they launch
+/// alike; an ACP agent, whose launcher has no account flags, is refused rather
+/// than started on an account nobody chose.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn task_executor_launch_args_carry_the_account_choice() -> anyhow::Result<()> {
+    let db = Arc::new(Database::open_in_memory().await?);
+    let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+
+    // (settings, flags, the launcher's `--account`, the launcher's `--accounts-strategy`)
+    type Case<'a> = (
+        serde_json::Value,
+        Vec<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+    );
+    let cases: Vec<Case<'_>> = vec![
+        (serde_json::json!({}), vec![], None, None),
+        (
+            serde_json::json!({ "account": "work" }),
+            vec!["--account", "work"],
+            Some("work"),
+            None,
+        ),
+        (
+            serde_json::json!({ "accountsStrategy": "highest-limit" }),
+            vec!["--accounts-strategy", "highest-limit"],
+            None,
+            Some("highest-limit"),
+        ),
+        (
+            serde_json::json!({ "accountsStrategy": "round-robin" }),
+            vec!["--accounts-strategy", "round-robin"],
+            None,
+            Some("round-robin"),
+        ),
+        (
+            serde_json::json!({ "accountsStrategy": "balanced" }),
+            vec![],
+            None,
+            None,
+        ),
+        (
+            serde_json::json!({ "accountsStrategy": "auto" }),
+            vec![],
+            None,
+            None,
+        ),
+    ];
+    for (settings, flags, account, strategy) in cases {
+        let mut request = make_request();
+        request.agents[0].settings = serde_json::from_value(settings.clone())?;
+        let session_id = session_store.create_session(&request).await?.pop().unwrap();
+        let session = session_store.get_session(&session_id).await?.expect("session should exist");
+        let args = account_choice_cli_args(&session.session)?;
+        assert_eq!(args, flags, "{settings}");
+
+        let mut cli_args = vec![
+            "ah".to_string(),
+            "claude".to_string(),
+            "--no-record".to_string(),
+        ];
+        cli_args.extend(args);
+        cli_args.push("the prompt".to_string());
+        let parsed = parse_ah_cli(cli_args)?;
+        let Some(ah_cli::Commands::Claude(claude)) = parsed.command else {
+            panic!("expected the claude launcher");
+        };
+        assert_eq!(claude.common.account.as_deref(), account, "{settings}");
+        assert_eq!(
+            claude.common.accounts_strategy.map(|strategy| strategy.as_cli_str()),
+            strategy,
+            "{settings}"
+        );
+    }
+
+    // The launcher accepts `auto` as well (the local alias of `balanced`).
+    let parsed = parse_ah_cli(
+        [
+            "ah",
+            "claude",
+            "--no-record",
+            "--accounts-strategy",
+            "auto",
+            "the prompt",
+        ]
+        .map(String::from)
+        .to_vec(),
+    )?;
+    let Some(ah_cli::Commands::Claude(claude)) = parsed.command else {
+        panic!("expected the claude launcher");
+    };
+    assert_eq!(
+        claude.common.accounts_strategy,
+        Some(ah_credentials::SelectionStrategy::Balanced)
+    );
+    let parsed = parse_ah_cli(
+        [
+            "ah",
+            "claude",
+            "--no-record",
+            "--accounts-strategy",
+            "balanced",
+            "the prompt",
+        ]
+        .map(String::from)
+        .to_vec(),
+    )?;
+    let Some(ah_cli::Commands::Claude(claude)) = parsed.command else {
+        panic!("expected the claude launcher");
+    };
+    assert_eq!(
+        claude.common.accounts_strategy,
+        Some(ah_credentials::SelectionStrategy::Balanced)
+    );
+
+    // An entry that cannot be read, and an ACP agent that has no flag.
+    let mut request = make_request();
+    request.agents[0].settings = serde_json::from_value(
+        serde_json::json!({ "account": "work", "accountsStrategy": "round-robin" }),
+    )?;
+    let both = session_store.create_session(&request).await?.pop().unwrap();
+    let both = session_store.get_session(&both).await?.expect("session should exist");
+    assert!(account_choice_cli_args(&both.session).is_err());
+
+    let mut request = make_request();
+    request.agents[0].agent.software = AgentSoftware::Acp;
+    request.agents[0].settings = serde_json::from_value(serde_json::json!({ "account": "work" }))?;
+    let acp = session_store.create_session(&request).await?.pop().unwrap();
+    let acp = session_store.get_session(&acp).await?.expect("session should exist");
+    let refusal = account_choice_cli_args(&acp.session).expect_err("ACP has no account flags");
+    assert!(refusal.to_string().contains("ACP"), "{refusal}");
+    Ok(())
+}
+
 #[tokio::test]
 #[serial_test::parallel(env)]
 async fn grok_rest_sandbox_uses_launcher_semantics() -> anyhow::Result<()> {

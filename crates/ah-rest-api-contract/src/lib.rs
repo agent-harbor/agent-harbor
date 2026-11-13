@@ -8,6 +8,7 @@
 //! the mock server, production server, and REST client implementations.
 
 pub mod account_limits;
+pub mod account_picker;
 pub mod bindings;
 pub mod channels;
 pub mod cross_agent_messaging;
@@ -43,6 +44,7 @@ pub mod workflow_graph;
 pub mod workflow_run;
 
 pub use account_limits::*;
+pub use account_picker::*;
 pub use ah_domain_types::{
     AcpLaunchCommand, AgentCatalog, AgentChoice, AgentMetadata, LogLevel, SessionPriority,
 };
@@ -700,6 +702,13 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             account_limits::SoftCredentialSummary,
             account_limits::HardCredentialSummary,
             account_limits::AccountLimitsList,
+            account_picker::AccountPickerQuery,
+            account_picker::AccountPickerStrategy,
+            account_picker::AccountPickerHeadroom,
+            account_picker::AccountPickerDisabledReason,
+            account_picker::AccountPickerDisabled,
+            account_picker::AccountPickerAccount,
+            account_picker::AccountPickerItems,
             account_limits::AccountLimitWindowUpdated,
             account_limits::AccountCredentialsUpdated,
             account_limits::AccountLimitObservationsBatch,
