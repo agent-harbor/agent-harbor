@@ -2186,6 +2186,7 @@ fn opencode_placeholder_uses_operator_alias_in_inline_provider_config() {
 
 // REST provider credential transport tests (`executor/tests/credential_transport.rs`).
 mod credential_transport;
+mod managed_launch;
 
 #[test]
 #[serial_test::parallel(env)]

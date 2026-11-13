@@ -4756,6 +4756,27 @@ test-ci-reclaim-nix-store:
 test-check-public-channels:
     @"{{root-dir}}/tests/check-public-channels-test"
 
+# Validate the release gate's retrying probe loop (lagging, converging,
+# unreadable, bounded retries) against recorded channel responses.
+test-public-channels-gate:
+    @"{{root-dir}}/tests/public-channels-gate-test"
+
+# Validate the daily check's issue handling (open, no-op, update, close, no
+# duplicates, gh failures) against a recording fake `gh`.
+test-sync-public-channels-issue:
+    @"{{root-dir}}/tests/sync-public-channels-issue-test"
+
+# Validate the structure of the release gate job, the reusable gate workflow
+# and the daily check workflow (needs, timeout, concurrency, if, permissions).
+test-public-channels-workflow-contract:
+    @bash "{{root-dir}}/tests/public-channels-workflow-contract-test"
+
+# Validate the nixpkgs fork package bump: the edit of the real package.nix
+# (idempotent, fails on an unexpected shape) and the pull-request driver
+# (hashes of the published tarballs, checks awaited, merge) against a fake `gh`.
+test-bump-nixpkgs-package:
+    @"{{root-dir}}/tests/bump-nixpkgs-package-test"
+
 # Report the version each public release channel serves (default: latest tag).
 # Probes the live channels anonymously; exits non-zero if any lags or is unreadable.
 [positional-arguments]
@@ -9314,11 +9335,12 @@ sweep-cargo-target *args:
 # Keep the shared Cargo target root under its size cap and /home above its
 # free-space floor by evicting whole per-workspace target dirs, least recently
 # built first. Never touches a dir a live process holds (cwd, exe, fd, mmap,
-# argv, CARGO_TARGET_DIR, or a flock on `.cargo-lock`) or this shell's own.
+# argv, CARGO_TARGET_DIR, or a flock on `.cargo-lock`), a dir whose checkout is
+# in use (a process in it, or a git change within 72h), or this shell's own.
 # The dev shell already runs it detached on entry, at most hourly; this recipe
 # runs it in the foreground. Start with `--dry-run`, which writes nothing.
-# Defaults: cap 40% of the volume, floor 100 GiB, 6h minimum idle above the
-# floor. See scripts/sweep-cargo-target-lru.sh --help and
+# Defaults: cap 40% of the volume; floor 5% of the volume up to 100 GiB, at
+# least the disk guard's + 10 GiB; minimum idle 6h above the floor, 1h below. See scripts/sweep-cargo-target-lru.sh --help and
 # docs/contributors/Cargo-Target-Disk-Policy.md § 6.
 [doc('Evict least-recently-built whole target dirs to keep the cargo-target root under its cap (see --help)')]
 sweep-cargo-target-lru *args:

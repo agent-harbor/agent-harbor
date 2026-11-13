@@ -149,6 +149,28 @@
   the old one). The launch chain's environment is the measurement; how it got
   that way is the inference.
 
+* The git hooks have the same check (2026-11-13)
+
+  The installed hook wrapper (=scripts/install-git-hooks.sh=, "Agent Harbor
+  dev-shell hook wrapper v1" in =.git/hooks/pre-commit= and =pre-push=)
+  treats any non-empty =IN_NIX_SHELL= as "already in the dev shell" and
+  then runs prek on the caller's PATH. A =git commit= in a linked worktree
+  (=agent-harbor-wt-aq6=) from a session whose environment carried
+  =IN_NIX_SHELL=impure= from another Nix shell ran the hooks without the dev
+  shell's tools:
+
+  #+begin_example
+  migrations-append-only: ModuleNotFoundError: No module named 'tomllib'
+  clippy: ERROR: cargo-clippy is not on PATH
+  error: Failed to run hook `cspell` ... No such file or directory (os error 2)
+  #+end_example
+
+  The commit was refused, which is the safe outcome, but the reason points
+  at the tools and not at the shell the hook decided it was in. The same
+  commit through =repro exec -- git commit …= ran every hook. This is the
+  hook wrapper's version of the launcher check described above, and the
+  checkout-specific marker suggested below would fix it too.
+
 * Suggested direction
 
   Two halves; the first is a repository fix, the second needs a spec decision.

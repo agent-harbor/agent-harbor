@@ -2520,6 +2520,16 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
     time. A row that reads `stopping` holds an operator's stop in progress
     (the daemon writes it before it signals a launch it stops), so the
     launch writes it `stopped`, whatever signal it received.
+  - **An agent nobody stopped settles the row by how it ended.** Exit 0 is
+    `completed`. Any other end is `interrupted`, a lost execution that can
+    be resumed: a death by a signal the launch did not send (the OOM
+    killer's `SIGKILL`, a `SIGSEGV`), and a non-zero exit code, which is a
+    crash as far as the launch can tell, because the code alone does not
+    tell a crash from a deliberate error exit
+    ([Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12),
+    decision 2). The recorder reads the same ends the same way. A failure
+    the launch observes itself, such as a run that returns an error before
+    its agent starts (an unknown `--branch`), settles the row `failed`.
   - **The launch ends as its agent did.** It exits with the agent's exit
     code, or dies by the signal that killed the agent (reset to its default
     action, unblocked and raised), whichever signal the launch received, so a
@@ -2542,15 +2552,32 @@ What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
     a launch killed outright, until the recorder's supervisor retires the
     tree.
   - `SIGKILL` of the launch cannot be handled. The row then stays `running`
-    until the next daemon's startup sweep reads it as `stopped`.
+    until the next daemon's startup sweep reads it as `interrupted`.
   - **A launch that re-runs itself** finds, in the re-run, the row already
     written, so the re-run does not adopt it. The launch that registered the
     row settles it from how the re-run ended and then ends as the re-run did
     (by the rule above). The run is `stopped` when a `SIGINT` or the
     sandbox's `SIGQUIT` reached the launch before the re-run ended, unless it
     was a `SIGINT` and the re-run then succeeded, and `interrupted` when a
-    `SIGTERM` or `SIGHUP` did. Otherwise it is `completed` for exit 0 and `failed` for
-    any other end, including a re-run that died by a signal of its own.
+    `SIGTERM` or `SIGHUP` did. Otherwise it reads as an agent nobody stopped
+    (above): `completed` for exit 0 and `interrupted` for any other end,
+    a non-zero exit and a re-run that died by a signal of its own alike.
+    Not yet distinguished: a re-run that fails on its own before its agent
+    starts (a sandbox that cannot be set up, an agent command that cannot
+    be spawned, a configuration it refuses) exits 1 like a crashing agent,
+    and the launch reads only that exit, so the row reads `interrupted`
+    where decision 2 makes an observed failure `failed`. The re-run does not
+    own the row and has no stored report to annotate (the launch, run under
+    a recorder it did not start, started none), so no existing record tells
+    the waiting launch which it was; telling them apart needs the re-run to
+    hand its observed failure back, which is a change to how the two
+    processes talk, recorded as a residual of NI-M7 (2) in
+    `milestones/2026-11-05-Needs-Input-Classifier.milestones.org`. A re-run
+    under a launch that records itself is less affected: that launch's
+    settlement reads the stored report's `agent-not-started` annotation,
+    where the re-run's launch preparation or sandbox observer leaves one
+    ([Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12),
+    decision 2).
     There are two such launches:
     - **A `--sandbox` launch on Linux** relaunches itself into a user-owned
       systemd scope and waits for the relaunch. On a stop signal it stops

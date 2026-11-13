@@ -12,7 +12,10 @@
 //!   a `GET` form, fetch), but every request whose method is not *safe* in the
 //!   sense of [RFC 9110 §9.2.1](https://www.rfc-editor.org/rfc/rfc9110#section-9.2.1)
 //!   (`GET`, `HEAD`, `OPTIONS`, `TRACE`) is refused: form posts, `fetch`
-//!   posts, `PUT`/`PATCH`/`DELETE`, beacons.
+//!   posts, `PUT`/`PATCH`/`DELETE`, beacons. A WebSocket (`ws:`/`wss:`) is
+//!   refused too: its opening handshake is a `GET`
+//!   ([RFC 6455 §4.1](https://www.rfc-editor.org/rfc/rfc6455#section-4.1)),
+//!   but any message sent over the socket afterwards can change state.
 //! - [`SiteMode::OperatorOnly`]: an agent makes no request to the site at all.
 //!
 //! The format and its matching rules are documented in
@@ -375,9 +378,14 @@ impl SitePolicy {
     }
 
     /// Whether an agent may send a request with `method` to `url`. A URL
-    /// without a network host is always allowed.
+    /// without a network host is always allowed. A `read-only` site refuses
+    /// a WebSocket whatever its handshake method (module documentation).
     pub fn permits(&self, url: &Url, method: &str) -> bool {
-        self.mode_for_url(url).is_none_or(|matched| matched.mode.permits_method(method))
+        self.mode_for_url(url).is_none_or(|matched| {
+            let websocket = matches!(url.scheme(), "ws" | "wss");
+            !(websocket && matched.mode == SiteMode::ReadOnly)
+                && matched.mode.permits_method(method)
+        })
     }
 
     /// The normalized form the Electron automation host receives (and the
@@ -393,6 +401,44 @@ impl SitePolicy {
                 .collect::<Vec<_>>(),
         })
     }
+}
+
+/// The per-site modes of the profile whose directory is `profile_dir`, read
+/// from its `metadata.json` the way the Electron automation host reads them
+/// (`loadProfileSitePolicy` in `electron-app/src/main/browser-automation/site-modes.ts`):
+/// only the raw `siteModes` value is consulted, so an unrelated metadata
+/// problem does not block a check that only concerns the modes.
+///
+/// A missing metadata file is the unrestricted policy. A file that cannot be
+/// read or is not a JSON object, and a malformed `siteModes` block, are
+/// errors: every agent-driven path that opens a profile's pages calls this
+/// first and fails closed on an error, so a typo never lifts a restriction.
+pub fn load_profile_site_policy(
+    profile_dir: &std::path::Path,
+) -> Result<SitePolicy, SiteModesError> {
+    let path = profile_dir.join(crate::METADATA_FILE_NAME);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(SitePolicy::default()),
+        Err(err) => {
+            return Err(SiteModesError::new(format!(
+                "{} cannot be read: {err}",
+                path.display()
+            )));
+        }
+    };
+    let metadata: Value = serde_json::from_str(&text).map_err(|err| {
+        SiteModesError::new(format!("{} is not valid JSON: {err}", path.display()))
+    })?;
+    let object = metadata
+        .as_object()
+        .ok_or_else(|| SiteModesError::new(format!("{} is not a JSON object", path.display())))?;
+    SitePolicy::from_config(object.get(SITE_MODES_KEY)).map_err(|err| {
+        SiteModesError::new(format!(
+            "{} has an invalid {SITE_MODES_KEY} block: {err}",
+            path.display()
+        ))
+    })
 }
 
 fn parse_mode(value: &Value, label: &str) -> Result<SiteMode, SiteModesError> {
@@ -490,6 +536,55 @@ mod tests {
                     case["config"]
                 ),
             }
+        }
+    }
+
+    #[test]
+    fn websockets_are_refused_on_read_only_sites_only() {
+        let policy = SitePolicy::from_config(Some(&json!({
+            "sites": [
+                { "site": "shop.example", "mode": "read-only" },
+                { "site": "auction.example", "mode": "operator-only" }
+            ]
+        })))
+        .unwrap();
+        let permits = |url: &str| policy.permits(&Url::parse(url).unwrap(), "GET");
+        assert!(!permits("ws://shop.example/socket"));
+        assert!(!permits("wss://www.shop.example/socket"));
+        assert!(!permits("wss://auction.example/socket"));
+        assert!(permits("wss://agent.example/socket"));
+        // Plain reads of the read-only site stay allowed.
+        assert!(permits("https://shop.example/"));
+    }
+
+    #[test]
+    fn profile_site_policy_is_read_from_metadata_and_fails_closed() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir = temp.path();
+        // No metadata file: unrestricted.
+        assert!(load_profile_site_policy(dir).unwrap().is_unrestricted());
+        let metadata = dir.join(crate::METADATA_FILE_NAME);
+        std::fs::write(&metadata, r#"{"profileName":"p"}"#).unwrap();
+        assert!(load_profile_site_policy(dir).unwrap().is_unrestricted());
+        std::fs::write(
+            &metadata,
+            r#"{"siteModes":{"sites":[{"site":"Shop.Example.","mode":"operator-only"}]}}"#,
+        )
+        .unwrap();
+        let policy = load_profile_site_policy(dir).unwrap();
+        assert_eq!(policy.rules()[0].site.as_str(), "shop.example");
+        for (text, needle) in [
+            (
+                r#"{"siteModes":{"sites":[{"site":"shop.example","mode":"operator_only"}]}}"#,
+                "siteModes.sites[0].mode",
+            ),
+            (r#"{"siteModes":null}"#, "siteModes must be an object"),
+            ("{not json", "is not valid JSON"),
+            ("[]", "is not a JSON object"),
+        ] {
+            std::fs::write(&metadata, text).unwrap();
+            let err = load_profile_site_policy(dir).unwrap_err().to_string();
+            assert!(err.contains(needle), "{text}: {err}");
         }
     }
 

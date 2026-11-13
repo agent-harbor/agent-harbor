@@ -783,6 +783,25 @@ impl EmailInboundDispatcher for ProductionEmailDispatcher {
                     );
                 }
             }
+            // An address an agent wrote to (EML-AREQ2) is suppressed for the
+            // organization, bound or not: a later send to it is refused before
+            // any SMTP traffic.
+            if let Some(threads) = self.agent_threads.get() {
+                match threads.learn_from_bounce(&install, &bounce, event.dkim).await {
+                    Ok(outcome) => tracing::info!(
+                        install_id = install.id,
+                        recipient = %bounce.failed_recipient,
+                        outcome = ?outcome,
+                        "email_inbound: bounce applied to the organization's suppressions"
+                    ),
+                    Err(err) => tracing::warn!(
+                        install_id = install.id,
+                        error = %err,
+                        recipient = %bounce.failed_recipient,
+                        "email_inbound: recording the suppression failed"
+                    ),
+                }
+            }
             // Mark seen so the poll loop doesn't redeliver.
             let org = install_to_org(&install);
             let _ = client.mark_as_seen(&org, event.uid).await;

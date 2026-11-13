@@ -95,7 +95,10 @@ Usage: scripts/prune-cargo-target-root.sh [options]
 
 Passed to scripts/sweep-cargo-target-lru.sh (see its --help):
   --cap=SIZE  --cap-percent=N  --free-floor-gb=N  --min-idle-hours=N
+  --min-idle-hours-below-floor=N  --active-checkout-hours=N
   --assume-free-gb=N (for tests)
+  The floor defaults to AH_CARGO_TARGET_FREE_FLOOR_GB, else 5% of the volume
+  up to 100 GiB but at least the disk guard's floor + 10 GiB.
 
 Passed to scripts/prune-cargo-target-units.sh (see its --help):
   --profile-cap=SIZE    Its --cap: the per-profile cap (default 120G).
@@ -123,7 +126,8 @@ for arg in "$@"; do
   --max-idle-days=*) max_idle_days="${arg#*=}" ;;
   --max-unused-days=*) max_unused_days="${arg#*=}" ;;
   --root=*) root_override="${arg#*=}" ;;
-  --cap=* | --cap-percent=* | --free-floor-gb=* | --min-idle-hours=* | --assume-free-gb=*)
+  --cap=* | --cap-percent=* | --free-floor-gb=* | --min-idle-hours=* | --min-idle-hours-below-floor=* | \
+    --active-checkout-hours=* | --assume-free-gb=*)
     lru_args+=("$arg")
     ;;
   --profile-cap=*) prune_args+=("--cap=${arg#*=}") ;;

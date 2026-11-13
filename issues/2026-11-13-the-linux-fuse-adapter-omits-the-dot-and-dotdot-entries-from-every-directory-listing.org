@@ -1,0 +1,76 @@
+#+TITLE: The Linux FUSE adapter omits the `.` and `..` entries from every directory listing (the dot-entries policy is served on Windows but not on Linux)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor =agents= tip =cffe13c560b= (release host/daemon built from it), AgentHarborFS FUSE (Linux), gpu-server-002, isolated dogfood pool. Dogfood session @crisp-reef-68 (nim-pty) reported it.
+  :area: =crates/agentharborfs-fuse-host/src/adapter.rs= =readdir= (ROOT_INO, BRANCHES_INO, AGENTHARBORFS_DIR_INO and the BranchPath/BranchRoot arms). The dot-entries policy itself is =crates/agentharborfs-proto/src/dot_entries.rs= (=lists_dot_entries=, =DotDotRecord=), served on Windows by the WinFsp adapter and the interpose daemon but not wired into the FUSE =readdir=.
+  :END:
+
+* Observed
+
+  Every directory served over the Linux FUSE mount lists neither =.= nor =..=.
+  Measured on a live mount (=/run/user/1003/agentharborfs-8eb7a449=):
+
+  #+begin_example
+  $ ls -a <mount-root>
+  .agentharborfs  benchmarks  branches  config.nims  .git  .github …   # no . or ..
+  $ ls -a <mount>/branches/<id>/
+  benchmarks  config.nims  DOGFOOD-NOTES.md  .git  .github …           # no . or ..
+  #+end_example
+
+  Both =.= and =..= are still *resolvable* (=ls -lad .= and =ls -lad ..= work, and
+  =cd ..= works) because the kernel resolves them through LOOKUP, not readdir —
+  so this is a *listing* gap, not a path-resolution gap. A dogfood agent noted it
+  verbatim: "Neither `ls -la` listing shows the `.` and `..` entries."
+
+* Root cause (grounded)
+
+  =crates/agentharborfs-proto/src/dot_entries.rs= defines the stack's dot-entries
+  rule and states it is "one rule for every listing the AgentHarborFS stack
+  serves on *Windows* — the WinFsp adapter's =ReadDirectory= and the listings the
+  interpose daemon serves". The FUSE =readdir= in =adapter.rs= builds its reply
+  purely from =root_directory_entries= / =core.readdir= (branch paths) /
+  =branch_list= and the control file, and never emits =.= or =..=. So the policy
+  is implemented for Windows and simply not applied on the Linux FUSE path.
+
+* Expected
+
+  On Linux the host file systems (ext4, xfs, btrfs, tmpfs) list =.= then =..=
+  first in *every* directory, including a mount point — there is no Windows-style
+  "volume root lists neither" exception on Linux. =specs/Sandboxing/Local-Sandboxing-on-Windows.md=
+  § 1.2 (cited by =dot_entries.rs=) asks a listing to read as the host's; the
+  Linux spec owes the same fidelity. So the FUSE =readdir= should emit =.= (the
+  directory's own record) and =..= (the parent's) ahead of the other entries, for
+  the mount root, =/branches=, =/.agentharborfs=, every branch root and every
+  branch subdirectory.
+
+* Impact
+
+  A program that tells an empty directory from a missing one by counting listing
+  entries sees an empty overlay directory as having *zero* entries instead of two
+  — the exact failure =dot_entries.rs= calls out for Git for Windows' "is the
+  clone destination empty" check, and the class of bug that can make an
+  empty-directory probe, a `find`-based traversal, or a language runtime's
+  directory iterator behave differently inside an overlay session than on the
+  host. Low frequency, but a host-fidelity deviation that is easy to trip.
+
+* Suggested direction
+
+  Emit =.= and =..= at the head of each FUSE =readdir= reply, reusing the
+  existing offset/=reply.add= pagination (prepend them to the entry list so the
+  `skip(offset)` + `(i+1)`-next-offset bookkeeping stays uniform). =.= takes the
+  directory's own inode; =..= takes the parent's (ROOT's parent is itself;
+  =/branches= and =/.agentharborfs= have ROOT as parent; a branch root's parent
+  is =/branches=). The readdir ino is advisory on Linux (the kernel LOOKUPs =..=),
+  so a parent-inode approximation is acceptable where the exact parent inode is
+  not cheaply available. Cover it with a test that an *empty* branch directory
+  lists exactly =.= and =..=, a non-empty one lists them first, and a
+  buffer-filling scan paginates correctly.
+
+* Cross-references
+  - =crates/agentharborfs-proto/src/dot_entries.rs= (the policy; =lists_dot_entries=, =DotDotRecord=, =pattern_lists_dot_entries=).
+  - =specs/Sandboxing/Local-Sandboxing-on-Windows.md= § 1.2 (listing reads as the host's).
+  - =issues/2026-11-12-agentharborfs-overlay-orphans-an-undeletable-dirent-after-sed-i-rename-readdir-and-unlink-disagree.org= (another readdir-vs-reality mismatch, now fixed).
+  - Surfaced while dogfooding the readlink/listxattr fixes (=44a620a8b29=).

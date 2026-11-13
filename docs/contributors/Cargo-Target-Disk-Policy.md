@@ -231,16 +231,18 @@ which misses every `repro` sibling workspace (`issues/2026-10-21-…`).
 **The rule.**
 
 1. The unit is a whole directory directly under the root, suffixed or not.
-2. A directory is never evicted while it is **held**, or when it is the
-   current dev shell's (`CARGO_TARGET_DIR`, the id of `AH_DEV_SHELL_ROOT`, or
-   `--keep`).
+2. A directory is never evicted while it is **held**, while its checkout is
+   in use (a live process's cwd is in it and the directory was written within
+   72 h, or its git changed within 72 h;
+   CTL-AREQ10, "The floor, after m1" below), or when it is the current dev
+   shell's (`CARGO_TARGET_DIR`, the id of `AH_DEV_SHELL_ROOT`, or `--keep`).
 3. Directories are ranked by their last build, read from the paths Cargo
    writes on every build (`target_dir_is_idle`'s set, § 2), not by their own
    mtime.
 4. Least recently built goes first, until the root is within the **cap** and
-   the volume has the **floor** free; then the sweep stops. Above the floor, a
-   directory written within the **minimum idle age** is kept too. Below the
-   floor, only "held" protects.
+   the volume has the **floor** free; then the sweep stops. A directory
+   written within the **minimum idle age** is kept too: 6 h above the floor,
+   1 h below it.
 5. Each directory is checked for holders again immediately before deletion,
    then renamed out of the namespace (`.evicting-<id>-<pid>`), checked once
    more under the new name, and removed. A process that took hold of it while
@@ -255,9 +257,10 @@ which misses every `repro` sibling workspace (`issues/2026-10-21-…`).
    old goes too, unless rule 2 keeps it. The dev shell's launch and the
    scheduled entry point (§ 8) pass 3; the script's own default is off.
 
-Ownership plays no part. A directory whose checkout is gone is just a
-directory nothing holds and nobody has built lately, so the 10-21 visibility
-problem does not arise; `--orphans` and `--owned-only` remain for the
+Ownership plays no part in what may go. A directory whose checkout is gone is
+just a directory nothing holds and nobody has built lately, so the 10-21
+visibility problem does not arise. The checkout is consulted only to keep a
+directory, never to evict one; `--orphans` and `--owned-only` remain for the
 incremental sweep.
 
 **Held** means a live process other than the sweep has its cwd, executable, an
@@ -320,12 +323,14 @@ What "held" does not see, and what protects those cases instead:
 
 **Defaults, and the numbers behind them.**
 
-| knob                     | default                                  | why                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| ------------------------ | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `--free-floor-gb`        | 100                                      | § 1's sweep line, unchanged.                                                                                                                                                                                                                                                                                                                                                                                             |
-| `--cap-percent`          | 40 % of the volume                       | 1.17 TiB on the 2.9 TB `/home` here, which holds the 1.07 TiB the root had after the hand cleanup (18 directories, measured below) with ~100 GiB to spare, and keeps the 2.5 TB of the incident to under half. On the smaller hosts of 2026-10-17 it is 279 GB (gpu-server-001, 698 G), 381 GB (arch, 953 G) and 743 GB (m3, 1858 G), each above the largest single live directory measured there (109, 255 and 133 GB). |
-| `--min-idle-hours`       | 6                                        | The 2026-10-17 hand cleanup used 6 h for incremental sessions and the operator 12 h for whole directories. Running processes are already covered by "held"; this covers the gaps between an agent's builds. The longest full suite observed ran 75+ min.                                                                                                                                                                 |
-| `--min-interval-minutes` | 60 from the dev shell, 5 below the floor | At ~100 GB/day (§ 1) hourly is ample; at the ~70 GB per 20 min seen on 2026-11-05, a 100 GiB floor lasts about 30 min, so below it the interval drops to 5 min.                                                                                                                                                                                                                                                          |
+| knob                           | default                                    | why                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| ------------------------------ | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `--free-floor-gb`              | 5 % of the volume, ≤ 100 GiB, ≥ guard + 10 | `AH_CARGO_TARGET_FREE_FLOOR_GB` sets it for a timer. Until #692 it was a fixed 100 GiB (§ 1’s sweep line), which put m1 (39.4 GiB free) permanently below it; see "The floor, after m1" below. The disk guard refuses builds at 42 GiB on macOS and 15 GiB on Linux; 10 GiB above that is one build.                                                                                                                     |
+| `--cap-percent`                | 40 % of the volume                         | 1.17 TiB on the 2.9 TB `/home` here, which holds the 1.07 TiB the root had after the hand cleanup (18 directories, measured below) with ~100 GiB to spare, and keeps the 2.5 TB of the incident to under half. On the smaller hosts of 2026-10-17 it is 279 GB (gpu-server-001, 698 G), 381 GB (arch, 953 G) and 743 GB (m3, 1858 G), each above the largest single live directory measured there (109, 255 and 133 GB). |
+| `--min-idle-hours`             | 6                                          | The 2026-10-17 hand cleanup used 6 h for incremental sessions and the operator 12 h for whole directories. Running processes are already covered by "held"; this covers the gaps between an agent's builds. The longest full suite observed ran 75+ min.                                                                                                                                                                 |
+| `--min-idle-hours-below-floor` | 1                                          | Below the floor the gate shortens instead of switching off, so the sweep takes the oldest directories it needs but never one written within the hour (#692, m1).                                                                                                                                                                                                                                                         |
+| `--active-checkout-hours`      | 72                                         | A checkout whose git index, `HEAD` or reflog changed this recently holds its target dirs (CTL-AREQ10); the same 3 days as the age rule.                                                                                                                                                                                                                                                                                  |
+| `--min-interval-minutes`       | 60 from the dev shell, 5 below the floor   | At ~100 GB/day (§ 1) hourly is ample; at the ~70 GB per 20 min seen on 2026-11-05, a 100 GiB floor lasts about 30 min, so below it the interval drops to 5 min.                                                                                                                                                                                                                                                          |
 
 **Cost.** Free and used space come from `df`. If the whole volume's used space
 is under the cap and free space is above the floor, the root cannot be over the
@@ -352,7 +357,7 @@ configuration, not this repo's.
 retained snapshots, an eviction frees nothing until the covering snapshots are
 reaped (`issues/2026-10-17-…`, "On ZFS, deleting freed nothing"). The cap is
 measured with `du` and drops at once; free space does not. Pursuing the floor
-there would evict every directory not held, idle gate off, 5 minutes apart,
+there would evict every directory not held and older than the below-floor gate, 5 minutes apart,
 without gaining space. So a below-floor run records what it evicted and the
 free space it started from (`<root>/.lru-sweep/floor-eviction`). If the next
 run finds that less than a quarter of that came back, it logs it, enforces
@@ -360,6 +365,31 @@ only the cap and the idle gate at the normal interval, and tries the floor
 again an hour after the last attempt: at most one unproductive batch per hour
 instead of one every 5 minutes. The cap keeps the root bounded meanwhile.
 Keeping the cache on a dataset that is not snapshotted is still the fix.
+
+**The floor, after m1 (#692, 2026-11-13).** The first scheduled dry run on m1
+(macOS) found 39.4 GiB free against the fixed 100 GiB floor. Below the floor
+the idle gate was off, so it planned every unheld directory, oldest first,
+until the 60 GiB deficit was met: the first was `2588b81677694939`, 15.5 GiB,
+last written 9 h earlier, ux-hunt9's target, whose session was alive but had
+nothing open in it at that instant. Any host with less than 100 GiB free would
+have done the same daily. Three changes answer it:
+
+- The floor follows the volume and the disk guard (CTL-AREQ1): on a 1 TB Mac
+  52 GiB, the guard's 42 plus 10; on a 2 TB one 94 GiB; on a 2.9 TB `/home`
+  still 100 GiB.
+- A target whose checkout is in use is held (CTL-AREQ10): a live process with
+  its cwd in the checkout (the agent, its shell) while the target was written
+  within 72 h, or a git index, `HEAD` or reflog change there within 72 h. The
+  72 h limit on the process rule keeps leaked processes (15 `podman pause`
+  processes, 19 to 22 days old, in one checkout on nixos-ci-bare-001) from
+  holding a dead target for good. An lsof cwd listing that fails holds
+  everything, as the holder scan's does. The checkout is found by hashing each
+  process cwd and its parents (`ah_workspace_id`), and, for the git rule,
+  through the `.ah-checkout` file the dev shell writes into the target dir. A
+  target whose dev shell has not been entered since this change has no
+  `.ah-checkout` yet, so only the cwd rule covers it until then.
+- Below the floor the idle gate is 1 h, not off. The plan still stops as soon
+  as the floor is met, so only the oldest directories it needs go.
 
 **First dry run against the real root, 2026-11-05 08:56 (nixos-ci-bare-002,
 after the hand cleanup).**
@@ -605,7 +635,8 @@ timer (`OnCalendar=daily`, `Persistent=true`, `Nice=19`,
 `IOSchedulingClass=idle`) or a launchd agent (`StartCalendarInterval`, a low
 `ProcessType`) is enough. Daily is enough because the age rules work in days;
 the cap-driven sweeps keep running hourly from the dev shell. Run more often
-only with a lower `--max-idle-days`. Each run logs to stdout; § 6's and § 7's
+only with a lower `--max-idle-days`. `AH_CARGO_TARGET_FREE_FLOOR_GB` in the
+timer's environment overrides the default floor (§ 6) for that host. Each run logs to stdout; § 6's and § 7's
 own logs (`.lru-sweep/sweep.log`, `<dir>/.unit-prune/prune.log`) are written
 only by their detached launches.
 

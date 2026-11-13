@@ -927,7 +927,60 @@ fn authorize_unscoped_sdk_path(method: &Method, rest: &str) -> Option<Result<(),
         "/sdk" => Some(allow_method(method, &[Method::GET])),
         "/manager/notifications" => Some(allow_method(method, &[Method::POST])),
         "/ask" => Some(allow_method(method, &[Method::POST])),
-        _ => None,
+        // An agent raises an approval request for an irreversible outward step
+        // and waits on it (APR-AREQ1). The handlers scope an SDK caller to its
+        // own task's requests.
+        "/approval-requests" => Some(allow_method(method, &[Method::GET, Method::POST])),
+        // An agent starts a first message from an agent mailbox to a new
+        // address and reads or delivers its own (EML-AREQ2). The handlers scope
+        // an SDK caller to its own task's requests. The organization's
+        // suppression list is a person's and stays out of reach.
+        "/email/outbound" => Some(allow_method(method, &[Method::POST])),
+        _ => rest
+            .strip_prefix("/approval-requests/")
+            .map(|tail| authorize_approval_request_tail(method, tail))
+            .or_else(|| {
+                rest.strip_prefix("/email/outbound/")
+                    .map(|tail| authorize_first_email_tail(method, tail))
+            }),
+    }
+}
+
+/// The routes under `/email/outbound/{id}` an SDK token reaches: reading the
+/// message and delivering it once approved. The id is one segment.
+fn authorize_first_email_tail(method: &Method, tail: &str) -> Result<(), ServerError> {
+    let (id, rest) = match tail.split_once('/') {
+        Some((id, rest)) => (id, Some(rest)),
+        None => (tail, None),
+    };
+    if id.is_empty() {
+        return Err(sdk_forbidden());
+    }
+    match rest {
+        None => allow_method(method, &[Method::GET]),
+        Some("deliver") => allow_method(method, &[Method::POST]),
+        Some(_) => Err(sdk_forbidden()),
+    }
+}
+
+/// The routes under `/approval-requests/{id}` an SDK token reaches: reading and
+/// withdrawing its own request, and `decision`, which no agent may use to
+/// approve (APR-AREQ2). `decision` is reachable on purpose: the handler
+/// refuses the agent's credential and audits the attempt on the request, which
+/// a gateway refusal here could not.
+fn authorize_approval_request_tail(method: &Method, tail: &str) -> Result<(), ServerError> {
+    // Only `{id}`, `{id}/decision` and `{id}/withdraw`; the id is one segment.
+    let (id, rest) = match tail.split_once('/') {
+        Some((id, rest)) => (id, Some(rest)),
+        None => (tail, None),
+    };
+    if id.is_empty() {
+        return Err(sdk_forbidden());
+    }
+    match rest {
+        None => allow_method(method, &[Method::GET]),
+        Some("decision" | "withdraw") => allow_method(method, &[Method::POST]),
+        Some(_) => Err(sdk_forbidden()),
     }
 }
 
@@ -1198,6 +1251,64 @@ mod tests {
         assert!(authorize_unscoped_sdk_path(&Method::POST, "/tasks/t-1/sub-sessions").is_none());
         assert!(parse_task_path("/ask").is_none());
         assert!(parse_session_path("/ask").is_none());
+    }
+
+    // An agent starts a first email, reads it and delivers it once approved
+    // (EML-AREQ2); the suppression list is a person's.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn first_email_routes_are_the_agents_but_not_the_suppression_list() {
+        let allowed = |method: Method, rest: &str| {
+            authorize_unscoped_sdk_path(&method, rest).is_some_and(|result| result.is_ok())
+        };
+        assert!(allowed(Method::POST, "/email/outbound"));
+        assert!(!allowed(Method::GET, "/email/outbound"));
+        assert!(allowed(Method::GET, "/email/outbound/7"));
+        assert!(!allowed(Method::DELETE, "/email/outbound/7"));
+        assert!(allowed(Method::POST, "/email/outbound/7/deliver"));
+        assert!(!allowed(Method::GET, "/email/outbound/7/deliver"));
+        assert!(!allowed(Method::POST, "/email/outbound/"));
+        assert!(!allowed(Method::POST, "/email/outbound/7/other"));
+        assert!(!allowed(Method::GET, "/email/suppressions"));
+        assert!(!allowed(
+            Method::DELETE,
+            "/email/suppressions/dealer@example.test"
+        ));
+    }
+
+    // An agent raises an approval request, reads its own and withdraws it
+    // (APR-AREQ1). It reaches `decision` too, but only so that the handler can
+    // refuse the attempt and audit it (APR-AREQ2); capabilities are a
+    // person's to grant and stay out of reach.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn approval_request_routes_are_the_agents_to_raise_and_read() {
+        let allowed = |method: Method, rest: &str| {
+            authorize_unscoped_sdk_path(&method, rest).expect("known route").is_ok()
+        };
+        assert!(allowed(Method::POST, "/approval-requests"));
+        assert!(allowed(Method::GET, "/approval-requests"));
+        assert!(!allowed(Method::DELETE, "/approval-requests"));
+        assert!(allowed(Method::GET, "/approval-requests/7"));
+        assert!(!allowed(Method::POST, "/approval-requests/7"));
+        assert!(allowed(Method::POST, "/approval-requests/7/withdraw"));
+        assert!(!allowed(Method::GET, "/approval-requests/7/withdraw"));
+        assert!(allowed(Method::POST, "/approval-requests/7/decision"));
+        assert!(!allowed(Method::PUT, "/approval-requests/7/decision"));
+        assert!(!allowed(Method::POST, "/approval-requests/"));
+        assert!(!allowed(Method::POST, "/approval-requests/7/other"));
+        // Capability policy and grants are a person's.
+        for path in [
+            "/capability-policy",
+            "/capability-policy/workspace",
+            "/capability-grants",
+            "/capability-grants/7/revoke",
+        ] {
+            assert!(
+                authorize_unscoped_sdk_path(&Method::POST, path).is_none(),
+                "{path}"
+            );
+        }
     }
 
     // The mint route is the credential factory. An SDK token reaching it — even

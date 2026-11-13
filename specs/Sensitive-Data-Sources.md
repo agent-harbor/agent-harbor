@@ -222,6 +222,9 @@ What exists today, stated plainly so the planned work is measured against it:
   and § Known Defects.
 - Since SDS1 every sandbox profile hides Agent Harbor's own state: the daemon
   and CLI databases, key files, `recordings/` and the credential `vault/`
+  (since 2026-11-13 also the credential registry's `credentials/keys/` and
+  `credentials/temp/`, and the remote-server API keys `keys/*.apikey` beside
+  the user configuration)
   (`crates/ah-domain-types/src/agent_harbor_state.rs`; see
   [Session availability](#session-availability-three-conditions-all-required)).
   Since SDS9 the local stores of the mail and chat clients are hidden too
@@ -473,7 +476,14 @@ A session `S` can read source `D` only when all three hold:
 
 - Agent Harbor's state: the daemon database (`daemon.sqlite`) and CLI state
   database (`state.db`) with their SQLite companions, the key files
-  (`chat-history.master.key`, `sandbox-capability.key`), the vault, recordings.
+  (`chat-history.master.key`, `sandbox-capability.key`), the vault, recordings,
+  the credential registry's key files (`credentials/keys/`) and its login
+  acquisition directory (`credentials/temp/`), and the
+  remote-server API keys `ah server add` stores beside the user configuration
+  (`keys/<name>.apikey`, in every directory a user `config.toml` can live in).
+  A stored key authenticates as the user to a model provider or to an Agent
+  Harbor server, outside the governed path; the daemon and the launcher read
+  them outside the sandbox, and a session gets an account only by projection.
   ✓ Delivered by SDS1 on Linux (sandbox-core masks each existing entry),
   macOS (Seatbelt deny rules) and Windows (the AgentHarborFS blacklist), and in
   every resolved `SandboxSpec` (`resolve_sandbox_spec` step 6). The set names

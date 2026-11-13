@@ -37,7 +37,9 @@ use tracing::warn;
 use url::Url;
 
 pub mod site_modes;
-pub use site_modes::{SITE_MODES_KEY, SiteMode, SiteModesError, SitePolicy};
+pub use site_modes::{
+    SITE_MODES_KEY, SiteMode, SiteModesError, SitePolicy, load_profile_site_policy,
+};
 
 /// Environment variable that overrides the base directory containing all profiles.
 pub const ENV_BASE_DIR: &str = "AGENT_BROWSER_PROFILES_DIR";

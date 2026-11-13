@@ -20,10 +20,11 @@
 //! - The runtime backend is the harness's `TestTaskController`, which records
 //!   what a live session receives instead of running an agent: the test is
 //!   about when the scheduler delivers, not about an agent consuming it.
-//! - Where the Manager evaluates in a fork of its session, the fork is made
-//!   by a `ScriptedForkHost` behind the server's `ManagerSessionHost` seam:
-//!   it makes the fork's session in the real store and plays its reply, in
-//!   place of launching an agent with the agent's own fork mechanism.
+//! - Where the Manager evaluates in a spawned Manager session, the session is
+//!   made by a `ScriptedSpawnHost` behind the server's `ManagerSessionHost`
+//!   seam: it makes the session in the real store and plays its reply, in
+//!   place of launching an agent by one of the spawn mechanisms under
+//!   evaluation, none of which this test is about.
 //! - Time is the server's injectable clock, a `ManualWarmthClock`, so the
 //!   two-hour elapsed schedule passes without waiting. A negative check waits
 //!   [`QUIET`] of real time for a delivery that must not come; its positive
@@ -42,7 +43,7 @@ use ah_manager_agent::decision::{ManagerSituation, ScriptedManagerLlm};
 use ah_rest_api_contract::{
     SessionAgentQuestionKind, SessionDeliverer, SessionEvent, SessionStatus,
 };
-use ah_rest_server::cache_warmth::ManualWarmthClock;
+use ah_rest_server::cache_warmth::{ManualWarmthClock, WarmthClock as _};
 use ah_rest_server::config::ServerConfig;
 use ah_rest_server::evaluation_scheduler::{EvaluationHolds, ManagerEvaluationSetup};
 use ah_rest_server::inbox_claims::InboxClaims;
@@ -1391,16 +1392,8 @@ async fn e2e_manager_status_reports_a_running_scheduler() {
     assert!(status["evaluation"].get("reason").is_none(), "{status}");
 }
 
-/// A stand-in for the agent's own fork mechanism, behind the server's
-/// [`ManagerSessionHost`] seam: `fork` makes a session in the server's store,
-/// labelled as an evaluation fork, and the "agent" in it plays its scripted
-/// [`ForkTurn`]. Forks and discards are recorded.
-///
-/// It stands in for launching an agent process: what is under test is that
-/// the scheduler evaluates in a fork, reads the reply from the fork's own
-/// timeline, and discards the fork, not an agent's fork mechanism.
-/// What the agent in a scripted fork does with its prompt.
-enum ForkTurn {
+/// What the agent in a scripted session does with its prompt.
+enum SpawnTurn {
     /// Replies with this text and ends its turn.
     Reply(String),
     /// Says this text, then asks a question and parks on it: what it said
@@ -1410,92 +1403,124 @@ enum ForkTurn {
     Silent,
 }
 
-struct ScriptedForkHost {
+/// A stand-in for a mechanism that spawns Manager sessions, behind the server's
+/// [`ManagerSessionHost`] seam: `spawn` makes a session in the server's store,
+/// labelled as an evaluation session, and the "agent" in it plays its scripted
+/// [`SpawnTurn`]; `end` cancels the session, as ending a real Manager
+/// session ends it for good, and its wait with it. Spawns and ends are recorded.
+///
+/// It stands in for launching an agent process: what is under test is that
+/// the scheduler evaluates in a session, reads the reply from the session's own
+/// timeline, and ends the session, not a spawn mechanism.
+struct ScriptedSpawnHost {
     store: std::sync::OnceLock<Arc<dyn ah_rest_server::models::SessionStore>>,
-    turn: ForkTurn,
-    forks: std::sync::Mutex<Vec<(String, String)>>,
-    discarded: std::sync::Mutex<Vec<String>>,
-    forked: tokio::sync::Semaphore,
+    /// The server's clock, which the session's events are stamped by.
+    clock: std::sync::OnceLock<Arc<ManualWarmthClock>>,
+    turn: SpawnTurn,
+    spawns: std::sync::Mutex<Vec<(String, String)>>,
+    ended: std::sync::Mutex<Vec<String>>,
+    spawned: tokio::sync::Semaphore,
+    /// When set, each end waits for a permit before it stops its session,
+    /// so a test can look at a session whose reply has been read.
+    end_gate: Option<tokio::sync::Semaphore>,
 }
 
-impl ScriptedForkHost {
-    /// A host whose forks play `turn`.
-    fn new(turn: ForkTurn) -> Self {
+impl ScriptedSpawnHost {
+    /// A host whose sessions play `turn`.
+    fn new(turn: SpawnTurn) -> Self {
         Self {
             store: std::sync::OnceLock::new(),
+            clock: std::sync::OnceLock::new(),
             turn,
-            forks: std::sync::Mutex::default(),
-            discarded: std::sync::Mutex::default(),
-            forked: tokio::sync::Semaphore::new(0),
+            spawns: std::sync::Mutex::default(),
+            ended: std::sync::Mutex::default(),
+            spawned: tokio::sync::Semaphore::new(0),
+            end_gate: None,
+        }
+    }
+
+    /// A host whose sessions reply with `reply`, and whose ends wait for
+    /// [`Self::let_end`].
+    fn replying_with_held_ends(reply: impl Into<String>) -> Self {
+        Self {
+            end_gate: Some(tokio::sync::Semaphore::new(0)),
+            ..Self::replying(reply)
+        }
+    }
+
+    /// Let one held end go ahead.
+    fn let_end(&self) {
+        if let Some(gate) = &self.end_gate {
+            gate.add_permits(1);
         }
     }
 
     fn replying(reply: impl Into<String>) -> Self {
-        Self::new(ForkTurn::Reply(reply.into()))
+        Self::new(SpawnTurn::Reply(reply.into()))
     }
 
     fn store(&self) -> anyhow::Result<&Arc<dyn ah_rest_server::models::SessionStore>> {
         self.store.get().ok_or_else(|| anyhow::anyhow!("the server has not started"))
     }
 
-    fn forks(&self) -> Vec<(String, String)> {
-        self.forks.lock().unwrap().clone()
+    fn spawns(&self) -> Vec<(String, String)> {
+        self.spawns.lock().unwrap().clone()
     }
 
-    fn discarded(&self) -> Vec<String> {
-        self.discarded.lock().unwrap().clone()
+    fn ended(&self) -> Vec<String> {
+        self.ended.lock().unwrap().clone()
     }
 
-    /// The forks discarded, waiting up to `within` for `count` of them.
-    async fn discarded_within(&self, count: usize, within: Duration) -> Vec<String> {
+    /// The sessions ended, waiting up to `within` for `count` of them.
+    async fn ended_within(&self, count: usize, within: Duration) -> Vec<String> {
         let until = tokio::time::Instant::now() + within;
-        while self.discarded().len() < count && tokio::time::Instant::now() < until {
+        while self.ended().len() < count && tokio::time::Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        self.discarded()
+        self.ended()
     }
 }
 
 #[async_trait::async_trait]
-impl ManagerSessionHost for ScriptedForkHost {
-    async fn fork(&self, prompt: &str) -> anyhow::Result<String> {
+impl ManagerSessionHost for ScriptedSpawnHost {
+    async fn spawn(&self, prompt: &str) -> anyhow::Result<String> {
         let store = self.store()?;
         let mut request = RestHarness::sample_task_request();
         request.labels.insert(
             manager_session::MANAGER_ROLE_LABEL.to_string(),
-            manager_session::EVALUATION_FORK_ROLE.to_string(),
+            manager_session::EVALUATION_ROLE.to_string(),
         );
-        let fork = store
+        let spawned = store
             .create_session(&request)
             .await?
             .into_iter()
             .next()
             .ok_or_else(|| anyhow::anyhow!("no session"))?;
-        let mut session = store.get_session(&fork).await?.expect("the fork exists");
+        let mut session = store.get_session(&spawned).await?.expect("the session exists");
         session.session.status = SessionStatus::Running;
-        store.update_session(&fork, &session).await?;
-        self.forks.lock().unwrap().push((fork.clone(), prompt.to_string()));
-        let at = millis(Utc::now());
+        store.update_session(&spawned, &session).await?;
+        self.spawns.lock().unwrap().push((spawned.clone(), prompt.to_string()));
+        let at = millis(self.clock.get().map_or_else(Utc::now, |clock| clock.now()));
         match &self.turn {
-            ForkTurn::Reply(reply) => {
+            SpawnTurn::Reply(reply) => {
                 let said = SessionEvent::log(
                     ah_rest_api_contract::SessionLogLevel::Info,
                     reply.clone(),
                     None,
                     at,
                 );
-                store.add_session_event(&fork, said).await?;
-                let parked = SessionEvent::session_awaiting_input("fork-turn", at);
-                store.add_session_event(&fork, parked).await?;
+                store.add_session_event(&spawned, said).await?;
+                let parked = SessionEvent::session_awaiting_input("spawn-turn", at);
+                store.add_session_event(&spawned, parked).await?;
             }
-            ForkTurn::Question(said) => {
+            SpawnTurn::Question(said) => {
                 let said = SessionEvent::log(
                     ah_rest_api_contract::SessionLogLevel::Info,
                     said.clone(),
                     None,
                     at,
                 );
-                store.add_session_event(&fork, said).await?;
+                store.add_session_event(&spawned, said).await?;
                 let asked = SessionEvent::agent_question(
                     "7",
                     SessionAgentQuestionKind::Confirmation,
@@ -1503,18 +1528,36 @@ impl ManagerSessionHost for ScriptedForkHost {
                     &[],
                     at,
                 );
-                store.add_session_event(&fork, asked).await?;
+                store.add_session_event(&spawned, asked).await?;
                 let parked = SessionEvent::session_awaiting_input("7", at);
-                store.add_session_event(&fork, parked).await?;
+                store.add_session_event(&spawned, parked).await?;
             }
-            ForkTurn::Silent => {}
+            SpawnTurn::Silent => {}
         }
-        self.forked.add_permits(1);
-        Ok(fork)
+        self.spawned.add_permits(1);
+        Ok(spawned)
     }
 
-    async fn discard(&self, fork: &str) {
-        self.discarded.lock().unwrap().push(fork.to_string());
+    async fn end(&self, spawned: &str) {
+        if let Some(gate) = &self.end_gate {
+            if let Ok(permit) = gate.acquire().await {
+                permit.forget();
+            }
+        }
+        if let Ok(store) = self.store() {
+            if let Ok(Some(mut session)) = store.get_session(spawned).await {
+                // Ended for good: a stop would keep the turn end waiting
+                // (NI-OD5), as a stopped session can be resumed.
+                session.session.status = SessionStatus::Cancelled;
+                let _ended = store.update_session(spawned, &session).await;
+            }
+        }
+        self.ended.lock().unwrap().push(spawned.to_string());
+    }
+
+    fn now_ms(&self) -> u64 {
+        let now = self.clock.get().map_or_else(Utc::now, |clock| clock.now());
+        u64::try_from(now.timestamp_millis()).unwrap_or_default()
     }
 
     async fn events(&self, session: &str) -> anyhow::Result<Vec<SessionEvent>> {
@@ -1533,10 +1576,13 @@ impl ManagerSessionHost for ScriptedForkHost {
     }
 }
 
-/// A server whose Manager evaluates in forks made by `host`, with claims
+/// A server whose Manager evaluates in sessions spawned by `host`, with claims
 /// lasting `claims`.
-async fn start_with_fork_host(host: Arc<ScriptedForkHost>, claims: InboxClaims) -> Fixture {
-    let manager = Arc::new(manager_session::SessionForkManagerLlm::new(host.clone()));
+async fn start_with_spawn_host(host: Arc<ScriptedSpawnHost>, claims: InboxClaims) -> Fixture {
+    let manager = Arc::new(manager_session::SessionSpawnManagerLlm::new(
+        host.clone(),
+        claims.clone(),
+    ));
     let fixture = Fixture::start_configured(
         manager,
         Arc::new(ScriptedManagerLlm::new()),
@@ -1548,23 +1594,24 @@ async fn start_with_fork_host(host: Arc<ScriptedForkHost>, claims: InboxClaims) 
     host.store
         .set(fixture.harness.session_store.clone())
         .unwrap_or_else(|_| panic!("one server"));
+    host.clock.set(fixture.clock.clone()).unwrap_or_else(|_| panic!("one server"));
     fixture
 }
 
-/// An evaluation runs in a fork of the Manager session: the fork is given the
+/// An evaluation runs in a spawned Manager session: the session is given the
 /// evaluation's prompt, its reply is the decision delivered to the waiting
-/// session, and it is discarded. The fork's own ended turn is its reply, so
-/// it is neither listed in the inbox nor evaluated again.
+/// session, and it is ended. Ending the session ends its wait, so its
+/// ended turn leaves the inbox and is not evaluated.
 ///
 /// @tag inbox-prioritization
 /// @spec specs/Manager-Agent.md#the-evaluation-scheduler
 #[tokio::test]
-async fn e2e_an_evaluation_runs_in_a_fork_that_is_then_discarded() {
-    let mut log = TestLog::new("evaluation-fork");
-    let host = Arc::new(ScriptedForkHost::replying(format!(
+async fn e2e_an_evaluation_runs_in_a_spawned_session_that_is_then_ended() {
+    let mut log = TestLog::new("evaluation-session");
+    let host = Arc::new(ScriptedSpawnHost::replying(format!(
         r#"{{"action":"continue","message":"{CONTINUE}"}}"#
     )));
-    let fixture = start_with_fork_host(host.clone(), InboxClaims::default()).await;
+    let fixture = start_with_spawn_host(host.clone(), InboxClaims::default()).await;
     let (session_id, _item) = fixture.ended_turn().await;
 
     fixture.at(ChronoDuration::minutes(54));
@@ -1572,32 +1619,36 @@ async fn e2e_an_evaluation_runs_in_a_fork_that_is_then_discarded() {
     assert_eq!(
         delivered.len(),
         1,
-        "the fork's reply is delivered: {delivered:?}"
+        "the session's reply is delivered: {delivered:?}"
     );
     assert!(delivered[0].contains(CONTINUE), "{delivered:?}");
 
-    let forks = host.forks();
-    assert_eq!(forks.len(), 1, "one fork per evaluation: {forks:?}");
-    let (fork, prompt) = &forks[0];
+    let spawned_sessions = host.spawns();
+    assert_eq!(
+        spawned_sessions.len(),
+        1,
+        "one session per evaluation: {spawned_sessions:?}"
+    );
+    let (spawned, prompt) = &spawned_sessions[0];
     assert!(
         !prompt.is_empty(),
-        "the fork is given the evaluation's prompt"
+        "the session is given the evaluation's prompt"
     );
     assert_eq!(
-        host.discarded_within(1, DUE).await,
-        vec![fork.clone()],
-        "the fork is discarded"
+        host.ended_within(1, DUE).await,
+        vec![spawned.clone()],
+        "the session is ended"
     );
 
-    // The fork parked when it replied; that park is not an item.
+    // The session parked when it replied; ended, it waits no more.
     tokio::time::sleep(QUIET).await;
     fixture.at(ChronoDuration::hours(3));
     tokio::time::sleep(QUIET).await;
     assert_eq!(
-        host.forks().len(),
+        host.spawns().len(),
         1,
-        "the fork's reply is not evaluated: {:?}",
-        host.forks()
+        "the ended session's reply is not evaluated: {:?}",
+        host.spawns()
     );
     let inbox: serde_json::Value = reqwest::Client::new()
         .get(format!("{}/api/v1/inbox", fixture.harness.rest_url))
@@ -1609,23 +1660,23 @@ async fn e2e_an_evaluation_runs_in_a_fork_that_is_then_discarded() {
         .expect("JSON");
     let listed = inbox["items"].as_array().expect("items");
     assert!(
-        listed.iter().all(|item| item["session"]["id"] != fork.as_str()),
-        "the fork's ended turn is not listed: {inbox}"
+        listed.iter().all(|item| item["session"]["id"] != spawned.as_str()),
+        "the ended session's ended turn is not listed: {inbox}"
     );
 }
 
-/// A fork that does not reply within the claim lifetime is discarded when
+/// A session that does not reply within the claim lifetime is ended when
 /// the scheduler cancels its evaluation, and nothing is delivered. The twin
-/// of [`e2e_an_evaluation_runs_in_a_fork_that_is_then_discarded`] with a
-/// silent fork.
+/// of [`e2e_an_evaluation_runs_in_a_spawned_session_that_is_then_ended`] with a
+/// silent session.
 ///
 /// @tag inbox-prioritization
 /// @spec specs/Manager-Agent.md#the-evaluation-scheduler
 #[tokio::test]
-async fn e2e_a_fork_cancelled_at_the_claim_lifetime_is_discarded() {
-    let mut log = TestLog::new("evaluation-fork-cancelled");
-    let host = Arc::new(ScriptedForkHost::new(ForkTurn::Silent));
-    let fixture = start_with_fork_host(
+async fn e2e_a_session_cancelled_at_the_claim_lifetime_is_ended() {
+    let mut log = TestLog::new("evaluation-session-cancelled");
+    let host = Arc::new(ScriptedSpawnHost::new(SpawnTurn::Silent));
+    let fixture = start_with_spawn_host(
         host.clone(),
         InboxClaims::with_lifetime(Duration::from_secs(5 * 60)),
     )
@@ -1633,23 +1684,23 @@ async fn e2e_a_fork_cancelled_at_the_claim_lifetime_is_discarded() {
     let (session_id, _item) = fixture.ended_turn().await;
 
     fixture.at(ChronoDuration::minutes(54));
-    tokio::time::timeout(DUE, host.forked.acquire())
+    tokio::time::timeout(DUE, host.spawned.acquire())
         .await
-        .expect("the Manager is forked at the acting point")
+        .expect("the Manager session is spawned at the acting point")
         .expect("open")
         .forget();
-    let fork = host.forks()[0].0.clone();
+    let spawned = host.spawns()[0].0.clone();
     tokio::time::sleep(QUIET).await;
     assert!(
-        host.discarded().is_empty(),
-        "a fork still within its claim is kept"
+        host.ended().is_empty(),
+        "a session still within its claim is kept"
     );
 
     fixture.at(ChronoDuration::minutes(59));
     assert_eq!(
-        host.discarded_within(1, DUE).await,
-        vec![fork],
-        "the cancelled evaluation's fork is discarded"
+        host.ended_within(1, DUE).await,
+        vec![spawned],
+        "the cancelled evaluation's session is ended"
     );
     let delivered = fixture.delivered_within(&session_id, QUIET, &mut log).await;
     assert!(
@@ -1658,58 +1709,78 @@ async fn e2e_a_fork_cancelled_at_the_claim_lifetime_is_discarded() {
     );
 }
 
-/// A fork that parks on a question instead of ending its turn has not
-/// decided: nothing is delivered, and the fork is discarded. The twin of
-/// [`e2e_an_evaluation_runs_in_a_fork_that_is_then_discarded`] with a fork
-/// that asks.
+/// A Manager session that asks the operator instead of deciding ends the
+/// evaluation as a deferral (operator decision, 2026-11-12, "An evaluation
+/// that asks the operator"): its question stays in the inbox for the
+/// operator, so the session is kept, not ended; nothing is delivered; and
+/// the item is not retried a minute later, as an evaluation that failed
+/// would be. The twin of
+/// [`e2e_an_evaluation_runs_in_a_spawned_session_that_is_then_ended`] with a
+/// session that asks.
 ///
 /// @tag inbox-prioritization
 /// @spec specs/Manager-Agent.md#the-evaluation-scheduler
 #[tokio::test]
-async fn e2e_a_fork_that_parks_on_a_question_has_not_decided() {
-    let mut log = TestLog::new("evaluation-fork-question");
-    let host = Arc::new(ScriptedForkHost::new(ForkTurn::Question(format!(
+async fn e2e_a_session_that_asks_the_operator_defers_and_keeps_its_question() {
+    let mut log = TestLog::new("evaluation-session-question");
+    let host = Arc::new(ScriptedSpawnHost::new(SpawnTurn::Question(format!(
         r#"{{"action":"continue","message":"{CONTINUE}"}}"#
     ))));
-    let fixture = start_with_fork_host(host.clone(), InboxClaims::default()).await;
+    let fixture = start_with_spawn_host(host.clone(), InboxClaims::default()).await;
     let (session_id, _item) = fixture.ended_turn().await;
 
     fixture.at(ChronoDuration::minutes(54));
-    tokio::time::timeout(DUE, host.forked.acquire())
+    tokio::time::timeout(DUE, host.spawned.acquire())
         .await
-        .expect("the Manager is forked at the acting point")
+        .expect("the Manager session is spawned at the acting point")
         .expect("open")
         .forget();
-    let fork = host.forks()[0].0.clone();
-    assert_eq!(
-        host.discarded_within(1, DUE).await,
-        vec![fork],
-        "the fork is discarded"
-    );
+    let spawned = host.spawns()[0].0.clone();
     let delivered = fixture.delivered_within(&session_id, QUIET, &mut log).await;
     assert!(
         delivered.is_empty(),
-        "a fork that asked delivers nothing: {delivered:?}"
+        "a session that asked delivers nothing: {delivered:?}"
+    );
+    assert!(
+        host.ended_within(1, QUIET).await.is_empty(),
+        "the session that asked is kept with its question"
+    );
+    let inbox = inbox_listing(&fixture).await;
+    let question = inbox["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|listed| listed["session"]["id"] == spawned.as_str())
+        .unwrap_or_else(|| panic!("the Manager's question is in the inbox: {inbox}"));
+    assert_eq!(question["kind"], "blocked_question", "{question}");
+
+    // A deferral keeps the item's schedule: no new spawn a minute later.
+    fixture.at(ChronoDuration::minutes(54 + 3));
+    let respawned = tokio::time::timeout(QUIET, host.spawned.acquire()).await;
+    assert!(
+        respawned.is_err(),
+        "a deferred item is not retried a minute later: {:?}",
+        host.spawns()
     );
 }
 
 /// A question the Manager's own session raises goes to the operator: it is
 /// listed in the inbox, and the scheduler does not evaluate it. The twin of
-/// [`e2e_an_evaluation_runs_in_a_fork_that_is_then_discarded`] with the
-/// waiting session the canonical Manager session.
+/// [`e2e_an_evaluation_runs_in_a_spawned_session_that_is_then_ended`] with the
+/// waiting session a spawned Manager session.
 ///
 /// @tag inbox-prioritization
 /// @spec specs/Manager-Agent.md#the-evaluation-scheduler
 #[tokio::test]
 async fn e2e_the_managers_own_question_is_not_evaluated() {
-    let host = Arc::new(ScriptedForkHost::replying(format!(
+    let host = Arc::new(ScriptedSpawnHost::replying(format!(
         r#"{{"action":"continue","message":"{CONTINUE}"}}"#
     )));
-    let fixture = start_with_fork_host(host.clone(), InboxClaims::default()).await;
+    let fixture = start_with_spawn_host(host.clone(), InboxClaims::default()).await;
     let mut request = RestHarness::sample_task_request();
     request.labels.insert(
         manager_session::MANAGER_ROLE_LABEL.to_string(),
-        manager_session::CANONICAL_ROLE.to_string(),
+        manager_session::EVALUATION_ROLE.to_string(),
     );
     let session_id = fixture.running_session_with(request).await;
     let at = millis(fixture.now);
@@ -1729,10 +1800,134 @@ async fn e2e_the_managers_own_question_is_not_evaluated() {
     let _listed = fixture.item_of(&session_id).await;
 
     fixture.at(ChronoDuration::hours(3));
-    let forked = tokio::time::timeout(QUIET, host.forked.acquire()).await;
+    let spawned = tokio::time::timeout(QUIET, host.spawned.acquire()).await;
     assert!(
-        forked.is_err(),
+        spawned.is_err(),
         "the Manager's own question is not evaluated: {:?}",
-        host.forks()
+        host.spawns()
+    );
+}
+
+/// The inbox's listing as a client reads it.
+async fn inbox_listing(fixture: &Fixture) -> serde_json::Value {
+    fixture.harness.cache_warmth.settled().await;
+    reqwest::Client::new()
+        .get(format!("{}/api/v1/inbox", fixture.harness.rest_url))
+        .send()
+        .await
+        .expect("GET /api/v1/inbox")
+        .json()
+        .await
+        .expect("JSON")
+}
+
+/// An evaluation session's ended turn is an inbox item like any other's, from
+/// its reply until the session is ended (operator ruling, 2026-11-12,
+/// restated 2026-11-13). For that while the evaluation reading the reply
+/// holds the item claimed as the session, so the scheduler passes it over
+/// instead of evaluating it in a new session; ending the session ends the
+/// item. The twin of [`e2e_an_evaluation_runs_in_a_spawned_session_that_is_then_ended`]
+/// with the end held back.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[tokio::test]
+async fn e2e_a_sessions_reply_is_an_item_held_until_it_ends() {
+    let mut log = TestLog::new("evaluation-session-reply-item");
+    let host = Arc::new(ScriptedSpawnHost::replying_with_held_ends(format!(
+        r#"{{"action":"continue","message":"{CONTINUE}"}}"#
+    )));
+    // Claims outlast the session's own acting point, as the few seconds a real
+    // end takes are outlasted by the 10-minute default.
+    let fixture = start_with_spawn_host(
+        host.clone(),
+        InboxClaims::with_lifetime(Duration::from_secs(4 * 60 * 60)),
+    )
+    .await;
+    let (session_id, _item) = fixture.ended_turn().await;
+
+    fixture.at(ChronoDuration::minutes(54));
+    let delivered = fixture.delivered_within(&session_id, DUE, &mut log).await;
+    assert_eq!(
+        delivered.len(),
+        1,
+        "the session's reply is delivered: {delivered:?}"
+    );
+    let spawned = host.spawns()[0].0.clone();
+
+    let item = fixture.item_of(&spawned).await;
+    let held = reqwest::Client::new()
+        .post(format!(
+            "{}/api/v1/inbox/items/{item}/claim",
+            fixture.harness.rest_url
+        ))
+        .json(&serde_json::json!({ "claimant": "another-manager" }))
+        .send()
+        .await
+        .expect("POST claim");
+    assert_eq!(held.status(), reqwest::StatusCode::CONFLICT);
+    let held: serde_json::Value = held.json().await.expect("JSON");
+    assert_eq!(
+        held["claimant"],
+        spawned.as_str(),
+        "the session holds its reply: {held}"
+    );
+
+    // Past the session's own acting point, its held reply is not evaluated.
+    fixture.at(ChronoDuration::minutes(54 + 60));
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(
+        host.spawns().len(),
+        1,
+        "the reply being read is not evaluated: {:?}",
+        host.spawns()
+    );
+
+    host.let_end();
+    assert_eq!(host.ended_within(1, DUE).await, vec![spawned.clone()]);
+    let inbox = inbox_listing(&fixture).await;
+    assert!(
+        inbox["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .all(|listed| listed["session"]["id"] != spawned.as_str()),
+        "the ended session's ended turn leaves the inbox: {inbox}"
+    );
+}
+
+/// A Manager session's ended turn that no evaluation is reading is evaluated
+/// like any session's (operator ruling, 2026-11-12): here a session the
+/// server did not end, ending its turn with nothing holding it.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[tokio::test]
+async fn e2e_a_manager_sessions_ended_turn_is_evaluated_like_any_other() {
+    let mut log = TestLog::new("manager-session-ended-turn");
+    let host = Arc::new(ScriptedSpawnHost::replying(format!(
+        r#"{{"action":"continue","message":"{CONTINUE}"}}"#
+    )));
+    let fixture = start_with_spawn_host(host.clone(), InboxClaims::default()).await;
+    let mut request = RestHarness::sample_task_request();
+    request.labels.insert(
+        manager_session::MANAGER_ROLE_LABEL.to_string(),
+        manager_session::EVALUATION_ROLE.to_string(),
+    );
+    let leftover = fixture.running_session_with(request).await;
+    fixture
+        .event(
+            &leftover,
+            SessionEvent::session_awaiting_input("claude-stop-hook", millis(fixture.now)),
+        )
+        .await;
+    let _listed = fixture.item_of(&leftover).await;
+
+    fixture.at(ChronoDuration::minutes(54));
+    let delivered = fixture.delivered_within(&leftover, DUE, &mut log).await;
+    assert_eq!(
+        delivered.len(),
+        1,
+        "the Manager session's ended turn is evaluated: {delivered:?}"
     );
 }

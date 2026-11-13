@@ -29,6 +29,19 @@ use crate::probe_screen::{LabSession, QuitSteps, TurnEndMarker};
 pub const LAB_REPLY: &str = "Lab reply.";
 pub const LAB_REPLY_TWO: &str = "Lab reply two.";
 
+/// The sub-agent check (Claude Code): what is typed, what the turn that
+/// launches the background sub-agent answers once it has, and the marker the
+/// sub-agent's own prompt carries, by which the mock tells its requests from
+/// the main agent's (both send the same key).
+pub const LAB_SUB_AGENT_PROMPT: &str = "probe sub-agent turn";
+pub const LAB_SUB_AGENT_LAUNCHED: &str = "Lab sub-agent launched.";
+const LAB_SUB_AGENT_MARKER: &str = "PROBE-SUB-AGENT-MARKER";
+
+/// The key the mock routes the main agent's requests by
+/// (`llm-api-proxy`'s `test-key-<role>`); a sub-agent sends it too and is
+/// routed by its prompt's marker instead.
+const LAB_ROUTED_KEY: &str = "test-key-main_agent";
+
 /// How long the slowest agent's first draw takes (opencode, about 15 s) with
 /// room for a loaded host.
 const READY_TIMEOUT: Duration = Duration::from_secs(90);
@@ -44,6 +57,22 @@ pub struct PreparedLab {
     /// leaves behind carries (codex's app-server daemon outlives its TUI), so
     /// they can be ended by pid.
     pub leftover_marker: Option<String>,
+    /// The sub-agent check, for an agent whose sub-agent report the lab can
+    /// exercise; `None` leaves that check unavailable.
+    pub sub_agent: Option<SubAgentLab>,
+}
+
+/// The sub-agent check of an agent set up by [`prepare_agent_lab`]: the
+/// session runs [`LAB_SUB_AGENT_PROMPT`] against `scenario_file`, in which
+/// the main agent starts a background sub-agent, answers
+/// [`LAB_SUB_AGENT_LAUNCHED`], and the sub-agent then answers and ends.
+#[derive(Debug)]
+pub struct SubAgentLab {
+    pub session: LabSession,
+    pub scenario_file: PathBuf,
+    /// Where the agent writes its transcripts (Claude Code's `projects`
+    /// directory), which the check reads back through the agent's ledger.
+    pub transcripts: PathBuf,
 }
 
 /// Sets `declaration`'s agent up under `root` (a directory the caller owns and
@@ -93,6 +122,8 @@ pub fn prepare_agent_lab(
     let hook = write_hook_script(root).map_err(unavailable)?;
     let mut turn_end: Option<TurnEndMarker> = None;
 
+    // Claude Code's `projects` directory, for the sub-agent check.
+    let mut transcripts: Option<PathBuf> = None;
     let (mock_agent_type, quit, resume_id_after, leftover_marker) = match declaration.agent {
         "claude-code" => {
             // Onboarding, the API key and the project trust are pre-answered, so
@@ -101,7 +132,9 @@ pub fn prepare_agent_lab(
             write(
                 config.join(".claude.json"),
                 format!(
-                    r#"{{"hasCompletedOnboarding":true,"theme":"dark","customApiKeyResponses":{{"approved":["dummy-key-0000000000"],"rejected":[]}},"projects":{{"{work}":{{"hasTrustDialogAccepted":true,"allowedTools":[]}}}}}}"#,
+                    // Claude Code approves a key by its last 20 characters:
+                    // the screen checks' key and the sub-agent check's.
+                    r#"{{"hasCompletedOnboarding":true,"theme":"dark","customApiKeyResponses":{{"approved":["dummy-key-0000000000","{LAB_ROUTED_KEY}"],"rejected":[]}},"projects":{{"{work}":{{"hasTrustDialogAccepted":true,"allowedTools":[]}}}}}}"#,
                     work = json_escape(&work)
                 ),
             )?;
@@ -117,6 +150,7 @@ pub fn prepare_agent_lab(
             );
             add("DISABLE_AUTOUPDATER", "1".into());
             add("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".into());
+            transcripts = Some(config.join("projects"));
             ("claude", QuitSteps::Text("/exit".into()), "--resume ", None)
         }
         "codex" => {
@@ -246,26 +280,104 @@ pub fn prepare_agent_lab(
         .split_once(' ')
         .map(|(_, arguments)| format!("{{exe}} {arguments}"))
         .ok_or_else(|| unavailable(format!("{} declares no resume command", declaration.agent)))?;
+    let session = LabSession {
+        launch: vec![executable.display().to_string()],
+        resume_template: template,
+        resume_id_after: resume_id_after.to_string(),
+        env,
+        cwd: work,
+        executable: executable.to_path_buf(),
+        idle_prompt: declaration.idle_prompt.to_string(),
+        prompt_frame: declaration.prompt_frame,
+        quit,
+        reply: LAB_REPLY.to_string(),
+        request_log: Some(RequestLog::new(root.join("requests.log"))),
+        turn_end,
+        ready_timeout: READY_TIMEOUT,
+    };
+    let sub_agent = match transcripts {
+        Some(transcripts) => {
+            let scenario_file = root.join("sub-agent.yaml");
+            write(scenario_file.clone(), sub_agent_scenario(mock_agent_type))?;
+            let mut sub_session = session.clone();
+            for (name, value) in &mut sub_session.env {
+                if name == "ANTHROPIC_API_KEY" {
+                    *value = LAB_ROUTED_KEY.to_string();
+                }
+            }
+            // Claude Code 2.1.312 starts in auto mode, which sends a gateway
+            // session's first classified tool call (the `Agent` call here) to
+            // a dialog about classifier billing instead of running it
+            // (measured 2026-11-13, the dialog's "Enter to continue"). Manual
+            // mode runs the `Agent` tool without asking, so the check sees
+            // the launch and nothing else.
+            sub_session
+                .launch
+                .extend(["--permission-mode".to_string(), "default".to_string()]);
+            sub_session.reply = LAB_SUB_AGENT_LAUNCHED.to_string();
+            sub_session.turn_end = None;
+            Some(SubAgentLab {
+                session: sub_session,
+                scenario_file,
+                transcripts,
+            })
+        }
+        None => None,
+    };
     Ok(PreparedLab {
-        session: LabSession {
-            launch: vec![executable.display().to_string()],
-            resume_template: template,
-            resume_id_after: resume_id_after.to_string(),
-            env,
-            cwd: work,
-            executable: executable.to_path_buf(),
-            idle_prompt: declaration.idle_prompt.to_string(),
-            prompt_frame: declaration.prompt_frame,
-            quit,
-            reply: LAB_REPLY.to_string(),
-            request_log: Some(RequestLog::new(root.join("requests.log"))),
-            turn_end,
-            ready_timeout: READY_TIMEOUT,
-        },
+        session,
         mock_agent_type,
         scenario_file,
         leftover_marker,
+        sub_agent,
     })
+}
+
+/// The scenario of the sub-agent check: the main agent calls its `Agent` tool
+/// with `run_in_background`, then answers [`LAB_SUB_AGENT_LAUNCHED`]; the
+/// sub-agent answers once; the turns its notification starts get a reply
+/// each (how many is the agent's to decide, so there are spares). The shape
+/// is the NI-M5 lab's (`tests/scenarios/session-state-lab/ni_m5_background_work.yaml`),
+/// measured on Claude Code 2.1.312.
+fn sub_agent_scenario(agent: &str) -> String {
+    let mut text = format!(
+        "name: probe_{agent}_sub_agent
+server:
+  roles:
+    main_agent:
+      matchApiKey: true
+    sub_agent:
+      promptContains: '{LAB_SUB_AGENT_MARKER}'
+timeline:
+  - role: main_agent
+    agentToolUse:
+      toolName: Agent
+      toolCallId: probe-sub-agent
+      args:
+        description: 'Probe sub-agent'
+        prompt: '{LAB_SUB_AGENT_MARKER}: report.'
+        subagent_type: 'general-purpose'
+        run_in_background: true
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - [300, '{LAB_SUB_AGENT_LAUNCHED}']
+  - role: sub_agent
+    llmResponse:
+      - assistant:
+          - [300, 'Lab sub-agent done.']
+"
+    );
+    for _ in 0..4 {
+        text.push_str(
+            "  - role: main_agent
+    llmResponse:
+      - assistant:
+          - [300, 'Lab sub-agent noted.']
+",
+        );
+    }
+    text
 }
 
 /// The script every turn-end hook runs: it appends its arguments to a marker file.

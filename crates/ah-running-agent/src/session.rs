@@ -530,6 +530,47 @@ impl Session {
         ));
     }
 
+    /// Transition: the session parks because an **irreversible outward step**
+    /// it prepared waits on a person's approval (APR-AREQ1,
+    /// `specs/Interactive-Login-Requests.md` § Approval requests).
+    ///
+    /// The approval sibling of [`Session::await_login`], on the same seam: it
+    /// drops the live handle, sets `awaiting_input` and persists a
+    /// `Dormant`-mapped status (`Paused`), and emits **both**
+    /// [`SessionEvent::SessionAwaitingInput`] (the generic park signal) **and**
+    /// the first-class [`SessionEvent::ApprovalRequired`] (the category a
+    /// decider must hold and a one-line summary of the step), correlated by
+    /// `request_id` (the approval request id).
+    ///
+    /// Release is the **existing** [`Session::deliver`] path: delivering the
+    /// decision (the approved or edited text, or the rejection and its reason)
+    /// clears `awaiting_input` and emits `SessionResumed{deliverer}`. No
+    /// parallel release primitive exists.
+    pub fn await_approval(
+        &mut self,
+        request_id: impl Into<String>,
+        category: impl Into<String>,
+        summary: impl Into<String>,
+    ) {
+        let request_id = request_id.into();
+        self.mark_dormant();
+        self.awaiting_input = true;
+        self.persist_status(SessionStatus::Paused);
+        for event in SessionEvent::awaiting_input_pair(
+            request_id.clone(),
+            ah_rest_api_contract::AwaitingInputKind::QuestionPending,
+            now_millis(),
+        ) {
+            self.emit(event);
+        }
+        self.emit(SessionEvent::approval_required(
+            request_id,
+            category,
+            summary,
+            now_millis(),
+        ));
+    }
+
     /// Transition: a queued/delivered message **resumes the session from
     /// `Dormant`**. Marks the session `Resuming` and emits
     /// [`SessionEvent::SessionResumed`] carrying the `deliverer` (human /

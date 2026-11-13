@@ -30,6 +30,12 @@ pub enum ManagerLlmError {
     /// A production provider failure.
     #[error("manager LLM error: {0}")]
     Provider(String),
+    /// The Manager made no decision because it asked the operator first: an
+    /// evaluation that asks the operator ends as a deferral
+    /// (`specs/Manager-Agent.md` § The evaluation scheduler, "An evaluation
+    /// that asks the operator"), unlike a failure, which is retried.
+    #[error("the Manager deferred: {0}")]
+    Deferred(String),
 }
 
 /// The seam the framework calls to get the Manager's response to an assembled

@@ -1642,28 +1642,30 @@ fn test_systemd_unit_bounds_its_restarts_with_a_start_limit() {
     const { assert!(STARTUP_SERVICE_START_LIMIT_BURST * 5 < STARTUP_SERVICE_START_LIMIT_INTERVAL_SECS) };
 }
 
-/// `ConditionPathExists=` (specs/Agent-Harbor-GUI.md § "Background Process
-/// Login Start From an AppImage", rule 4): a registration of an AppImage is
-/// skipped at login, not retried, once the image is moved or deleted.
+/// `ConditionFileIsExecutable=` (specs/Agent-Harbor-GUI.md § "Background
+/// Process Login Start From an AppImage", rules 1 and 4): a registration of
+/// an AppImage is skipped at login, not retried, once the image is moved,
+/// deleted or replaced by a file without the execute bit.
 ///
 /// The condition is part of the registration: it is written into `[Unit]`
 /// with `%` escaped, read back, and a unit whose condition differs from the
-/// desired one is stale, so the next `enable` rewrites it. launchd and the
-/// Run key cannot express it, and their renderers refuse a spec that has one
-/// rather than drop it.
+/// desired one is stale, so the next `enable` rewrites it; so is a unit
+/// written with the first implementation's `ConditionPathExists=`. launchd
+/// and the Run key cannot express it, and their renderers refuse a spec that
+/// has one rather than drop it.
 #[test]
-fn test_systemd_unit_carries_the_condition_path() {
+fn test_systemd_unit_carries_the_executable_condition() {
     use ah_core::resident::autostart::{
-        parse_linux_unit_condition_path_exists, render_linux_systemd_unit,
+        parse_linux_unit_condition_file_is_executable, render_linux_systemd_unit,
         render_macos_launchd_plist, render_windows_run_value,
     };
-    let mut log = TestLog::create("test_systemd_unit_carries_the_condition_path");
+    let mut log = TestLog::create("test_systemd_unit_carries_the_executable_condition");
     let fixture = Fixture::new();
     let image = fixture.root.join("Agent Harbor 100%.AppImage");
     fs::write(&image, b"image").expect("write image");
     let spec = AutostartSpec::new(BACKGROUND_APP, &image)
         .with_args(["--background-process"])
-        .with_condition_path_exists(&image);
+        .with_condition_file_is_executable(&image);
 
     let unit = render_linux_systemd_unit(&spec).expect("render unit");
     log.record(format!("--- unit ---\n{unit}"));
@@ -1673,7 +1675,7 @@ fn test_systemd_unit_carries_the_condition_path() {
         .and_then(|rest| rest.split("\n[").next())
         .expect("the unit has a [Unit] section");
     let expected = format!(
-        "ConditionPathExists={}",
+        "ConditionFileIsExecutable={}",
         image.display().to_string().replace('%', "%%")
     );
     assert!(
@@ -1681,8 +1683,9 @@ fn test_systemd_unit_carries_the_condition_path() {
         "[Unit] must carry {expected}; {}",
         log.hint()
     );
+    assert!(!unit.contains("ConditionPathExists"), "{}", log.hint());
     assert_eq!(
-        parse_linux_unit_condition_path_exists(&unit),
+        parse_linux_unit_condition_file_is_executable(&unit),
         Some(image.clone()),
         "the condition round-trips; {}",
         log.hint()
@@ -1695,13 +1698,14 @@ fn test_systemd_unit_carries_the_condition_path() {
         log.hint()
     );
     let newline = AutostartSpec::new(BACKGROUND_APP, &image)
-        .with_condition_path_exists(fixture.root.join("a\nb"));
+        .with_condition_file_is_executable(fixture.root.join("a\nb"));
     assert!(
         render_linux_systemd_unit(&newline).is_err(),
         "{}",
         log.hint()
     );
-    let relative = AutostartSpec::new(BACKGROUND_APP, &image).with_condition_path_exists("a/b");
+    let relative =
+        AutostartSpec::new(BACKGROUND_APP, &image).with_condition_file_is_executable("a/b");
     assert!(
         render_linux_systemd_unit(&relative).is_err(),
         "{}",
@@ -1715,7 +1719,7 @@ fn test_systemd_unit_carries_the_condition_path() {
         "../x.AppImage",
     ] {
         let spec = AutostartSpec::new(BACKGROUND_APP, &image)
-            .with_condition_path_exists(fixture.root.join(unwritable));
+            .with_condition_file_is_executable(fixture.root.join(unwritable));
         assert!(
             render_linux_systemd_unit(&spec).is_err(),
             "{unwritable:?} must be refused; {}",
@@ -1741,6 +1745,82 @@ fn test_systemd_unit_carries_the_condition_path() {
     assert!(
         status.stale,
         "a differing condition is stale; {}",
+        log.hint()
+    );
+
+    // The first implementation wrote ConditionPathExists=; such a unit is
+    // stale, so the next launch rewrites it with the new condition.
+    let unit_path = fixture.paths.linux_unit_path(&BACKGROUND_APP);
+    let old = fs::read_to_string(&unit_path)
+        .expect("read unit")
+        .replace("ConditionFileIsExecutable=", "ConditionPathExists=");
+    fs::write(&unit_path, &old).expect("write the old unit");
+    log.record(format!("--- old unit ---\n{old}"));
+    let status = engine.status(&spec);
+    log.record(format!("status of the old unit: {status:?}"));
+    assert!(
+        status.stale,
+        "a ConditionPathExists= unit is stale; {}",
+        log.hint()
+    );
+}
+
+/// `Environment=` takes `$` literally: systemd.exec(5) says "Variable
+/// expansion is not performed inside the strings and the `$` character has
+/// no special meaning", while `%` specifiers are expanded, so only `%` is
+/// doubled
+/// (<https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#Environment=>).
+/// A value with `$` (a path such as `/home/u/cost$5`, or the AppImage
+/// registration's extraction directory under a home that contains one) must
+/// reach the program unchanged. A unit written by the earlier escaping, which
+/// doubled `$`, is stale, so the next `enable` rewrites it.
+#[test]
+fn test_systemd_environment_keeps_dollar_and_doubles_percent() {
+    use ah_core::resident::autostart::{parse_linux_unit_environment, render_linux_systemd_unit};
+    let mut log = TestLog::create("test_systemd_environment_keeps_dollar_and_doubles_percent");
+    let fixture = Fixture::new();
+    let value = "/home/u/cost$5 100%/$HOME \"q\" back\\slash";
+    let spec =
+        AutostartSpec::new(DAEMON_APP, &fixture.program).with_environment([("AH_HOME", value)]);
+
+    let unit = render_linux_systemd_unit(&spec).expect("render unit");
+    log.record(format!("--- unit ---\n{unit}"));
+    let expected = "Environment=\"AH_HOME=/home/u/cost$5 100%%/$HOME \\\"q\\\" back\\\\slash\"";
+    assert!(
+        unit.lines().any(|line| line == expected),
+        "the unit must carry {expected}; {}",
+        log.hint()
+    );
+    assert_eq!(
+        parse_linux_unit_environment(&unit),
+        vec![("AH_HOME".to_owned(), value.to_owned())],
+        "the environment round-trips; {}",
+        log.hint()
+    );
+
+    // A unit the earlier escaping wrote: `$` doubled, which systemd would
+    // have passed on as `$$`.
+    let runner = FakeSupervisor::default().with_linger(false);
+    let engine = AutostartEngine::new(
+        AutostartPlatform::Linux,
+        fixture.paths.clone(),
+        DAEMON_APP,
+        &runner,
+    );
+    engine.enable(&spec).expect("enable");
+    assert!(!engine.status(&spec).stale, "{}", log.hint());
+    let unit_path = fixture.paths.linux_unit_path(&DAEMON_APP);
+    let doubled = fs::read_to_string(&unit_path)
+        .expect("read unit")
+        .replace("cost$5", "cost$$5")
+        .replace("/$HOME", "/$$HOME");
+    fs::write(&unit_path, &doubled).expect("write the old unit");
+    log.record(format!("--- old unit ---\n{doubled}"));
+    let status = engine.status(&spec);
+    log.record(format!("status of the old unit: {status:?}"));
+    assert!(
+        status.stale,
+        "a unit whose `$` was doubled is stale; {}",
         log.hint()
     );
 }

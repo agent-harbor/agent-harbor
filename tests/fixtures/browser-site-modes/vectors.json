@@ -1,5 +1,5 @@
 {
-  "description": "Shared test vectors for the per-site modes of an Agent Browser Profile (BRW-AREQ3; specs/Agent-Browsers/Agent-Browser-Profiles.md, siteModes). The Rust parser (crates/agent-browser-profiles/src/site_modes.rs) must turn each policy's `config` into exactly its `normalized` form, and both the Rust matcher and the Electron host's enforcement (electron-app/src/main/browser-automation/site-modes.ts) must give every `cases` and `requests` entry the stated answer, so the two implementations cannot drift apart. Host names use the reserved .example/.test/.localhost names only.",
+  "description": "Shared test vectors for the per-site modes of an Agent Browser Profile (BRW-AREQ3; specs/Agent-Browsers/Agent-Browser-Profiles.md, siteModes). The Rust parser (crates/agent-browser-profiles/src/site_modes.rs) must turn each policy's `config` into exactly its `normalized` form, and both the Rust matcher and the Electron host's enforcement (electron-app/src/main/browser-automation/site-modes.ts) must give every `cases` and `requests` entry the stated answer (a `read-only` site refuses `ws:`/`wss:` whatever the method), so the two implementations cannot drift apart. Host names use the reserved .example/.test/.localhost names only.",
   "policies": {
     "mixed": {
       "config": {
@@ -406,6 +406,42 @@
       "url": "https://.auction.example.net/",
       "method": "POST",
       "allowed": true
+    },
+    {
+      "policy": "mixed",
+      "url": "ws://shop.example/socket",
+      "method": "GET",
+      "allowed": false
+    },
+    {
+      "policy": "mixed",
+      "url": "wss://www.shop.example/live",
+      "method": "GET",
+      "allowed": false
+    },
+    {
+      "policy": "mixed",
+      "url": "wss://forum.shop.example/live",
+      "method": "GET",
+      "allowed": true
+    },
+    {
+      "policy": "mixed",
+      "url": "wss://auction.example.net/live",
+      "method": "GET",
+      "allowed": false
+    },
+    {
+      "policy": "mixed",
+      "url": "wss://other.example/live",
+      "method": "GET",
+      "allowed": true
+    },
+    {
+      "policy": "read_only_by_default",
+      "url": "wss://anything.example/live",
+      "method": "GET",
+      "allowed": false
     }
   ],
   "invalid_configs": [
@@ -617,6 +653,62 @@
         ]
       },
       "error_contains": "duplicate"
+    },
+    {
+      "config": {
+        "sites": [
+          {
+            "site": "shop example",
+            "mode": "agent"
+          }
+        ]
+      },
+      "error_contains": "not a valid host"
+    },
+    {
+      "config": {
+        "sites": [
+          {
+            "site": "shop\\example",
+            "mode": "agent"
+          }
+        ]
+      },
+      "error_contains": "not a valid host"
+    },
+    {
+      "config": {
+        "sites": [
+          {
+            "site": "sh\top.example",
+            "mode": "agent"
+          }
+        ]
+      },
+      "error_contains": "not a valid host"
+    },
+    {
+      "config": {
+        "sites": [
+          {
+            "site": "user:pass@shop.example",
+            "mode": "agent"
+          }
+        ]
+      },
+      "error_contains": "port"
+    },
+    {
+      "config": {
+        "sites": [
+          null
+        ]
+      },
+      "error_contains": "siteModes.sites[0] must be an object"
+    },
+    {
+      "config": null,
+      "error_contains": "siteModes must be an object"
     }
   ],
   "invalid_wire": [

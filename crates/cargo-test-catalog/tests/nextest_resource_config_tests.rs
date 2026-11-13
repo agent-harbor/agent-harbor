@@ -7449,6 +7449,74 @@ fn run_test_suite_defaults_isolate_ah_daemon_paths() {
     );
 }
 
+/// `scripts/run-test-suite.sh` never keeps an inherited `AH_LOG_FILE`: it
+/// exports the run's own log, or the one `AH_TEST_LOG_FILE` names.
+///
+/// A suite started from an agent Agent Harbor launched inherits that
+/// session's `AH_LOG_FILE`, the developer's real
+/// `~/Library/Logs/agent-harbor.log`, and `AH_LOG_FILE` outranks every
+/// test's `HOME` and `AH_HOME` in `ah`'s log-path resolution. The in-suite
+/// check (`harness_temp_root::the_ah_log_file_is_the_runs_own`) fails only in
+/// a run that inherited one, which CI never does; this sets one, so the
+/// wrapper's replacement is exercised on every run. The inherited path names
+/// a file in this test's scratch directory, never the real log.
+#[cfg(unix)]
+#[test]
+fn run_test_suite_replaces_an_inherited_ah_log_file() {
+    let root = workspace_root();
+    let scratch = tempfile::tempdir().expect("create scratch directory");
+    let inherited = scratch.path().join("developer-session/agent-harbor.log");
+    let named = scratch.path().join("named/suite.log");
+
+    let run = |label: &str, test_log_file: Option<&Path>| {
+        let (mut command, temp) = run_test_suite_env_probe(&root);
+        command.env("AH_LOG_FILE", &inherited);
+        match test_log_file {
+            Some(path) => command.env("AH_TEST_LOG_FILE", path),
+            None => command.env_remove("AH_TEST_LOG_FILE"),
+        };
+        let output = command.reliable_output().expect("run test suite wrapper");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let log = write_resource_config_log(
+            &root,
+            &format!("run-test-suite-ah-log-file-{label}"),
+            format!(
+                "status={}\nstdout:\n{stdout}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        );
+        assert!(
+            output.status.success(),
+            "run-test-suite.sh env failed ({label}); log={}",
+            log.display()
+        );
+        (stdout, log, temp)
+    };
+
+    let (stdout, log, _temp) = run("default", None);
+    let test_tmpdir = env_line(&stdout, "AH_TEST_TMPDIR").expect("AH_TEST_TMPDIR exported");
+    assert_eq!(
+        env_line(&stdout, "AH_LOG_FILE"),
+        Some(format!("{test_tmpdir}/ah-logs/agent-harbor.log").as_str()),
+        "an inherited AH_LOG_FILE must be replaced by the run's own log; log={}",
+        log.display()
+    );
+
+    let (stdout, log, _temp) = run("override", Some(&named));
+    assert_eq!(
+        env_line(&stdout, "AH_LOG_FILE").map(PathBuf::from),
+        Some(named.clone()),
+        "AH_TEST_LOG_FILE must name the suite's log; log={}",
+        log.display()
+    );
+
+    assert!(
+        !inherited.exists(),
+        "nothing may write the inherited log file"
+    );
+}
+
 /// Builds a `run-test-suite.sh` invocation over a throwaway git checkout that
 /// does nothing but print its environment, so the wrapper's pre-flight
 /// behaviour can be observed without compiling or running any test.

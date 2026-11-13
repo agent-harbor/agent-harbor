@@ -198,7 +198,7 @@ impl PublishedState {
     }
 
     /// The published state an activity observation carries, if it is one.
-    fn of_observation(name: &[u8], payload: &[u8]) -> Option<Self> {
+    pub(crate) fn of_observation(name: &[u8], payload: &[u8]) -> Option<Self> {
         (name == ah_agent_activity::STATE_EVENT.as_bytes())
             .then(|| Self::parse(payload))
             .flatten()
@@ -341,6 +341,7 @@ impl WaitFold {
             | SessionEvent::SessionAwaitingInputKind(_)
             | SessionEvent::AgentQuestion(_)
             | SessionEvent::LoginRequired(_)
+            | SessionEvent::ApprovalRequired(_)
             | SessionEvent::SessionResumed(_)
             | SessionEvent::UserInput(_)
             | SessionEvent::ToolUse(_) => true,
@@ -360,6 +361,7 @@ impl WaitFold {
                 | SessionEvent::SessionAwaitingInputKind(_)
                 | SessionEvent::AgentQuestion(_)
                 | SessionEvent::LoginRequired(_)
+                | SessionEvent::ApprovalRequired(_)
         )
     }
 
@@ -385,6 +387,13 @@ impl WaitFold {
                 Some(String::from_utf8_lossy(&question.prompt).into_owned()),
             ),
             SessionEvent::LoginRequired(_) => self.park(event, Kind::LoginRequest, None),
+            // The card shows what will happen, so the step's summary rides in
+            // the item's question text.
+            SessionEvent::ApprovalRequired(approval) => self.park(
+                event,
+                Kind::ApprovalRequest,
+                Some(String::from_utf8_lossy(&approval.summary).into_owned()),
+            ),
             // The releases (module docs).
             SessionEvent::SessionResumed(_) => {
                 self.waiting = None;
@@ -495,6 +504,7 @@ fn outlives_agent(kind: ah_inbox::InboxItemKind) -> bool {
         ah_inbox::InboxItemKind::BlockedQuestion
             | ah_inbox::InboxItemKind::PermissionGate
             | ah_inbox::InboxItemKind::LoginRequest
+            | ah_inbox::InboxItemKind::ApprovalRequest
     )
 }
 
@@ -583,6 +593,7 @@ fn specificity(kind: ah_inbox::InboxItemKind) -> u8 {
         ah_inbox::InboxItemKind::BlockedQuestion => 1,
         ah_inbox::InboxItemKind::PermissionGate => 2,
         ah_inbox::InboxItemKind::LoginRequest => 3,
+        ah_inbox::InboxItemKind::ApprovalRequest => 3,
     }
 }
 
@@ -849,12 +860,6 @@ async fn ranked_inbox(
             .waiting(&session.id, load)
             .await
             .filter(|waiting| !status_ends_wait(waiting.kind, &session.status))
-            // A Manager evaluation fork's ended turn is its reply, which the
-            // scheduler reads; it is not an item (`manager_session`).
-            .filter(|waiting| {
-                waiting.kind != ah_inbox::InboxItemKind::EndedTurn
-                    || !crate::manager_session::is_evaluation_fork(&session.task.labels)
-            })
         else {
             continue;
         };
@@ -940,6 +945,7 @@ fn wire_kind(kind: ah_inbox::InboxItemKind) -> InboxItemKind {
         ah_inbox::InboxItemKind::EndedTurn => InboxItemKind::EndedTurn,
         ah_inbox::InboxItemKind::PermissionGate => InboxItemKind::PermissionGate,
         ah_inbox::InboxItemKind::LoginRequest => InboxItemKind::LoginRequest,
+        ah_inbox::InboxItemKind::ApprovalRequest => InboxItemKind::ApprovalRequest,
         ah_inbox::InboxItemKind::AsyncFeedback => InboxItemKind::AsyncFeedback,
     }
 }

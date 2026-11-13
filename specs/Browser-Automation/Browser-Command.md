@@ -81,7 +81,7 @@ Concretely, the CLI spawns the same Electron binary that powers `ah ask`. The El
 
 - Open a Playwright `BrowserContext` against the profile's `<profile>/browsers/chromium` directory using `session.fromPath(...)`-backed `BrowserWindow`s (see [README › Electron Profile Model](README.md#electron-profile-model)).
 - Inject the `browser` global into a sandboxed script context, evaluate the user's TypeScript/JavaScript code, and stream artifacts back over the RPC channel.
-- Close the context and exit when the script returns or throws.
+- Keep the page open between scripts for a durable instance, or close the context and exit when the script returns or throws for a per-command one ([Instance Lifecycle](#the-durable-host-and-its-page)).
 
 ### Instance Lifecycle
 
@@ -103,6 +103,31 @@ Compared to `ah desktop` sessions, browser instances are cheap to recreate and m
 
 The remainder of this section describes only the browser-specific surface; see the shared spec for everything else (resolution order, `attach` semantics, `--start-shell`, etc.).
 
+#### The durable host and its page
+
+An instance created **explicitly** — `ah browser instance new`, or `--new` on a per-page command — is served by a durable host: the hidden `ah browser internal-host --durable` process launches the Electron automation host, opens **one page** (`sessionOpen` with `keepOpen: true`, so the page is not closed on the session timeout), and keeps both for the instance's lifetime. `instance new` returns only once that page is open, so the next command, or the person in front of a `--headed` window, finds it there.
+
+- **Commands act on the instance's page.** `run-script`, `screenshot`, `dom`, `eval` and `network` targeting the instance (by `--instance`, `AH_BROWSER_INSTANCE`, `attach`, or default resolution) send their script to the host, which runs it with `sessionEvalScript` on the page it keeps. Navigation, cookies, form state and anything a person did in the window carry over from one command to the next. `--url` is optional for the convenience commands: given, the command navigates first, as before; omitted, it acts on the current page without navigating. Without `--url` a command needs a durable instance; otherwise it fails before starting anything and says to pass `--url` or create one.
+- **Visibility is decided at spawn.** `--headed` shows the window on the operator's desktop (on Linux, on the display the host was started with). A per-page command that passes `--headed` for an instance created without it fails. The viewport is fixed at creation too (`instance new --viewport-size WxH`); a different `--viewport-size` on a later command is ignored with a warning.
+- **Transport.** The host listens on a loopback TCP port and publishes the port and a random 256-bit token in `<runtime-dir>/agent-harbor/browser-entities/<id>.host` (owner-only, mode 0600) next to the registration, whose `rpc_endpoint` is `ah-browser-host://<profile-root>?headed=<bool>`. One JSON line each way per command; commands are served one at a time, in arrival order. A command that cannot reach the host fails; it never starts a second Electron on the profile, which could not see the instance's page.
+- **Site modes.** The host opens the page with the profile's site modes and refuses a command whose reading of the profile's modes differs (`PROFILE_NOT_READY`): changed modes apply to a new instance, never silently to an old one.
+- **A window the person closed** is reopened (blank) on the next command, which gets a warning saying so.
+- **Teardown.** `instance kill` (SIGTERM to the host), idle reaping, and removal of the registration make the host shut Electron down and delete its state file; a host that dies abruptly takes Electron with it, because the automation host exits when its stdin closes. If Electron exits, the host removes the registration and exits.
+- **Older Electron hosts.** A host that does not confirm `keepOpen` (`keep_open: true` in the `sessionOpen` result) predates durable instances; `instance new` warns, and the instance falls back to the per-command behaviour below.
+
+Implicit auto-creation (the last step of default resolution, when a command names no instance) still creates a keepalive-only instance, as does `doctor --new` and the test script backends (`AH_BROWSER_SCRIPT_BACKEND=local|playwright`): each command then starts its own Electron, navigates to `--url` (required there), and shuts it down, so a one-off command does not leave a browser running. Only the profile's cookies persist between such commands. `instance info`/`list` report which kind an instance is (`mode`: `durable` or `per-command`, and `headed`).
+
+The motivating case is a sign-in handoff. The person signs in to a site in a visible window, including password and second factor; an agent then fills a form on the same page:
+
+```bash
+ah browser instance new --profile acme-dev --name enroll --headed --idle-timeout 0
+ah browser eval --instance enroll --url https://developer.example.com/enroll --js 'document.title'
+# … the person signs in in the window …
+ah browser eval --instance enroll --js 'location.href'          # the page the person left
+ah browser run-script --instance enroll ./fill-form.js            # acts on that page
+ah browser instance kill enroll
+```
+
 ### Subcommands
 
 `ah browser` exposes a small command surface around the instance lifecycle described above. Six **per-page commands** drive an instance: a diagnostic command (`doctor`), an open-ended scripting command (`run-script`), and four convenience wrappers (`screenshot`, `dom`, `eval`, `network`) that are syntactic sugar over `run-script` with a pre-packaged script. One **`instance` sub-group** manages instance lifetime explicitly.
@@ -114,32 +139,40 @@ ah browser run-script   [SCRIPT_PATH] [--profile NAME] [--service SVC]
                         [--output-dir DIR] [--headed] [--timeout SECS]
                         [--json]
 ah browser screenshot   [--profile NAME] [--instance ID|NAME] [--new]
-                        --url URL --output FILE
+                        [--url URL] --output FILE
                         [--service SVC] [--headed] [--full-page]
                         [--wait-for SELECTOR] [--timeout SECS]
 ah browser dom          [--profile NAME] [--instance ID|NAME] [--new]
-                        --url URL
-                        [--service SVC] [--accessibility | --html]
+                        [--url URL]
+                        [--service SVC] [--headed] [--accessibility | --html]
                         [--selector SELECTOR] [--wait-for SELECTOR]
                         [--timeout SECS] [--output FILE]
 ah browser eval         [--profile NAME] [--instance ID|NAME] [--new]
-                        --url URL --js EXPR
-                        [--service SVC] [--wait-for SELECTOR]
+                        [--url URL] --js EXPR
+                        [--service SVC] [--headed] [--wait-for SELECTOR]
                         [--timeout SECS] [--json]
 ah browser network      [--profile NAME] [--instance ID|NAME] [--new]
-                        --url URL
-                        [--service SVC] [--filter REGEX] [--include-body]
+                        [--url URL]
+                        [--service SVC] [--headed] [--filter REGEX] [--include-body]
                         [--duration SECS] [--timeout SECS]
                         [--output FILE]
 
 ah browser instance new      --profile NAME [--name NAME] [--idle-timeout SECS]
-                             [--start-shell] [--headed] [--json]
+                             [--start-shell] [--headed] [--viewport-size WxH] [--json]
 ah browser instance list     [--profile NAME] [--json]
 ah browser instance info     <ID|NAME> [--json]
 ah browser instance attach   <ID|NAME>
 ah browser instance shell    <ID|NAME>
 ah browser instance kill     <ID|NAME>... | --all
+
+ah browser handoffs list     [--site HOST] [--since TIME] [--limit N] [--json]
+ah browser handoffs export   [--format json|csv] [--site HOST] [--since TIME]
+                             [--limit N] [--output FILE]
 ```
+
+`handoffs` reads the measurements of past handoffs back (see
+[Handing the page to a person](#handing-the-page-to-a-person)); it drives no
+instance.
 
 Either `--profile` or `--instance` must resolve to a profile binding; `--service` is treated as a `--profile` shortcut for resolution. The CLI errors out before spawning Electron when neither is available.
 
@@ -195,9 +228,11 @@ Script execution follows the same lifecycle as [`ah desktop run-script`](../Comp
 
 The script does **not** run in the user's Node.js — it runs inside the Electron host, sharing the renderer's event loop with the page itself. Long-running synchronous code in the user script blocks the page, so scripts must `await`.
 
+`--url` on the convenience commands below is optional when the command targets a durable instance ([The durable host and its page](#the-durable-host-and-its-page)): omitted, the command acts on the instance's current page.
+
 #### `ah browser screenshot`
 
-Navigates the profile to `--url`, optionally waits for `--wait-for`, takes a PNG screenshot, and writes it to `--output`. With `--full-page`, captures the entire scroll-extent rather than just the viewport.
+Navigates the profile to `--url` (or stays on a durable instance's current page), optionally waits for `--wait-for`, takes a PNG screenshot, and writes it to `--output`. With `--full-page`, captures the entire scroll-extent rather than just the viewport.
 
 #### `ah browser dom`
 
@@ -208,7 +243,7 @@ Dumps the DOM of `--url`. The two output flavors are mutually exclusive:
 
 #### `ah browser eval`
 
-Runs a single JavaScript expression in the page context and prints the result. The expression must be either an arbitrary expression or an `async () => ...` arrow function — the CLI auto-wraps a bare expression in `(async () => (<expr>))()`. With `--json`, the result is JSON-stringified (and the CLI errors if it is not JSON-serializable); without `--json`, the result is `String(value)` for primitives and a compact JSON form for objects.
+Runs a single JavaScript expression in the page context and prints the result. The expression must be either an arbitrary expression or an `async () => ...` arrow function — the CLI auto-wraps a bare expression in `(async () => (<expr>))()`. A returned promise or any other thenable is awaited in the page's own realm, so pages whose `Promise` is replaced (Zone.js on Angular sites) return the settled value, never the promise object. With `--json`, the result is JSON-stringified (and the CLI errors if it is not JSON-serializable); without `--json`, the CLI prints the value once: a string as is, anything else as JSON.
 
 ```bash
 ah browser eval --profile claude --service claude \
@@ -225,8 +260,8 @@ Navigates to `--url` and records HTTP traffic for `--duration` seconds (default 
 
 Explicit lifetime management for browser instances. The semantics of `new`, `list`, `info`, `attach`, `shell`, and `kill` — including stdout contracts, env-var integration, the `--start-shell` flow, and stale-entry reaping — are inherited verbatim from [Automation-Session-Lifecycle § Lifecycle subcommands](../Automation-Session-Lifecycle.md#vocabulary-across-commands). The browser-specific bits are:
 
-- `instance new` requires `--profile <NAME>` (the instance is profile-bound for its lifetime). `--headed` toggles the Electron window visibility at spawn time and cannot be changed later.
-- `instance info` adds browser-specific fields to the JSON record: `current_url`, `loaded_state`, and `cookies_count`. The base record format is defined in the shared spec.
+- `instance new` requires `--profile <NAME>` (the instance is profile-bound for its lifetime). It starts the durable host and returns once the page is open. `--headed` toggles the Electron window visibility at spawn time and cannot be changed later.
+- `instance info` adds browser-specific fields to the JSON record: `current_url` (asked of a durable instance's page; `about:blank` otherwise), `loaded_state` (`page-open` for a durable instance, `lifecycle-ready` otherwise), `cookies_count`, `mode` (`durable` or `per-command`) and `headed`. The base record format is defined in the shared spec.
 - `instance kill` is symmetric with `rm -f`: already-reaped IDs return exit 0 with a warning. `--all` is required to kill everything at once.
 
 Examples:
@@ -266,10 +301,16 @@ declare const browser: {
   /** Accessibility snapshot or rendered HTML, scoped to the current page or a selector. */
   dom(opts?: DomOptions): Promise<AccessibilityNode | string>;
 
-  /** PNG screenshot. The returned `path` is relative to `--output-dir`. */
+  /**
+   * PNG screenshot. The returned `path` is relative to `--output-dir`; a
+   * `name` without an extension gets `.png`.
+   */
   screenshot(name: string, opts?: ScreenshotOptions): Promise<{ path: string }>;
 
-  /** Evaluate in the page context. Identical to `page.evaluate()`. */
+  /**
+   * Evaluate in the page context, like `page.evaluate()`. A thenable result is
+   * awaited in the page's realm (Zone.js `ZoneAwarePromise` included).
+   */
   evaluate<T = unknown>(
     jsExprOrFn: string | ((...args: unknown[]) => T),
     ...args: unknown[]
@@ -288,6 +329,21 @@ declare const browser: {
   /** Convenience helpers. */
   click(selector: string, opts?: { timeout?: number }): Promise<void>;
   type(selector: string, text: string, opts?: { delay?: number; timeout?: number }): Promise<void>;
+  /**
+   * Select the options of a `<select>` whose value (or, failing that, trimmed
+   * label) is given, then fire `input` and `change`. Resolves to the selected
+   * values. Rejects with `SELECTOR_NOT_FOUND`, changing nothing, when no
+   * `<select>` matches or a wanted value matches no option.
+   */
+  selectOption(selector: string, values: string | string[]): Promise<string[]>;
+  /**
+   * Attach local files to an `<input type=file>`, as a person choosing them
+   * would (`input.files` replaced, `input` and `change` fired). Paths must be
+   * absolute (the host's working directory is not the caller's) and name
+   * regular files; at most 50 MiB per call. Rejects with `SELECTOR_NOT_FOUND`
+   * when no file input matches and `EVAL_ERROR` for a bad path or size.
+   */
+  setInputFiles(selector: string, paths: string | string[]): Promise<void>;
   waitFor(
     selector: string,
     opts?: { timeout?: number; state?: 'attached' | 'visible' | 'hidden' },
@@ -302,7 +358,11 @@ declare const browser: {
   /** Profile metadata (read from `metadata.json`). */
   readonly profile: { name: string; root: string };
 
-  /** Best-effort explicit teardown. The host always tears down on script return. */
+  /**
+   * Best-effort explicit teardown; a no-op. A per-command host tears down when
+   * the script returns; a durable instance's page stays open for the next
+   * command.
+   */
   dispose(): Promise<void>;
 };
 ```
@@ -351,6 +411,116 @@ Error semantics:
 
 - All `browser.*` methods reject with `Error` whose `code` field is one of `TIMEOUT`, `NAVIGATION_FAILED`, `SELECTOR_NOT_FOUND`, `EVAL_ERROR`, `PROFILE_NOT_READY`, `SITE_MODE_REFUSED`, `INTERNAL`. The original Playwright error message is preserved on `.cause`. `SITE_MODE_REFUSED` (see [Site modes](#site-modes)) also carries `.refusal`: `{ url, method, mode, site, host }`.
 - Page-level events that are useful for debugging — `console`, `pageerror`, `dialog`, `permissionrequest` — are tee'd into the run's manifest under `events[]` regardless of whether the script subscribes to them.
+
+### The injected `ah` global: handing the page to a person
+
+Beside `browser`, a `run-script` script gets an `ah` global with the
+host-bridge calls of
+[README § `requestHumanAttention` (host bridge)](README.md#requesthumanattention-host-bridge):
+
+```ts
+declare const ah: {
+  /**
+   * Hand the live page to a person (captcha, login wall, bot check, 2FA…)
+   * and wait until they are done. Resolves with their response payload when
+   * `opts.expect_response` is true, else with `undefined`.
+   */
+  requestHumanAttention(opts: RequestHumanAttentionOptions): Promise<ResponsePayload | undefined>;
+
+  /**
+   * Tell Agent Harbor whether the flow completed after the run's latest
+   * handoff (`completed`), with an optional short note.
+   */
+  reportHandoffOutcome(completed: boolean, detail?: string): void;
+};
+```
+
+`requestHumanAttention` rejects with an `Error` whose `code` is
+`HANDOFF_DECLINED` (the person declined), `HANDOFF_TIMEOUT`
+(`expires_in_secs` passed with nobody finishing), `HANDOFF_CANCELLED` (the
+request was withdrawn), `HANDOFF_UNAVAILABLE` (no inbox to raise it in, or
+the calling `ah` does not answer handoff requests) or `INVALID_ARGUMENT`.
+The script keeps its page through the wait, so after a resolve or a
+rejection it carries on with the same page. `--timeout` bounds the whole run,
+the person's turn included: give a script that may hand off a timeout long
+enough for a person.
+
+### Handing the page to a person
+
+How BRW-AREQ2 is met. When a script calls `ah.requestHumanAttention(opts)`:
+
+1. The Electron host starts the page's **remote view**: a control page on a
+   loopback port, behind a random 256-bit token, that streams the page through
+   CDP screencast and relays the person's clicks and typing back into it
+   ([README § User Intervention — Remote Display](README.md#user-intervention--remote-display)).
+2. The host asks the `ah browser` process (a JSON-RPC request over its stdio
+   link, `requestHumanAttention`) to raise the request. `ah browser`
+   publishes a notification through
+   [Notification Routing](../Notification-Routing.md) into the local daemon's
+   notification store (`AH_DAEMON_DB_PATH`, else the daemon's default
+   database): kind `AutomationCaptcha`, `AutomationTwoFactor`,
+   `AutomationLoginExpired` or `AutomationAttention`, addressed to the
+   `operator` role of the organization (`AH_TENANT_ID`, else the default),
+   with the view's URL in `payload.extras.visual_handoff_url`. It pauses the
+   instance's idle reaper ([Automation-Session-Lifecycle § Pausing the reaper](../Automation-Session-Lifecycle.md#pausing-the-reaper)).
+3. The person opens the request, drives the page in the view, and says they
+   are done (or decline) with the view's **Done** / **Decline** buttons, or by
+   answering the request (`POST /api/v1/notifications/{id}/respond`: a
+   `selection` of `decline` or a `boolean` `false` declines; any other
+   answer is done). Both end in the same recorded response.
+4. `ah browser` sees the response in the store, answers the host, the
+   view closes and the script's promise settles. If the run ends first
+   (timeout, error, killed), the request is withdrawn (`retracted`).
+
+**Measurements.** Each handoff's measurements live in the request itself,
+`payload.extras.handoff`, written when the request is raised and updated as
+the person takes over, finishes, and as the run ends:
+
+| Field                                                         | Meaning                                                                                                                                                                           |
+| ------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `site`, `page_url`                                            | Host of the page, and its origin and path (no query, fragment or credentials)                                                                                                     |
+| `kind`, `title`, `profile`, `instance_id`, `agent_session_id` | What was asked, of which profile and instance, from which agent session (`AH_SESSION_ID`)                                                                                         |
+| `challenge_raised_at`                                         | The script called `requestHumanAttention`                                                                                                                                         |
+| `taken_over_at`, `takeover_via`                               | The person first attached to or used the remote view (`remote_view`), or answered without opening it (`response`)                                                                 |
+| `finished_at`                                                 | The person's answer was recorded (or the handoff timed out or was withdrawn)                                                                                                      |
+| `outcome`                                                     | `pending`, `done`, `declined`, `timeout`, `cancelled`, `failed`                                                                                                                   |
+| `challenge_to_takeover_secs`, `person_secs`, `person_minutes` | Raised → taken over; taken over → finished                                                                                                                                        |
+| `completed`, `completion_source`, `completion_detail`         | Whether the flow completed after the handoff: as the script reported it (`ah.reportHandoffOutcome`, `script`), else from the run (`run`: done and the run ended without an error) |
+
+A handoff the person did not finish (`declined`, `timeout`, `cancelled`,
+`failed`) is never `completed` unless the script reports otherwise. The run's
+JSON envelope carries each record in `events[]` as `{ "type": "handoff", … }`.
+`ah browser handoffs list` prints them, newest first;
+`ah browser handoffs export --format json` writes
+`{ exported_at, sites: [{ site, handoffs, completed, mean_challenge_to_takeover_secs, person_minutes_total }], handoffs: [...] }`,
+and `--format csv` one RFC 4180 row per handoff.
+
+**Who can answer.** The remote view's server binds `127.0.0.1` only, accepts
+a request only when its `Host` header names that address and port (a page
+that rebinds its own name to loopback is refused), and serves only paths
+carrying the token; its WebSocket refuses a foreign `Origin`. The script is
+given neither the view's URL nor its token. The answer is still not
+authenticated as the person's: anything that can read the daemon's
+notification store or reach its `/respond` as the same OS user — an agent
+with a shell, or a script that escapes its `node:vm` context
+(`issues/2026-11-13-a-run-script-script-reaches-the-electron-hosts-node-process-through-its-injected-globals.org`)
+— can answer the request or press Done in the view, and the measurements
+then count it as the person's. The view's URL (with its token) is kept in the
+request's `payload.extras.visual_handoff_url`; it is dead once the handoff
+ends, as the server stops with it.
+
+**Not yet.** The view cannot be reached from another machine (it is
+loopback-only; the daemon's proxy does not carry it). The WebUI inbox card
+does not show the measurements (they are in the request's
+`payload.extras.handoff`, which no WebUI view renders). A handoff request
+is a Notification Routing notification, not a session inbox item, so `ah inbox
+list` does not show it; on the command line only `ah browser handoffs list`
+does.
+A script sent to a durable instance
+([The durable host and its page](#the-durable-host-and-its-page)) cannot hand
+off yet: the host's IPC does not carry the Electron host's requests back to
+the calling `ah`, so `ah.requestHumanAttention` rejects at once with
+`HANDOFF_UNAVAILABLE`. Handoffs work in per-command runs.
 
 ### Profile resolution semantics
 
@@ -420,13 +590,44 @@ The Electron host enforces a per-invocation maximum:
 The profile's `siteModes` block
 ([Agent-Browser-Profiles § Site modes](../Agent-Browsers/Agent-Browser-Profiles.md#site-modes)
 defines the format and the matching rules) gives each site a mode, BRW-AREQ3:
-`agent`, `read-only` or `operator-only`. `ah browser` enforces it on every
-command that drives a page:
+`agent`, `read-only` or `operator-only`. The modes bind every agent-driven use
+of the profile, `ah browser` and every other command that drives the
+profile's pages; they do not restrict the person's own use of the profile
+(`operator-only` means the person may use the site and an agent may not).
 
-- **Where.** The CLI validates and normalizes the block, then sends it with
-  `sessionOpen` (`options.siteModes`); the Electron host decides every request
-  of the instance's session in `webRequest.onBeforeRequest`, before the
-  request leaves the browser. That covers every way an agent script can reach
+- **Which paths are bound.** A path is agent-driven when an agent, a
+  playbook or Agent Harbor itself decides what the browser loads or does;
+  it is person-driven when the person drives the window.
+
+  | Path                                                                                                                                                  | Driven by | Enforcement                                                                                                                                                                                                                      |
+  | ----------------------------------------------------------------------------------------------------------------------------------------------------- | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | `ah browser` (every per-page command, `run-script`, the collectors built on it)                                                                       | agent     | full, in the Electron host (below)                                                                                                                                                                                               |
+  | `ah ask` on the Electron browser (`submitResearchBrief`), provider automations (`startSession`)                                                       | agent     | full, in the Electron host                                                                                                                                                                                                       |
+  | sign-in checks (`verifyLoginStatus`), `ah threads` (`listThreads`, `getThread`)                                                                       | agent     | full, in the Electron host                                                                                                                                                                                                       |
+  | the chat-history backfill (`listConversationEnvelopes`, `fetchConversations`)                                                                         | agent     | full, in the Electron host                                                                                                                                                                                                       |
+  | the `awaitLogin` handoff's re-verify of the automation profile after the person signed in                                                             | agent     | full, in the Electron host                                                                                                                                                                                                       |
+  | `ah ask --browser chromium` and the sign-in check on that engine, the browser voice turn (`--browser-profile`, or a `--profile-dir` inside a profile) | agent     | refused: the real Chromium they launch cannot enforce the modes, so a profile that restricts any site is not driven (`SITE_MODE_REFUSED`, `reason: "engine-cannot-enforce"`), as the `local` and `playwright` backends refuse it |
+  | the forwarding-setup window with `--browser-profile` (`setupBrowserOpen`)                                                                             | agent     | the playbook only loads its settings origins and only acts on its settings and dialog origins; the session is refused unless each of them and the start URL is an `agent` site (`read-only` too, because the playbook writes)    |
+  | the `awaitLogin` sign-in window                                                                                                                       | person    | none: the person signs in, possibly through sites agents may not use                                                                                                                                                             |
+  | `ah browser-profiles login` (a system Chromium the person drives), the person's own browsing of the profile                                           | person    | none                                                                                                                                                                                                                             |
+
+  In the forwarding-setup window the person also signs in; pages the person
+  reaches there are the person's and are not restricted.
+
+- **Where.** One choke point: every Electron window the automation host opens
+  on an Agent Browser Profile is opened by one function
+  (`openBrowserAutomationInstance` in `electron-app/src/main/automation-rpc.ts`),
+  which reads the policy from the profile's own `metadata.json` before
+  anything is primed or loaded and binds the instance to it. A caller cannot
+  open a profile's pages without its modes, and a new path is bound unless it
+  declares that the person drives the window. `ah browser` also sends the
+  normalized block with `sessionOpen` (`options.siteModes`); it must match the
+  profile's, or the request is refused. The host decides every request of the
+  profile's Electron session in `webRequest.onBeforeRequest`, before the
+  request leaves the browser, by the instance whose window or popup sent it
+  (a person-driven window on the same session is not restricted; a request no
+  window owns, such as a service worker's, is decided by the policy of the
+  session's agent-driven instance). That covers every way an agent can reach
   a site: `browser.goto` and the `--url` of the convenience commands, clicked
   links and submit buttons, redirects (each hop is decided), script-driven
   navigation, `window.open` popups, subresources, the page's own
@@ -436,12 +637,19 @@ command that drives a page:
   each of its redirects and a `window.open` popup are also refused before
   they start (Electron's `will-frame-navigate`, `will-redirect` and window-open
   handler), because a service worker the site registered in the persistent
-  profile would otherwise answer them without a request reaching the
-  network layer.
+  profile would otherwise answer them without a request reaching the network
+  layer. A popup's window is built by the window-open handler itself
+  (`createWindow`), which installs the popup's navigation gate before control
+  returns to Chromium, so page script that opens `about:blank` and points the
+  popup at a refused site in the same step is refused too. A navigation that
+  commits on a refused site anyway is recorded as a refusal and its frame is
+  sent back to `about:blank`.
 - **What is refused.** `operator-only`: every request to the site.
   `read-only`: every request whose method is not safe (RFC 9110 §9.2.1), such
-  as a `POST` form submission or a `POST` fetch; a search form submitted with
-  `GET` is a read and is allowed.
+  as a `POST` form submission or a `POST` fetch, and every WebSocket
+  (`ws:`/`wss:`): its handshake is a `GET`, but any message sent over the
+  socket can write. A search form submitted with `GET` is a read and is
+  allowed.
 - **How the script learns it.** `browser.goto` and `browser.fetch` reject with
   `SITE_MODE_REFUSED`. A refused top-level navigation that the script did not
   start with `goto` (a clicked link or submit button, a redirect, page script)
@@ -451,14 +659,21 @@ command that drives a page:
   envelope). Refused subresources and page-initiated requests fail inside the
   page as network errors and do not fail the run. Every refusal is recorded in
   `events[]` as `{ "type": "site_mode_refused", "url": …, "text": … }`.
-- **Failing closed.** A malformed `siteModes` block makes `ah browser` refuse
-  the profile (`instance new`, `doctor`'s `profile_metadata` check and every
-  per-page command) and name the bad entry. A host that does not confirm it
-  enforces the modes (`sessionOpen` answers
-  `{ "instance_id": …, "site_modes_enforced": true }` when it was sent
-  `siteModes`) is not driven. The local and Playwright test backends
-  (`AH_BROWSER_SCRIPT_BACKEND`) do not enforce site modes and refuse a profile
-  that restricts any site with `PROFILE_NOT_READY`.
+- **How the other paths report it.** A host method whose page the modes
+  refuse before it opens answers JSON-RPC error `-32008` with
+  `data: { "code": "SITE_MODE_REFUSED", "refusal": { url, method, mode, site, host } }`
+  (or `reason: "engine-cannot-enforce"`), and a message starting
+  `SITE_MODE_REFUSED:`, which the command prints.
+- **Failing closed.** A malformed `siteModes` block refuses the profile on
+  every agent-driven path: `ah browser` (`instance new`, `doctor`'s
+  `profile_metadata` check and every per-page command) and every request the
+  CLI sends the automation host for that profile name the bad entry before
+  anything is launched, and the host refuses it again when it reads the
+  block. A host that does not confirm it enforces the modes (`sessionOpen`
+  answers `{ "instance_id": …, "site_modes_enforced": true }` when the
+  profile restricts a site) is not driven by `ah browser`. The local and
+  Playwright test backends (`AH_BROWSER_SCRIPT_BACKEND`) do not enforce site
+  modes and refuse a profile that restricts any site with `PROFILE_NOT_READY`.
 
 ### Integration with the rest of the platform
 

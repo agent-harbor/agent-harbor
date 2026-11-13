@@ -60,14 +60,28 @@ nothing held open, and `debug/deps` and `debug/build` entries older than
 
 The root as a whole stays within a size cap and keeps a free-space floor on
 its volume. Whole directories are evicted, least recently built first, until
-both hold. The defaults are 40 % of the volume and 100 GiB free; the
-reasoning is in Cargo-Target-Disk-Policy.md § 6. A directory younger than the
-minimum idle age (6 h) stays above the floor, but not below it.
+both hold, and no further. The cap defaults to 40 % of the volume. The floor
+defaults to 5 % of the volume, at most 100 GiB, but never less than the disk
+guard's floor (`scripts/hooks/cargo_disk_guard.py`: 42 GiB on macOS, 15 GiB on
+Linux, or `AH_HOOK_MIN_FREE_DISK_GB`) plus 10 GiB; `--free-floor-gb` or
+`AH_CARGO_TARGET_FREE_FLOOR_GB` sets it. The reasoning is in
+Cargo-Target-Disk-Policy.md § 6. A directory written within the minimum idle
+age stays: 6 h above the floor, 1 h below it.
 
 _Rationale:_ every new worktree or reviewer variant adds 20–80 GB, so nothing
-short of a bound on the whole root stops it growing.
+short of a bound on the whole root stops it growing. The floor protects the
+next build and push, which fail at the disk guard's floor; a fixed 100 GiB put
+every smaller host permanently below it. m1's dry run (#692, 39.4 GiB free)
+switched the idle gate off and would have evicted unheld directories of any
+age, an active session's 9-hour-old 15.5 GiB target among them. Below the floor the idle gate shortens
+instead of switching off, so the eviction takes the oldest directories it
+needs and never one built within the hour.
 _Observed by:_ `lru_dirs_go_first_until_the_cap_holds`,
-`young_dir_stays_above_the_floor` and `young_dir_goes_below_the_floor` in
+`young_dir_stays_above_the_floor`, `young_dir_goes_below_the_floor`,
+`below_the_floor_only_the_oldest_needed_go`,
+`below_the_floor_a_dir_written_within_the_hour_stays`,
+`default_floor_follows_the_volume_and_the_disk_guard` and
+`floor_is_configurable_and_defaults_to_the_computed_one` in
 `tests/sweep-cargo-target-lru-test`. Implemented in
 `scripts/sweep-cargo-target-lru.sh` (CTL-M1).
 
@@ -101,7 +115,8 @@ Neither sweep removes:
   open file or a mapping;
 - a directory named by a live process's `CARGO_TARGET_DIR` or
   `CARGO_BUILD_TARGET_DIR`;
-- a directory whose `.cargo-lock` is held.
+- a directory whose `.cargo-lock` is held;
+- a whole target directory whose checkout is in use (CTL-AREQ10).
 
 The pruning inside one target dir (CTL-AREQ2) applies this to the files of a
 unit: a held file keeps its whole unit, and a held path at or above a profile
@@ -300,6 +315,38 @@ _Observed by:_ `dry_run_lists_what_would_go_and_removes_nothing`,
 `the_flake_package_runs_without_the_dev_shell` in
 `tests/prune-cargo-target-root-test`. Implemented in
 `scripts/prune-cargo-target-root.sh` and `nix/packages.nix` (CTL-M3).
+
+### CTL-AREQ10: A target whose checkout is in use is held
+
+The LRU sweep holds every directory named after a checkout's workspace id
+(`<id>` and the `<id>-*` siblings agents make by hand) while:
+
+- a live process, of any kind but the sweep's own, has its cwd in the
+  checkout (as far as this user can read their working directories; other users' processes are
+  judged by CTL-AREQ3 alone), and the directory was written within
+  `--active-checkout-hours`; or
+- the checkout's git index, `HEAD` or `HEAD` reflog changed within
+  `--active-checkout-hours` (72 h, the age rule's 3 days). The sweep finds the
+  checkout through the `.ah-checkout` file the dev shell writes into its target
+  directory, and trusts it only when the path hashes to the directory's id.
+
+_Rationale:_ an agent session that is alive but between builds has nothing
+open in its target directory. m1's dry run (#692) would have evicted
+ux-hunt9's 9-hour-old target for that reason. The agent process itself, or the
+shell it runs commands from, sits in the checkout; a session between commands
+still commits, checks out and stages. The time limit on the process rule is
+there because processes outlive their sessions: on nixos-ci-bare-001 on
+2026-11-13, 15 leaked `podman pause` processes, 19 to 22 days old, sat in one
+checkout, and without the limit they would hold its target past the age rule
+(CTL-AREQ6) for good.
+_Observed by:_ `a_live_process_in_the_checkout_holds_its_targets`,
+`a_live_process_in_the_checkout_holds_its_targets_via_lsof` and
+`recent_git_activity_in_the_checkout_holds_its_target` and
+`a_failed_lsof_cwd_listing_holds_everything` in
+`tests/sweep-cargo-target-lru-test`. Implemented in
+`scripts/sweep-cargo-target-lru.sh`, `scripts/lib/cargo-target-root.sh`,
+`scripts/lib/cargo-target-holders.sh` (`ah_process_cwds`) and
+`nix/devshell.nix` (CTL-M3).
 
 ## Out of scope
 

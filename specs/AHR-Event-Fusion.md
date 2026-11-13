@@ -399,6 +399,18 @@ For a local launch, native discovery is fail-closed and requires all of:
    refreshes its files' times hourly and fails closed if the file was removed
    or replaced.
 
+   > **Operator decision, 2026-11-13: the mechanism is confirmed.** It was
+   > this design's reading of the decision of 2026-11-12 until then. Each
+   > recording is pinned to its own agent process through the agent's session
+   > registry (its session map). A contended lease joins, as a companion, for
+   > an agent whose session store maps sessions to processes (Claude Code
+   > today), and otherwise the recording reports the classes its transcript
+   > would give as unknown, never as zero. The lease files and the ledger of
+   > recorded native sessions that `ah session import --upload` skips stay
+   > outside the AHR. The decision names Claude Code; Codex's map on Linux
+   > (its open rollout, above) predates it and is kept as written, a
+   > question put to the operator on 2026-11-13.
+
 4. A pre-spawn baseline limits replay and descriptor use, but is only an
    additional boundary and never ownership proof by itself. Without an expected
    native session ID supplied by the launcher, every ordinary session file in

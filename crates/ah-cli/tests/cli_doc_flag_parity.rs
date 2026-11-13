@@ -526,11 +526,6 @@ const DOCUMENTED_BUT_UNIMPLEMENTED: &[&str] = &[
     // Local-State-Isolation milestones build it.
     "ah db repair",
     "ah db import",
-    // The operator's note on an account, specified in specs/CLI/credentials.md
-    // (RLP-AREQ7, 6e271354f4) ahead of its implementation; ORT1 of
-    // milestones/2026-11-08-Organization-Refusal-Tracking.milestones.org
-    // builds it.
-    "ah credentials note",
     // Streaming access to the inbox and its cursors, specified in
     // specs/CLI/inbox.md ("☐ Proposed (2026-10-23)") and not implemented yet;
     // FM9 of milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org

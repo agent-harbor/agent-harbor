@@ -50,7 +50,9 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -67,6 +69,7 @@ import {
   resolveManagedProfile,
 } from '../managed-profile.js';
 import { chooseManagedSessionStore } from '../../managed-session-store.js';
+import { profileRootOfManagedChromiumDir } from '../../site-modes.js';
 import { main, parseArgs } from '../turn-cli.js';
 import { launchVoiceBrowser, loginRefusal, runVoiceTurn } from '../voice-browser.js';
 import { LOCAL_TEST_PAGE_CONTROLS, startVoiceTestPage } from '../local-test-page/server.js';
@@ -262,6 +265,76 @@ test.describe('managed browser profile for a provider voice run', () => {
       ];
       expect(await main(args('chatgpt', 'default'))).toBe(3); // not_authenticated
       expect(await main(args('grok', 'absent'))).toBe(2); // no such profile
+    } finally {
+      if (saved === undefined) delete process.env.AGENT_BROWSER_PROFILES_DIR;
+      else process.env.AGENT_BROWSER_PROFILES_DIR = saved;
+    }
+  });
+
+  // BRW-AREQ3: a voice turn is agent-driven, and the real Chromium it
+  // launches cannot enforce site modes, so a profile that restricts any site
+  // is refused before a browser starts, however its directory is named: by
+  // --browser-profile, by --profile-dir, through a symbolic link to its
+  // Chromium directory, or in another case on a case-insensitive file system.
+  test('a profile that restricts a site is refused before any browser, however it is named', async () => {
+    const baseDir = join(dir, 'base-site-modes');
+    const root = makeProfile(baseDir, 'restricted', ['https://grok.com'], {
+      authenticatedOrigins: ['https://grok.com'],
+    });
+    const metadataPath = join(root, 'metadata.json');
+    const metadata = JSON.parse(readFileSync(metadataPath, 'utf8')) as Record<string, unknown>;
+    metadata.siteModes = { sites: [{ site: 'grok.com', mode: 'operator-only' }] };
+    writeFileSync(metadataPath, JSON.stringify(metadata));
+    const env = { AGENT_BROWSER_PROFILES_DIR: baseDir, HOME: dir };
+    expect(() => resolveManagedProfile('grok', 'restricted', env)).toThrow(/^SITE_MODE_REFUSED: /);
+
+    const chromiumDir = join(root, 'browsers', 'chromium');
+    const link = join(dir, 'restricted-chromium-link');
+    symlinkSync(chromiumDir, link);
+    const otherCase = join(root, 'Browsers', 'Chromium');
+    const spellings = [chromiumDir, link, ...(existsSync(otherCase) ? [otherCase] : [])];
+    const saved = process.env.AGENT_BROWSER_PROFILES_DIR;
+    process.env.AGENT_BROWSER_PROFILES_DIR = baseDir;
+    try {
+      const common = (svc: string) => [
+        '--service',
+        svc,
+        '--wav',
+        join(dir, 'none.wav'),
+        '--report-json',
+        join(dir, `r-site-modes-${svc}.json`),
+        '--out-dir',
+        join(dir, 'o-site-modes'),
+      ];
+      // The exit status alone would not say why: the refusal is on stderr.
+      const refusedRun = async (extra: string[]): Promise<string> => {
+        const written: string[] = [];
+        const original = process.stderr.write.bind(process.stderr);
+        process.stderr.write = ((chunk: string | Uint8Array) => {
+          written.push(String(chunk));
+          return true;
+        }) as typeof process.stderr.write;
+        let status: number;
+        try {
+          status = await main([...common('grok'), ...extra]);
+        } finally {
+          process.stderr.write = original;
+        }
+        expect(status, `${extra.join(' ')}: ${written.join('')}`).toBe(2);
+        return written.join('');
+      };
+      expect(await refusedRun(['--browser-profile', 'restricted'])).toContain(
+        'SITE_MODE_REFUSED: ',
+      );
+      for (const spelling of spellings) {
+        expect(await refusedRun(['--profile-dir', spelling]), spelling).toContain(
+          'SITE_MODE_REFUSED: ',
+        );
+        // The host's real-Chromium launches and the setup window find the
+        // profile the same way.
+        const found = profileRootOfManagedChromiumDir(spelling);
+        expect(found && realpathSync.native(found), spelling).toBe(realpathSync.native(root));
+      }
     } finally {
       if (saved === undefined) delete process.env.AGENT_BROWSER_PROFILES_DIR;
       else process.env.AGENT_BROWSER_PROFILES_DIR = saved;

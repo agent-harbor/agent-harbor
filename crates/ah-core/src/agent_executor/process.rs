@@ -31,6 +31,21 @@ use tokio_util::sync::CancellationToken;
 
 type JoinedOutcome = Result<AgentProcessOutcome, Arc<JoinError>>;
 
+/// The root process an agent owner has just started. Only reported after the
+/// operating system accepted the spawn, so receiving it proves a process
+/// exists (it may already have exited; it is unreaped until retirement).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpawnedRoot {
+    /// Diagnostic and identity-anchoring process id; never a signalling
+    /// capability (the owner signals its own process group or Job).
+    pub pid: u32,
+}
+
+/// One-shot callback run by the owning task immediately after a successful
+/// spawn, before output draining begins. Supervision uses it to learn the
+/// stable identity of the process it authorized. It must not block.
+pub type SpawnObserver = Box<dyn FnOnce(SpawnedRoot) + Send + 'static>;
+
 /// Cloneable ownership of one process lifecycle. `abort` requests cooperative
 /// retirement; awaiting any clone joins the owner only after process and reader
 /// cleanup. Dropping a temporary clone does not stop the process. Dropping the
@@ -132,6 +147,7 @@ impl AgentProcessHandle {
                 args,
                 Vec::new(),
                 Vec::new(),
+                None,
                 cancel,
                 #[cfg(test)]
                 TestPhase::default(),
@@ -266,6 +282,7 @@ async fn run_contained(
         command,
         cancel.clone(),
         contained.timeout,
+        None,
         #[cfg(test)]
         phase,
     )
@@ -289,6 +306,7 @@ pub(super) async fn run(
     args: Vec<String>,
     env: Vec<(String, String)>,
     env_remove: Vec<String>,
+    on_spawned: Option<SpawnObserver>,
     cancel: CancellationToken,
     #[cfg(test)] phase: TestPhase,
 ) -> AgentProcessOutcome {
@@ -305,6 +323,7 @@ pub(super) async fn run(
         command,
         cancel,
         None,
+        on_spawned,
         #[cfg(test)]
         phase,
     )
@@ -325,6 +344,7 @@ async fn run_prepared(
     command: Command,
     cancel: CancellationToken,
     timeout: Option<Duration>,
+    on_spawned: Option<SpawnObserver>,
     #[cfg(test)] phase: TestPhase,
 ) -> PreparedRun {
     let not_started = |error: String| PreparedRun {
@@ -336,6 +356,11 @@ async fn run_prepared(
         Ok(process) => process,
         Err(error) => return not_started(error.to_string()),
     };
+    if let Some(observer) = on_spawned {
+        observer(SpawnedRoot {
+            pid: process.root_pid(),
+        });
+    }
     let (stdout, stderr) = match process.take_readers() {
         Ok(readers) => readers,
         Err(error) => {
@@ -432,6 +457,9 @@ struct Process(ah_proc_contain::windows::WindowsCommandProcess);
 
 #[cfg(windows)]
 impl Process {
+    fn root_pid(&self) -> u32 {
+        self.0.id()
+    }
     async fn spawn(command: Command) -> io::Result<Self> {
         match ah_proc_contain::windows::WindowsCommandJob::spawn_session(command) {
             Ok(process) => Ok(Self(process)),
@@ -488,6 +516,9 @@ struct Process {
 
 #[cfg(unix)]
 impl Process {
+    fn root_pid(&self) -> u32 {
+        self.pid
+    }
     async fn spawn(mut command: Command) -> io::Result<Self> {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
@@ -692,6 +723,7 @@ mod tests {
             vec!["sh".to_string(), "-c".to_string(), script],
             vec![("KEEP".to_string(), "kept".to_string())],
             vec!["HOME".to_string(), "KEEP".to_string()],
+            None,
             CancellationToken::new(),
             TestPhase::default(),
         )

@@ -71,6 +71,20 @@ pub fn resolve_current_managed_runtime(
     session_id: &str,
     component: &str,
 ) -> Result<ResolvedManagedRuntime> {
+    let executable_path = std::env::current_exe().context("resolve current AH executable")?;
+    resolve_managed_runtime_for_executable(session_id, component, executable_path)
+}
+
+/// [`resolve_current_managed_runtime`] for a launcher executable other than the
+/// current process: an adapter that starts `ah` from a path it resolved
+/// records and hashes *that* executable. The installed-runtime classification
+/// still comes from the process environment and activation store, because the
+/// payload a launch is pinned to is the installation, not a file.
+pub fn resolve_managed_runtime_for_executable(
+    session_id: &str,
+    component: &str,
+    executable_path: PathBuf,
+) -> Result<ResolvedManagedRuntime> {
     ensure!(
         !session_id.trim().is_empty(),
         "managed runtime session ID is empty"
@@ -79,10 +93,9 @@ pub fn resolve_current_managed_runtime(
         !component.trim().is_empty(),
         "managed runtime component is empty"
     );
-    let executable_path = std::env::current_exe().context("resolve current AH executable")?;
     ensure!(
         executable_path.is_absolute(),
-        "current AH executable path is not absolute"
+        "AH executable path is not absolute"
     );
     let executable_identity = sha256_file(&executable_path)?;
     let present_markers: Vec<_> = INSTALLED_RUNTIME_MARKERS

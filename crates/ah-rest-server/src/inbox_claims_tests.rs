@@ -122,3 +122,50 @@ fn test_an_item_leaving_the_inbox_ends_its_claim() {
         "a lapsed claim is pruned"
     );
 }
+
+/// A hold on a session claims each of its items for the holder, including
+/// one that only comes to exist after the hold: another Manager is refused
+/// with the hold, and the holder claims freely. Other sessions' items are
+/// untouched.
+#[test]
+fn test_a_session_hold_claims_its_items_present_and_future() {
+    let claims = InboxClaims::default();
+    claims.hold_session("spawned", "spawned", NOW).expect("unheld");
+    let later_item = format!("spawned@{}", NOW + 5_000);
+    let held = claims.claim(&later_item, "evaluation-scheduler", NOW + 6_000);
+    assert_eq!(
+        held.map_err(|claim| claim.claimant),
+        Err("spawned".to_string()),
+        "another Manager is refused an item of the held session"
+    );
+    assert_eq!(
+        claims.holder(&later_item, NOW + 6_000).map(|claim| claim.claimant),
+        Some("spawned".to_string())
+    );
+    assert!(claims.claim(&later_item, "spawned", NOW + 6_000).is_ok());
+    assert!(claims.claim(&format!("other@{NOW}"), "evaluation-scheduler", NOW).is_ok());
+    // A session whose id merely starts with the held one's is not held.
+    assert!(claims.claim(&format!("spawned-2@{NOW}"), "evaluation-scheduler", NOW).is_ok());
+}
+
+/// A hold lapses like a claim, is released only by its holder, and is
+/// pruned once lapsed.
+#[test]
+fn test_a_session_hold_lapses_and_is_released_by_its_holder() {
+    let claims = InboxClaims::default();
+    claims.hold_session("spawned", "spawned", NOW).expect("unheld");
+    let item = format!("spawned@{NOW}");
+    assert!(!claims.release_session("spawned", "evaluation-scheduler"));
+    assert!(claims.claim(&item, "evaluation-scheduler", NOW + 1).is_err());
+    assert!(claims.release_session("spawned", "spawned"));
+    assert!(claims.claim(&item, "evaluation-scheduler", NOW + 2).is_ok());
+
+    claims.hold_session("lapsing", "lapsing", NOW - LAPSE).expect("unheld");
+    assert!(claims.claim(&format!("lapsing@{NOW}"), "evaluation-scheduler", NOW).is_ok());
+    claims.prune_lapsed(NOW);
+    assert_eq!(
+        claims.lock().get("lapsing@"),
+        None,
+        "a lapsed hold is pruned"
+    );
+}

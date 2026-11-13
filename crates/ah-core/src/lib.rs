@@ -335,8 +335,8 @@ pub use server_lifecycle::{
 /// [`NodejsCommand`]: nodejs_interpreter::NodejsCommand
 pub use nodejs_interpreter::{
     ElectronLaunchConfig, NodejsCommand, NodejsInterpreterError, find_electron_binary,
-    find_electron_for_automation, find_nodejs_interpreter, find_system_node,
-    validate_interpreter_path,
+    find_electron_for_automation, find_nodejs_interpreter, find_nodejs_interpreter_async,
+    find_system_node, validate_interpreter_path,
 };
 
 /// Task executor abstraction for native and agent-harbor execution modes.

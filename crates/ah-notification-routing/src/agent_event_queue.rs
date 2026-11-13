@@ -578,6 +578,8 @@ impl AgentEventQueue {
             kind: event.kind,
             severity: event.severity,
             supersession: supersession_of(supersedes, &event.source),
+            status: None,
+            resumable: None,
             source: event.source,
             summary: event.summary,
             follow_up: event.follow_up,
@@ -585,7 +587,8 @@ impl AgentEventQueue {
             correlation_id: event.correlation_id,
             retracted: false,
             supersedes,
-        })
+        }
+        .with_session_end())
     }
 
     /// Replace the standing entry `prior` with `event`: append `event` at the
@@ -768,7 +771,10 @@ impl AgentEventQueue {
                 retracted: false,
                 supersedes: Some(prior),
                 supersession: Some(SupersessionKind::Replacement),
-            },
+                status: None,
+                resumable: None,
+            }
+            .with_session_end(),
         })
     }
 
@@ -1087,6 +1093,8 @@ impl AgentEventQueue {
                 retracted: false,
                 supersedes: Some(superseded.id),
                 supersession: Some(SupersessionKind::Retraction),
+                status: None,
+                resumable: None,
             },
             superseded,
         })
@@ -1796,6 +1804,8 @@ fn row_to_event(row: &sqlx::sqlite::SqliteRow) -> Result<NotificationEvent, Queu
             value: severity,
         })?,
         supersession: supersession_of(supersedes, &source),
+        status: None,
+        resumable: None,
         source,
         summary: row.get("summary"),
         follow_up: row.get("follow_up"),
@@ -1806,7 +1816,8 @@ fn row_to_event(row: &sqlx::sqlite::SqliteRow) -> Result<NotificationEvent, Queu
         correlation_id: row.get("correlation_id"),
         retracted: retracted != 0,
         supersedes,
-    })
+    }
+    .with_session_end())
 }
 
 fn parse_ts(raw: &str) -> Result<DateTime<Utc>, QueueError> {
