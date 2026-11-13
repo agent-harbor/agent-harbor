@@ -1,0 +1,36 @@
+#+TITLE: spawn_injects_shim_and_redirect_env fails when the test runs under a host command-trace shim
+
+* Issue
+  :PROPERTIES:
+  :status: filed
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ a7e8e49fab (agents)
+  :area: crates/ah-agents/src/pty_running_agent.rs (tests::spawn_injects_shim_and_redirect_env)
+  :END:
+
+* Observed
+
+  #+begin_example
+  thread 'pty_running_agent::tests::spawn_injects_shim_and_redirect_env' panicked at crates/ah-agents/src/pty_running_agent.rs:1771:9:
+  child must carry AH_CMDTRACE_PASSTHROUGH=1; got:
+  PRELOAD=/home/zahary/.aht-a9019694/run-1939874/.tmpzlQP0u/libah_command_trace_shim.so:/nix/store/z871a4d06pqjyvcla3nwz5air4n60xdv-agent-harbor-cli-0.6.17/lib/libah_command_trace_shim.so
+  SOCK=…/cmd-exec.sock
+  PASS=
+  #+end_example
+
+  The preload list also holds the installed =agent-harbor-cli= shim: the test ran
+  inside a session recorded by the installed =ah=.
+
+* Expected
+
+  Not yet investigated.
+
+* Evidence
+
+  =just test-rust-package ah-agents -E 'test(spawn_injects_shim_and_redirect_env) | test(test_sandboxed_terminal_with_network_enabled)'=
+  in a clean worktree of =origin/agents= (a7e8e49fab), 2026-11-13; the same failure in
+  the full =just test-rust-package ah-agents= of the M2 P3 tree.
+
+* Related
+
+  [[file:2026-11-13-test-sandboxed-terminal-with-network-enabled-fails-on-this-host.org]]
