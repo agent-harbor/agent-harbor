@@ -79,6 +79,17 @@ env = dict(
     AH_CLAUDE_BINARY=str(bindir / 'claude'),
     PATH=str(bindir) + ':' + os.environ['PATH'],
     IN_AGENT_SHELL='test',
+    # The launch below is `--non-interactive`, and Claude Code's
+    # authentication preflight refuses such a launch when it can find no
+    # credential at all -- not an API key, not auth in the environment, not a
+    # login in the home it is about to use, not a stored setup token
+    # (`ah_agents::claude`). The vendor it would start is this file's Python
+    # stand-in, which never reaches Anthropic, but the preflight runs before
+    # the vendor is spawned. So this fixture passed on a host carrying a
+    # developer's own Claude login and, on a runner carrying none, reported
+    # only "agent did not start": the refusal went to the detached run's log,
+    # under CARGO_TARGET_TMPDIR, which CI does not upload.
+    ANTHROPIC_API_KEY='sk-ant-not-a-real-key',
 )
 for key in ['AH_RECORDINGS_DIR', 'AH_RECORD_OUT_FILE', 'AH_TASK_MANAGER_SOCKET']:
     env.pop(key, None)
