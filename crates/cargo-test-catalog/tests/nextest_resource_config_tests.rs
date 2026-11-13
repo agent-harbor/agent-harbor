@@ -1053,6 +1053,20 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         filter_fragments: &["package(ah-cli) & binary(runner_prepare_upgrade_lu_m6)"],
     },
     CoveredPtySource {
+        // The attach-viewer helper opens an `openpty` pair and runs the real
+        // `ah session attach` on it; its two users are the binaries below.
+        path: "crates/ah-cli/tests/common/attached_viewer.rs",
+        filter_fragments: &[
+            "package(ah-cli) & binary(runner_upgrade_resume_lu_m6)",
+            "package(ah-cli) & binary(viewer_runner_replacing_lu_m6)",
+        ],
+    },
+    CoveredPtySource {
+        // NI-M7: a headless `--passthrough` recorder, which allocates the PTY.
+        path: "crates/ah-cli/tests/daemon_recording.rs",
+        filter_fragments: &["package(ah-cli) & binary(daemon_recording)"],
+    },
+    CoveredPtySource {
         // LU-M6 resume: `--passthrough`.
         path: "crates/ah-cli/tests/runner_upgrade_resume_lu_m6.rs",
         filter_fragments: &["package(ah-cli) & binary(runner_upgrade_resume_lu_m6)"],

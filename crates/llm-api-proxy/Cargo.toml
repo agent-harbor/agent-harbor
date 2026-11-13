@@ -206,7 +206,7 @@ which = { workspace = true }
 # the launcher refuses UNCONDITIONALLY rather than compiling the gate away.
 # The agent the raw MITM launches runs as this process's stand-in: signals
 # addressed to the wrapper reach it, and it dies with the wrapper.
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 ah-proc-contain = { workspace = true }
 # Account Limits AL19: collection mode confines the collected agent's TCP
 # egress to the collection listener with a Landlock ruleset.

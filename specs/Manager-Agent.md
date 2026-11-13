@@ -1316,7 +1316,7 @@ the REST server and the daemon (both run `ah-rest-server`). It keeps one timer
 per waiting item, and at the fire time that the item's timing mode computes it
 calls `DecisionFramework::decide` and carries out the decision. It does this for
 every session the server sees: sessions it launched, and the direct sessions that
-daemons register with it. The Manager's own sessions are the exception (§ The
+daemons register with it. The Manager's own questions are the exception (§ The
 Manager's own waits, below).
 
 Before this decision, the timing mode
@@ -1571,8 +1571,9 @@ was given, and so it does not schedule evaluations.
     Manager.
   - **The Manager's own waits** (operator decision, 2026-11-12). The
     canonical Manager session and its forks park like any session, so their
-    questions and ended turns would become inbox items too. The rule that "the
-    scheduler skips no session" (above) does not reach them.
+    questions, and a fork's ended turns, become inbox items too; whether the
+    canonical session's ended turns do is open (below). The rule that "the
+    scheduler skips no session" (above) does not reach their questions.
     - **Every item is evaluated from the baseline.** The baseline is the
       canonical session. An evaluation always runs in a fork of the
       baseline, never in the fork in which a question was raised.
@@ -1580,43 +1581,104 @@ was given, and so it does not schedule evaluations.
       canonical session or one of its forks raises is shown in the
       operator's inbox and is **not auto-answered** by default. The
       scheduler does not evaluate it.
-    - ☐ Proposed, for the operator: **the Manager's ended turns make no
-      inbox item.** A fork ends its turn when it replies to an evaluation,
-      and the canonical session ends its turn after each monitor delta it
-      absorbs; neither waits on the operator, and evaluating them would loop
-      the scheduler on its own replies. A question a Manager session raises
-      is an item as above; its ended turns are not.
+    - **A Manager fork's ended turn is an inbox item like any other's**
+      (operator decision, 2026-11-12, rejecting inbox5's proposal that the
+      Manager's ended turns make no item). It is shown in the inbox and,
+      read as "like any other's", evaluated as any session's ended turn is.
+      - **An evaluation fork leaves no ended turn.** The scheduler reads
+        the decision from an evaluation fork's reply and discards the fork
+        (the execution model above, operator decision of 2026-11-11), and
+        it discards one whose reply carries no decision it can read too,
+        as an evaluation that did not decide. Were an evaluation fork's
+        reply an item, its evaluation would run in a new fork whose reply
+        would be an item again. The forks whose ended turns are items are
+        the Manager's other forks, such as a conversation with the
+        operator (FM-AREQ25).
+      - ☐ Proposed, for the operator: **a fork that defers with questions
+        is kept until they are answered.** An evaluation that asks the
+        operator (below) ends as a deferral, but its questions are its
+        fork's waits, and discarding the fork would withdraw them. So such
+        a fork is not discarded until the last of its questions is
+        answered: it stays parked on them, holds no claim, and is
+        discarded when the original item is planned again.
+      - ☐ Open, for the operator: **the canonical session's ended turns.**
+        The ruling names forks. The canonical session ends its turn after
+        each monitor delta it absorbs, so were each one an item, every
+        delta would put one in the inbox.
     - **Opt-in experiment: the baseline answers a fork's question.** The
       key `manager.self-answer` (default `false`;
       [Configuration.md → `[manager]` Section](Configuration.md#manager-section))
       lets the baseline auto-answer a question raised by a Manager fork, as
       it evaluates any other session's item. It never applies to a question
       the canonical session raises itself, which has no baseline to answer
-      it. It is gated by how far the fork has diverged from the baseline; a
-      fork past the threshold has its question go to the operator as above.
-      - ☐ Proposed, for the operator: **the divergence measure** is the
-        context the fork has added since its fork point (its own turns and
-        tool output, in tokens), as a share of the baseline's context at
-        that point. The scheduler reads both from the sessions' token
-        counts, which every supported agent reports.
-      - ☐ Proposed, for the operator: **the threshold** is **10%**. A fork
-        at or below it may be answered by the baseline; above it the
-        question goes to the operator. An evaluation fork answers within
-        a turn or two, so a fork within 10% has done about one exchange;
-        one that has worked through several has context the baseline cannot
-        see, and its question is better put to the operator.
+      it. It is gated by the number of journal entries written since the
+      fork (the operator first described the gate as "how far the fork has
+      diverged from the baseline"); a question the gate does not admit goes
+      to the operator as above.
+      - **The divergence measure is a count of journal entries** (operator
+        decision, 2026-11-12, replacing inbox5's proposed share of tokens):
+        the number of
+        [Manager Journal](#fm-areq22-unified-three-part-manager-context-workspace-index-manager-behavior-files-manager-journal)
+        entries written since the fork was made. The threshold is a
+        setting, `manager.self-answer-journal-entries`
+        ([Configuration.md → `[manager]` Section](Configuration.md#manager-section)).
+        The value `0` answers every fork question, even when no entry has
+        been written since the fork; it is the value of the operator's own
+        experiment, which the recorded task in the operator's dotfiles that
+        enables `manager.self-answer` also sets.
+        - ☐ Open, for the operator: **what a value above `0` means.** The
+          ruling fixes `0` as "always answer, even with no new entries",
+          which reads the threshold as a minimum: the baseline answers once
+          at least that many entries have been written since the fork, and
+          a question asked before that goes to the operator. The opposite
+          reading, a maximum past which the fork has drifted too far, would
+          need `0` to mean "no limit". The gate is not built until the
+          operator rules on this and on the self-answer's boundary and
+          timing (below).
+        - ☐ Open, for the operator: **whose entries count.** The Manager's
+          forks write journal entries too (FM-AREQ25), so "entries written
+          since the fork" may count only the baseline's, or every writer's,
+          the asking fork's own included.
+        - ☐ Proposed, for the operator: the key's name, and the default
+          `0`, the one value
+          the operator has chosen. It matters only once
+          `manager.self-answer` is enabled.
       - **Every self-answer is recorded with its divergence measure**:
         the question, the fork, the measure and the threshold in force, and
         the answer delivered. The operator's reason: so that the policy's
         performance can be judged over real tasks.
-      - ☐ Proposed, for the operator: **the boundary and timing of a
-        self-answer.** A Manager fork has no stored `--auto-answer` set, so
-        under "Which boundary" below it could only be told to continue. A
-        self-answer is evaluated under the boundary `questions` (it may
-        answer the question, and nothing else: no permission gate, no
-        product decision) and is evaluated at once, under `earliest`
-        timing with no autonomy curve, since the fork waits within a
-        running evaluation.
+      - **The boundary and timing of a self-answer are open.** The operator
+        did not approve inbox5's proposal, that a self-answer may only
+        answer the question and runs at once (2026-11-12), and asked for
+        alternatives. Until the operator chooses, no self-answer is built.
+        A Manager fork has no stored `--auto-answer` set, so under "Which
+        boundary" below it could only be told to continue.
+        - ☐ Open, for the operator: **what a self-answer may do.**
+          1. Act within the boundary of the item the fork is evaluating:
+             the original session's stored `--auto-answer` set. The fork
+             asks while working on that item, so the baseline answers with
+             the authority the operator gave for it.
+          2. Do anything an evaluation may do, including reframing the
+             question for the operator or asking further questions
+             (§ An evaluation that asks the operator): the baseline treats
+             the fork as it treats any session under `all`.
+          3. Act within a set of its own, `manager.self-answer-boundary`,
+             in the `--auto-answer` syntax.
+        - ☐ Open, for the operator: **when it runs.**
+          1. On the timing mode and acting point of the item the fork is
+             evaluating.
+          2. On a timing mode of its own, `manager.self-answer-timing`.
+          3. When the fork's question is raised.
+        - Two constraints apply to every choice. An evaluation fork does
+          not wait for an answer: one that asks ends as a deferral, and the
+          answers resume the original item in a new fork of the baseline
+          (§ An evaluation that asks the operator). A self-answer to an
+          evaluation fork's question therefore resumes the original item as
+          the operator's answer would, and any of the three timings works
+          for it. A fork that is not evaluating an item, such as a draft
+          answer or a distillation, may instead wait in place, and has no
+          original item: options 1 of both lists need a fallback for it,
+          and an answer to it is useful only while that fork still runs.
 - **What holds an item: viewer heartbeats** (operator decision, 2026-11-10).
   Every surface that shows an item to the operator sends the server a short-lived
   "viewing" heartbeat for the item's session while it shows it: the WebUI task
@@ -1646,7 +1708,10 @@ These points the decisions above leave to the implementation:
   Manager: a Manager session it can start or continue (the configuration of
   "The Manager is a regular session" above). Without one nothing can decide,
   so nothing is scheduled. A test may install an in-process stand-in for the
-  session (`ManagerEvaluationSlot`).
+  session (`ManagerEvaluationSlot`). Until the Manager session is wired, a
+  server whose `manager.agent` resolves has no Manager either, and reports
+  `manager_session_unavailable`
+  ([API.md → Manager Status](REST-Service/API.md#manager-status)).
 - **Which boundary.** A task's Manager settings (`CreateTaskRequest.manager`:
   its `--auto-answer` set and `--auto-answer-timing`) are stored with its
   session, so they apply after a restart too. A session with no stored set
@@ -1656,9 +1721,11 @@ These points the decisions above leave to the implementation:
   engine a session ran under. A session with no stored timing mode is
   evaluated as `elapsed`.
 - **What it does not evaluate.** A login request is never evaluated: the
-  Manager cannot log in for the operator. Nor is a wait of the Manager's own
-  sessions, except a fork's question under `manager.self-answer` (§ The
-  Manager's own waits). An item that turns out to be one
+  Manager cannot log in for the operator. Nor is a question of the Manager's
+  own sessions, except a fork's question under `manager.self-answer` (§ The
+  Manager's own waits); a Manager fork's ended turn is evaluated, and the
+  canonical session's ended turns are ☐ Open (§ The Manager's own waits).
+  An item that turns out to be one
   (a wait refines in place, keeping its id) loses its timer.
 - **Delivering to the same wait.** Just before it delivers, the scheduler
   checks again that the operator has not opened the item, and that the
@@ -1680,8 +1747,8 @@ These points the decisions above leave to the implementation:
   retries the item as an evaluation that does not decide (above), so a stalled
   fork neither holds the item past its claim nor delivers a decision after
   the claim lapsed.
-- ☐ Proposed, for the operator: **an evaluation that asks the operator.**
-  The evaluation prompt lets the Manager reframe the question for the
+- **An evaluation that asks the operator** (operator decision, 2026-11-12,
+  approving this proposal). The evaluation prompt lets the Manager reframe the question for the
   operator or ask further questions, and then answer the original session
   with the operator's input
   ([Manager-Agent-Invocations.md → The evaluation prompt](Manager-Agent-Invocations.md#the-evaluation-prompt)).
