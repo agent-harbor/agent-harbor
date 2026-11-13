@@ -286,7 +286,9 @@
     - Claude Code offers tool search to a non-Anthropic endpoint only with =ENABLE_TOOL_SEARCH=true= (the lab sets it).
     - On 2.1.312 the stand-in's shapes hold: Agent =toolUseResult= has =isAsync=, =status: async_launched=, =agentId=, =description= (plus =resolvedModel=, =prompt=, =outputFile=, =canContinueAgent=, =canReadOutputFile=); Bash has =backgroundTaskId=, =stdout=, =stderr=, =interrupted=; Monitor has =taskId=, =timeoutMs=, =persistent=; each end is a queue =enqueue= of a =<task-notification>= with =<task-id>= and =<status>=, then a =dequeue=; a Monitor event carries no =<status>=.
     - Claude Code writes some records a second time (same =uuid=, no =toolUseResult=); the lab reads each once, as the recorder does.
-    Next: get the lab green on 2.1.312 (the ledger replay assertions), decide the dev shell's claude version, then change the Claude Code declaration's =sub_agent_report= to the task ledger (Live-Upgrades.md, crates/ah-agent-activity/src/declaration.rs) with its version probe.
+    Decided (manager, 2026-11-13): bump the agent-harbor dev shell's claude-code from 2.1.300 to 2.1.312, the version the fleet runs, in its own commit with the lock and hash updates it needs, and confirm =nix develop= still builds.
+    Next, in this order: that bump; the lab (branch =wip/ni-m5-lab=, b1ce6b640) green on 2.1.312, its ledger replay included; the Claude Code declaration's =sub_agent_report= switched to the task ledger (Live-Upgrades.md, crates/ah-agent-activity/src/declaration.rs) with its version probe; a revert check, a reviewer, and a push to =agents=.
+    The NI-M8 mechanism (each recording pinned to its own agent process; a contended lease joins for Claude Code and degrades without a session map) has been taken to the operator for confirmation (manager, 2026-11-13).
 
 *** Verification
     - test_name: test_ni_m5_real_claude_background_agent_lab
