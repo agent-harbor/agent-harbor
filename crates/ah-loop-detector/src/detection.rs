@@ -57,7 +57,9 @@
 
 use crate::history::{ActionHistory, AgentAction, TestResult};
 use crate::patterns::LoopPattern;
-use crate::similarity::{DEFAULT_SIMILARITY_THRESHOLD, commands_are_same_with_threshold};
+use crate::similarity::{
+    DEFAULT_SIMILARITY_THRESHOLD, normalized_chars, normalized_chars_are_same,
+};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -366,12 +368,20 @@ impl LoopDetector {
             return None;
         }
 
-        // Count consecutive similar commands from the end
+        // Count consecutive similar commands from the end. Every command is
+        // compared against the same `last`, so it is normalized once here
+        // rather than again on each pair: for the pasted scripts this guards
+        // against that is nearly all of the work (`normalized_chars`).
         let last = commands.last()?;
+        let last_chars = normalized_chars(last);
         let mut count = 1;
 
         for cmd in commands.iter().rev().skip(1) {
-            if commands_are_same_with_threshold(cmd, last, self.config.similarity_threshold) {
+            if normalized_chars_are_same(
+                &normalized_chars(cmd),
+                &last_chars,
+                self.config.similarity_threshold,
+            ) {
                 count += 1;
             } else {
                 break;
@@ -480,8 +490,14 @@ impl LoopDetector {
         let cmd_a = commands[len - 2];
         let cmd_b = commands[len - 1];
 
+        // The pattern's own two commands are compared against every earlier
+        // pair, so they are normalized once here (as `detect_command_loop`
+        // normalizes its `last`).
+        let a_chars = normalized_chars(cmd_a);
+        let b_chars = normalized_chars(cmd_b);
+
         // Commands must be different
-        if commands_are_same_with_threshold(cmd_a, cmd_b, self.config.similarity_threshold) {
+        if normalized_chars_are_same(&a_chars, &b_chars, self.config.similarity_threshold) {
             return None;
         }
 
@@ -493,10 +509,16 @@ impl LoopDetector {
             let check_a = commands[pos - 2];
             let check_b = commands[pos - 1];
 
-            let a_matches =
-                commands_are_same_with_threshold(check_a, cmd_a, self.config.similarity_threshold);
-            let b_matches =
-                commands_are_same_with_threshold(check_b, cmd_b, self.config.similarity_threshold);
+            let a_matches = normalized_chars_are_same(
+                &normalized_chars(check_a),
+                &a_chars,
+                self.config.similarity_threshold,
+            );
+            let b_matches = normalized_chars_are_same(
+                &normalized_chars(check_b),
+                &b_chars,
+                self.config.similarity_threshold,
+            );
 
             if a_matches && b_matches {
                 cycles += 1;
@@ -793,8 +815,17 @@ mod tests {
             detector.detect().is_some(),
             "twenty reruns of one script are a loop"
         );
+        // What this bound discriminates, and why it is deliberately not
+        // tight: the unbounded `O(m*n)` distance it replaced cost 3.3 s for
+        // ONE pair of 30k characters (90a0fee791, release build), and this is
+        // nineteen pairs of 100k, so without the bound it would run for many
+        // minutes. The bounded path costs the length of the commands instead,
+        // around a second. A tight budget therefore separates nothing a
+        // generous one does not; it only adds sensitivity to how loaded the
+        // host is, and CI -- which runs twelve jobs at once -- measured
+        // 2.531 s against a 2 s budget (2026-11-13).
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
+            started.elapsed() < std::time::Duration::from_secs(30),
             "detect over 20 commands of {} bytes took {:?}",
             script.len(),
             started.elapsed()

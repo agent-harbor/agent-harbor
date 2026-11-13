@@ -311,9 +311,25 @@ pub fn commands_are_same(cmd1: &str, cmd2: &str) -> bool {
 /// `true` if similarity >= threshold, `false` otherwise.
 #[must_use]
 pub fn commands_are_same_with_threshold(cmd1: &str, cmd2: &str, threshold: f64) -> bool {
-    let normalized1: Vec<char> = normalize_command(cmd1).chars().collect();
-    let normalized2: Vec<char> = normalize_command(cmd2).chars().collect();
-    chars_are_similar(&normalized1, &normalized2, threshold)
+    normalized_chars_are_same(&normalized_chars(cmd1), &normalized_chars(cmd2), threshold)
+}
+
+/// [`normalize_command`] as the `char` slice the comparison itself works on.
+///
+/// Normalizing costs the length of the command, which an agent that pastes a
+/// 100 KB script makes significant: a caller that compares one command
+/// against many normalizes that one once with this and reuses the slice,
+/// instead of paying for it again on every pair.
+#[must_use]
+pub(crate) fn normalized_chars(command: &str) -> Vec<char> {
+    normalize_command(command).chars().collect()
+}
+
+/// [`commands_are_same_with_threshold`] for commands already put through
+/// [`normalized_chars`].
+#[must_use]
+pub(crate) fn normalized_chars_are_same(a: &[char], b: &[char], threshold: f64) -> bool {
+    chars_are_similar(a, b, threshold)
 }
 
 /// The most characters of two commands that may differ from each other, after
