@@ -2368,6 +2368,11 @@
             openssl.out
             libseccomp.dev
             libseccomp.lib
+            # alsa-sys needs alsa.pc: llm-api-proxy reaches ah-voice (cpal)
+            # through ah-server -> ah-rest-server since e5d11e52fab, as the
+            # ah-musl derivation above does.
+            alsa-lib.dev
+            alsa-lib.out
           ];
 
           PKG_CONFIG_ALL_STATIC = "1";
