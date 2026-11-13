@@ -9,7 +9,7 @@
 - Path Policy Compiler: `✓` ([`crates/ah-sandbox/src/path_policy_builder.rs`](../../crates/ah-sandbox/src/path_policy_builder.rs))
 - CLI Interface (`ah sandbox`): `✓` ([`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs), [`specs/CLI/sandbox.md`](../CLI/sandbox.md))
 - AgentHarborFS FSKit / Interpose Mounts: `✓` ([`crates/agentharborfs-fskit-host`](../../crates/agentharborfs-fskit-host))
-- Private temporary directory per launch (MACSB-AREQ1): `✓` for `ah <agent>` and Seatbelt approach 2 of `ah sandbox` ([`crates/ah-core/src/launch_temp_dir.rs`](../../crates/ah-core/src/launch_temp_dir.rs)); `☐` for the chroot approach (below)
+- Private temporary directory per launch (MACSB-AREQ1): `✓` for `ah <agent>` and both approaches of `ah sandbox` ([`crates/ah-core/src/launch_temp_dir.rs`](../../crates/ah-core/src/launch_temp_dir.rs); the chroot approach's placement is `launch_private_temp_dir` in [`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs))
 - Capture listener and model egress under the network-denied default (MACSB-AREQ2): `✓` for `ah <agent>` ([`crates/ah-sandbox-macos/src/lib.rs`](../../crates/ah-sandbox-macos/src/lib.rs) `loopback_allow_rules`, [`crates/ah-cli/src/agent/model_egress.rs`](../../crates/ah-cli/src/agent/model_egress.rs)); `ah sandbox` keeps the plain `(deny network*)`
 
 ---
@@ -20,9 +20,10 @@ Namespace `MACSB`.
 
 ### MACSB-AREQ1: Each sandboxed launch has a private temporary directory `[status:approved]`
 
-✓ Implemented for `ah <agent>` and for Seatbelt approach 2 of `ah sandbox`;
-☐ not yet for the chroot approach (approach 1). Operator decision of
-2026-11-11, taking option (b) of "Decision needed (2026-11-08)", item 2, in
+✓ Implemented for `ah <agent>` and for both approaches of `ah sandbox`
+(Seatbelt approach 2, and the chroot approach 1 since 2026-11-13). Operator
+decision of 2026-11-11, taking option (b) of "Decision needed (2026-11-08)",
+item 2, in
 `issues/2026-10-22-on-macos-a-default-sandboxed-ah-claude-fails-with-eperm-and-the-event-monitor-cannot-read-its-session.org`.
 
 Under the macOS default sandbox (`ah <agent>` and `ah sandbox`, Seatbelt
@@ -78,16 +79,25 @@ How it is implemented
   before the workload starts removes it too. Only a launcher that is itself
   killed leaves its directory behind, in the user's temporary root, which
   macOS cleans periodically.
+- **Under the chroot approach** (approach 1 of `ah sandbox`, the root
+  daemon's `chroot(2)`), a chrooted workload sees only what the chroot root
+  holds, so the directory is made in that root's own `tmp/` (the launch's
+  staging root, `/tmp/ah-sandbox-chroot/sandbox-<pid>/tmp/`, which no other
+  launch's chroot contains): a new `0700` directory owned by this user, under
+  a `tmp/` that must be this user's or root's. The workload the daemon starts
+  in the chroot is told its path there, `/tmp/ah-launch-…`; a launch the
+  local launcher runs instead (the daemon is unavailable and this process
+  cannot `chroot`) is told the host path. The profile grants both. The
+  launcher removes the directory when the command ends, except when it
+  `exec`s the command in a chroot of its own (the CLI itself running as
+  root), where the directory stays in the staging root.
 
 What it does not do: the profile still grants writes to the shared system
 temporary roots (`/tmp`, `/private/tmp`, `/var/folders`) and reads of `/`, so
 another sandboxed launch of the same user that looks for the directory can
 list and write it; the directory is private against other users, against
 every launch that uses its own `TMPDIR`, and from the launcher's own
-`TMPDIR`. Narrowing those grants is a separate change to §5.1. The chroot
-approach of `ah sandbox` (approach 1, the root daemon) still creates
-`.ah-tmp-<pid>` in the working directory, or in the AgentHarborFS backstore
-under the interpose transport, which its chroot mirrors.
+`TMPDIR`. Narrowing those grants is a separate change to §5.1.
 
 ### MACSB-AREQ2: The network-denied default mirrors Linux's model egress allowance `[status:approved]`
 
