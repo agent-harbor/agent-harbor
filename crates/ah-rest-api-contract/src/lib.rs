@@ -192,6 +192,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionAwaitingInputKindEvent,
             SessionActivityObservationEvent,
             SessionGitCommitAttributedEvent, SessionGitCommitPatchIdEvent,
+            SessionGitCommitMessageDigestEvent,
             SessionPullRequestAttributedEvent,
             SessionRepoInventorySampleEvent,
             SessionDeepResearchCompletedEvent,

@@ -138,13 +138,43 @@ fn commit_patch_ids<'e>(
         .collect()
 }
 
+/// The message digests `session_id`'s `SessionGitCommitMessageDigest`
+/// events give its commits, by repository fingerprint and commit id, under
+/// the validation [`commit_patch_ids`] applies. A commit with no such event
+/// (an empty message, or a producer that predates message digests) has
+/// none.
+fn commit_message_digests<'e>(
+    session_id: &str,
+    events: &'e [SessionEvent],
+) -> HashMap<(&'e [u8], &'e [u8]), &'e [u8]> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::SessionGitCommitMessageDigest(e)
+                if e.session_id == session_id.as_bytes()
+                    && is_fingerprint(&e.repo_fingerprint)
+                    && is_object_id(&e.commit_sha)
+                    && is_fingerprint(&e.message_digest_sha256) =>
+            {
+                Some((
+                    (e.repo_fingerprint.as_slice(), e.commit_sha.as_slice()),
+                    e.message_digest_sha256.as_slice(),
+                ))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// Extract from `session_id`'s recorded events what the per-user ledger
 /// records (`specs/Public-Telemetry-Badges.md` § "Commit & PR Deduplication
 /// Ledger"), under exactly the validation [`GitThroughputDerivation`]
 /// applies: frames attributed to another session, or carrying anything but a
-/// digest where a fingerprint, object id or patch id belongs, are dropped.
+/// digest where a fingerprint, object id, patch id or message digest
+/// belongs, are dropped.
 pub fn ledger_observations(session_id: &str, events: &[SessionEvent]) -> BadgeObservations {
     let patch_ids = commit_patch_ids(session_id, events);
+    let message_digests = commit_message_digests(session_id, events);
     let mut observations = BadgeObservations::default();
     for event in events {
         match event {
@@ -157,6 +187,9 @@ pub fn ledger_observations(session_id: &str, events: &[SessionEvent]) -> BadgeOb
                     patch_id_sha256: patch_ids
                         .get(&(e.repo_fingerprint.as_slice(), e.commit_sha.as_slice()))
                         .map(|patch_id| ascii(patch_id).to_string()),
+                    message_digest_sha256: message_digests
+                        .get(&(e.repo_fingerprint.as_slice(), e.commit_sha.as_slice()))
+                        .map(|digest| ascii(digest).to_string()),
                     lines_added: e.lines_added,
                     lines_removed: e.lines_removed,
                     doc_lines_delta: e.doc_lines_delta,

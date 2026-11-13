@@ -2,11 +2,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Public telemetry badge storage (`specs/Public-Telemetry-Badges.md`;
-//! migrations `20261105000100_telemetry_badges` and
-//! `20261107000400_telemetry_badge_orgs`): the settings store, the per-user
-//! deduplication ledger, the materialized rollup, the organization opt-out,
-//! the organization each ledger row is counted under, and the sessions a
-//! badge owner owns (the local owner of a single-user installation included).
+//! migrations `20261105000100_telemetry_badges`,
+//! `20261107000400_telemetry_badge_orgs` and
+//! `20261113000300_telemetry_badge_message_digest`): the settings store, the
+//! per-user deduplication ledger, the materialized rollup, the organization
+//! opt-out, the organization each ledger row is counted under, each row's
+//! message digest (and the message rule read over the stored rows), and the
+//! sessions a badge owner owns (the local owner of a single-user
+//! installation included).
 //!
 //! # Mocks
 //!
@@ -23,9 +26,9 @@ mod test_log;
 use std::path::Path;
 
 use ah_domain_types::telemetry_badge::{
-    BadgeCommitObservation, BadgeOrgExclusions, BadgePullRequestAction,
-    BadgePullRequestObservation, BadgePullRequestStatus, BadgeTheme, BadgeWindow,
-    TelemetryBadgeConfig,
+    BADGE_MESSAGE_MATCH_WINDOW_SECS, BadgeCommitObservation, BadgeOrgExclusions,
+    BadgePullRequestAction, BadgePullRequestObservation, BadgePullRequestStatus, BadgeTheme,
+    BadgeWindow, TelemetryBadgeConfig, fold_message_duplicates,
 };
 use ah_local_db::{
     BadgeLedgerStore, BadgeObserver, BadgeOrgSettingsStore, BadgeOwnedSession,
@@ -106,10 +109,19 @@ fn commit(
         project_fingerprint: hex('f'),
         commit_sha: sha(commit_sha),
         patch_id_sha256: patch.map(hex),
+        message_digest_sha256: None,
         lines_added: lines.0,
         lines_removed: lines.1,
         doc_lines_delta: -2,
         observed_at: at,
+    }
+}
+
+/// `observation` carrying the message digest `seed` stands for.
+fn with_message(observation: BadgeCommitObservation, seed: char) -> BadgeCommitObservation {
+    BadgeCommitObservation {
+        message_digest_sha256: Some(hex(seed)),
+        ..observation
     }
 }
 
@@ -393,6 +405,122 @@ async fn late_patch_id(log: &mut TestLog, db: &Database) {
         CommitLedgerOutcome::SameCommit
     );
     assert_eq!(ledger.commits(&alice).await.unwrap().len(), 2);
+}
+
+/// Message digests in the ledger (§ "Commit & PR Deduplication Ledger",
+/// "Commits without a patch id"): a row stores the digest it was first
+/// observed with, and a legacy row without one gains it when a later session
+/// re-observes the commit with one, through each of the ledger's paths (the
+/// same id, the same patch id, a merge into the patch holder); a known digest
+/// is never replaced. Over the stored rows, the message rule then counts a
+/// row without a patch id once with the row of the same message.
+async fn message_digests(log: &mut TestLog, db: &Database) {
+    let ledger = BadgeLedgerStore::new(db.pool());
+    let alice = user();
+    let day = 86_400;
+
+    // A legacy merge commit: no patch id, and no digest (recorded before
+    // either existed). Its re-creation by a rebase (`git rebase
+    // --rebase-merges`) has another id, no patch id either, and the digest of
+    // the same message. Until the legacy row learns its digest the two count
+    // twice.
+    let legacy = commit("s1", 'a', '1', None, (0, 0), 10 * day);
+    assert_eq!(
+        ledger.record_commit(&by(&alice), &legacy).await.unwrap(),
+        CommitLedgerOutcome::Counted
+    );
+    let rebased = with_message(commit("s2", 'a', '2', None, (0, 0), 12 * day), 'm');
+    assert_eq!(
+        ledger.record_commit(&by(&alice), &rebased).await.unwrap(),
+        CommitLedgerOutcome::Counted,
+        "no patch id: the ledger itself never matches it by change"
+    );
+    let rows = ledger.commits(&alice).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[0].message_digest_sha256, None,
+        "the legacy row has none"
+    );
+    assert_eq!(rows[1].message_digest_sha256, Some(hex('m')));
+    assert_eq!(
+        fold_message_duplicates(&rows).len(),
+        2,
+        "a row without a digest counts on its own"
+    );
+
+    // A later session re-observes the legacy commit with its digest (same
+    // user, repository and id): the row gains it, and the rule now counts the
+    // two once, at the earliest observation, with the earliest form's lines.
+    let reobserved = with_message(commit("s3", 'a', '1', None, (0, 0), 30 * day), 'm');
+    assert_eq!(
+        ledger.record_commit(&by(&alice), &reobserved).await.unwrap(),
+        CommitLedgerOutcome::SameCommit
+    );
+    let rows = ledger.commits(&alice).await.unwrap();
+    log.record(format!("message digest ledger: {rows:#?}"));
+    assert_eq!(rows.len(), 2, "the ledger keeps both rows");
+    assert!(rows.iter().all(|row| row.message_digest_sha256 == Some(hex('m'))));
+    let counted = fold_message_duplicates(&rows);
+    assert_eq!(counted.len(), 1, "one commit: {counted:#?}");
+    assert_eq!(
+        counted[0].commit_sha,
+        sha('1'),
+        "the earlier row absorbs the later"
+    );
+    assert_eq!(counted[0].first_observed_at, 10 * day);
+    assert_eq!(counted[0].last_observed_at, 30 * day);
+
+    // A known digest is never replaced by a later observation's.
+    let reworded = with_message(commit("s4", 'a', '1', None, (0, 0), 31 * day), 'x');
+    ledger.record_commit(&by(&alice), &reworded).await.unwrap();
+    let rows = ledger.commits(&alice).await.unwrap();
+    assert!(rows.iter().all(|row| row.message_digest_sha256 == Some(hex('m'))));
+
+    // The same patch id under a new id fills in the holder's missing digest.
+    let bob = user();
+    let first = commit("s5", 'b', '5', Some('p'), (4, 1), 100);
+    ledger.record_commit(&by(&bob), &first).await.unwrap();
+    let rebase = with_message(commit("s6", 'b', '6', Some('p'), (4, 1), 200), 'n');
+    assert_eq!(
+        ledger.record_commit(&by(&bob), &rebase).await.unwrap(),
+        CommitLedgerOutcome::SameChange
+    );
+    let rows = ledger.commits(&bob).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].message_digest_sha256, Some(hex('n')));
+
+    // A merge into the patch holder keeps the holder's digest, or takes the
+    // merged row's when the holder has none.
+    let carol = user();
+    let holder = commit("s7", 'c', '7', Some('q'), (2, 2), 300);
+    ledger.record_commit(&by(&carol), &holder).await.unwrap();
+    let unpatched = with_message(commit("s8", 'c', '8', None, (2, 2), 250), 'o');
+    ledger.record_commit(&by(&carol), &unpatched).await.unwrap();
+    let reobserved = commit("s9", 'c', '8', Some('q'), (2, 2), 400);
+    assert_eq!(
+        ledger.record_commit(&by(&carol), &reobserved).await.unwrap(),
+        CommitLedgerOutcome::SameChange
+    );
+    let rows = ledger.commits(&carol).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].message_digest_sha256, Some(hex('o')));
+
+    // Outside the window, the same message in the same repository is two
+    // commits; in another repository it is another commit.
+    let dave = user();
+    let window = BADGE_MESSAGE_MATCH_WINDOW_SECS;
+    for observation in [
+        with_message(commit("t1", 'd', '1', None, (1, 0), 1_000), 'w'),
+        with_message(
+            commit("t2", 'd', '2', None, (1, 0), 1_000 + window + 1),
+            'w',
+        ),
+        with_message(commit("t3", 'e', '3', None, (1, 0), 1_000), 'w'),
+    ] {
+        ledger.record_commit(&by(&dave), &observation).await.unwrap();
+    }
+    let rows = ledger.commits(&dave).await.unwrap();
+    assert_eq!(fold_message_duplicates(&rows).len(), 3);
 }
 
 /// The request ledger: opened then merged folds into one row; an update of a
@@ -834,6 +962,7 @@ async fn all(log: &mut TestLog, db: &Database) {
     settings(log, db).await;
     commit_ledger(log, db).await;
     late_patch_id(log, db).await;
+    message_digests(log, db).await;
     concurrent_commit_writers(log, db).await;
     request_ledger(log, db).await;
     owned_sessions(db).await;

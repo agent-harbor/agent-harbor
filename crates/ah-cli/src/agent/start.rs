@@ -315,7 +315,7 @@ pub(crate) fn reuse_inherited_drain_endpoint(
 /// A failure to bind is logged and leaves the binding as it was: the hook then
 /// keeps the direct database route, and the launch proceeds, because the
 /// agent's work is not the notification.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn bind_notification_drain_endpoint(
     binding: Option<ah_agents::notification_capability::HookBinding>,
 ) -> (
@@ -374,7 +374,7 @@ pub(crate) fn bind_notification_drain_endpoint(
 /// disagree about which queue they drain. A failure to bind is logged and leaves the spec on the
 /// database route: the launch proceeds, because the agent's work is not the
 /// notification.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn bind_proxy_note_drain_endpoint(
     spec: &mut ah_domain_types::proxy_note::ProxyNoteSpec,
 ) -> Option<crate::notification_drain::NotificationDrainEndpoint> {
@@ -413,7 +413,7 @@ pub(crate) fn bind_proxy_note_drain_endpoint(
 /// session, organization, database — is taken from the binding, as the note's
 /// spec takes it, so the note and the monitor's record cannot disagree about
 /// the queue. A failure to bind is logged and answered with `None`.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn bind_monitor_drain_endpoint(
     binding: &ah_agents::notification_capability::HookBinding,
 ) -> Option<crate::notification_drain::NotificationDrainEndpoint> {
@@ -535,6 +535,73 @@ pub(crate) fn notification_agent_type(agent: AgentSoftware) -> Option<ah_core::A
     AgentType::from_software(software).filter(|agent_type| *agent_type != AgentType::Cursor)
 }
 
+/// Why the `ah agent monitor` a bootstrap would start for `binding` could not
+/// read its session, when this process can tell it could not; `None` when it
+/// can, and when this process cannot tell
+/// (`specs/Agent-Notification-Channel.md` § "Proxy first-response monitor
+/// bootstrap", "The session resolves").
+///
+/// The bound command reads the session's record in the binding's database
+/// inside the binding's organization, as every in-session reader does
+/// ([`super::monitor::resolve_target`]), and a session it does not find there
+/// is refused. A bootstrap for such a session puts a monitor into the
+/// agent's conversation that fails at once, and the agent then reports the
+/// failure and re-arms it (issue
+/// `2026-10-22-on-macos-a-default-sandboxed-ah-claude-fails-with-eperm-and-the-event-monitor-cannot-read-its-session`:
+/// a recorded launch that registered no session row). So the same lookup is
+/// made here, before the bootstrap is armed: a database that does not exist,
+/// or one that holds no such session in that organization, declines it.
+///
+/// A database this process cannot read (one an enclosing sandbox hides, a
+/// read that fails) proves nothing, and leaves the bootstrap armed: the
+/// monitor may read through the endpoint its launch binds outside the
+/// sandbox.
+pub(crate) async fn bootstrapped_monitor_cannot_resolve(
+    binding: &ah_agents::notification_capability::HookBinding,
+) -> Option<String> {
+    use ah_notification_routing::{AgentSessionRecords as _, SqliteAgentSessionRecords};
+    let database = binding.database();
+    match std::fs::metadata(database) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Some(format!(
+                "there is no daemon database at {}",
+                database.display()
+            ));
+        }
+        Ok(metadata) if metadata.is_file() => {}
+        // Hidden here (a Linux sandbox's `/dev/null`, a Seatbelt deny), or
+        // unreadable for another reason.
+        _ => return None,
+    }
+    let org = binding.tenant().map_or_else(super::monitor::authenticated_org, str::to_string);
+    let unknown = |error: &dyn std::fmt::Display| {
+        tracing::debug!(
+            component = "ah-cli",
+            operation = "monitor_bootstrap",
+            session_id = binding.session_id(),
+            "could not check the session record before the monitor bootstrap; arming it: {error}"
+        );
+        None
+    };
+    let pool = match super::monitor::open_session_pool(database).await {
+        Ok(pool) => pool,
+        Err(error) => return unknown(&format!("{error:#}")),
+    };
+    let resolved = SqliteAgentSessionRecords::new(pool.clone())
+        .resolve_within_org(&org, binding.session_id())
+        .await;
+    pool.close().await;
+    match resolved {
+        Ok(Some(_)) => None,
+        Ok(None) => Some(format!(
+            "{} holds no session `{}` in organization `{org}`",
+            database.display(),
+            binding.session_id()
+        )),
+        Err(error) => unknown(&error),
+    }
+}
+
 /// The first-response `ah agent monitor` bootstrap for this launch (Agent
 /// Notification Channel M9, `native-stream`;
 /// `specs/Agent-Notification-Channel.md` § "Proxy first-response monitor
@@ -598,6 +665,17 @@ pub(crate) async fn monitor_bootstrap_for_launch(
         );
         return None;
     };
+    if let Some(reason) = bootstrapped_monitor_cannot_resolve(binding).await {
+        tracing::warn!(
+            component = "ah-cli",
+            operation = "monitor_bootstrap",
+            agent = executor.name(),
+            session_id = binding.session_id(),
+            "the session is not bootstrapped: the ah agent monitor it would start could not \
+             read it ({reason})"
+        );
+        return None;
+    }
     let version = match probed_version {
         Some(version) => version,
         None => probe_agent_version(executor, AGENT_VERSION_PROBE_TIMEOUT).await,
@@ -3776,6 +3854,23 @@ fn scrub_internal_env_vars() {
     for var in INTERNAL_ENV_VARS {
         std::env::remove_var(var);
     }
+}
+
+/// Run `resolve` against this process's environment as it is, then
+/// [`scrub_internal_env_vars`], and answer what `resolve` produced.
+///
+/// Whatever is derived from a scrubbed variable (`AH_HOME`,
+/// `AH_DAEMON_DB_PATH`) has to be resolved inside `resolve`: afterwards the
+/// variables are gone and the resolution would silently fall back to the
+/// defaults. Taking the resolution as an argument makes that ordering part of
+/// the call rather than of the order of two statements a later edit could
+/// separate or swap. The macOS sandbox arm's
+/// hidden Agent Harbor state is the case this exists for: resolved after the
+/// scrub, an isolated `AH_HOME`'s databases and keys would not be hidden.
+fn scrub_internal_env_vars_after<T>(resolve: impl FnOnce() -> T) -> T {
+    let resolved = resolve();
+    scrub_internal_env_vars();
+    resolved
 }
 
 /// Parent variables that are runtime inputs rather than build-shell state or
@@ -8633,14 +8728,16 @@ impl AgentStartArgs {
         //
         // The hook's drain advances a cursor in the daemon database, a write a
         // sandbox may deny the agent (the static Linux posture always does).
-        // So a launch that builds a Linux local sandbox — and spawns and
-        // waits on the agent, which keeps this process alive for the whole
-        // session — serves a drain endpoint scoped to exactly this session
-        // from outside the sandbox and binds the hook to it
+        // So a launch that builds a local sandbox — Linux's, or macOS's
+        // Seatbelt profile, which hides the daemon database (§5.2) — and
+        // spawns and waits on the agent, which keeps this process alive for
+        // the whole session, serves a drain endpoint scoped to exactly this
+        // session from outside the sandbox and binds the hook to it
         // (`crate::notification_drain`). It is bound here, before the hook is
         // installed, because its path is part of the install-time binding; the
-        // sandbox arm below carries its directory in, and it is dropped — the
-        // socket and its directory removed — when `run` returns. Every other
+        // sandbox arm below carries its directory in (Linux) or admits a
+        // connect to exactly its socket (macOS), and it is dropped — the
+        // socket and its directory removed — when the agent ends. Every other
         // arm `exec`s or does not sandbox, so its hook keeps the database
         // route the agent's own privileges allow.
         //
@@ -8680,7 +8777,7 @@ impl AgentStartArgs {
             Some(socket) => reuse_inherited_drain_endpoint(session_binding, socket),
             None => session_binding,
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let (session_binding, notification_drain_endpoint) = if inherited_drain_socket.is_none()
             && self.sandbox
             && self.sandbox_type == "local"
@@ -8810,9 +8907,9 @@ impl AgentStartArgs {
         // the daemon database, so its note claims events through a drain
         // endpoint outside: the one an enclosing `ah sandbox` handed down,
         // else one bound here.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let mut proxy_note_drain_endpoint = None;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let proxy_runs_in_local_sandbox = self.sandbox
             && self.sandbox_type == "local"
             && self.request_capture_should_wrap_agent(agent_software);
@@ -8827,7 +8924,7 @@ impl AgentStartArgs {
                 );
                 spec.endpoint = Some(socket.clone());
             } else {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 if proxy_runs_in_local_sandbox {
                     proxy_note_drain_endpoint = bind_proxy_note_drain_endpoint(spec);
                 }
@@ -8840,21 +8937,23 @@ impl AgentStartArgs {
         // every write how far it is about to deliver) to never deliver one
         // event twice or start a second monitor. So it records them through a
         // monitor drain endpoint bound outside the sandbox: the one an
-        // enclosing `ah sandbox` hands down, else, for this arm's own Linux
-        // local sandbox, one bound here. It reaches the monitor through the
+        // enclosing `ah sandbox` hands down, else, for this arm's own local
+        // sandbox (Linux, or macOS's Seatbelt profile), one bound here. It reaches the monitor through the
         // agent's environment. A session whose monitor would have neither
         // that route nor the database write gets no note: delivering it would
         // duplicate every event the monitor streams.
         //
         // Every sandbox also hides the daemon database from the agent
         // (`specs/Sensitive-Data-Sources.md` § "The sandbox removes every other
-        // path"), so the session's own monitor inside this arm's Linux local
-        // sandbox reads its queue through the same endpoint too: the arm binds
-        // one for every session it sandboxes, not only for one with a note.
-        #[cfg(target_os = "linux")]
+        // path"; on macOS `specs/Sandboxing/Local-Sandboxing-on-macOS.md`
+        // §5.2), so the session's own monitor inside this arm's local sandbox
+        // reads its queue through the same endpoint too: the arm binds one for
+        // every session it sandboxes, not only for one with a note.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let mut monitor_drain_endpoint = None;
-        let own_monitor_is_sandboxed =
-            cfg!(target_os = "linux") && self.sandbox && self.sandbox_type == "local";
+        let own_monitor_is_sandboxed = cfg!(any(target_os = "linux", target_os = "macos"))
+            && self.sandbox
+            && self.sandbox_type == "local";
         let monitor_socket = if self.proxy_note.is_some()
             || self.monitor_bootstrap.is_some()
             || tui_inject_armed
@@ -8862,7 +8961,7 @@ impl AgentStartArgs {
         {
             match inherited_monitor_socket.clone() {
                 Some(socket) => Some(socket),
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 None if self.sandbox && self.sandbox_type == "local" => {
                     monitor_drain_endpoint =
                         session_binding.as_ref().and_then(bind_monitor_drain_endpoint);
@@ -8888,11 +8987,13 @@ impl AgentStartArgs {
                     );
             }
             _ => {
-                // Only Linux's local sandbox is one this arm builds around
-                // the agent with the write denied; the other arms leave the
-                // agent this process's own access (`own_monitor_can_record`).
-                let agent_in_local_sandbox =
-                    cfg!(target_os = "linux") && self.sandbox && self.sandbox_type == "local";
+                // Only the local sandbox (Linux's, or macOS's Seatbelt
+                // profile) is one this arm builds around the agent with the
+                // database hidden; the other arms leave the agent this
+                // process's own access (`own_monitor_can_record`).
+                let agent_in_local_sandbox = cfg!(any(target_os = "linux", target_os = "macos"))
+                    && self.sandbox
+                    && self.sandbox_type == "local";
                 if let Some(spec) = self.proxy_note.as_ref() {
                     if !own_monitor_can_record(agent_in_local_sandbox, &spec.database).await {
                         tracing::warn!(
@@ -8905,7 +9006,7 @@ impl AgentStartArgs {
                              withheld: it would deliver every event the monitor streams"
                         );
                         self.proxy_note = None;
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
                         {
                             proxy_note_drain_endpoint = None;
                         }
@@ -9235,7 +9336,30 @@ impl AgentStartArgs {
             }
         }
 
-        scrub_internal_env_vars();
+        // §5.2 (specs/Sandboxing/Local-Sandboxing-on-macOS.md): Agent
+        // Harbor's own state, which the macOS sandbox arm below hides from the
+        // workload. Resolved from this process's `AH_HOME`,
+        // `AH_DAEMON_DB_PATH`, `HOME` and the session's database before the
+        // scrub removes the first two (`scrub_internal_env_vars_after`); the
+        // agent's managed `HOME` replaces the user's only in the agent's own
+        // environment.
+        #[cfg(target_os = "macos")]
+        let hidden_state_paths = scrub_internal_env_vars_after(|| {
+            if self.sandbox {
+                crate::sandbox::agent_harbor_hidden_state_paths(
+                    &session_binding
+                        .as_ref()
+                        .map(|binding| binding.database().to_path_buf())
+                        .into_iter()
+                        .chain(super::monitor::session_database_path().ok())
+                        .collect::<Vec<_>>(),
+                )
+            } else {
+                Vec::new()
+            }
+        });
+        #[cfg(not(target_os = "macos"))]
+        scrub_internal_env_vars_after(|| ());
         self.export_developer_cache_env();
 
         // If ACP with socket forwarding, use the special path
@@ -9515,6 +9639,40 @@ impl AgentStartArgs {
                     }
                     unix_socket_allow.push(socket);
                 }
+                // The notification channel's endpoints, bound outside the
+                // profile above (or handed down by an enclosing launcher for
+                // exactly this session): the hook's drain, the Active Proxy
+                // note's `proxy-inject` drain and the session's own monitor's.
+                // The profile hides the daemon database (§5.2), so these
+                // sockets are the only route the hook, the transparent-capture
+                // proxy and `ah agent monitor` inside have to the session's
+                // queue. Each is admitted by its exact path, as the Linux arm
+                // carries exactly each endpoint's private directory.
+                let notification_sockets: Vec<PathBuf> = [
+                    notification_drain_endpoint
+                        .as_ref()
+                        .map(|endpoint| endpoint.socket_path().to_path_buf())
+                        .or_else(|| inherited_drain_socket.clone()),
+                    proxy_note_drain_endpoint
+                        .as_ref()
+                        .map(|endpoint| endpoint.socket_path().to_path_buf())
+                        .or_else(|| inherited_proxy_drain_socket.clone()),
+                    monitor_socket.clone(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                for socket in notification_sockets {
+                    tracing::info!(
+                        socket = %socket.display(),
+                        "macOS sandbox: admitting a connect to a notification channel endpoint"
+                    );
+                    for form in crate::sandbox::seatbelt_path_forms(&socket) {
+                        if !unix_socket_allow.contains(&form) {
+                            unix_socket_allow.push(form);
+                        }
+                    }
+                }
 
                 // MACSB-AREQ2 (specs/Sandboxing/Local-Sandboxing-on-macOS.md):
                 // the network-denied profile still lets the workload connect
@@ -9637,6 +9795,22 @@ impl AgentStartArgs {
                     launcher_config =
                         launcher_config.deny_read(path.to_string_lossy().into_owned());
                 }
+                // §5.2: Agent Harbor's own state is hidden in every profile and
+                // cannot be un-hidden. Each rule denies reading and writing the
+                // path and pins its ancestors against renaming
+                // (`ah_sandbox_macos::SbplBuilder::deny_read_subpath`); a
+                // write grant nested strictly inside one (a capture output
+                // directory under `recordings/`) is re-allowed after the
+                // denies, and the agent's managed HOME under `AH_HOME/agents`
+                // is not inside any of them.
+                tracing::info!(
+                    count = hidden_state_paths.len(),
+                    "macOS sandbox: hiding Agent Harbor's own state (§5.2)"
+                );
+                for path in &hidden_state_paths {
+                    launcher_config =
+                        launcher_config.deny_read(path.to_string_lossy().into_owned());
+                }
                 // MACSB-AREQ2: the loopback carve-outs (ignored when the
                 // network is allowed).
                 for port in loopback_tcp_ports {
@@ -9705,6 +9879,12 @@ impl AgentStartArgs {
                 // the model or the supervisor through this launch after it.
                 drop(model_egress_relay);
                 drop(supervisor_notify_endpoint);
+                // `std::process::exit` below runs no destructors, so the
+                // notification channel's endpoints are closed (their sockets
+                // and private directories removed) here, with the agent.
+                drop(notification_drain_endpoint);
+                drop(proxy_note_drain_endpoint);
+                drop(monitor_drain_endpoint);
                 let tmp_path = private_tmp.path().to_path_buf();
                 if let Err(error) = private_tmp.remove() {
                     tracing::warn!(

@@ -648,6 +648,7 @@ ah-screen-activity = { path = "./crates/ah-screen-activity" }
 ah-screen-archive = { path = "./crates/ah-screen-archive" }
 ah-semantic-index = { path = "./crates/ah-semantic-index" }
 ah-server = { path = "./crates/ah-server" }
+ah-session-supervision = { path = "./crates/ah-session-supervision" }
 ah-snapshot-service = { path = "./crates/ah-snapshot-service" }
 ah-source-snapshot = { path = "./crates/ah-source-snapshot" }
 ah-ssh-bridge = { path = "./crates/ah-ssh-bridge" }

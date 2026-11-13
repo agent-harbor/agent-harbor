@@ -175,6 +175,12 @@ Serves APR-AREQ1, APR-AREQ2 and APR-AREQ4.
   description: With a 10-minute window, a granted step is announced in the inbox and runs only after the window; cancelling in the window stops it. With a window of 0 it runs at once and no inbox item appears, but the audit has it.
   file: crates/ah-rest-server/tests/approval_requests.rs
   status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E binary(approval_requests): 9 passed, 0 failed
+- test_name: approval_request_card_approve_edit_and_reject
+  description: The real useApprovalRequests hook and ApprovalRequestCard, against an in-memory stand-in for the approval routes that applies the routes' validation, auto-mount for a pending request and show its content, evidence, expiry and category; Approve, Edit and approve (the edited text is what the server records as approved, edited) and Reject with a reason (the reason is recorded) each reach the decision route with the right body and remove the card; a granted step can only be cancelled (withdraw); requests of other tasks or sessions are not shown. The view model and card tests cover the empty edit, the missing reason, a server refusal that keeps the card and the typed text, and a double submit.
+  file: webui/app/src/hooks/__tests__/useApprovalRequests.test.tsx
+  status: passing 2026-11-13; node .yarn/releases/yarn-4.13.0.cjs vitest run in webui/app (useApprovalRequests.test.tsx, ApprovalRequestCard.test.tsx): 15 passed, 0 failed; in webui/shared (approval-request-vm.test.ts): 11 passed, 0 failed; mutation shown: with the view model sending a plain approval in place of the edited text, the edit-and-approve test fails; restored, it passes
+  falsifying_mutation: Dropping editedText from the edit-and-approve decision makes this test fail.
+  note: the stand-in server is a test double, not the Rust routes; those are covered by approval_requests.rs. The client's routes, query and bodies and the TypeScript types are checked against the Rust contract by js-libs/rest-client/tests/approval-requests.test.ts (request line of the three wrappers; every field and enumeration compared with the schemas of public-repo/api/openapi.json, which does not list the approval paths, so the paths are checked against the routes in crates/ah-rest-server/src/server.rs by reading): 5 passed, 0 failed; mutation shown: renaming the decision route in the client fails it. No browser end-to-end run of the card against a live server was made.
 
 *** Notes
 - A grant limited to message templates covers only a message Agent Harbor
@@ -195,10 +201,21 @@ Serves APR-AREQ1, APR-AREQ2 and APR-AREQ4.
   SDK token or a JWT with the =agent= role is an agent's). A local server with
   REST authentication off sees no credential and takes the caller for the
   developer; see issues/2026-11-12-an-unauthenticated-local-server-cannot-tell-an-agent-from-the-person-on-the-approval-decision-route.org.
-- Not built here: a WebUI card for the approval item (the item kind, the REST
-  decision routes, the electron notification and the CLI label exist), and the
-  prepared live surface and vault payment method of APR-AREQ3 and APR-AREQ5
-  (AQ4).
+- The WebUI card for the approval item is the task-details
+  =ApprovalRequestCard= (=webui/shared/.../cards/ApprovalRequestCard.tsx=,
+  driven by =ApprovalRequestVM= and polled by =useApprovalRequests=). The
+  inbox item carries only a summary, so the hook loads the full request from
+  =GET /approval-requests?status=pending= and keeps those of the focused task
+  or session. It shows the step's text, counterparty, details, amount, the
+  evidence, the expiry countdown and the required category, and offers
+  approve, edit-and-approve (a step with text only) and reject (reason
+  required), each a POST to the decision route; a granted step in its cancel
+  window shows when it runs and a Cancel step action (the withdraw route). A
+  server refusal (a missing grant, a request no longer pending) is shown on
+  the card, which stays. The electron notification and the CLI label for the
+  item kind already existed.
+- Not built here: the prepared live surface and vault payment method of
+  APR-AREQ3 and APR-AREQ5 (AQ4).
 - The cancel window runs on the server's clock: a read of the request settles
   a due step at once, and the 30-second sweep settles the rest.
 

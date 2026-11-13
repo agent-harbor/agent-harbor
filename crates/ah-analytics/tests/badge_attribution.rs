@@ -111,7 +111,8 @@ fn recorded(events: &[SessionEvent]) -> Vec<SessionEvent> {
 }
 
 /// The `SessionGitCommitAttributed` events among `events`, without the
-/// `SessionGitCommitPatchId` events that follow them.
+/// `SessionGitCommitPatchId` and `SessionGitCommitMessageDigest` events that
+/// follow them.
 fn commit_events(events: &[SessionEvent]) -> Vec<SessionEvent> {
     events
         .iter()
@@ -169,7 +170,8 @@ fn test_session_git_commit_and_pr_attribution_derivations() {
         1_700_100_300,
     )
     .expect("finalize");
-    // Each commit, then its patch id in an event of its own (LU-AREQ7).
+    // Each commit, then its patch id and its message digest, each in an
+    // event of its own (LU-AREQ7).
     let commits = commit_events(&finalized);
     assert_eq!(
         commits.len(),
@@ -178,8 +180,8 @@ fn test_session_git_commit_and_pr_attribution_derivations() {
     );
     assert_eq!(
         finalized.len(),
-        4,
-        "each commit has a patch id: {finalized:?}"
+        6,
+        "each commit has a patch id and a message digest: {finalized:?}"
     );
     let fingerprints = RepoFingerprints::of(&repo, None).expect("fingerprints");
 

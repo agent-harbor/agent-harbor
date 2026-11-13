@@ -1003,6 +1003,7 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionRepoInventorySample(_) => "session_repo_inventory_sample",
         SessionEvent::SessionDeepResearchCompleted(_) => "session_deep_research_completed",
         SessionEvent::SessionGitCommitPatchId(_) => "session_git_commit_patch_id",
+        SessionEvent::SessionGitCommitMessageDigest(_) => "session_git_commit_message_digest",
         SessionEvent::AgentCacheReport(_) => "agent_cache_report",
         SessionEvent::LlmUsage(_) => "llm_usage",
         SessionEvent::AgentSessionReport(_) => "agent_session_report",
@@ -6263,26 +6264,60 @@ impl TaskExecutor {
         }
 
         self.side_effects.record(crate::side_effects::SideEffect::ScriptExecution);
-        let handle = self
-            .agent_executor
-            .spawn_agent_process_with_env_scrubbed(
-                session_id,
-                &agent_type,
-                &launch_model, // Use the model from agent config, normalized for OpenCode REST providers
-                &launch_prompt,
-                working_copy_mode, // Use configured working copy mode
-                Some(&std::path::PathBuf::from(
-                    &internal_session.session.workspace.mount_path,
-                )),
-                None, // snapshot_id: not needed, workspace is pre-provisioned
-                Some(tm_socket),
-                Some(session_socket_path),
-                env_vars,
-                env_remove,
-                extra_cli_args, // Pass sandbox and ACP configuration as CLI args
-                true,           // headless: REST API execution has no terminal
-            )
-            .await?;
+        // The only start of the agent launcher: the redacted launch capsule is
+        // committed and the one-shot launch fence consumed before the process
+        // exists (`managed_launch`, Agent Session Supervision SS-1).
+        let task_id = self.session_task_id(&internal_session.session).await.ok().flatten();
+        let managed = managed_launch::ManagedSpawn {
+            session: &internal_session.session,
+            task_id,
+            agent_type: &agent_type,
+            model: &launch_model, // The model from agent config, normalized for OpenCode REST providers
+            prompt: &launch_prompt,
+            working_copy_mode, // Use configured working copy mode
+            workspace: std::path::PathBuf::from(&internal_session.session.workspace.mount_path),
+            task_manager_socket: tm_socket,
+            session_socket: session_socket_path,
+            env_vars,
+            env_remove,
+            extra_cli_args, // Pass sandbox and ACP configuration as CLI args
+            headless: true, // REST API execution has no terminal
+        };
+        let handle = match self.spawn_managed_agent(managed).await {
+            Ok(handle) => handle,
+            Err(managed_launch::ManagedSpawnError::Refused(error)) => {
+                // Nothing was started: the session fails with the reason on its
+                // own record, as every other refused launch does.
+                let error = error.context(format!(
+                    "refusing to launch session {session_id}: its supervision obligation \
+                     could not be committed"
+                ));
+                error!("{error:#}");
+                let _ = self
+                    .session_store
+                    .add_session_event(
+                        session_id,
+                        SessionEvent::error(
+                            format!("{error:#}"),
+                            chrono::Utc::now().timestamp_millis() as u64,
+                        ),
+                    )
+                    .await;
+                drop(held);
+                self.fail_task_start_after_workspace_error(
+                    session_id,
+                    &mut internal_session,
+                    &working_copy_mode_str,
+                    false,
+                    &error,
+                )
+                .await?;
+                return Err(error);
+            }
+            // Whether a process exists is ambiguous until reconciled; the
+            // consumed fence stays outstanding and nothing launches again.
+            Err(managed_launch::ManagedSpawnError::Ambiguous(error)) => return Err(error),
+        };
 
         // Store the running task handle
         self.running_tasks.write().await.insert(session_id.to_string(), handle);
@@ -11771,6 +11806,8 @@ fn starting_point_filesystem_snapshot_reference(
         content_id: selected_artifact_id.unwrap_or_default().to_string(),
     }
 }
+
+mod managed_launch;
 
 #[cfg(test)]
 mod tests;

@@ -18,8 +18,21 @@
  * - `read-only`: only requests with a safe method (RFC 9110 §9.2.1:
  *   https://www.rfc-editor.org/rfc/rfc9110#section-9.2.1) are allowed. A
  *   search form submitted with GET is a read and is allowed; a POST form,
- *   a POST fetch, a beacon, PUT/PATCH/DELETE are refused.
+ *   a POST fetch, a beacon, PUT/PATCH/DELETE are refused. A WebSocket
+ *   (`ws:`/`wss:`) is refused too: its opening handshake is a GET
+ *   (RFC 6455 §4.1: https://www.rfc-editor.org/rfc/rfc6455#section-4.1),
+ *   but every message sent over the socket afterwards can change state, and
+ *   no method says which.
  * - `operator-only`: no request at all.
+ *
+ * Where the policy comes from: the host reads it itself from the profile's
+ * `metadata.json` ({@link loadProfileSitePolicy}) every time it opens an
+ * agent-driven session for a profile, so no caller can open a profile's
+ * pages without its modes (specs/Browser-Automation/Browser-Command.md
+ * § Site modes, "Which paths are bound"). {@link parseSiteModesConfig}
+ * accepts the operator's spellings, exactly as the Rust parser does;
+ * {@link parseSitePolicy} accepts only the normalized form `ah browser`
+ * also sends with `sessionOpen`.
  *
  * Matching (the same rules as the Rust matcher, kept identical by the shared
  * vectors in tests/fixtures/browser-site-modes/vectors.json): the request's
@@ -42,6 +55,10 @@
  *   to it, and a resolver or proxy may drop the stray dots). Such a request
  *   gets the policy's most restrictive mode: the matcher fails closed.
  */
+
+import { readFileSync, realpathSync } from 'fs';
+import { isIPv6 } from 'net';
+import { basename, dirname, join, resolve } from 'path';
 
 export type SiteMode = 'agent' | 'read-only' | 'operator-only';
 
@@ -133,7 +150,15 @@ function unmapIpv4MappedIpv6(host: string): string {
  */
 export function normalizedUrlHost(url: string): string | null {
   const hostname = networkHostname(url);
-  if (hostname === null) return null;
+  return hostname === null ? null : normalizeParsedHostname(hostname);
+}
+
+/**
+ * A hostname the URL parser produced, normalized as a rule or request host:
+ * one trailing dot removed, an IPv4-mapped IPv6 address as IPv4; `null` when
+ * a label is empty.
+ */
+function normalizeParsedHostname(hostname: string): string | null {
   const host = unmapIpv4MappedIpv6(hostname.endsWith('.') ? hostname.slice(0, -1) : hostname);
   if (host === '' || (!host.startsWith('[') && host.split('.').some(label => label === ''))) {
     return null;
@@ -239,6 +264,21 @@ export function siteModePermitsMethod(mode: SiteMode, method: string): boolean {
   return SAFE_METHODS.has(method.toUpperCase());
 }
 
+/** Whether `url` opens a WebSocket (`ws:` or `wss:`). */
+export function isWebSocketUrl(url: string): boolean {
+  return /^wss?:/i.test(url);
+}
+
+/**
+ * Whether `mode` lets an agent send `method` to `url`. Unlike
+ * {@link siteModePermitsMethod} this knows that a WebSocket can write over
+ * a GET handshake, so `read-only` refuses it (module documentation).
+ */
+export function siteModePermitsRequest(mode: SiteMode, method: string, url: string): boolean {
+  if (mode === 'read-only' && isWebSocketUrl(url)) return false;
+  return siteModePermitsMethod(mode, method);
+}
+
 /**
  * The refusal for a request, or `null` when the policy allows it. A missing
  * policy allows everything (the profile names no modes).
@@ -250,7 +290,7 @@ export function siteModeRefusal(
 ): SiteModeRefusal | null {
   if (policy === undefined) return null;
   const matched = siteModeForUrl(policy, url);
-  if (matched === null || siteModePermitsMethod(matched.mode, method)) return null;
+  if (matched === null || siteModePermitsRequest(matched.mode, method, url)) return null;
   return {
     url,
     method: method.toUpperCase(),
@@ -272,6 +312,233 @@ export function describeSiteModeRefusal(refusal: SiteModeRefusal): string {
   const what =
     refusal.mode === 'operator-only'
       ? 'agents may not load it'
-      : `agents may only read it (GET, HEAD), not send ${refusal.method}`;
+      : isWebSocketUrl(refusal.url)
+        ? 'agents may only read it, and a WebSocket can write'
+        : `agents may only read it (GET, HEAD), not send ${refusal.method}`;
   return `refused ${refusal.method} ${refusal.url}: ${scope}; ${what}`;
+}
+
+/** Two normalized policies are the same (same default, same rules in order). */
+export function sitePoliciesEqual(a: SitePolicy, b: SitePolicy): boolean {
+  return (
+    a.default === b.default &&
+    a.sites.length === b.sites.length &&
+    a.sites.every((rule, idx) => rule.site === b.sites[idx].site && rule.mode === b.sites[idx].mode)
+  );
+}
+
+// ============================================================================
+// The operator's configuration (`siteModes` in metadata.json)
+// ============================================================================
+
+/** The `metadata.json` key holding the per-site modes (`SITE_MODES_KEY` in Rust). */
+export const SITE_MODES_KEY = 'siteModes';
+
+/**
+ * Characters (with NUL, checked separately) the WHATWG host parser forbids in a host
+ * (https://url.spec.whatwg.org/#forbidden-host-code-point), which the URL
+ * parser would otherwise read as a delimiter (`@` as userinfo, a backslash
+ * as a path) or strip (tab, newline) instead of rejecting. `/ ? #` and `:`
+ * are handled before this check, with their own messages.
+ */
+const FORBIDDEN_HOST_CHARS = /[\t\n\r #/<>?@[\\\]^|]/;
+
+const MODE_LIST = SITE_MODES.join(', ');
+
+function parseConfigMode(value: unknown, label: string): SiteMode {
+  if (typeof value !== 'string') {
+    throw new SitePolicyError(`${label} must be a string, one of: ${MODE_LIST}`);
+  }
+  if (!isSiteMode(value)) {
+    throw new SitePolicyError(`${label} '${value}' is not one of: ${MODE_LIST}`);
+  }
+  return value;
+}
+
+/**
+ * Normalize one `site` entry as the operator wrote it (port of
+ * `normalize_site` in crates/agent-browser-profiles/src/site_modes.rs; the
+ * shared vectors' `policies` and `invalid_configs` keep the two identical).
+ * Throws {@link SitePolicyError} with the reason, without the entry's label.
+ */
+export function normalizeSiteEntry(raw: string): string {
+  const site = raw.trim();
+  if (site === '') {
+    throw new SitePolicyError('is empty');
+  }
+  if (site.includes('://') || /[/?#]/.test(site)) {
+    throw new SitePolicyError(
+      `'${site}' is not a URL: name the host only (for example \`shop.example\`)`,
+    );
+  }
+  if (site.includes('*')) {
+    throw new SitePolicyError(
+      `'${site}' contains a wildcard: a site always covers its subdomains, so name the domain itself (\`shop.example\`)`,
+    );
+  }
+  // A bare IPv6 address (`::1`) is accepted; the host parser takes only the
+  // bracketed form. A zone id (`fe80::1%en0`) is not an address the URL
+  // host parser accepts, so it falls through to the invalid-host error.
+  const candidate = isIPv6(site) && !site.includes('%') ? `[${site}]` : site;
+  const hasPort = candidate.startsWith('[')
+    ? (() => {
+        const close = candidate.indexOf(']');
+        return close !== -1 && close < candidate.length - 1;
+      })()
+    : candidate.includes(':');
+  if (hasPort) {
+    throw new SitePolicyError(
+      `'${site}' includes a port: a mode applies to the host on every port, so name the host only`,
+    );
+  }
+  const invalid = new SitePolicyError(`'${site}' is not a valid host`);
+  if (
+    !candidate.startsWith('[') &&
+    (FORBIDDEN_HOST_CHARS.test(candidate) || candidate.includes('\u0000'))
+  ) {
+    throw invalid;
+  }
+  let hostname: string;
+  try {
+    const parsed = new URL(`http://${candidate}/`);
+    if (parsed.username !== '' || parsed.password !== '' || parsed.port !== '') throw invalid;
+    hostname = parsed.hostname;
+  } catch {
+    throw invalid;
+  }
+  const host = normalizeParsedHostname(hostname);
+  if (host === null) {
+    throw new SitePolicyError(`'${site}' has an empty label`);
+  }
+  return host;
+}
+
+/**
+ * Parse the raw `siteModes` value of a profile's `metadata.json`, accepting
+ * the operator's spellings (port of `SitePolicy::from_config`). `undefined`
+ * (the key is absent) is the unrestricted policy. Throws
+ * {@link SitePolicyError} naming the bad entry.
+ */
+export function parseSiteModesConfig(raw: unknown): SitePolicy {
+  if (raw === undefined) {
+    return { default: 'agent', sites: [] };
+  }
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new SitePolicyError(`${SITE_MODES_KEY} must be an object`);
+  }
+  const obj = raw as Record<string, unknown>;
+  const defaultMode =
+    obj.default === undefined ? 'agent' : parseConfigMode(obj.default, `${SITE_MODES_KEY}.default`);
+  let entries: unknown[] = [];
+  if (obj.sites !== undefined) {
+    if (!Array.isArray(obj.sites)) {
+      throw new SitePolicyError(`${SITE_MODES_KEY}.sites must be an array`);
+    }
+    entries = obj.sites;
+  }
+  const sites: SiteModeRule[] = [];
+  entries.forEach((entry, idx) => {
+    const label = `${SITE_MODES_KEY}.sites[${idx}]`;
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+      throw new SitePolicyError(`${label} must be an object`);
+    }
+    const fields = entry as Record<string, unknown>;
+    if (fields.site === undefined) throw new SitePolicyError(`${label}.site is missing`);
+    if (typeof fields.site !== 'string')
+      throw new SitePolicyError(`${label}.site must be a string`);
+    let site: string;
+    try {
+      site = normalizeSiteEntry(fields.site);
+    } catch (error) {
+      throw new SitePolicyError(`${label}.site ${(error as Error).message}`);
+    }
+    if (fields.mode === undefined) throw new SitePolicyError(`${label}.mode is missing`);
+    const mode = parseConfigMode(fields.mode, `${label}.mode`);
+    const previous = sites.findIndex(rule => rule.site === site);
+    if (previous !== -1) {
+      throw new SitePolicyError(
+        `${label}.site '${site}' is a duplicate of ${SITE_MODES_KEY}.sites[${previous}]`,
+      );
+    }
+    sites.push({ site, mode });
+  });
+  return { default: defaultMode, sites };
+}
+
+/** The name of a profile's metadata file (`METADATA_FILE_NAME` in Rust). */
+export const PROFILE_METADATA_FILE = 'metadata.json';
+
+/**
+ * The per-site modes of the Agent Browser Profile at `profileRoot`, read
+ * from its `metadata.json`; `undefined` when the profile restricts nothing
+ * (no metadata file, no `siteModes`, or every mode `agent`).
+ *
+ * Fails closed: a metadata file that cannot be read or parsed, or a
+ * malformed `siteModes` block, throws {@link SitePolicyError}, so a typo
+ * never lifts a restriction.
+ */
+export function loadProfileSitePolicy(profileRoot: string): SitePolicy | undefined {
+  const path = join(profileRoot, PROFILE_METADATA_FILE);
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw new SitePolicyError(`${path} cannot be read: ${(error as Error).message}`);
+  }
+  let metadata: unknown;
+  try {
+    metadata = JSON.parse(text);
+  } catch {
+    throw new SitePolicyError(`${path} is not valid JSON`);
+  }
+  if (typeof metadata !== 'object' || metadata === null || Array.isArray(metadata)) {
+    throw new SitePolicyError(`${path} is not a JSON object`);
+  }
+  const record = metadata as Record<string, unknown>;
+  if (!Object.prototype.hasOwnProperty.call(record, SITE_MODES_KEY)) return undefined;
+  let policy: SitePolicy;
+  try {
+    policy = parseSiteModesConfig(record[SITE_MODES_KEY] ?? null);
+  } catch (error) {
+    throw new SitePolicyError(
+      `${path} has an invalid ${SITE_MODES_KEY} block: ${(error as Error).message}`,
+    );
+  }
+  return isUnrestrictedSitePolicy(policy) ? undefined : policy;
+}
+
+/**
+ * The profile directory owning a managed Chromium user-data directory
+ * (`<profile>/browsers/chromium`, the layout of
+ * specs/Agent-Browsers/Agent-Browser-Profiles.md), or `null` for any other
+ * directory (a throw-away profile). Used by the real-Chromium launches,
+ * which are given only that directory, to find the profile's site modes.
+ *
+ * The directory is identified by what it is on disk, not by how the caller
+ * spelled it, because a miss here lifts every restriction: an existing
+ * directory is resolved with `realpath(3)` (`realpathSync.native`), which
+ * follows a symlink to the managed directory and, on a case-insensitive
+ * file system (the macOS default), returns the on-disk case of
+ * `<profile>/Browsers/Chromium`. The two names are then compared without
+ * case, so on a case-sensitive file system a look-alike directory is
+ * treated as a profile's (fail closed: its parent's modes apply, and a
+ * parent without metadata restricts nothing).
+ * https://nodejs.org/api/fs.html#fsrealpathsyncnativepath-options
+ */
+export function profileRootOfManagedChromiumDir(userDataDir: string): string | null {
+  let chromium = resolve(userDataDir);
+  try {
+    chromium = realpathSync.native(chromium);
+  } catch {
+    // Not there (yet): nothing to follow, the spelling is all there is.
+  }
+  const browsers = dirname(chromium);
+  if (
+    basename(chromium).toLowerCase() !== 'chromium' ||
+    basename(browsers).toLowerCase() !== 'browsers'
+  ) {
+    return null;
+  }
+  return dirname(browsers);
 }

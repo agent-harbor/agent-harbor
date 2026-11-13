@@ -21,8 +21,9 @@ use ah_analytics::{
 };
 use ah_badge_attribution::{Inventory, inventory_event};
 use ah_domain_types::telemetry_badge::{
-    BadgeLedgerCommit, BadgeLedgerPullRequest, BadgePullRequestStatus, BadgeWindow,
-    SECONDS_PER_DAY, TelemetryBadgeConfig, TelemetryBadgeVisibility,
+    BADGE_MESSAGE_MATCH_WINDOW_SECS, BadgeLedgerCommit, BadgeLedgerPullRequest,
+    BadgePullRequestStatus, BadgeWindow, SECONDS_PER_DAY, TelemetryBadgeConfig,
+    TelemetryBadgeVisibility,
 };
 use ah_rest_api_contract::{
     DeepResearchProvider, SessionEvent, SessionLlmRequestEvent, TokenUsage, TokenUsageSource,
@@ -70,12 +71,26 @@ fn ledger_commit(repo: char, id: char, lines: (u64, u64), at: u64) -> BadgeLedge
         project_fingerprint: fingerprint('p'),
         commit_sha: std::iter::repeat_n(id, 40).collect(),
         patch_id_sha256: None,
+        message_digest_sha256: None,
         first_session_id: "s".to_string(),
         first_observed_at: at,
         last_observed_at: at,
         lines_added: lines.0,
         lines_removed: lines.1,
         doc_lines_delta: 0,
+    }
+}
+
+/// `commit` with the patch id and the message digest the seeds stand for.
+fn identified(
+    commit: BadgeLedgerCommit,
+    patch: Option<char>,
+    message: Option<char>,
+) -> BadgeLedgerCommit {
+    BadgeLedgerCommit {
+        patch_id_sha256: patch.map(fingerprint),
+        message_digest_sha256: message.map(fingerprint),
+        ..commit
     }
 }
 
@@ -167,6 +182,97 @@ fn windows_include_their_edges_and_nothing_after_now() {
     assert_eq!(rollup.window(BadgeWindow::Days90), quarter);
     assert_eq!(rollup.evaluated_at, NOW);
     assert_eq!((rollup.active_repos, rollup.active_projects), (1, 1));
+}
+
+/// The message rule (`specs/Public-Telemetry-Badges.md` § "Commit & PR
+/// Deduplication Ledger", "Commits without a patch id"): a row without a
+/// patch id counts once with a row of its repository carrying the same
+/// message digest whose first observation is at most 14 days away (the edge
+/// included), at the earliest observation of the two and with that one's
+/// lines; one second further, or in another repository, it is another commit;
+/// rows without a digest count each, rows with a patch id are never folded
+/// into another, and a chain of duplicates counts once.
+#[test]
+fn commits_without_a_patch_id_count_once_per_message_within_the_window() {
+    assert_eq!(BADGE_MESSAGE_MATCH_WINDOW_SECS, 14 * DAY);
+    let at = |days: u64| NOW - days * DAY;
+    let commits = [
+        // A legacy row (no patch id) and its rebase (with one), 10 days
+        // apart: one commit, counted at the legacy row's time (60 days ago)
+        // with its lines.
+        identified(ledger_commit('a', '1', (5, 1), at(60)), None, Some('m')),
+        identified(
+            ledger_commit('a', '2', (7, 2), at(50)),
+            Some('1'),
+            Some('m'),
+        ),
+        // The same message in another repository: another commit.
+        identified(ledger_commit('b', '3', (11, 0), at(55)), None, Some('m')),
+        // Exactly 14 days apart: one commit.
+        identified(ledger_commit('a', '4', (1, 0), at(80)), None, Some('n')),
+        identified(ledger_commit('a', '5', (1, 0), at(66)), None, Some('n')),
+        // One second more than 14 days apart: two commits.
+        identified(ledger_commit('a', '6', (2, 0), at(85)), None, Some('o')),
+        identified(
+            ledger_commit('a', '7', (2, 0), at(85) + 14 * DAY + 1),
+            None,
+            Some('o'),
+        ),
+        // No digest (a legacy row never re-observed): each counts.
+        ledger_commit('a', '8', (3, 0), at(5)),
+        ledger_commit('a', '9', (3, 0), at(5)),
+        // Two changes with patch ids and one message ("fix tests"): both count.
+        identified(ledger_commit('a', 'a', (4, 0), at(5)), Some('2'), Some('q')),
+        identified(ledger_commit('a', 'b', (4, 0), at(5)), Some('3'), Some('q')),
+        // A chain, each link 10 days apart (20 end to end): one commit.
+        identified(ledger_commit('a', 'c', (1, 0), at(45)), None, Some('r')),
+        identified(ledger_commit('a', 'd', (1, 0), at(35)), None, Some('r')),
+        identified(ledger_commit('a', 'e', (1, 0), at(25)), None, Some('r')),
+        // A legacy row 35 days ago folded into its rebase of 25 days ago: the
+        // commit counts 35 days ago, outside the 30-day window, though the
+        // rebase alone would be inside it.
+        identified(ledger_commit('a', 'f', (9, 0), at(35)), None, Some('s')),
+        identified(
+            ledger_commit('a', '0', (9, 0), at(25)),
+            Some('4'),
+            Some('s'),
+        ),
+    ];
+    let rollup = compute_user_badge_rollup(&[], &commits, &[], NOW);
+    let quarter = &rollup.days_90.git;
+    assert_eq!(quarter.commits, 11, "{quarter:?}");
+    assert_eq!(
+        quarter.lines_added,
+        5 + 11 + 1 + (2 + 2) + (3 + 3) + (4 + 4) + 1 + 9,
+        "each folded commit keeps the earliest form's lines"
+    );
+    assert_eq!(
+        quarter.lines_removed, 1,
+        "the legacy row's, not the rebase's 2"
+    );
+    let month = &rollup.days_30.git;
+    assert_eq!(
+        (month.commits, month.lines_added),
+        (4, 3 + 3 + 4 + 4),
+        "the chain and the folded rebase count at their earliest observation"
+    );
+    // Without digests, nothing folds: every row is its own commit.
+    let bare: Vec<BadgeLedgerCommit> = commits
+        .iter()
+        .cloned()
+        .map(|commit| BadgeLedgerCommit {
+            message_digest_sha256: None,
+            ..commit
+        })
+        .collect();
+    let rollup = compute_user_badge_rollup(&[], &bare, &[], NOW);
+    assert_eq!(rollup.days_90.git.commits, bare.len() as u64);
+    // The digest never reaches the rollup.
+    let json =
+        serde_json::to_string(&compute_user_badge_rollup(&[], &commits, &[], NOW)).expect("json");
+    for seed in ['m', 'n', 'o', 'q', 'r', 's'] {
+        assert!(!json.contains(&fingerprint(seed)), "no message digest");
+    }
 }
 
 /// Tokens, families, runs, recoveries and briefs per window; an unsuccessful

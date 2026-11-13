@@ -198,7 +198,7 @@ impl PublishedState {
     }
 
     /// The published state an activity observation carries, if it is one.
-    fn of_observation(name: &[u8], payload: &[u8]) -> Option<Self> {
+    pub(crate) fn of_observation(name: &[u8], payload: &[u8]) -> Option<Self> {
         (name == ah_agent_activity::STATE_EVENT.as_bytes())
             .then(|| Self::parse(payload))
             .flatten()
@@ -860,12 +860,6 @@ async fn ranked_inbox(
             .waiting(&session.id, load)
             .await
             .filter(|waiting| !status_ends_wait(waiting.kind, &session.status))
-            // A Manager evaluation fork's ended turn is its reply, which the
-            // scheduler reads; it is not an item (`manager_session`).
-            .filter(|waiting| {
-                waiting.kind != ah_inbox::InboxItemKind::EndedTurn
-                    || !crate::manager_session::is_evaluation_fork(&session.task.labels)
-            })
         else {
             continue;
         };

@@ -1967,9 +1967,37 @@ fn assert_bootstrap_wired(run: &AgentStartRun) {
 
     // ---- Claude is allowed exactly the command the proxy will have it run ----
     assert_eq!(
-        settings,
-        json!({"permissions": {"allow": [permission_allow_rule("Bash", &spec.command)]}}),
+        settings["permissions"],
+        json!({"allow": [permission_allow_rule("Bash", &spec.command)]}),
         "{variant}: Claude's process settings allow exactly the bound command, and nothing else"
+    );
+    // The process settings carry one more entry, which is not the
+    // bootstrap's: an interactive Claude Code in the verified range is
+    // launched with Agent Harbor's status-line command, which reports its
+    // prompt cache (`specs/Inbox-Prioritization.md` § "Sources, in order of
+    // precedence", item 1). Pinned here so the settings stay those two
+    // entries and nothing broader (`specs/Agent-Notification-Channel.md`
+    // § "Launching the agent for it").
+    let status_line = &settings["statusLine"];
+    assert!(
+        status_line["type"] == "command"
+            && status_line["command"]
+                .as_str()
+                .is_some_and(|command| command.ends_with(" agent status-line")),
+        "{variant}: the status line is Agent Harbor's own command: {settings}"
+    );
+    let mut keys: Vec<&str> = settings
+        .as_object()
+        .expect("--settings is a JSON object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["permissions", "statusLine"],
+        "{variant}: Claude's process settings hold the allow rule and the status line, and \
+         nothing else"
     );
     let (written, scanned) = run.settings_files_mentioning("agent monitor");
     assert!(

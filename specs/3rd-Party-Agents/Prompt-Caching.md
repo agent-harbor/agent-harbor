@@ -279,6 +279,16 @@ What the rows show:
 
 ### Manager fork rows (2026-11-13)
 
+The live counterpart is [Manager Agent → Results (2026-11-13)](../Manager-Agent.md#results-2026-11-13).
+It measured real cache reads and writes per option for Claude Code 2.1.322 and
+Codex 0.167.1, and two findings there apply beyond the Manager:
+
+- A fleet launch that resumes a native session gets a fresh account, so it reads
+  only the system prompt.
+- Claude Code 2.1.322's first request of a session ends in a `system`-role
+  message, which resumed requests lack. Its first resume therefore writes the
+  first turn again.
+
 Measured for the Manager's per-event sessions
 ([Manager Agent → How a Manager Session Is Made](../Manager-Agent.md#how-a-manager-session-is-made-candidates-under-evaluation),
 milestone M12) by `e2e_manager_baseline_fork_after_proxy_feeding` and

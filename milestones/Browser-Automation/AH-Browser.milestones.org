@@ -3,8 +3,8 @@
 * Document
   :PROPERTIES:
   :next_steps: Run live authenticated Claude/Gemini usage refresh in an operator environment before enabling unattended production refresh.
-  :last_updated: 2026-06-19
-  :current_milestone: M6
+  :last_updated: 2026-11-13
+  :current_milestone: M12
   :executive_summary: M0+M1 complete on Linux. M2 ships the top-level `ah browser` lifecycle/doctor CLI and Electron `sessionOpen`. M3 adds `ah browser run-script`, convenience commands, Electron `sessionEvalScript`, artifact materialization, page-event teeing, and required CLI/RPC-shaped e2e coverage; durable Electron-host reuse between separate commands remains a follow-up to the current per-command bridge. M4 migrates `ah desktop session` and implicit desktop targeting onto the shared Automation-Session-Lifecycle registry, including attach/shell/info, AH_DESKTOP_SESSION resolution, idle reaping, and agent-owned no-reap sessions. M5 adds Claude/Gemini usage-limit adapters, a shared UsageRecord schema mirrored in Rust, fixture-backed adapter/CLI regression coverage, and typed usage-drift failures. M6 persists UsageRecord observations into credential HealthTelemetry, adds opt-in browser-backed refresh, surfaces latest usage through credentials verify JSON, and makes review codebase default to Auto fan-out using explicit window pressure.
   :END:
 
@@ -273,7 +273,7 @@
     - electron-app/src/main/automation-rpc.ts — =sessionOpen(profile, options)= implemented with Electron =session.fromPath()=.
 
 *** Outstanding Tasks
-    - [ ] Replace the local lifecycle keepalive used by =ah browser instance new= with a durable Electron host process if cross-command browser context reuse becomes required. M3 now bridges M2 logical instances to real =sessionEvalScript= calls through a per-command Electron host, so script-driving can target M2 instances/default resolution, but the Electron page is not kept alive between separate CLI invocations.
+    - [X] Replace the local lifecycle keepalive used by =ah browser instance new= with a durable Electron host process if cross-command browser context reuse becomes required. Required since 2026-11-13 (sign-in handoff); done in M12. M3 now bridges M2 logical instances to real =sessionEvalScript= calls through a per-command Electron host, so script-driving can target M2 instances/default resolution, but the Electron page is not kept alive between separate CLI invocations.
 
 ** M3: ah browser run-script + convenience subcommands
    :PROPERTIES:
@@ -403,7 +403,7 @@
     - electron-app/src/main/automation-rpc.ts — Electron =sessionEvalScript=, browser global, event/network/artifact collection, and resource guards.
 
 *** Outstanding Tasks
-    - [ ] Consider replacing the per-command Electron bridge with a durable Electron host if future milestones require page/process reuse across multiple =ah browser= invocations. M3 command semantics and default-resolution targeting are complete without that reuse.
+    - [X] Consider replacing the per-command Electron bridge with a durable Electron host if future milestones require page/process reuse across multiple =ah browser= invocations. Done in M12 for explicitly created instances. M3 command semantics and default-resolution targeting are complete without that reuse.
 
 ** M4: ah desktop migration to shared lifecycle
    :PROPERTIES:
@@ -1021,6 +1021,55 @@
     - test_name: e2e_login_handoff_via_cdp_screencast
       description: Cookies cleared, script navigates to a login page, calls requestHumanAttention(kind=login_expired); harness opens the screencast URL, types creds, script resumes and observes logged-in state. *Deferred until the Electron host + CDP screencast infrastructure land in M2/M3*; the Rust bridge that the JS port will wrap is exercised by the unit + integration tests above.
       status: pending
+
+** M12: Durable instances, headed windows, and the sign-in handoff
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: M3
+   :END:
+
+   The operator signs in to a site in a visible window that =ah browser=
+   opened (password and second factor), and an agent then drives that same
+   signed-in page with further =ah browser= commands; first use: filling a
+   developer-program enrollment form after the operator's sign-in. Before
+   M12 this could not work: =instance new= started only a keepalive process,
+   =--headed= was recorded but never reached Electron (every command opened
+   a hidden window), and each command started its own Electron, navigated
+   with a required =--url=, and shut it down, so no page survived between
+   commands. Spec: [[file:../../specs/Browser-Automation/Browser-Command.md][Browser-Command.md § The durable host and its page]].
+
+*** Deliverables
+    - [X] =instance new= (and =--new= on the per-page commands) starts a durable host (=ah browser internal-host --durable=, =crates/ah-cli/src/browser_host.rs=) that launches Electron, opens one page with =sessionOpen= =keepOpen: true=, and serves the per-page commands on it over a token-guarded loopback port; =instance new= returns once the page is open.
+    - [X] =--headed= reaches =sessionOpen= (=headless: false=) for durable instances and for one-off per-command runs; =--headed= on a command for a headless instance is refused. =eval=, =dom= and =network= gained =--headed=.
+    - [X] =--url= is optional for =screenshot=, =dom=, =eval= and =network= on a durable instance (acts on the current page); without one the command fails before starting anything.
+    - [X] =instance kill=, idle reaping and registry removal shut the host's Electron down; an older Electron host that does not confirm =keepOpen= falls back to per-command with a warning.
+    - [X] Electron: =sessionOpen= =options.keepOpen= (=electron-app/src/main/automation-rpc.ts=).
+    - [X] Real-site fixes found while dogfooding: page-realm awaiting of thenables (Zone.js), =.png= for bare screenshot names, =browser.setInputFiles=, =browser.selectOption=, single printing of =eval= results without =--json=.
+    - [ ] Implicit auto-creation still creates a keepalive-only instance (per-command Electron); decide whether it should become durable too.
+    - [ ] Per-command =--viewport-size= on a durable instance is ignored with a warning; resizing the live window is not implemented.
+    - [ ] =ah.requestHumanAttention= (M11) and the BRW-AREQ2 measured handoff can now resume on the same page; wiring them is AQ6's (Agent-Driven-Acquisition-Gaps).
+
+*** Verification
+    - test_name: e2e_browser_instance_new_headed_reaches_session_options
+      file: crates/ah-cli/tests/browser_durable_instance.rs
+      description: =instance new --headed= opens the page with headless false and keepOpen true before returning; =instance info= reports a headed durable instance.
+      status: passing 2026-11-13
+    - test_name: e2e_browser_page_state_persists_across_commands_on_one_instance
+      file: crates/ah-cli/tests/browser_durable_instance.rs
+      description: Two commands on one instance run in the one Electron process opened by =instance new=, on the same page; =instance kill= shuts that Electron down.
+      status: passing 2026-11-13
+    - test_name: e2e_browser_command_without_url_acts_on_current_page
+      file: crates/ah-cli/tests/browser_durable_instance.rs
+      description: =eval= without =--url= returns the URL the previous command navigated to and sends no navigation.
+      status: passing 2026-11-13
+    - test_name: e2e_browser_headed_one_off_command_reaches_session_options
+      file: crates/ah-cli/tests/browser_durable_instance.rs
+      description: =--headed= on a one-off command reaches its per-command =sessionOpen=, without keepOpen.
+      status: passing 2026-11-13
+    - test_name: sessionOpen with keepOpen shows a headed window that outlives the session timeout
+      file: electron-app/src/main/__tests__/automation-rpc.test.ts
+      description: The Electron side confirms keep_open, shows the window and does not close it on the session timeout.
+      status: passing 2026-11-13
 
 * References
 
