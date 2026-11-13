@@ -606,4 +606,57 @@ model = "custom"
             assert!(serde_json::from_value::<super::SchemaRoot>(invalid).is_err());
         }
     }
+
+    /// `tui.status-bar.gutter` (`specs/Session-Viewer-Status-Bar.md`
+    /// SVSB-AREQ5, § Configuration): both schemas accept `"auto"`, an integer
+    /// 0 to 4 and a pair of them, and reject every other value, naming the
+    /// `[tui]` table; ordinary loading deserializes the same values. No mocks: real
+    /// TOML documents through the runtime and the checked-in schema.
+    #[test]
+    fn test_status_bar_gutter_values() {
+        let mut log = TestLog::new();
+        let checked_in: serde_json::Value =
+            serde_json::from_str(include_str!("../../../specs/config.schema.expected.json"))
+                .unwrap();
+        let build_validator = jsonschema::JSONSchema::options()
+            .with_draft(jsonschema::Draft::Draft202012)
+            .compile(&checked_in)
+            .unwrap();
+        let document = |value: &str| {
+            crate::loader::parse_toml_to_json(&format!("[tui.status-bar]\ngutter = {value}\n"))
+                .unwrap()
+        };
+        for accepted in ["\"auto\"", "0", "4", "[0, 4]", "[2, 1]"] {
+            let json = document(accepted);
+            let faults = crate::loader::schema_faults(&json);
+            log.record((accepted, &faults));
+            assert!(faults.is_empty(), "{accepted}: {faults:?}");
+            assert!(build_validator.is_valid(&json), "{accepted}");
+            serde_json::from_value::<super::SchemaRoot>(json).unwrap();
+        }
+        for rejected in [
+            "5",
+            "-1",
+            "\"wide\"",
+            "[1]",
+            "[1, 2, 3]",
+            "[0, 5]",
+            "1.5",
+            "true",
+        ] {
+            let json = document(rejected);
+            log.record((rejected, crate::loader::schema_faults(&json)));
+            assert!(!build_validator.is_valid(&json), "{rejected}");
+            let error = crate::loader::validate_against_schema(&json).unwrap_err().to_string();
+            // The nullable `[tui]` table reports its enclosing path.
+            assert!(
+                error.starts_with("Config schema validation failed: tui"),
+                "{rejected}: {error}"
+            );
+            assert!(
+                serde_json::from_value::<super::SchemaRoot>(json).is_err(),
+                "{rejected}"
+            );
+        }
+    }
 }

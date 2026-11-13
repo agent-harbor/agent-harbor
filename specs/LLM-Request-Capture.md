@@ -1937,8 +1937,7 @@ below; not yet approved by a human.) When the remote proxy answers a
 provider `CONNECT` of a running relay `403` with
 `remote_proxy_capture_session_expired` (the session was closed: expired,
 evicted, or closed because the server answered that the token it was opened
-with is no longer active; before decision Q117 also because the proxy could
-not reach the server to revalidate it) or `remote_proxy_capture_session_rejected` (the proxy does not
+with is no longer active) or `remote_proxy_capture_session_rejected` (the proxy does not
 know the session, for example after its state was lost), the relay opens a
 new capture session itself and repeats that `CONNECT` once under it, before
 it answers the agent. The agent sees an opened tunnel, not
@@ -2045,10 +2044,9 @@ after that was refused `403` `remote_proxy_capture_session_expired`
 session sat idle after `ERR_PROXY_TUNNEL` until it was relaunched. The
 relays whose sessions were only on disk at the time (not used since the
 proxy's last start) were not closed, which is why the failure looked
-intermittent across a device's sessions. This section already said that
-the device opens a new session, but no relay did. (Decision Q117 has since
-removed that cause: an unanswered revalidation no longer closes a session,
-[§ Hub outages](#device-token-hub-outages).) _Observed_:
+intermittent across a device's sessions. (An unanswered revalidation does not
+close a session, [§ Hub outages](#device-token-hub-outages), decision Q117;
+the relay reopens a session closed for any other reason.) _Observed_:
 `device_relay_reopens_a_capture_session_the_proxy_closed_mid_session`
 (`crates/llm-api-proxy/tests/device_relay.rs`): the proxy evicts a running
 relay's session, and the agent's next two requests are both served, under
@@ -2636,8 +2634,7 @@ request differ shows the last request.
 #### LRC-AREQ4: The context breakdown is computed on demand where the plaintext is
 
 (Operator, 2026-11-05; amended 2026-11-11, approved by the operator on
-2026-11-11. The amendment replaces the 2026-11-05 text, which emitted a
-breakdown beside each usage record. The operator decided that the breakdown
+2026-11-11. The operator decided that the breakdown
 is **not an event**, that its primary content is **which files are still in
 the context, with their line ranges**, and that its counts come from
 **real tokenizers run offline** (never a provider endpoint). The endpoint, the format and the error cases below were

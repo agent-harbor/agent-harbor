@@ -5865,7 +5865,8 @@ As of 2026-05-22, credential selection has four runtime layers:
    coordinator). ☐ `AgentSoftware::credential_switching_capability()` below
    predates those measurements and has not been reconciled with them: it
    still classifies Claude Code as a re-reading agent
-   (`DynamicCredentialHelper`, the withdrawn `apiKeyHelper` path), which the
+   (`DynamicCredentialHelper`, the `apiKeyHelper` path that
+   [Why not `apiKeyHelper`](#why-not-apikeyhelper) rules out), which the
    2026-10-26 records contradict for a retryable error. It is still not
    reconciled after M1′ was approved (2026-10-28): M1′ runs in remote mode
    through the switch coordinator, which reads the strategy table and not
@@ -6515,7 +6516,7 @@ directory. Write an absolute path until the reader conforms
 default-credentials = "last-used" # other options are `always-ask` and `use-preferred-account`
 ```
 
-The account selector is the [account picker](#account-picker); it has no style option (the `account_selector_style` setting this section once listed was never implemented and is removed).
+The account selector is the [account picker](#account-picker).
 
 When `use-preferred-account` is selected, check whether the user has multiple credentials for the selected agent type. If there are multiple credentials, require that only one of them is marked with the property `preferred = true`.
 

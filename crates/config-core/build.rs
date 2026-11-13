@@ -24,6 +24,12 @@ mod schema_gate;
 #[path = "../ah-config-types/src/plugin_host.rs"]
 mod plugin_host;
 
+// `tui.status-bar.gutter` is included from its one declaration too, so its
+// bounds cannot drift from the runtime type's (see the file's header).
+#[allow(dead_code)]
+#[path = "../ah-config-types/src/status_bar_gutter.rs"]
+mod status_bar_gutter;
+
 // Share the complete Manager types, including LLM policy, so build-time and
 // runtime validation have the same defaults and closed nested tables.
 #[allow(dead_code)]
@@ -404,6 +410,11 @@ mod schema {
         /// The spending rate's trailing window, 1 to 5 minutes (default `5m`;
         /// `specs/LLM-Request-Capture.md` LRC-AREQ2 "Spending rate").
         pub cost_rate_window: Option<CostRateWindow>,
+        /// The blank columns at the two ends of the native views' status row:
+        /// `"auto"` (the default) measures them from the third-party agent's own
+        /// screen (SVSB-AREQ5); `<n>` sets both ends, `[<left>, <right>]` each,
+        /// 0 to 4.
+        pub gutter: Option<super::status_bar_gutter::StatusBarGutter>,
     }
 
     /// `tui.status-bar.cost`.
@@ -979,6 +990,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/schema_gate.rs");
     println!("cargo:rerun-if-changed=../ah-config-types/src/plugin_host.rs");
     println!("cargo:rerun-if-changed=../ah-config-types/src/manager.rs");
+    println!("cargo:rerun-if-changed=../ah-config-types/src/status_bar_gutter.rs");
     println!("cargo:rerun-if-changed={}", expected_path.display());
     // Without this, toggling the variable would not re-run the build script and
     // `just regen-config-schema` would be a silent no-op on an up-to-date build.

@@ -70,7 +70,7 @@ recorded`.
 
 ### SVSB-AREQ2: No scroll position in the row
 
-The row shows no scroll position (formerly `42/61 ↕`) in any view. _Why_: it
+The row shows no scroll position (such as `42/61 ↕`) in any view. _Why_: it
 carries nothing the operator uses. _Observed_: no `↕` in any rendered row.
 
 <a id="svsb-areq3"></a>
@@ -130,11 +130,18 @@ native live row contains no `Switch to AH TUI`.
 
 ### SVSB-AREQ5: The row's gutter matches the agent's
 
-The blank columns at both ends of the row equal the inset the session's
-third-party agent uses for its own rows ([gutter table](#gutters)). _Why_: the
-row should line up with the agent's own footer. _Observed_: in a Claude Code
-session the row's first glyph is in the same column as Claude Code's
-`⏵⏵ bypass permissions` line.
+In the native views the blank columns at the two ends of the row are measured
+from the session's third-party agent's own screen: the left gutter is the
+inset of the agent's bottom-most text row, and the right gutter is that row's
+right inset when the row reaches the right side and the left gutter otherwise
+([Gutters](#gutters) gives the rules). The row keeps the gutter table's inset
+until a gutter has been measured, and `tui.status-bar.gutter`
+([Configuration](#configuration)) can set the gutter instead. _Why_: the row
+should line up with the agent's own footer, whatever agent it is. _Observed_:
+in a Claude Code session the row's first glyph is in the same column as
+Claude Code's `⏵⏵ bypass permissions` line; in an agy session it is in the
+first column, where agy's `? for shortcuts` footer starts. _Amended 2026-11-12 (approved by the operator 2026-11-12;
+the measurement rules are the manager's design, delegated)._
 
 <a id="svsb-areq6"></a>
 
@@ -164,9 +171,7 @@ choose either an account or how Agent Harbor chooses one. _Observed_: the
 segment counts down with the fleet's burn rate; **Switch Account**, an account
 chosen and the confirmation accepted, moves the session's next request to that
 account, and an **Auto** entry moves it to the account its strategy picks.
-_Amended 2026-11-12 (operator):_ this replaces "Rotate now", which moved the
-session to the next account or to a chosen one with no picker and no
-confirmation.
+_Amended 2026-11-12 (approved by the operator 2026-11-12)._
 
 <a id="svsb-areq8"></a>
 
@@ -285,15 +290,63 @@ Agent Activity view:
 
 ### Gutters
 
-The row keeps a gutter of blank columns at both ends, equal to the inset the
-session's agent uses for its own rows (SVSB-AREQ5). One table maps agent type
-to inset; an agent not in it gets 1. The Agent Activity view and structured
-sessions use 1.
+The native views' row keeps a gutter of blank columns at each end, measured
+from the third-party agent's own screen (SVSB-AREQ5). The Agent Activity view
+and structured sessions use 1 at both ends.
+
+The measurement looks at the agent's screen only, the grid its output is drawn
+in, never at Agent Harbor's own rows:
+
+- **Blank cell.** A cell is blank when it shows no glyph (it is empty or holds
+  a space) and paints no background of its own (the default background, not
+  inverse video). A space on a colored background is a visible bar and is not
+  blank.
+- **Rule row.** A row whose non-blank cells all hold rule characters is a
+  separator, not text: the Box Drawing block (U+2500–U+257F, such as the `─`
+  rules Claude Code and agy draw around their prompts, `━ ═ ╭ ╯ │`), the Block
+  Elements block (U+2580–U+259F, such as opencode's `▀▀▀` edge under its
+  composer) and the ASCII `-`, `_` and `=` (Codex's non-interactive
+  `--------` rows).
+- **Measured row.** The bottom-most row of the screen that has a non-blank
+  cell and is not a rule row.
+- **Wide characters.** A two-column character covers its cell and the next;
+  the row's last non-blank column is the second of them.
+- **Left and right.** The left gutter is the number of blank cells before the
+  measured row's first non-blank cell. The right gutter is the number of blank
+  cells after its last non-blank cell **only when the row reaches the right
+  side**: when that number is at most the left gutter (right-aligned text, or
+  a full-width frame). Otherwise the right gutter mirrors the left: a
+  left-aligned short row says nothing about the right margin.
+- **Bound.** A gutter is 0 to 4 columns. A row whose first non-blank cell is
+  more than 4 cells in does not reach the left side either, and its left
+  gutter mirrors the right one: a right-aligned row (agy's model name alone
+  at the bottom while a draft is typed, grok's `Logged in with API key`) says
+  nothing about the left margin. A row that reaches neither side (centered
+  text) measures nothing.
+- **When.** The screen is measured on each full redraw, at the frame boundary
+  that starts it (cursor home `CSI H`, `CSI 1;1H`, or the start of a
+  synchronized update `CSI ? 2026 h`, where the screen holds the finished
+  previous frame), and on each resize of the agent's terminal. A screen that
+  measures nothing is not a measurement.
+- **No flicker.** The applied gutter changes only when the same new value has
+  been measured twice in a row.
+- **Fallback.** Until a value has been measured twice in a row, the row uses
+  the gutter table's inset at both ends:
 
 | Agent       | Inset |
 | ----------- | ----- |
 | Claude Code | 2     |
 | any other   | 1     |
+
+What the agents measure (their captured screens, 120 columns): Claude Code
+2 at both ends (`⏵⏵ … (shift+tab to cycle)`), agy 0 at both ends
+(`? for shortcuts` in the first column; in agy 1.3.5 followed by the model,
+right-aligned to the edge), Codex 2 at both ends when idle
+(`← for agents · ? for shortcuts`) and 2 at the left and 1 at the right after
+a turn, when the footer ends in a right-aligned `⚠ 1 warning  f2 to view`.
+
+`tui.status-bar.gutter` ([Configuration](#configuration)) sets the native
+views' gutter instead of measuring it; the Agent Activity view keeps 1.
 
 ### When the row is too narrow
 
@@ -527,7 +580,7 @@ in the popup, and the session stays on its account.
 
 ## Configuration
 
-Serves: SVSB-AREQ8, SVSB-AREQ10.
+Serves: SVSB-AREQ5, SVSB-AREQ8, SVSB-AREQ10.
 
 ```toml
 [tui.status-bar]
@@ -542,6 +595,10 @@ drop-order = ["repo-stats.ci", "cost-rate", "runway", "shared", "changes", "halt
 cost = "real"   # or "api-equivalent"
 # The spending rate's trailing window, 1 to 5 minutes (LLM-Request-Capture.md LRC-AREQ2).
 cost-rate-window = "5m"
+# The native views' gutter (SVSB-AREQ5, § Gutters): "auto" (the default)
+# measures it from the agent's screen; <n> sets both ends, [<left>, <right>]
+# each, 0 to 4.
+gutter = "auto"
 ```
 
 The keys live in the user configuration and follow the
@@ -550,7 +607,10 @@ set them. As implemented (M5): the viewer reads `cost` and
 `cost-rate-window` from the user file alone, and `ah config` validates them
 through the configuration schema (`[tui.status-bar]`, `cost` one of `real`,
 `api-equivalent`, `cost-rate-window` one of `1m` to `5m`); the template and
-drop-order keys arrive with SVSB-AREQ8. A template is the widgets' names in braces, in order, separated by
+drop-order keys arrive with SVSB-AREQ8. As implemented (M14): `gutter` is read
+from the user file alone too and validated the same way (`"auto"`, an integer
+0 to 4, or an array of two such integers); a value of another shape is
+reported by `ah config` and leaves the default, `"auto"`. A template is the widgets' names in braces, in order, separated by
 spaces:
 
 | Widget                    | Segment                                                      |
@@ -624,7 +684,10 @@ sanitized as the host sanitizes all plugin text (no control sequences).
 ## Implementation
 
 - `crates/ah-tui/src/view/status_bar.rs`: the shared renderer (`StatusRow`,
-  `NARROWING_STEPS`).
+  `NARROWING_STEPS`) and the gutter's resolution (`resolve_status_row_gutter`,
+  the table `STATUS_ROW_INSETS`); `crates/ah-recorder/src/screen_gutter.rs`:
+  the gutter's measurement and hysteresis, which `TerminalState` runs on each
+  full redraw and resize, so every native view measures the same way.
 - `crates/ah-tui/src/view_model/context_breakdown.rs` and
   `view/context_breakdown.rs`: the context breakdown's rows, the popup and the
   sidebar's copy of them; `crates/ah-llm-cost/src/occupancy.rs`: the

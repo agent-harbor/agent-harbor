@@ -547,10 +547,15 @@ pub struct SessionViewerViewModel {
     /// count as taking them.
     fs_snapshot_mode: FsSnapshotMode,
 
-    /// The blank columns at both ends of the status row: the inset the
-    /// session's agent uses for its own rows (SVSB-AREQ5,
-    /// [`crate::view::status_bar::status_row_inset`]).
+    /// The gutter table's inset for the session's agent
+    /// ([`crate::view::status_bar::status_row_inset`]): the status row's
+    /// gutter at both ends until one is measured from the agent's screen
+    /// (SVSB-AREQ5, [`Self::status_row_gutter`]).
     status_row_inset: u16,
+
+    /// `tui.status-bar.gutter`: measure the status row's gutter or use the
+    /// configured one ([`Self::status_row_gutter`]).
+    status_row_gutter_setting: crate::view::status_bar::GutterSetting,
 
     /// The live recorder's status-row additions (leader caption, leader-mode
     /// followers, inbox segment); `None` elsewhere.
@@ -753,6 +758,7 @@ impl SessionViewerViewModel {
             switch_affordance_short: String::new(),
             fs_snapshot_mode: FsSnapshotMode::default(),
             status_row_inset: crate::view::status_bar::DEFAULT_STATUS_ROW_INSET,
+            status_row_gutter_setting: crate::view::status_bar::GutterSetting::Auto,
             live_status: None,
             relay_notice: None,
             moment_notice: None,
@@ -1864,15 +1870,31 @@ impl SessionViewerViewModel {
         self.fs_snapshot_mode = mode;
     }
 
-    /// The blank columns at both ends of the status row (SVSB-AREQ5).
-    pub fn status_row_inset(&self) -> u16 {
-        self.status_row_inset
+    /// The blank columns at the two ends of the status row (SVSB-AREQ5,
+    /// § Gutters): the configured gutter, else the one measured from the
+    /// agent's screen ([`ah_recorder::TerminalState::measured_gutter`]), else
+    /// the gutter table's inset for the session's agent.
+    pub fn status_row_gutter(&self) -> crate::view::status_bar::Gutter {
+        crate::view::status_bar::resolve_status_row_gutter(
+            self.status_row_gutter_setting,
+            self.recording_terminal_state.borrow().measured_gutter(),
+            self.status_row_inset,
+        )
     }
 
-    /// Set the status row's gutter to the inset of the session's agent
-    /// ([`crate::view::status_bar::status_row_inset`]).
+    /// Set the gutter table's inset for the session's agent
+    /// ([`crate::view::status_bar::status_row_inset`]), the status row's
+    /// gutter until one is measured.
     pub fn set_status_row_inset(&mut self, inset: u16) {
         self.status_row_inset = inset;
+    }
+
+    /// Apply `tui.status-bar.gutter` ([`Self::status_row_gutter`]).
+    pub fn set_status_row_gutter_setting(
+        &mut self,
+        setting: crate::view::status_bar::GutterSetting,
+    ) {
+        self.status_row_gutter_setting = setting;
     }
 
     /// Derive the render-ready status-bar indicators from model state: the

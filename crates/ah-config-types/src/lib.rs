@@ -54,6 +54,7 @@ pub mod session_trust;
 pub mod sharing;
 pub mod spend;
 pub mod starting_point;
+pub mod status_bar_gutter;
 pub mod sudo;
 pub mod telemetry;
 pub mod ui;
