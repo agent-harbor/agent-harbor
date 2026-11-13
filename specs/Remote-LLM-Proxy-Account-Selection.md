@@ -857,10 +857,20 @@ resolved <time> by <recheck|verification> after <duration>`.
   `account_refusal_resolved_timestamp_seconds{agent,account,cause}` (for
   the 30 days the ended record is kept).
 - Grafana (infra, `services/monitoring/dashboards/agent-harbor-control-plane.json`):
-  a table of refused accounts (account, since, how long, last re-check and
-  outcome) and of refusals resolved in the last 30 days; an alert rule that
-  fires when an account is refused, so the operator learns of it without
-  looking.
+  the tables "Accounts refused by their organization" (account, since, how
+  long, last re-check and its outcome) and "Accounts whose organization
+  refusal ended in the last 30 days" (account, resolved at, by what), both
+  built from the series above with no account named in the dashboard; and
+  the alert `MclAgentHarborLlmProxyAccountOrgRefused`
+  (`infra/services/monitoring/rules/mcl-agent-harbor-org-refusal.yml`,
+  warning, `for: 5m`), which fires for each account whose
+  `account_health_cause{cause="organization_refused"}` is `1` and names
+  it, so the operator learns of it without looking, and resolves when the
+  mark ends. No series carries the last re-check's outcome, so the table
+  derives it from `account_refusal_rechecks_total`: the outcome whose
+  counter moved last since the refusal began (after a gap in the scrape the
+  outcomes that reappear together can show together until the next
+  re-check).
 
 ### Local mode
 
