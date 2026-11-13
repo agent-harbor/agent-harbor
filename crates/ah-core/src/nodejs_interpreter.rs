@@ -221,6 +221,31 @@ pub fn find_nodejs_interpreter(interpreter: &NodejsInterpreter) -> Result<Nodejs
     }
 }
 
+/// [`find_nodejs_interpreter`] for async code: the lookup runs on Tokio's
+/// blocking pool, never on the calling worker.
+///
+/// The `Auto` mode starts each runtime it finds to probe it
+/// ([`probe_runtime`]). That takes tens of milliseconds, but a runtime that
+/// hangs is waited for up to [`RUNTIME_PROBE_TIMEOUT`], and an async server
+/// that called the blocking lookup directly would hold a runtime worker (and
+/// every task queued on it) for that long.
+///
+/// Must be called inside a Tokio runtime.
+pub async fn find_nodejs_interpreter_async(
+    interpreter: &NodejsInterpreter,
+) -> Result<NodejsCommand> {
+    let interpreter = interpreter.clone();
+    match tokio::task::spawn_blocking(move || find_nodejs_interpreter(&interpreter)).await {
+        Ok(result) => result,
+        // A panic in the lookup is the caller's panic, as it would be had the
+        // lookup run on its own thread.
+        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+        Err(err) => Err(NodejsInterpreterError::Io(std::io::Error::other(format!(
+            "the Node.js interpreter lookup did not complete: {err}"
+        )))),
+    }
+}
+
 /// Auto-detect the best available Node.js interpreter.
 ///
 /// Implements the fallback chain:
@@ -318,6 +343,10 @@ const REQUIRE_ESM_PROBE: &str =
 /// platform's code-signature checks.
 const RUNTIME_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// The most of the capability probe's output [`probe_runtime`] reads. The
+/// answer ([`REQUIRE_ESM_PROBE`]) is a version and a boolean.
+const PROBE_OUTPUT_LIMIT: u64 = 4096;
+
 /// Check that `runtime` can run the loop driver: it starts, and it can
 /// `require()` an ES module ([`REQUIRE_ESM_PROBE`]).
 ///
@@ -331,22 +360,50 @@ const RUNTIME_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 ///
 /// Returns why the runtime is not adequate.
 fn probe_runtime(runtime: &NodejsCommand) -> std::result::Result<(), String> {
+    probe_runtime_within(runtime, RUNTIME_PROBE_TIMEOUT)
+}
+
+/// [`probe_runtime`] with a deadline of `timeout` for the runtime's answer.
+fn probe_runtime_within(
+    runtime: &NodejsCommand,
+    timeout: Duration,
+) -> std::result::Result<(), String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    // The answer goes to an anonymous temporary file, not a pipe. A pipe
+    // reaches end-of-file only when every process holding its write end has
+    // closed it, not when the runtime exits: a process the runtime started
+    // that inherited its stdout (a launcher stub's helper, say) would hold the
+    // read open for as long as it lives, and a reader thread bounded by the
+    // deadline would still be left behind, blocked, for that long. A file is
+    // complete when the runtime exits, whoever else still holds it, and needs
+    // no thread. The file is unlinked from the start (on Windows, deleted
+    // when its last handle closes), so nothing is left behind either way.
+    let mut output = tempfile::tempfile()
+        .map_err(|err| format!("capability probe output file could not be created: {err}"))?;
+    let child_stdout = output
+        .try_clone()
+        .map_err(|err| format!("capability probe output file could not be shared: {err}"))?;
+
     let mut command = Command::new(&runtime.path);
     command
         .arg("-e")
         .arg(REQUIRE_ESM_PROBE)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::from(child_stdout))
         .stderr(Stdio::null());
     for (key, value) in &runtime.env_vars {
         command.env(key, value);
     }
+    let deadline = Instant::now() + timeout;
     let mut child = command.spawn().map_err(|err| format!("could not be started: {err}"))?;
+    // `command` keeps the parent's copy of the child's stdout handle open
+    // until it is dropped; nothing below needs it.
+    drop(command);
 
     // Poll rather than block, so a runtime that hangs (a GUI that ignored
-    // ELECTRON_RUN_AS_NODE, say) cannot stall the caller. The output is a
-    // few bytes, so the pipe cannot fill before the process exits.
-    let deadline = Instant::now() + RUNTIME_PROBE_TIMEOUT;
+    // ELECTRON_RUN_AS_NODE, say) cannot stall the caller. On every early
+    // return the runtime is killed and reaped.
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -356,7 +413,7 @@ fn probe_runtime(runtime: &NodejsCommand) -> std::result::Result<(), String> {
                 let _ = child.wait();
                 return Err(format!(
                     "did not answer the capability probe within {}s",
-                    RUNTIME_PROBE_TIMEOUT.as_secs()
+                    timeout.as_secs_f32()
                 ));
             }
             Err(err) => {
@@ -367,15 +424,18 @@ fn probe_runtime(runtime: &NodejsCommand) -> std::result::Result<(), String> {
         }
     };
 
-    let mut stdout = String::new();
-    if let Some(mut pipe) = child.stdout.take() {
-        use std::io::Read;
-        pipe.read_to_string(&mut stdout)
-            .map_err(|err| format!("capability probe output could not be read: {err}"))?;
-    }
+    // The answer is a few bytes. Read at most a little more than that, so a
+    // process the runtime left behind that keeps writing cannot make this
+    // read large.
+    let mut answer = Vec::new();
+    output
+        .seek(SeekFrom::Start(0))
+        .and_then(|_| (&mut output).take(PROBE_OUTPUT_LIMIT).read_to_end(&mut answer))
+        .map_err(|err| format!("capability probe output could not be read: {err}"))?;
     if !status.success() {
         return Err(format!("capability probe failed ({status})"));
     }
+    let stdout = String::from_utf8_lossy(&answer);
     match stdout.trim().split_once(' ') {
         Some((_, "true")) => Ok(()),
         Some((version, "false")) => Err(format!("Node.js {version} cannot require() an ES module")),
@@ -1605,6 +1665,109 @@ mod tests {
             assert!(help.contains("require() an ES module"), "{help}");
             assert!(help.contains(&electron.display().to_string()), "{help}");
             assert_eq!(rejected_runtimes_help(&[]), "");
+        }
+
+        /// A fake runtime at `dir/name` running the shell `body`.
+        fn script_runtime(dir: &Path, name: &str, body: &str) -> PathBuf {
+            let path = dir.join(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        }
+
+        /// Comfortably longer than the deadlines below, and short enough that a
+        /// `sleep` they leave behind ends soon after the test.
+        const OUTLIVES_THE_DEADLINE: &str = "6";
+        const DEADLINE: Duration = Duration::from_millis(700);
+        /// Well under [`OUTLIVES_THE_DEADLINE`]: a probe that took this long
+        /// waited for the `sleep` rather than for its deadline.
+        const BOUND: Duration = Duration::from_secs(4);
+
+        /// A runtime that answers and exits while a process it started keeps
+        /// its stdout open is judged by its answer as soon as it exits. Before,
+        /// the read of its output waited for that process to end, holding the
+        /// caller for as long as it lived.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn a_runtime_whose_child_holds_its_output_open_is_judged_when_it_exits() {
+            let dir = TempDir::new().unwrap();
+            let runtime = script_runtime(
+                dir.path(),
+                "node",
+                &format!("sleep {OUTLIVES_THE_DEADLINE} &\nprintf '%s' 'v24.14.1 true'\nexit 0\n"),
+            );
+
+            let started = Instant::now();
+            let verdict = probe_runtime_within(&NodejsCommand::new(runtime), BOUND);
+            let elapsed = started.elapsed();
+
+            assert_eq!(verdict, Ok(()));
+            assert!(elapsed < BOUND, "the probe took {elapsed:?}");
+        }
+
+        /// Only the start of a runtime's output is read: a runtime that floods
+        /// stdout is rejected for its answer, not read to the end.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn only_the_start_of_a_runtimes_output_is_read() {
+            let dir = TempDir::new().unwrap();
+            let runtime = script_runtime(
+                dir.path(),
+                "node",
+                "head -c 1048576 /dev/zero | tr '\\0' x\n",
+            );
+
+            let verdict = probe_runtime_within(&NodejsCommand::new(runtime), BOUND);
+
+            let Err(reason) = verdict else {
+                panic!("a runtime that printed no answer must be rejected");
+            };
+            assert!(reason.starts_with("capability probe printed"), "{reason}");
+            assert!(
+                reason.len() < 2 * PROBE_OUTPUT_LIMIT as usize,
+                "{}",
+                reason.len()
+            );
+        }
+
+        /// A runtime that never answers is killed and skipped at the deadline.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn a_runtime_that_hangs_is_skipped_at_the_deadline() {
+            let dir = TempDir::new().unwrap();
+            let runtime = script_runtime(
+                dir.path(),
+                "node",
+                &format!("exec sleep {OUTLIVES_THE_DEADLINE}\n"),
+            );
+
+            let started = Instant::now();
+            let verdict = probe_runtime_within(&NodejsCommand::new(runtime), DEADLINE);
+            let elapsed = started.elapsed();
+
+            assert!(
+                matches!(&verdict, Err(reason) if reason.starts_with("did not answer the capability probe within")),
+                "{verdict:?}"
+            );
+            assert!(elapsed >= DEADLINE, "the probe gave up after {elapsed:?}");
+            assert!(elapsed < BOUND, "the probe took {elapsed:?}");
+        }
+
+        /// The async lookup gives the blocking lookup's answer, from inside a
+        /// current-thread runtime (where a lookup on the calling worker would
+        /// stall every other task).
+        #[test]
+        #[serial_test::parallel(env)]
+        fn the_async_lookup_answers_as_the_blocking_one() {
+            let dir = TempDir::new().unwrap();
+            let node = script_runtime(dir.path(), "node", "printf '%s' 'v24.14.1 true'\n");
+            let interpreter = NodejsInterpreter::Path(node);
+            let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            assert_eq!(
+                runtime.block_on(find_nodejs_interpreter_async(&interpreter)).unwrap(),
+                find_nodejs_interpreter(&interpreter).unwrap()
+            );
         }
 
         /// The probe expression, run by the dev shell's real `node`, reports

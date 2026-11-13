@@ -76,7 +76,9 @@ use thiserror::Error;
 use tokio::process::Command;
 use tracing::{debug, info, warn};
 
-use crate::nodejs_interpreter::{NodejsCommand, NodejsInterpreterError, find_nodejs_interpreter};
+use crate::nodejs_interpreter::{
+    NodejsCommand, NodejsInterpreterError, find_nodejs_interpreter, find_nodejs_interpreter_async,
+};
 use crate::server_lifecycle::{ServerLifecycle, ensure_server_running};
 
 // =============================================================================
@@ -781,8 +783,30 @@ impl AgentHarborExecutor {
     ///
     /// Returns an error if the Node.js interpreter cannot be found or validated.
     pub fn new(interpreter: &NodejsInterpreter, server_port: Option<u16>) -> ExecutorResult<Self> {
-        let nodejs_command = find_nodejs_interpreter(interpreter)?;
+        Ok(Self::with_nodejs_command(
+            find_nodejs_interpreter(interpreter)?,
+            server_port,
+        ))
+    }
 
+    /// [`Self::new`] for async code: the interpreter lookup, which may probe
+    /// a runtime for seconds, runs on Tokio's blocking pool
+    /// ([`find_nodejs_interpreter_async`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the Node.js interpreter cannot be found or validated.
+    pub async fn new_async(
+        interpreter: &NodejsInterpreter,
+        server_port: Option<u16>,
+    ) -> ExecutorResult<Self> {
+        Ok(Self::with_nodejs_command(
+            find_nodejs_interpreter_async(interpreter).await?,
+            server_port,
+        ))
+    }
+
+    fn with_nodejs_command(nodejs_command: NodejsCommand, server_port: Option<u16>) -> Self {
         debug!(
             "AgentHarborExecutor: using Node.js interpreter at {}{}",
             nodejs_command.path.display(),
@@ -793,10 +817,10 @@ impl AgentHarborExecutor {
             }
         );
 
-        Ok(Self {
+        Self {
             nodejs_command,
             server_port,
-        })
+        }
     }
 
     /// Get the resolved Node.js command.
@@ -1172,8 +1196,30 @@ impl ManagerHarnessExecutor {
     ///
     /// Returns an error if the Node.js interpreter cannot be found or validated.
     pub fn new(interpreter: &NodejsInterpreter, server_port: Option<u16>) -> ExecutorResult<Self> {
-        let nodejs_command = find_nodejs_interpreter(interpreter)?;
+        Ok(Self::with_nodejs_command(
+            find_nodejs_interpreter(interpreter)?,
+            server_port,
+        ))
+    }
 
+    /// [`Self::new`] for async code: the interpreter lookup, which may probe
+    /// a runtime for seconds, runs on Tokio's blocking pool
+    /// ([`find_nodejs_interpreter_async`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the Node.js interpreter cannot be found or validated.
+    pub async fn new_async(
+        interpreter: &NodejsInterpreter,
+        server_port: Option<u16>,
+    ) -> ExecutorResult<Self> {
+        Ok(Self::with_nodejs_command(
+            find_nodejs_interpreter_async(interpreter).await?,
+            server_port,
+        ))
+    }
+
+    fn with_nodejs_command(nodejs_command: NodejsCommand, server_port: Option<u16>) -> Self {
         debug!(
             "ManagerHarnessExecutor: using Node.js interpreter at {}{}",
             nodejs_command.path.display(),
@@ -1184,10 +1230,10 @@ impl ManagerHarnessExecutor {
             }
         );
 
-        Ok(Self {
+        Self {
             nodejs_command,
             server_port,
-        })
+        }
     }
 
     /// Get the resolved Node.js command.
