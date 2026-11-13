@@ -180,6 +180,46 @@
       description: The windows (catalog, [1m], 200K default), every Anthropic row carrying a cited window, the last main request over the turn sum, completion-time order, compactions before and after, rounding and saturation.
       status: passing (2026-11-09: ah-llm-cost 56/56. Second pass, the crates the core-event bridge touches: ah-domain-types 318/318, ah-rest-api-contract 390/390, ah-llm-cost 56/56, ah-llm-usage 7/7, ah-acp-bridge 116/116, ah-rest-mock-client 8/8, ah-core 889/889; ah-agents 1885/1886, its test_sandboxed_terminal_with_network_enabled also failing on the base; ah-tui 2395/2414, the same 18 base failures by name and the filed forced_recorded_stop_signals_only_supervisor flake; the ah-cli library 3914/3916, its integration_test_agent_start_fs_snapshots and production_derived_layer4_dockerfile_obeys_starting_point_layer_budget also failing on the base. The full ah-cli package was not rerun: the change there is one match arm of =agent/start.rs= and the e2e above. lint-rust clean; prek clean. Goldens unchanged by the second pass, the script check again 642 files, 645 lines, 0 others. Review 2026-11-09: ah-llm-cost 56/56, ah-llm-usage 7/7, ah-domain-types 318/318, ah-rest-api-contract 390/390, ah-acp-bridge 116/116, ah-core 889/889, ah-agents 1885/1886 (test_sandboxed_terminal_with_network_enabled fails on the base too), the ah-cli library 3914/3916 (both failures also on the base); the ah-cli session view, replay, attach, recorder terminal input, record launch and remote_llm_proxy_e2e binaries 73/79, all 6 failures also failing on the base (real_claude_esc_interrupts_a_turn_and_double_esc_is_claudes, e2e_remote_proxy_account_resolved_on_proxy_host, e2e_remote_proxy_launch_rides_out_a_proxy_restart and three session_attach_placement_m6 zellij cases); the M3 e2e and the three M2 usage e2e pass. An independent golden check: 642 files, 645 lines, 48 renamed to `N% ctx`, 597 dropped, 0 others; lint-rust and prek clean)
 
+** M4a: The command supervisor's re-exec is not interposed on (interim, PM-6)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: M2
+   :END:
+
+   Interim milestone, landed before M4 under the campaign's PM-6 rule. The
+   command-trace shim relays each command-shaped spawn an agent's process tree
+   makes into `ah-command-relay`. The recorder's own command-supervisor
+   re-execution (`ah __ah-supervise-command-tree …`, spawned through
+   `/proc/self/exe`) was among them, so the relay ran `/proc/self/exe` (itself)
+   and exited 126 whenever `ah-command-relay` sat beside `ah`. Governing text:
+   Command-Execution-Tracing.md (the spawn-time selection of the live monitor),
+   which already treats the supervisor's subtree as launch plumbing.
+
+*** Deliverables
+    - [X] `interposes_on` excludes the command supervisor's re-execution
+      (`is_command_supervisor`, with `COMMAND_SUPERVISOR_ARGUMENT`, in
+      `ah-command-trace-proto`).
+    - [X] An `ah-agents` test asserts that the constant equals
+      `ah_proc_contain::command_supervisor::ARGUMENT`.
+
+*** Verification
+    - test_name: just test-rust-package-focused ah-command-trace-proto -E 'test(/interposition_follows/)'
+      file: crates/ah-command-trace-proto/src/command_relay.rs
+      description: The supervisor's re-execution is not interposed on, and an ordinary shell command still is.
+      status: passing (the package: 27 of 27; with the exclusion removed this test fails at its new assertion, run 2026-11-13).
+      vacuity_guard: The assertion names the supervisor's argument vector as the monitor's launch plumbing, and the same test keeps the positive cases.
+      negative_control: Removing `!is_command_supervisor(&args)` fails the test.
+    - test_name: just test-rust-package-focused ah-agents -E 'test(/supervisor_argument_is_the_one/)'
+      file: crates/ah-agents/src/command_trace_bridge/relay_takeover.rs
+      description: The shim's exclusion names the argument the supervisor is started with.
+      status: passing (1 of 1).
+      vacuity_guard: Compares the two constants, which are defined in different crates.
+      negative_control: Changing either constant fails the test.
+    - test_name: the end-to-end regression, run in M4's milestone file (direct_fm1_activity_reaches_history_logs_and_conversation, agent_record_terminal_reaches_daemon_pty_stream_live_and_after_restart)
+      file: crates/ah-cli/tests/direct_session_activity.rs, crates/ah-cli/tests/daemon_rest.rs
+      description: With ah-command-relay built beside ah, and the process started with its environment from python's raw execve (so the harness's command-trace shim is absent from the test and from ah, checked in /proc/<pid>/maps), both pass.
+      status: passing (2026-11-13).
+
 ** M4: Context breakdown on demand, with files and line ranges (LRC-AREQ4)
    :PROPERTIES:
    :status: planned
