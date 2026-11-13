@@ -319,6 +319,62 @@ The account's prompt-cache boundary (RAR1) is the account itself: the proxy
 never presents two accounts within one request, and a switch happens only on
 the conditions below.
 
+## A binding the client brings
+
+_Serves: [RLP-AREQ10](Remote-LLM-Proxy.md#rlp-areq10-the-client-brings-its-account-and-the-fallback-adopts-the-binding)._
+☐ Proposed 2026-11-13; waits for the operator's approval. Stickiness stays
+where it is, on the proxy (§ Affinity); what is new is that the client keeps
+the proxy's answer and hands it to a second proxy.
+
+**Why no copy of the affinity record.** The fallback proxy has none for a
+session that began on the primary, and does not need one. Step 3 of
+[§ Which account a session gets](#which-account-a-session-gets) already
+adopts the device's `associated_account` hint, under the conditions of step 2
+(active, permitted, servable, and not a spent account while another is
+available, Q98), and writes its own affinity record from it
+(`crates/llm-api-proxy/src/remote/server.rs`, where it issues a capture session). Failover is therefore the existing hint, sent with the
+account the session is _currently_ on.
+
+**What changes on the device** (`crates/ah-cli/src/agent/session_affinity.rs`,
+the relay):
+
+- The relay keeps the session's _current_ account, not only the first
+  answer. The row's `associated_account` is still written only when empty
+  (lineage `initial`), as above; the relay's current account is separate state
+  in the relay's session record, because a forked child inherits the _row_
+  (RAR4) and must not inherit a transient binding.
+- It learns the current account from `GET
+  /.well-known/agent-harbor/capture-sessions/<id>` (device-token
+  authenticated, answering `account`, `account_source` and the count of
+  switches), which it reads at every tunnel it opens and every 5 seconds
+  while the session is idle. The proxy adds nothing to a provider response
+  (§ Runtime switching), so there is no account header to read. If the proxy
+  dies between a switch and the next read, the fallback gets the account
+  before the switch: it is a valid account of the session, the cost is one
+  cache-cold turn, and the fallback's own switching moves it on a limit as
+  usual.
+- On failover the relay opens a capture session on the next proxy with the
+  same `ah_session_id`, the same `agent`, `llm_policy` and `associated_account`
+  set to that current account. A named `account` (the user's `--account`) is
+  sent as `account` again and stays never switched.
+
+**What the fallback answers.** The `selection_reason` says what happened:
+`device_hint` when it adopted the account; `device_hint_limited` or
+`device_hint_unavailable` (not in its store, inactive, not permitted) when
+it chose another by scoring, naming the first account in the reason so the
+operator sees that the binding could not be carried. It never refuses a
+session for lack of the binding. Both proxies' logs carry the same
+`ah_session_id`, so one grep follows a session across them.
+
+**Accounting between two proxies.** Each proxy's live-load and limit book
+sees only its own sessions, so balanced scoring on the fallback is less
+informed while both run. A limit it observes is learned the way the primary
+learns it (from the provider's headers). This is accepted for a personal fleet
+and stated here so it is not mistaken for a defect.
+
+**Verification:** HA-M2 in
+[2026-11-13-LLM-HA.milestones.org](../milestones/2026-11-13-LLM-HA.milestones.org).
+
 ## The portable policy
 
 Serves: RAR-AREQ1, RAR-AREQ2, RAR-AREQ3, RLP-AREQ6.

@@ -1,0 +1,363 @@
+#+TITLE: LLM High Availability Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: HA-M0: the operator approves RLP-AREQ8 to RLP-AREQ12 and SR-AREQ5 and answers HA-Q1 to HA-Q5 (Remote-LLM-Proxy.md § Open Questions); then the provider concurrent-login check. No implementation is dispatched before that approval.
+  :last_updated: 2026-11-13
+  :current_milestone: HA-M0
+  :executive_summary: Proposed: a second proxy (macbook-2009 as a cold standby) that the client fails over to while sessions run, carrying its account so the fallback adopts the stickiness binding; a launch and a running proxy that do not need a live hub; a second custodian for rotating logins that never shares a refresh-token family; a secondary hub that also receives recordings.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Remove the two single points of failure seen on 2026-11-13: one proxy host, and the proxy's and launcher's dependence on a live, responsive hub. Keep sessions running through the loss of the primary proxy or of the hub, with the same account serving a session across a failover, no refresh-token reuse, and no secret copied by hand.
+  :related_specs: [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]], [[file:../specs/Remote-LLM-Proxy-Launch.md][Remote-LLM-Proxy-Launch.md]], [[file:../specs/Remote-LLM-Proxy-Account-Selection.md][Remote-LLM-Proxy-Account-Selection.md]], [[file:../specs/Remote-LLM-Proxy-Held-Login-Custody.md][Remote-LLM-Proxy-Held-Login-Custody.md]], [[file:../specs/Remote-LLM-Proxy-Trust.md][Remote-LLM-Proxy-Trust.md]], [[file:../specs/Session-Routing.md][Session-Routing.md]], [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]], [[file:../specs/Scenario-Format.md][Scenario-Format.md]]
+  :END:
+
+  The requirements are RLP-AREQ8 to RLP-AREQ12 in Remote-LLM-Proxy.md and
+  SR-AREQ5 in Session-Routing.md, from the operator's request of 2026-11-13
+  (quoted in Remote-LLM-Proxy.md). They are *proposed*: this plan is not
+  dispatched until the operator approves them and answers HA-Q1 to HA-Q5.
+
+  What the code already gives (checked 2026-11-13): the proxy selects the
+  account and keeps the affinity record from its own store; the hub is on its
+  request path only for token introspection, cached and persisted (Q117); the
+  launcher caches its device token and the verified CA. The gaps are one
+  address instead of a list, a launch that needs the hub's report every time,
+  a device that does not follow the proxy's account switches, and no second
+  custodian for a single-holder login.
+
+  *Constraints on every milestone.* Fault injection uses signals (SIGKILL,
+  SIGSTOP) and a userspace TCP fault proxy, never root. A rollout restarts
+  no running session (main-manager C8): the proxy list is read at launch and by
+  the relay, so a running session keeps its proxy until it fails. Anything
+  that restarts a live service on macbook-2012 or macbook-2009, and every
+  root action, is the operator's decision, done through a root pane for them
+  (`fleet-root-pane`). Hosts are configured in infra or dotfiles, never by
+  hand, with addresses from infra's inventory accessors
+  (Home-Network-Addressing.md § 7). Sub-agents never commit, merge or push;
+  each code-changing one has its own worktree, and every fix has a scenario
+  that reproduces it and an adversarial review (C9). Heavy builds run under
+  `systemd-run --user` caps with `CARGO_BUILD_JOBS=8`.
+
+  Executors, in one view:
+
+  | Milestone | Owner session | Host class | Requires | Operator-only steps |
+  |-----------+---------------+------------+----------+---------------------|
+  | HA-M0 | llm-ha driver | any | os.linux | approval; interactive provider logins |
+  | HA-M1 | one fresh sub-agent | nixos-ci-bare-* | os.linux | none |
+  | HA-M2 | one fresh sub-agent | nixos-ci-bare-* | os.linux | none |
+  | HA-M3 | one fresh sub-agent (infra and dotfiles) | nixos-ci-bare-* | os.linux, nix | enrolling the standby vault device; deploy |
+  | HA-M4 | one fresh sub-agent | macbook-2009 (the real host) | os.linux | starting the standby there |
+  | HA-M5 | one fresh sub-agent | nixos-ci-bare-* | os.linux | hosting choice and deploy |
+  | HA-M6 | one fresh sub-agent and a separate reviewer | nixos-ci-bare-* | os.linux | the live drill, if wanted |
+  | HA-M7 | one fresh sub-agent | nixos-ci-bare-* | os.linux, nix | deploy; alert delivery (observability-mgr) |
+
+* Milestones
+
+** HA-M0: Approval, the open questions, and the provider check
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :complexity: small
+   :requires: os.linux
+   :END:
+
+   Serves RLP-AREQ11 (HA-Q1).
+
+   | Role | Executor | Notes |
+   |------+----------+-------|
+   | Specs, plan, PR | llm-ha driver | done in this branch |
+   | Decision | operator | AskUserQuestion in the driver's pane, after the PR |
+   | Concurrent-login check | operator (the logins) with the driver | each provider's login is interactive |
+
+*** Deliverables
+    - [X] Requirements and designs written in the specs that own them (Remote-LLM-Proxy.md, -Launch.md, -Account-Selection.md, -Held-Login-Custody.md, -Trust.md, Session-Routing.md).
+    - [X] This plan.
+    - [ ] The operator's approval, naming who approved, and the answers to HA-Q1 to HA-Q5 recorded in the specs, replacing § Open Questions.
+    - [ ] A recorded check, per provider (Claude Code, Codex, Grok, Amp), that a second login of one account does not revoke the first and that both refresh for 48 hours without a reuse error. A provider that fails is listed in Held-Login-Custody.md § A second custodian as served by the primary only.
+    - [ ] A fixture provider that revokes a token family on refresh-token reuse, for the tests of HA-M3 and HA-M6.
+
+*** Spec Changes
+    - spec: specs/Remote-LLM-Proxy.md
+      sections: High availability: RLP-AREQ8 to RLP-AREQ12; Open Questions
+      summary: Five proposed requirements and five open questions with recommendations.
+      approval: pending the operator
+    - spec: specs/Remote-LLM-Proxy-Launch.md
+      sections: Several proxies and a slow or absent hub
+      summary: The proxy list, probes, failover budget, return, and a launch that uses the last report the hub vouched for.
+      approval: pending the operator
+    - spec: specs/Remote-LLM-Proxy-Account-Selection.md
+      sections: A binding the client brings
+      summary: The relay keeps the session's current account and hands it to a second proxy as the existing device hint.
+      approval: pending the operator
+    - spec: specs/Remote-LLM-Proxy-Held-Login-Custody.md
+      sections: A second custodian
+      summary: A second credential per account held by the fallback, not a copy of the primary's.
+      approval: pending the operator
+    - spec: specs/Remote-LLM-Proxy-Trust.md
+      sections: Two proxies: tokens, CAs and secrets
+      summary: One CA and one service secret per proxy, one device token, no proxy-to-proxy trust.
+      approval: pending the operator
+    - spec: specs/Session-Routing.md
+      sections: SR-AREQ5
+      summary: A secondary hub also receives a session's recording; the premise of hub-to-hub sync checked and corrected.
+      approval: pending the operator
+
+*** Verification
+    - test_name: prek run --files specs/Remote-LLM-Proxy.md specs/Remote-LLM-Proxy-Launch.md specs/Remote-LLM-Proxy-Account-Selection.md specs/Remote-LLM-Proxy-Held-Login-Custody.md specs/Remote-LLM-Proxy-Trust.md specs/Session-Routing.md milestones/2026-11-13-LLM-HA.milestones.org
+      description: The specs and this plan pass markdownlint, cspell, prettier and the milestone linter.
+      status: pending
+    - test_name: ha_m0_provider_concurrent_logins_stay_independent
+      description: For each provider, two logins of one account refresh alternately for 48 hours and neither provider reports refresh-token reuse or revokes the other family. The result per provider is recorded in the spec.
+      status: pending
+      negative_control: Run against the fixture provider that revokes on reuse with one login copied to two stores; it must report reuse.
+
+** HA-M1: A launch that does not need a live hub
+   :PROPERTIES:
+   :status: planned
+   :depends_on: HA-M0
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+   Serves RLP-AREQ9.
+
+   | Role | Executor | Notes |
+   |------+----------+-------|
+   | Implementation | fresh sub-agent, own worktree | crates ah-cli (llm_proxy_client.rs), ah-rest-server (llm_proxy.rs) |
+   | Review | separate adversarial reviewer | different context from the implementer |
+   | Pin | agent-upgrades (pin 21) | #673's proper fix for the hub stall; build on it, do not fork it |
+
+*** Deliverables
+    - [ ] Read how the hub keys proxy registrations today (ProxyRegistrationRow) and record it; key them by proxy name, GET answering every proxy with the single-proxy answer as the first entry, with a migration if the key changes.
+    - [ ] A registration deadline of 5 seconds, separate from the 30-second bound; the last verified report stored per hub (0600, with the verification time); `llm-proxy.report-max-age` (default 30 days).
+    - [ ] The fail-closed rules of Remote-LLM-Proxy-Launch.md § A launch without a live hub: CA fingerprint change, max age, `not_after`, no stored report, each naming the hub and the condition; an answered error is not "absent".
+    - [ ] One stderr line when a stored report is used.
+
+*** Verification
+    - test_name: ha_m1_launch_completes_with_a_hub_that_accepts_and_never_answers
+      description: The real hub process is stopped with SIGSTOP (the kernel still accepts connections, which is the 2026-11-13 state); with a warm device cache, `ah <agent>` starts in remote mode within 10 seconds and prints the stored-report line.
+      status: pending
+      negative_control: With no stored report the same launch fails closed in under 8 seconds naming the hub, not after 30.
+    - test_name: ha_m1_launch_fails_closed_when_the_ca_rotated_during_a_hub_outage
+      description: The proxy's CA is rotated while the hub is stopped; the launch fails within the deadline and names the rotation, and succeeds again once the hub answers.
+      status: pending
+    - test_name: ha_m1_report_older_than_max_age_is_refused
+      description: A stored report older than report-max-age, or past the CA's not_after, is not used.
+      status: pending
+    - test_name: ha_m1_an_answered_refusal_still_fails_the_launch
+      description: A hub that answers 403 to the registration call fails the launch; the stored report is not used (Q14 intact).
+      status: pending
+    - test_name: ha_m1_registration_lists_every_proxy_and_keeps_the_single_answer
+      description: Two proxies register under their own service tokens; GET returns both, and a client that reads one proxy reads the first.
+      status: pending
+
+** HA-M2: The proxy list, client failover and the carried account
+   :PROPERTIES:
+   :status: planned
+   :depends_on: HA-M1
+   :complexity: large
+   :requires: os.linux
+   :END:
+
+   Serves RLP-AREQ8, RLP-AREQ10, RLP-AREQ12 (client side).
+
+   | Role | Executor | Notes |
+   |------+----------+-------|
+   | Implementation | fresh sub-agent, own worktree | ah-config-types (llm_proxy.rs), ah-cli (relay, session_affinity.rs), llm-api-proxy (capture-session GET) |
+   | Review | separate adversarial reviewer | |
+
+*** Deliverables
+    - [ ] `[llm-proxy] proxies` list; a lone `url` is a list of one; per-proxy state directories.
+    - [ ] Launch-time probing in order with a 2-second deadline; the failure names every proxy tried; going direct stays refused.
+    - [ ] Relay failover after 3 missed probes at 2 seconds or spent tunnel retries (10-second budget), without restarting the agent; return of new sessions after a 60-second hold; running sessions stay.
+    - [ ] The relay keeps the session's current account; `GET /.well-known/agent-harbor/capture-sessions/<id>` on the proxy; the hint sent on failover; `selection_reason` values `device_hint`, `device_hint_limited`, `device_hint_unavailable`.
+
+*** Verification
+    - test_name: ha_m2_relay_moves_a_running_session_to_the_fallback_within_the_budget
+      description: Two real serve-remote processes and a streaming session against a fixture provider; the primary is SIGKILLed; the session's next request completes through the fallback within 10 seconds with the agent process unchanged.
+      status: pending
+      negative_control: With a single-entry list the same kill fails the session with the tunnel error.
+    - test_name: ha_m2_fallback_adopts_the_carried_account
+      description: A session switched from A to B by the primary; the primary is killed; the fallback's capture-session answer names B with selection_reason device_hint.
+      status: pending
+    - test_name: ha_m2_a_limited_carried_account_names_another_and_says_why
+      description: B is limited on the fallback; it picks another account and the reason is device_hint_limited naming B.
+      status: pending
+    - test_name: ha_m2_a_flapping_primary_does_not_move_running_sessions
+      description: The primary is killed and restarted five times in a minute; running sessions fail over once and stay; a new launch goes to the primary only after 60 healthy seconds.
+      status: pending
+    - test_name: ha_m2_a_named_account_stays_named_after_failover
+      description: A session launched with --account keeps it on the fallback and is never switched there.
+      status: pending
+    - test_name: ha_m2_when_no_proxy_answers_the_launch_fails_without_going_direct
+      description: Both proxies down: the error lists both with their errors and the agent is not started direct.
+      status: pending
+
+** HA-M3: The second custodian, and the fallback proxy declared in configuration
+   :PROPERTIES:
+   :status: planned
+   :depends_on: HA-M0
+   :complexity: large
+   :requires: os.linux nix
+   :external_prereqs: the move of the proxy into infra as a system unit (dotfiles docs/agent-harbor-deployment.md); infra machines/server/macbook-2009
+   :END:
+
+   Serves RLP-AREQ11, RLP-AREQ12 (secrets).
+
+   | Role | Executor | Notes |
+   |------+----------+-------|
+   | Implementation | fresh sub-agent, own worktree in infra and dotfiles | a PR to each repo's own process |
+   | Enrolling the standby's vault device | operator, approving on an enrolled device | never read a secret |
+   | Deploy | operator | restarts a live service only with their decision |
+
+*** Deliverables
+    - [ ] The standby proxy as a system unit in infra, sharing the module of the primary; the proxy list in dotfiles generated from infra's inventory (`homeNet.nameOf`), replacing the hand-written `.local` names in config/llm-proxy.json and lib/hub-address.nix.
+    - [ ] agenix secrets for the standby's service token and vault passphrase; its CA generated on its host; nothing copied by hand.
+    - [ ] The standby's own logins in the same account names, per HA-Q1; `held_accounts` per proxy in the registration; `ah servers proxy status` lists both.
+
+*** Verification
+    - test_name: ha_m3_two_custodians_refresh_independently_without_reuse
+      description: Two real proxy stores, each holding its own login of one fixture-provider account that revokes the family on reuse, refresh for a simulated week; neither is revoked.
+      status: pending
+      negative_control: One login copied to both stores is revoked on the second proxy's first refresh.
+    - test_name: ha_m3_push_refuses_an_account_held_by_either_proxy
+      description: A device's push of an account either proxy lists fails with credential_held_by_llm_proxy before sealing.
+      status: pending
+    - test_name: ha_m3_the_standby_module_has_no_hub_and_names_no_secret
+      description: A nix evaluation check on the standby machine configuration: no fleet-hub unit, the secrets are agenix references, and no address is a literal.
+      status: pending
+
+** HA-M4: macbook-2009 as the cold standby: load and disk budget
+   :PROPERTIES:
+   :status: planned
+   :depends_on: HA-M2 HA-M3
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+   Serves RLP-AREQ8; HA-Q5. The host's dossier (infra docs/dossiers/macbook-2009.md §2) restricts it to zero-disk-write probes and cold-standby failover proxies, and no capacity evidence exists today.
+
+   | Role | Executor | Notes |
+   |------+----------+-------|
+   | Measurement | fresh sub-agent on the real macbook-2009 | needs the standby started there: the operator's decision |
+   | Sizing input | the primary's metrics | peak concurrent open sessions over 30 days |
+
+*** Deliverables
+    - [ ] The standby's configuration with capture logging off or on a bounded tmpfs, and the writes the proxy must keep enumerated.
+    - [ ] A load run through the standby at the primary's measured peak (at least 20 concurrent streaming sessions), with CPU, memory, added latency and bytes written per minute recorded.
+    - [ ] The accept or reject of macbook-2009 as the placement, written into the spec.
+
+*** Verification
+    - test_name: ha_m4_macbook_2009_carries_the_measured_peak_within_budget
+      description: At the primary's measured peak, added latency p95 is under 150 ms, CPU under 80 percent, and sustained writes under 1 MB per minute. The numbers are recorded; a miss rejects the placement.
+      status: pending
+      negative_control: With capture logging on, the write budget is exceeded, which shows the measurement can fail.
+
+** HA-M5: A secondary hub for recordings
+   :PROPERTIES:
+   :status: planned
+   :depends_on: HA-M0
+   :complexity: large
+   :requires: os.linux
+   :external_prereqs: SR-M2 in milestones/2026-11-04-Session-Routing.milestones.org
+   :END:
+
+   Serves SR-AREQ5. Not macbook-2009 (HA-Q3); the host is the operator's choice.
+
+   | Role | Executor | Notes |
+   |------+----------+-------|
+   | Implementation with SR-M2 | fresh sub-agent, own worktree | crates ah-server (direct_upstream.rs, uploader.rs), ah-cli |
+   | Hosting and deploy | operator | a host with disk and memory for a hub |
+
+*** Deliverables
+    - [ ] A secondary hub setting; the daemon uploads a routed session to its secondary independently (AD-AREQ5); the local copy kept until both acknowledge.
+    - [ ] `ah sessions copy <ID> --hub <NAME>`.
+    - [ ] The existing multi-hub test kept as the secondary's scenario while SR-M2 narrows routing.
+
+*** Verification
+    - test_name: ha_m5_secondary_hub_holds_the_recording_when_the_primary_is_killed
+      description: Two real hubs; the primary is SIGKILLed while a session runs; the secondary's recording grows with the session and ends equal to the local one.
+      status: pending
+      negative_control: With no secondary named, the recording is only local after the kill.
+    - test_name: ha_m5_the_primary_receives_what_it_was_owed_after_restart
+      description: The primary restarted later holds the full recording and the daemon's owed state is empty.
+      status: pending
+    - test_name: ha_m5_the_local_copy_is_kept_until_both_hubs_acknowledge
+      description: With the secondary down at finalisation, the local copy remains; it goes only after both acknowledge.
+      status: pending
+    - test_name: ha_m5_a_session_started_before_the_secondary_is_copied
+      description: `ah sessions copy` gives the secondary the whole recording without marking the source moved.
+      status: pending
+
+** HA-M6: Fault injection with sessions running
+   :PROPERTIES:
+   :status: planned
+   :depends_on: HA-M2 HA-M3
+   :complexity: large
+   :requires: os.linux
+   :END:
+
+   Serves RLP-AREQ8 to RLP-AREQ12. Written as scenarios (specs/Scenario-Format.md) that first reproduce each failure on the current code and then become the regression tests.
+
+   | Role | Executor | Notes |
+   |------+----------+-------|
+   | Scenarios | fresh sub-agent, own worktree | real hub, two real proxies, real `ah`, a fixture provider; faults by signals and a userspace TCP fault proxy, no root |
+   | Review | separate adversarial reviewer | tries to find a state the scenarios miss |
+   | Live drill | operator, if they want one | a controlled primary-down drill on the real fleet is theirs to schedule |
+
+*** Deliverables
+    - [ ] The scenarios below, each failing on the code before HA-M1 to HA-M3 and passing after.
+    - [ ] A report of which account served each session before, during and after each fault.
+
+*** Verification
+    - test_name: ha_m6_scenario_primary_proxy_down_while_sessions_run
+      description: At least 3 sessions stream through the primary (accounts of both a rotating and a non-rotating kind). The primary is SIGKILLed. Every session continues through the fallback within 10 seconds; each stays on its account unless limited; no refresh-token reuse is reported; no tunnel error reaches the agent beyond its retry. The primary restarted takes new launches after 60 healthy seconds and running sessions stay.
+      status: pending
+      negative_control: Run on the code before HA-M2; the sessions fail with the tunnel error.
+    - test_name: ha_m6_scenario_hub_down_while_sessions_run
+      description: The same sessions with the hub SIGKILLed. Running sessions are unaffected; a rate-limited account is still switched by the proxy; a held login still refreshes on schedule; a proxy restart during the outage comes back serving from its persisted answers; a new launch with a warm cache succeeds and one without fails closed within 8 seconds naming the hub; when the hub returns, both proxies are registered again within 60 seconds.
+      status: pending
+      negative_control: Run on the code before HA-M1; the new launch waits the full 30 seconds and fails.
+    - test_name: ha_m6_scenario_hub_slow_but_up
+      description: The hub is stopped with SIGSTOP; launches and running sessions behave as in the hub-down scenario within the deadlines.
+      status: pending
+    - test_name: ha_m6_scenario_partition_leaves_both_proxies_alive
+      description: The client cannot reach the primary, both proxies stay up and each serves some of the session's requests; neither login is refreshed by two holders and the session's account is the carried one.
+      status: pending
+    - test_name: ha_m6_scenario_both_proxies_down
+      description: Both killed; the launch and the running session fail with both proxies named, and no request goes direct.
+      status: pending
+
+** HA-M7: Observability and the rollout
+   :PROPERTIES:
+   :status: planned
+   :depends_on: HA-M6
+   :complexity: medium
+   :requires: os.linux nix
+   :END:
+
+   Serves RLP-AREQ12. Alerts for macbook-2012 belong to observability-mgr; this milestone supplies the signals and the rule tests, and does not fork their work.
+
+   | Role | Executor | Notes |
+   |------+----------+-------|
+   | Metrics and rules | fresh sub-agent | llm-api-proxy metrics, ah-cli relay counters, infra monitoring rules |
+   | Alert delivery | observability-mgr (m4 management:20) | delivery was broken on 2026-11-13 |
+   | Rollout | operator | no running session is restarted (C8) |
+
+*** Deliverables
+    - [ ] Failover and failback counters, the proxy a session is on, and the stored-report use, as metrics and in `ah servers proxy status`.
+    - [ ] Alert rules: a proxy down, a failover happened, a report in use for more than a day.
+    - [ ] The rollout notes: the order (standby, registration, client list), and that no running session is restarted.
+
+*** Verification
+    - test_name: ha_m7_status_lists_both_proxies_and_their_held_accounts
+      description: With both proxies up, `ah servers proxy status` names each, its CA fingerprint, its held accounts and whether it is the one in use.
+      status: pending
+    - test_name: ha_m7_alert_rules_fire_in_a_promtool_test
+      description: promtool test rules shows each new alert firing on its failure series and staying quiet otherwise.
+      status: pending
+    - test_name: ha_m7_a_rollout_restarts_no_running_session
+      description: With sessions running, the proxy list is changed and a new launch uses it; no running session is restarted or interrupted.
+      status: pending

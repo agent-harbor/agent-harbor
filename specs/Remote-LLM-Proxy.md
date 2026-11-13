@@ -282,6 +282,126 @@ and the episode's start, end and how it ended stay visible for a month.
   the metrics and the Grafana table, and the alert fires while it is
   refused.
 
+### High availability: RLP-AREQ8 to RLP-AREQ12
+
+☐ Proposed on 2026-11-13; **not approved**: it needs the operator's approval
+and the answers to [HA-Q1 to HA-Q5](#open-questions) before any of it is
+built. The operator's request of 2026-11-13, verbatim: "Launch a campaign to
+bring a better HA setup for my personal fleet - 2 proxies, a client that is
+aware of the selected account and automatically switches to a second proxy if
+the primary is down (the second proxy could be macbook-2009). The sticky
+session-to-account stickiness logic should be implemented at the proxy level
+and since the client will also supply the same account when switching, the
+effect will be that the fallback proxy will adopt the sticky binding. The
+proxy needs to be able to work autonomously and switch between accounts even
+when the hub is down (or the vault will be synchronized between two hubs -
+primary and a fallback, also running on 2009). Since our federated hub design
+allows for sessions to be synchronized with eventual consistency (right?), we
+can potentially also introduce a fallback hub logic for the session recording
+aspects as well."
+
+_Why:_ on 2026-11-13 the host of both the fleet hub and the proxy was down
+for about two hours and nearly every session that went through the proxy
+failed with `ERR_PROXY_TUNNEL`; after the reboot the hub was too slow to
+answer `GET /api/v1/llm-proxy/registration`, so new launches failed with
+"the remote LLM proxy cannot be used" although the proxy was up. The design
+is in [Remote-LLM-Proxy-Launch.md § Several proxies and a slow or absent hub](Remote-LLM-Proxy-Launch.md#several-proxies-and-a-slow-or-absent-hub),
+[Remote-LLM-Proxy-Account-Selection.md § A binding the client brings](Remote-LLM-Proxy-Account-Selection.md#a-binding-the-client-brings),
+[Remote-LLM-Proxy-Held-Login-Custody.md § A second custodian](Remote-LLM-Proxy-Held-Login-Custody.md#a-second-custodian),
+[Remote-LLM-Proxy-Trust.md § Two proxies](Remote-LLM-Proxy-Trust.md#two-proxies-tokens-cas-and-secrets)
+and, for the recording, [Session-Routing.md SR-AREQ5](Session-Routing.md#sr-areq5-a-secondary-hub-also-receives-a-sessions-recording).
+Implementation plan: [2026-11-13-LLM-HA.milestones.org](../milestones/2026-11-13-LLM-HA.milestones.org).
+
+What the current code already gives, so the requirements below name only
+the gaps (checked 2026-11-13): the proxy selects the account and keeps the
+affinity record itself, from its own credential store; the hub is on the
+proxy's request path only for token introspection, whose answers are cached
+and persisted (decision Q117); the launcher caches its device token and the
+verified CA. Missing: more than one proxy in the client, a launch that does
+not need a live hub, a binding the client brings, and a second custodian for
+a single-holder login.
+
+#### RLP-AREQ8: A fleet runs a primary and a fallback proxy, and the client switches between them
+
+☐ Proposed.
+
+`[llm-proxy]` names an ordered list of proxies. A launch uses the first one
+that is healthy. A running session whose proxy stops answering continues on
+the next one without the agent restarting, and returns to the primary only as
+RLP-AREQ12 says.
+
+- _Observed:_ two real `serve-remote` processes and a streaming session; the
+  primary is killed while the session runs; the session's next request
+  completes through the fallback, within the failover budget of RLP-AREQ12,
+  with no restart of the agent. The request in flight at the moment of the
+  kill fails like any provider outage and the agent's own retry reaches the
+  fallback.
+
+#### RLP-AREQ9: A launch does not need a live hub
+
+☐ Proposed.
+
+A launch whose device already holds a device token and a verified CA
+completes when the hub is slow or down, for as long as the proxy's CA has not
+changed. A launch that cannot be vouched for fails closed with a message that
+names the hub and the missing proof, never after a wait longer than the
+launch deadline of
+[Remote-LLM-Proxy-Launch.md § Several proxies and a slow or absent hub](Remote-LLM-Proxy-Launch.md#several-proxies-and-a-slow-or-absent-hub).
+
+- _Observed:_ a hub that accepts the connection and never answers (the 2026-11-13
+  state) with a warm device cache: `ah <agent>` starts in remote mode within
+  the deadline; with the proxy's CA rotated meanwhile it fails closed within
+  the same deadline and names the rotation.
+
+#### RLP-AREQ10: The client brings its account, and the fallback adopts the binding
+
+☐ Proposed.
+
+The client always knows which account serves each of its sessions. When it
+opens a capture session on a proxy it has not used for that `ah_session_id`,
+it sends that account, and the proxy binds the session to it when it can
+serve it. A proxy keeps its stickiness record per session, so the fallback
+needs no copy of the primary's.
+
+- _Observed:_ a session bound by the primary to account `B` after a runtime
+  switch from `A`; the primary is killed; the client opens a capture session
+  on the fallback and the fallback's answer names `B`, not the account its own
+  scoring would pick; when `B` is limited on the fallback, it names another
+  account and says why.
+
+#### RLP-AREQ11: The proxy serves and switches accounts while the hub is down, and each proxy holds its own logins
+
+☐ Proposed.
+
+With the hub down, an enrolled proxy keeps serving every session whose token
+it has verified, keeps switching accounts, and keeps refreshing the logins it
+holds. A rotating login is held by exactly one custodian
+([Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md)), so a
+fallback proxy gets its own credential rather than a copy
+([Remote-LLM-Proxy-Held-Login-Custody.md § A second custodian](Remote-LLM-Proxy-Held-Login-Custody.md#a-second-custodian)).
+
+- _Observed:_ with the hub killed while sessions run on both proxies, no
+  running session fails, an account is switched on rate limit, a held login
+  is refreshed on its schedule and a restart of the proxy during the outage
+  brings it back serving; and neither provider reports a refresh-token reuse.
+
+#### RLP-AREQ12: Failure is detected quickly, the return is calm, and no secret moves by hand
+
+☐ Proposed.
+
+The client declares a proxy down after a bounded number of missed probes or
+failed tunnels and switches within a failover budget; it returns new
+sessions to the primary once it has been healthy for a hold time, and leaves
+running sessions where they are until their proxy fails. A partition that
+leaves both proxies alive never makes two holders of one login. Tokens, CAs
+and service secrets of the second proxy are deployed declaratively; nothing
+is copied between hosts by hand.
+
+- _Observed:_ the fault-injection scenarios of the plan's HA-M6: primary down,
+  hub down, both partitions and a flapping primary, each with sessions
+  running, each asserting the session continues, which account served it, and
+  that no login was refreshed by two holders.
+
 ## Documents
 
 | Document                                                                           | Holds                                                                                                                                                      |
@@ -718,7 +838,43 @@ in the file named.
 
 ## Open Questions
 
-None. The seven questions of the vault account registry (Q67-Q79) were
+**HA-Q1 to HA-Q5 are open** (2026-11-13, for RLP-AREQ8 to RLP-AREQ12 and
+SR-AREQ5; each with the recommended option, to be put to the operator):
+
+- **HA-Q1: how does a second proxy get a rotating login?** (a) _Recommended:_
+  its own credential in the same account, from a second login (the two-level
+  model of [Vault-Account-Credentials.md](Vault-Account-Credentials.md)), so
+  the two proxies never share a refresh-token family. Costs one more
+  interactive login per account, and relies on each provider keeping
+  concurrent logins independent, which HA-M0 checks first. (b) A shadow copy
+  on the fallback, replicated after every refresh and promoted under a fence:
+  no second login, but a stale or double-refreshed token loses the login for
+  everyone. (c) The fallback serves only logins that are not rotating.
+- **HA-Q2: how does the proxy work without the hub?** (a) _Recommended:_ the
+  local store and caches that exist, plus the device token and trust anchor
+  cache of RLP-AREQ9, and a second hub only as an independent authority
+  (HA-Q3) with no hub-to-hub replication. (b) Two hubs with a synchronized
+  vault: it carries only the logins that are not rotating (Q59), which the
+  proxies already hold, so it adds a replication design for no login.
+- **HA-Q3: where does a fallback hub run, and what does it hold?**
+  _Recommended:_ it receives recordings only, as the secondary hub of SR-AREQ5,
+  and runs on a host with disk and memory for it, **not** macbook-2009: its
+  dossier (infra `docs/dossiers/macbook-2009.md` §2, line 30) says "never
+  place write-heavy SQLite/WAL or large heap services here" and restricts
+  the host to "pure-RAM, zero-disk-write network probes, witnesses, and
+  cold-standby failover proxies" (Core 2 Duo P7350, 4 GiB, one 5400 RPM
+  disk at about 55 MB/s); the hub's database is about 20 GB.
+- **HA-Q4: automatic failover and calm failback?** _Recommended:_ automatic
+  failover; new sessions return to the primary after a 60-second hold,
+  running sessions stay on the fallback until it fails.
+- **HA-Q5: does macbook-2009 carry the fallback proxy?** _Recommended:_ yes,
+  as the cold-standby failover proxy its dossier names, under a disk-write
+  budget: capture logging off or on a bounded tmpfs, and only the small
+  state a proxy must keep (refresh tokens of the logins it holds, affinity
+  records, capture-session records), at most a few writes a minute. HA-M4
+  measures the budget and the load before the placement is accepted.
+
+The seven questions of the vault account registry (Q67-Q79) were
 resolved on 2026-10-26, each with its recommended option
 ([Vault-Account-Registry.md § Open Questions](Vault-Account-Registry.md#open-questions)),
 and its revision (Q81-Q92, approved 2026-10-27) raises none. Every earlier question is

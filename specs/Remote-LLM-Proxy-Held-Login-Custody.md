@@ -313,6 +313,76 @@ A separate `AH_HOME` for the proxy's store, enrolled as a device of its own
 (the interim layout of the first fleet deployment), is not required, and it
 remains valid: it is a proxy store of its own device like any other.
 
+## A second custodian
+
+_Serves: [RLP-AREQ11](Remote-LLM-Proxy.md#rlp-areq11-the-proxy-serves-and-switches-accounts-while-the-hub-is-down-and-each-proxy-holds-its-own-logins)._
+☐ Proposed 2026-11-13 (HA-Q1); waits for the operator's approval. The
+single-holder rule of [Remote-LLM-Proxy-Held-Logins.md § Problem](Remote-LLM-Proxy-Held-Logins.md#problem)
+does not change: one refresh-token family, one holder. A fallback proxy
+therefore cannot be given a copy of the primary's login, and a vault
+synchronized between two hubs cannot carry one either (Q59: no rotating
+login is sealed for every device; the only movement is a handover to the
+single custodian). Most of a fleet's accounts are of this kind (Claude Code's
+claude.ai login, Codex ChatGPT, Grok, Amp), so this is the central question of
+a second proxy, and the question the plain "cache or two hubs" choice did not
+cover.
+
+**The proposal (a).** The fallback proxy holds _its own_ credential in the
+same account: a second interactive login of that account, made on the
+fallback's own store (`ah credentials add`, the way the primary's was), which
+starts a refresh-token family of its own. Nothing is copied or replicated, so
+there is no stale shadow, no promotion and no fence: a partition that leaves
+both proxies alive cannot make two holders of one family. The registry is
+each proxy's own file, so the account keeps one name on both proxies
+(`accounts.toml` on each host), which is what lets the client's carried
+account ([§ A binding the client brings](Remote-LLM-Proxy-Account-Selection.md#a-binding-the-client-brings))
+resolve on the fallback. In the two-level model of
+[Vault-Account-Credentials.md](Vault-Account-Credentials.md) (VAR-AREQ2,
+approved, partly implemented) this is an account with two credentials, each
+held by one custodian; until that lands, each store's holder record on the
+account entry is the whole model (decision Q17), and the only shared object is
+the vault, where neither login is ever sealed.
+
+- **The assumption to prove first (HA-M0).** Each provider keeps concurrent
+  logins of one account independent: a second login does not revoke the first,
+  and both refresh for days without a reuse error. This is read from the
+  providers' behaviour, not assumed; a provider that fails the check has its
+  accounts served by the primary only (option (c)), listed in
+  `ah servers proxy status`.
+- **Limits.** The provider's limit is per account, not per login, so both
+  proxies draw on it. Each sees its own traffic's headers (see the accounting
+  note in the account-selection spec).
+- **Registration.** The hub's registration names each proxy and the accounts
+  it holds (`held_accounts`); a device's `push` refuses a held account
+  against any proxy that lists it (`credential_held_by_llm_proxy`), and the
+  tombstone and "retire the other copies" steps match by refresh-token hash,
+  so the two families never retire each other.
+- **Non-rotating logins** (API keys, static tokens, Google logins without
+  custody) reach the fallback the way they reach the primary: its store is an
+  enrolled vault device and `pull` brings them. Enrolling it is an approval
+  on an enrolled device (§ The proxy host's vault device); the fleet
+  passphrase that opens its vault is deployed declaratively, as the
+  primary's is. No credential, token or key is copied between hosts by hand.
+- **Disk.** On a host restricted as macbook-2009 is (zero or minimal disk
+  writes), the holder writes only when a login refreshes: the refresh journal
+  and the new token, a few small writes an hour per login.
+
+**The alternative (b), not proposed.** A shadow copy on the fallback,
+replicated by a handover after every refresh and promoted when the primary is
+declared dead. It needs no second login. It fails on the two things this
+design most wants to avoid: a shadow is stale after any refresh the primary
+made but did not hand over before dying (the login is lost, with a human
+needed), and a promotion during a partition that leaves the primary alive
+makes both refresh, which the provider reads as token reuse and may answer by
+revoking the family
+([RFC 9700 §4.14.2](https://www.rfc-editor.org/rfc/rfc9700#section-4.14.2)).
+It would need a fence (a lease the primary must hold to refresh), which is a
+third component that can itself fail. Option (c), the fallback serving only
+what is not rotating, is the fallback of (a) for a provider that fails HA-M0.
+
+**Verification:** HA-M0 and HA-M3 of
+[2026-11-13-LLM-HA.milestones.org](../milestones/2026-11-13-LLM-HA.milestones.org).
+
 ## Retiring the other copies
 
 A copy is found by the SHA-256 of its refresh token, recorded when custody

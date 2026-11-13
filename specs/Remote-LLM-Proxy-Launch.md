@@ -1094,6 +1094,113 @@ remote_relay_tunnel_failed (Connection refused (ECONNREFUSED))`, from the
 
 No flag, configuration key or environment variable is added.
 
+## Several proxies and a slow or absent hub
+
+_Serves: [RLP-AREQ8, RLP-AREQ9 and RLP-AREQ12](Remote-LLM-Proxy.md#high-availability-rlp-areq8-to-rlp-areq12)._
+☐ Proposed 2026-11-13; waits for the operator's approval and for HA-Q1 to
+HA-Q5. Nothing here is implemented: `[llm-proxy]` takes one `url`, and
+`RemoteLlmProxy` has one address
+(`crates/ah-config-types/src/llm_proxy.rs`).
+
+### What fails today
+
+A launch in remote mode makes the hub's `GET /api/v1/llm-proxy/registration`
+the trust anchor even when the device holds a verified CA and a token
+(`crates/ah-cli/src/llm_proxy_client.rs`, module comment, step 1; Q14: a pin
+"can never replace it"). The call is bounded by the 30 seconds of
+[§ Failure behaviour](#failure-behaviour) and then fails the launch: that is
+what the operator saw on 2026-11-13, a hub that was up but too slow, with the
+proxy healthy. Separately, the one proxy is one address, so the proxy's host
+being down ends every session that went through it (`ERR_PROXY_TUNNEL` is
+the agents' report of any refused `CONNECT`, § Failure behaviour).
+
+### The proxy list
+
+```toml
+[llm-proxy]
+# Ordered: the first healthy proxy serves a launch. A lone `url` stays valid
+# and means a list of one.
+proxies = [
+  { name = "primary",  url = "https://<primary-host>:18443",  ca-sha256 = "…" },
+  { name = "fallback", url = "https://<fallback-host>:18443", ca-sha256 = "…" },
+]
+```
+
+Each entry has the keys of today's single proxy and its own state directory
+(`<state>/<server key>/<proxy name>/`: verified CA, and the capture-session
+record), because a CA is the proxy's own (§ Trust: [Two proxies](Remote-LLM-Proxy-Trust.md#two-proxies-tokens-cas-and-secrets)).
+The device token stays one per device and vouching hub (Q28); every proxy
+introspects it at the hub. Host names are written as infra's `Home-Network-Addressing.md` § 7 requires:
+in the Nix configuration through its inventory accessors (`homeNet.nameOf`,
+`netbird.addressOf`), never an IP literal or a `.local` name. Today
+dotfiles' `config/llm-proxy.json` and `lib/hub-address.nix` name
+`macbook-2012.local` and a NetBird address by hand, so HA-M3 generates the
+list from the inventory. Agent Harbor's source names no host.
+
+### Choosing and leaving a proxy
+
+- **At launch**, the client probes `GET /.well-known/agent-harbor/health`
+  (public, [Remote-LLM-Proxy.md § The proxy service](Remote-LLM-Proxy.md#the-proxy-service))
+  of the proxies in order, each with a probe deadline of 2 seconds, and
+  continues with the first that answers. It continues with a proxy whose
+  probe failed only when none answered, so the failure names every proxy it
+  tried.
+- **While the agent runs**, the device relay (which already holds the token
+  and the upstream address, Q6) counts a proxy as down after 3 consecutive
+  failed probes at 2-second intervals or after the tunnel retries of Q112 are
+  spent, whichever comes first: a failover budget of 10 seconds. It then opens
+  a capture session on the next proxy with the binding it carries
+  ([Remote-LLM-Proxy-Account-Selection.md § A binding the client brings](Remote-LLM-Proxy-Account-Selection.md#a-binding-the-client-brings))
+  and sends later tunnels there. The agent's `HTTPS_PROXY` is the loopback
+  relay and does not change, so the agent is not restarted. A request in
+  flight when the proxy died fails and is retried by the agent as for any
+  provider error.
+- **Return** (RLP-AREQ12): the relay's own sessions stay on the fallback
+  until it fails; a new launch goes to the primary once the primary's probe
+  has passed for 60 seconds. This is the calm choice of HA-Q4; the
+  alternative, immediate failback, makes a flapping primary move every
+  session each time it flaps.
+- **No proxy answers:** the launch fails with the proxies tried, each with
+  its probe or tunnel error. The no-fallback-to-direct rule of
+  § Failure behaviour is unchanged: going to another _proxy_ never goes
+  around the chosen controls, and going direct is still refused.
+
+### A launch without a live hub
+
+The hub's report is still the trust anchor (Q14); what changes is that the
+last report it vouched for is kept and used when the hub cannot answer.
+
+- The client stores each report it receives in the per-hub state
+  (`registration-report.json`, mode `0600`, with the time it was verified).
+  The registration call gets its own deadline of **5 seconds**, shorter than
+  the 30-second bound; the token issue and the proxy calls keep theirs.
+- When the call times out, is refused or answers a server error, and a stored
+  report exists, the launch uses it and prints one line on stderr saying the
+  hub did not answer and the report of that date was used.
+- The stored report is used only while all of these hold, and the launch
+  otherwise fails closed in the same 5 seconds with a message that names the
+  hub and the condition: the proxy's served CA fingerprint equals the stored
+  report's (a rotation always changes it, so a rotation during a hub outage
+  fails closed until the hub answers or the operator runs
+  `ah servers proxy register`); the report is no older than
+  `llm-proxy.report-max-age` (default 30 days); the CA's `not_after` has not
+  passed. A hub that answers, even with an error code, is not "absent": an
+  answered refusal fails the launch as today.
+- A device with no stored token needs the hub once, to issue it. The fleet
+  does that at provisioning (`ah servers proxy register` in `home-switch`),
+  so a device is ready before an outage.
+
+The hub's own slowness (370% CPU, #673) is fixed where it lives, in the pin
+that carries that fix; this section exists so that a slow hub can no longer
+stop a launch.
+
+### Verification
+
+See HA-M1 and HA-M2 of
+[2026-11-13-LLM-HA.milestones.org](../milestones/2026-11-13-LLM-HA.milestones.org):
+a hub that accepts and never answers, a hub killed, a proxy killed under a
+streaming session, and a CA rotated during a hub outage.
+
 ## 🚧 Devcontainer and VM guests
 
 _Serves: [RLP-AREQ5](Remote-LLM-Proxy.md#rlp-areq5-devcontainer-and-vm-guests-are-served-by-the-relay-on-the-host)._
