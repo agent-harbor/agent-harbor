@@ -134,6 +134,7 @@ ah-user-presence = { workspace = true }
 # SDS10: endpoint credentials are vault service credentials (`vault:<name>`).
 ah-vault = { workspace = true }
 ah-workflows = { workspace = true }
+ah-workspace-template = { workspace = true }
 config-core = { workspace = true }
 
 # Database

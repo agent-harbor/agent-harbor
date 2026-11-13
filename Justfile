@@ -4739,6 +4739,16 @@ test-linux-background-artifacts package appimage deb rpm:
 test-ci-reclaim-nix-store:
     @"{{root-dir}}/tests/ci-reclaim-nix-store-test"
 
+# Validate the public release channel probe against recorded channel responses.
+test-check-public-channels:
+    @"{{root-dir}}/tests/check-public-channels-test"
+
+# Report the version each public release channel serves (default: latest tag).
+# Probes the live channels anonymously; exits non-zero if any lags or is unreadable.
+[positional-arguments]
+check-public-channels *args:
+    @"{{root-dir}}/scripts/check-public-channels.sh" "$@"
+
 # Validate that every Windows ah.exe build compiles whisper.cpp's ggml portably.
 test-windows-ggml-portable:
     @python3 "{{root-dir}}/tests/windows_ggml_portable_contract.py"

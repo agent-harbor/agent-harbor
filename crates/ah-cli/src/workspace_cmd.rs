@@ -1504,12 +1504,7 @@ pub fn init_with(
         credentials: probe,
         pins,
     };
-    let plan = template::plan_workspace_template(&context, &root, &request)?;
-    let report = if args.dry_run {
-        None
-    } else {
-        Some(template::apply_plan(&plan, pins)?)
-    };
+    let (plan, report) = template::plan_and_apply(&context, &root, &request, args.dry_run)?;
     if args.json {
         writeln!(
             out,

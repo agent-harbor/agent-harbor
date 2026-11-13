@@ -381,6 +381,7 @@ members = [
   "crates/ah-win-short-names",
   "crates/ah-workflows",
   "crates/ah-workspace-delta",
+  "crates/ah-workspace-template",
   "crates/amp-poc-backend",
   "crates/browser-credentials-migration",
   # Testing tools
@@ -678,6 +679,7 @@ ah-win-image = { path = "./crates/ah-win-image" }
 ah-win-short-names = { path = "./crates/ah-win-short-names" }
 ah-workflows = { path = "./crates/ah-workflows" }
 ah-workspace-delta = { path = "./crates/ah-workspace-delta" }
+ah-workspace-template = { path = "./crates/ah-workspace-template" }
 amp-poc-backend = { path = "./crates/amp-poc-backend" }
 # The shared harness for the live-recorder anti-halting tests (the real
 # `ah agent record` session, its queue and the stand-in agent harnesses).

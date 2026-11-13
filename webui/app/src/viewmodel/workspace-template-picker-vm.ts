@@ -19,9 +19,10 @@
  * `ah workspace init --set` does (unknown key, type, enum membership, required
  * values). It writes nothing. It does NOT diff against an existing
  * `.agents/workspace.toml` or check the vault: that exact plan is
- * `ah workspace init --template … --dry-run`, run in the checkout, and the
- * preview prints that command. A template is applied by the CLI on a checkout;
- * no server endpoint applies one.
+ * `ah workspace init --template … --dry-run`, run in the checkout (or the
+ * server's `dryRun` plan for a workspace it hosts), and the preview prints the
+ * CLI command. Submitting applies the template through the server when it can
+ * (`workspace-template-submit.ts`) and says so when it cannot.
  */
 
 import type {
@@ -61,6 +62,8 @@ export interface WorkspaceTemplateRequest {
 export interface WorkspaceTemplateSubmitResult {
   /** The identity of the workspace record the host created, if it did. */
   workspaceId?: string;
+  /** Whether the server applied the template to the record. */
+  applied?: boolean;
   /** A sentence to show the operator. */
   notice?: string;
 }

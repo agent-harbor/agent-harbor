@@ -217,7 +217,7 @@ impl FuseDaemonGuard {
                 "failed to unmount AgentHarborFS interpose: {error}"
             ));
         }
-        if let Err(error) = client.unmount_agentharborfs_fuse() {
+        if let Err(error) = client.unmount_agentharborfs_fuse(b"") {
             errors.push(format!("failed to unmount AgentHarborFS FUSE: {error}"));
         }
 
@@ -639,13 +639,14 @@ impl FuseHarness {
     pub fn ensure_mounted(&self, spec: &BackstoreSpec) -> Result<AgentHarborFsFuseStatusData> {
         let _mount_lock = acquire_mount_lock_for_path(&self.mount_point)?;
 
+        let mount_point_bytes = self.mount_point.to_string_lossy().into_owned().into_bytes();
         if self.client.socket_exists() {
-            if let Ok(status) = self.client.status_agentharborfs_fuse() {
+            if let Ok(status) = self.client.status_agentharborfs_fuse(&mount_point_bytes) {
                 if AgentHarborFsFuseState::from_code(status.state)
                     == AgentHarborFsFuseState::Running
                 {
                     info!("Unmounting existing AgentHarborFS FUSE mount before reconfiguration");
-                    let _ = self.client.unmount_agentharborfs_fuse();
+                    let _ = self.client.unmount_agentharborfs_fuse(&mount_point_bytes);
                 }
             }
         }
@@ -759,7 +760,10 @@ impl FuseHarness {
         ));
 
         // Try to get daemon status
-        match self.client.status_agentharborfs_fuse() {
+        match self
+            .client
+            .status_agentharborfs_fuse(self.mount_point.to_string_lossy().as_bytes())
+        {
             Ok(status) => {
                 let state = AgentHarborFsFuseState::from_code(status.state);
                 diag.push_str(&format!("  Daemon FUSE state: {:?}\n", state));
