@@ -56,6 +56,9 @@ pub struct ListArgs {
     /// Filter: only paused (true) / only enabled (false).
     #[arg(long = "paused")]
     pub paused: Option<bool>,
+    /// Include practice-owned tasks reconciliation retired.
+    #[arg(long = "include-retired")]
+    pub include_retired: bool,
 }
 
 #[derive(Args)]
@@ -301,8 +304,48 @@ impl ListArgs {
         if let Some(p) = self.paused {
             path.push_str(&format!("paused={p}&"));
         }
-        let value: Value = target.get_json(&path).await?;
+        if self.include_retired {
+            path.push_str("include_retired=true&");
+        }
+        let mut value: Value = target.get_json(&path).await?;
+        if let Some(items) = value.get_mut("items").and_then(Value::as_array_mut) {
+            items.iter_mut().for_each(annotate_managed);
+        }
         print_json_value(value)
+    }
+}
+
+/// Add `managed_by` to a scheduled task's JSON when a practice owns it:
+/// "practice <title>" — the owning Extension's title, else its name — so
+/// `list` and `show` say which practice manages the task, and that its
+/// parameters change through that practice's options
+/// (`specs/Enabled-Practices.md` § "Practice-owned server resources").
+fn annotate_managed(task: &mut Value) {
+    let Some(owner) = task.get("owner").filter(|owner| owner.is_object()) else {
+        return;
+    };
+    let practice = owner
+        .get("extension_title")
+        .and_then(Value::as_str)
+        .or_else(|| owner.get("extension").and_then(Value::as_str))
+        .unwrap_or_default()
+        .to_string();
+    task["managed_by"] = json!(format!("practice {practice}"));
+}
+
+/// The server's own explanation of a refused request: a scheduled-task
+/// refusal carries it as `detail` (for a practice-owned task, the owning
+/// Extension and the option that controls the field), which is relayed
+/// instead of the raw response.
+fn relay_refusal(error: anyhow::Error) -> anyhow::Error {
+    let message = error.to_string();
+    let detail = message
+        .find('{')
+        .and_then(|start| serde_json::from_str::<Value>(&message[start..]).ok())
+        .and_then(|body| body.get("detail").and_then(Value::as_str).map(str::to_string));
+    match detail {
+        Some(detail) => anyhow::anyhow!("refused: {detail}"),
+        None => error,
     }
 }
 
@@ -310,16 +353,21 @@ impl IdArgs {
     pub async fn run(self, config: &Config, _label: &str, method: &str) -> Result<()> {
         let target = self.rest.client(config)?;
         let path = format!("/api/v1/scheduled-tasks/{}", self.id);
-        let value: Value = match method {
-            "GET" => target.get_json(&path).await?,
+        let mut value: Value = match method {
+            "GET" => target.get_json(&path).await.map_err(relay_refusal)?,
             "DELETE" => {
-                let _: Value = target.delete_empty_ok(&path).await?;
+                let _: Value = target.delete_empty_ok(&path).await.map_err(relay_refusal)?;
                 json!({ "status": "deleted", "id": self.id })
             }
-            "POST_PAUSE" => target.post_empty(&format!("{path}/pause")).await?,
-            "POST_RESUME" => target.post_empty(&format!("{path}/resume")).await?,
+            "POST_PAUSE" => {
+                target.post_empty(&format!("{path}/pause")).await.map_err(relay_refusal)?
+            }
+            "POST_RESUME" => {
+                target.post_empty(&format!("{path}/resume")).await.map_err(relay_refusal)?
+            }
             _ => unreachable!("unknown ScheduledTaskCommands IdArgs verb"),
         };
+        annotate_managed(&mut value);
         print_json_value(value)
     }
 }
@@ -335,7 +383,7 @@ impl TriggerArgs {
             body["labels"] = json!(self.labels);
         }
         let path = format!("/api/v1/scheduled-tasks/{}/trigger", self.id);
-        let value: Value = target.post_json(&path, &body).await?;
+        let value: Value = target.post_json(&path, &body).await.map_err(relay_refusal)?;
         print_json_value(value)
     }
 }
@@ -457,6 +505,31 @@ mod tests {
     fn misfire_policy_invalid_rejected() {
         assert!(misfire_policy_from_cli("nope").is_err());
         assert!(misfire_policy_from_cli("runall:abc").is_err());
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn managed_tasks_are_annotated_and_refusals_relayed() {
+        let mut owned = json!({
+            "id": "t1",
+            "owner": { "extension": "fixture-practice", "extension_title": "Fixture practice" },
+        });
+        annotate_managed(&mut owned);
+        assert_eq!(owned["managed_by"], "practice Fixture practice");
+        let mut manual = json!({ "id": "t2", "owner": null });
+        annotate_managed(&mut manual);
+        assert!(manual.get("managed_by").is_none());
+
+        let refused = anyhow::anyhow!(
+            "REST request failed with HTTP 409 Conflict: {}",
+            json!({ "error": "scheduled_task_managed", "detail": "managed by practice X" })
+        );
+        assert_eq!(
+            relay_refusal(refused).to_string(),
+            "refused: managed by practice X"
+        );
+        let other = anyhow::anyhow!("connection refused");
+        assert_eq!(relay_refusal(other).to_string(), "connection refused");
     }
 
     #[test]

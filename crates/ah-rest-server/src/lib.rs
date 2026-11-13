@@ -114,6 +114,7 @@ pub mod plugin_host_supervisor;
 pub mod plugin_install;
 pub mod plugin_tenancy;
 pub mod plugin_webhook;
+pub mod practice_resources;
 pub mod proxy_usage;
 pub mod pty_stream;
 pub mod quic_recording_ingest;

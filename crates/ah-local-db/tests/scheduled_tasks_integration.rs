@@ -88,6 +88,10 @@ fn sample_task(org_id: &str, name: &str) -> ScheduledTask {
         notify_on_failure: false,
         created_at: now - Duration::days(1),
         updated_at: now,
+        workspace_uid: None,
+        repository_id: None,
+        owner: None,
+        retired_at: None,
     }
 }
 

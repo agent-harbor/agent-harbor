@@ -328,6 +328,10 @@ impl<'a> ScheduledTaskTools<'a> {
             notify_on_failure: false,
             created_at: now,
             updated_at: now,
+            workspace_uid: None,
+            repository_id: None,
+            owner: None,
+            retired_at: None,
         };
         // Best-effort compute next_fire_at (through the helper the REST
         // surface and the Runner share, so it is anchored and jittered the

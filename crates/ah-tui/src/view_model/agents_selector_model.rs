@@ -4909,6 +4909,11 @@ pub struct ViewModel {
 
     // Escape handling state
     pub exit_confirmation_armed: bool,
+    /// The refusal of the last Scheduled Tasks action, relayed in the view
+    /// until the next action succeeds or the view reopens (for example the
+    /// server refusing to delete a practice-owned task, naming its
+    /// Extension and the option to change instead).
+    pub scheduled_tasks_notice: Option<String>,
     pub exit_requested: bool,
 
     // Mouse click timing state for multi-click detection
@@ -5254,6 +5259,7 @@ impl ViewModel {
     /// production callers refresh it via
     /// [`Self::set_scheduled_tasks_rows`] after each REST round-trip.
     pub fn open_scheduled_tasks(&mut self, rows: Vec<crate::scheduled_tasks::ScheduledTaskRow>) {
+        self.scheduled_tasks_notice = None;
         self.modal_state = ModalState::ScheduledTasks;
         self.active_modal = Some(ModalViewModel {
             title: "Scheduled Tasks".to_string(),
@@ -5339,6 +5345,24 @@ impl ViewModel {
         }
         let selected = self.scheduled_tasks_selected_row();
         Some(crate::scheduled_tasks::key_to_action(key, selected))
+    }
+
+    /// Record the outcome of a dispatched Scheduled Tasks action
+    /// ([`crate::scheduled_tasks::dispatch_action`]): a refusal is shown in
+    /// the view's footer, a success clears it. Answers whether the list
+    /// should be refreshed.
+    pub fn record_scheduled_task_outcome(&mut self, outcome: Result<bool, String>) -> bool {
+        self.needs_redraw = true;
+        match outcome {
+            Ok(refresh) => {
+                self.scheduled_tasks_notice = None;
+                refresh
+            }
+            Err(refusal) => {
+                self.scheduled_tasks_notice = Some(refusal);
+                false
+            }
+        }
     }
 
     /// Advance the Scheduled Tasks view's selection cursor by
@@ -5713,6 +5737,7 @@ impl ViewModel {
             error_message: None,
             cursor_style: crossterm::cursor::SetCursorStyle::SteadyBar,
             exit_confirmation_armed: false,
+            scheduled_tasks_notice: None,
             exit_requested: false,
 
             // Mouse click timing state for multi-click detection
