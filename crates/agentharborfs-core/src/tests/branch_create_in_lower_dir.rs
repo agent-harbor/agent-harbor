@@ -385,3 +385,48 @@ fn set_owner_in_branch_copies_up_a_lower_only_file() {
         "the new owner was applied"
     );
 }
+
+// Root-cause regression: a hard link whose SOURCE exists only in the overlay's
+// lower layer (never copied up) must copy the source up and link the new name
+// to it, as `ln <pristine-workspace-file> <new>` does. `link` / `link_in_branch`
+// copied up the new link's PARENT but never the source, then looked the source
+// node up in the branch table (where a not-yet-copied-up file has none) and
+// returned NotFound -> ENOENT. Unlike the chmod/chown defect this also bites
+// the mount-root (process-branch) path, so `ln` of a pristine file failed for a
+// normal Linux FUSE session too.
+#[test]
+fn link_in_branch_hardlinks_a_lower_only_file() {
+    let (temp, core, pid, branch) = overlay();
+    let p = Path::new;
+    assert_ne!(branch, BranchId::DEFAULT);
+
+    // `/src/lib.rs` is lower-only. Hard link it to a new name in the branch.
+    core.link_in_branch(branch, &pid, p("/src/lib.rs"), p("/src/lib_link.rs"))
+        .expect(
+            "hard link a lower-only source through /branches/<id>/ must copy it up, not ENOENT",
+        );
+
+    // Both names resolve and the content is the lower file's.
+    assert!(core.getattr_in_branch(branch, &pid, p("/src/lib.rs")).is_ok());
+    let link_attr = core
+        .getattr_in_branch(branch, &pid, p("/src/lib_link.rs"))
+        .expect("the new link resolves");
+    assert_eq!(link_attr.nlink, 2, "both names share one inode (nlink==2)");
+    // The lower layer is untouched.
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("lower/src/lib.rs")).unwrap(),
+        "LOWER",
+    );
+}
+
+#[test]
+fn link_hardlinks_a_lower_only_file_on_the_process_branch() {
+    // The non-branch `link` path (the mount root a real agent uses). The
+    // process is bound to DEFAULT; the lower layer is visible there.
+    let (_temp, core, pid, _branch) = overlay();
+    let p = Path::new;
+    core.link(&pid, p("/src/lib.rs"), p("/src/lib_link_root.rs"))
+        .expect("hard link a lower-only source at the mount root must copy it up, not ENOENT");
+    let link_attr = core.getattr(&pid, p("/src/lib_link_root.rs")).expect("the new link resolves");
+    assert_eq!(link_attr.nlink, 2, "both names share one inode (nlink==2)");
+}

@@ -17285,6 +17285,12 @@ impl FsCore {
     /// Create a hard link
     pub fn link(&self, pid: &PID, old_path: &Path, new_path: &Path) -> FsResult<()> {
         let nscope = self.branch_for_process(pid);
+        // A hard link needs a real upper inode both names can share, and the
+        // lower layer is read-only, so copy a lower-only source up first (as
+        // overlayfs copies up on link). Without this the source node lookup
+        // below finds nothing for a not-yet-copied-up lower file and the link
+        // fails ENOENT.
+        self.ensure_overlay_copy_up(pid, old_path)?;
         // Fix 4: Detect cross-device link - if source resolves but destination parent is outside workspace
         let source_result = self.resolve_path(pid, old_path);
         let (node_id, _) = match source_result {
@@ -18423,6 +18429,10 @@ impl FsCore {
         old: &Path,
         new: &Path,
     ) -> FsResult<()> {
+        // Copy a lower-only source up into the operated branch first, so both
+        // names can share one real upper inode (as the process-branch `link`
+        // does). Otherwise the source node lookup below fails NotFound.
+        self.ensure_overlay_copy_up_in_branch(branch, pid, old)?;
         let user_opt = self.user_for_process(pid);
         let (old_node_id, _) = self.resolve_path_impl(branch, old, user_opt.clone())?;
 
