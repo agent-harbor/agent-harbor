@@ -35,6 +35,7 @@ pub mod expected_events;
 pub mod expected_events_client;
 pub mod filtered_snapshot_policy;
 pub mod heartbeat;
+pub mod launch_temp_dir;
 pub mod local_branches_enumerator;
 pub mod local_repositories_enumerator;
 pub mod local_task_manager;
