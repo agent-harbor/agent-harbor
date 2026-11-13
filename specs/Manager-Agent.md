@@ -2136,6 +2136,26 @@ The proxy checks or normalizes the prefix of A's or B's requests. Examples:
   such as the date entry, to the baseline's value. This changes what the
   agent sent, so it needs the same care as any request rewrite.
 
+### Operator rulings for the evaluation (2026-11-13)
+
+- **The proxy's place does not matter.** A local proxy instance and the
+  remote one behave the same; they differ only in where the connection goes.
+  Option E's feed stage (answer a marked feed turn, forward every other
+  request) is therefore part of the proxy itself, available in every proxy
+  mode, and the live runs read each request's usage from the `llm_usage`
+  session events the proxy records in every mode
+  ([LLM Request Capture](LLM-Request-Capture.md)).
+- **Accounts are selected by Agent Harbor.** Live runs launch through the
+  normal launch path, which selects an account before every launch, ACP
+  included ([Credentials Management](Credentials-Management.md)). A run's
+  baseline and its forks stay on one account, since the cache is per account.
+- **Forks are wanted in TUI mode too.** The Manager's forks should be
+  drivable when the agent runs in its terminal UI, not only over ACP, so that
+  the multiplexer can show the TUI behind each fork. For each agent, the
+  evaluation records whether its TUI can make an in-process fork (a slash
+  command or the agent's own control surface) and whether the TUI's fork
+  reproduces the prefix as its ACP or process fork does.
+
 ### What is measured
 
 Each option is measured in two ways:

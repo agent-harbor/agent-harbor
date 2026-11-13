@@ -653,6 +653,24 @@ stacks, `sock_diag`), and on other platforms one that answers `UnsupportedPlatfo
     for the reason a progress-aware diagnosis never stops at L0 it does not stop at L1 on
     confidence either: it goes on to L2, whose sample spans more, unless the incident's hard cap
     is spent.
+- ☐ **A parent waiting on working descendants is never the hang** (operator decision,
+  2026-11-13; the defect is
+  [`issues/2026-11-03-anti-halt-treats-long-silent-builds-and-recordings-as-hung-and-kills-them.org`](../issues/2026-11-03-anti-halt-treats-long-silent-builds-and-recordings-as-hung-and-kills-them.org)).
+  A process whose threads are blocked while its own descendants work, such as a shell in
+  `wait4`, `make`, `just`, or `cargo` with its worker threads parked in `futex` waits for
+  compilers it started, reads like `DeadlockOrContention` on its own. Three rules keep it from
+  being concluded one:
+  - **Progress counts every process of the tree.** The progress sample covers the whole tree,
+    not only the processes L0's quick classification read (at most 16), and a descendant's
+    CPU time and its writes to regular files are progress like the root's.
+  - **Working leaves are classified first.** When the tree has more processes than L0
+    classifies, it takes those with the largest CPU-time rise since the command started first,
+    so a busy leaf is never left out in favour of idle ancestors. A blocked process with a live
+    descendant that is consuming CPU or writing files is not a focus candidate.
+  - **A deadlock needs a quiescent tree.** `DeadlockOrContention` (and `deadlock` in a
+    takeover's `CLASSIFICATION`) is concluded only when no process of the tree gained CPU time
+    or wrote file bytes across the progress window. Otherwise the verdict is
+    `Verdict::Progressing`, as for any progressing command.
 - **Progress**: the engine samples the **whole tree's** CPU time, system calls and file I/O
   (accumulated per pid, so an exiting child is not negative progress) plus the command's
   output byte counter, and feeds them to the EWMA scorer (§ "Progress-Aware Timeouts"). Those
@@ -1747,7 +1765,39 @@ show_alternatives = true
 
 Agent Harbor bootstraps `ah agent monitor` at session start via the proxy's first-response synthetic tool call (see [Agent-Notification-Channel.md § Proxy first-response monitor bootstrap](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)) whenever the session's traffic passes the LLM API proxy and the third-party agent's capability record verifies a background stream-watching tool (Claude Code's `Monitor`, claude-code 2.1.140–2.1.300). Because `ah agent monitor` is the general-purpose session notification bus, it is started in every such session whose agent actually offers that tool — declared, or announced as deferred behind tool search — on its first main-loop request (the provider can withhold Claude Code's `Monitor`); elsewhere the agent starts it itself.
 
-The same capability record (`NotificationCapability::acts_during_foreground_command`, `crates/ah-agents/src/notification_capability/capability.rs`) states whether the agent can receive and act on `ah agent monitor` output **while a foreground command is in flight**. For Claude Code it cannot: monitor events wait until the running tool batch returns. So `mode = "auto"` resolves a hung foreground command in a Claude Code session to `auto_background`. An agent with no verified stream tool is treated the same way.
+The same capability record (`NotificationCapability::acts_during_foreground_command`, `crates/ah-agents/src/notification_capability/capability.rs`) states whether the agent can receive and act on `ah agent monitor` output **while a foreground command is in flight**. For Claude Code it cannot: monitor events wait until the running tool batch returns. Until 2026-11-13, `mode = "auto"` therefore resolved a hung foreground command in a Claude Code session, and in any session whose agent has no verified stream tool, to `auto_background`; the next section replaces that rule.
+
+#### Interrupt only as a last resort (operator decision, 2026-11-13)
+
+☐ Not yet implemented. Taking a foreground command over (`auto_background`) replaces the
+agent's tool result and interrupts work the agent is waiting for. A misclassified, healthy
+command is then cut off: on 2026-11-13 a `cargo` build with eight compilers running was
+reported as `deadlock` and taken over. So under `mode = "auto"` a stall is **reported through
+`ah agent monitor` whenever the session has one**, and the command is taken over only when the
+agent cannot be reached any other way. The capability record gains one fact per agent version,
+**`native_foreground_timeout`**: whether the agent's own tool bounds a foreground command, and
+the longest that bound can be. For Claude Code's Bash tool that is a timeout of 2 minutes by
+default and 10 minutes at most, after which Claude Code moves the command to the background and
+returns the tool call ("Output is being written to: `<path>`").
+
+For a stalled foreground command, `mode = "auto"` resolves as follows:
+
+1. **The agent acts on monitor events during a foreground command**
+   (`acts_during_foreground_command`): the stall goes to `ah agent monitor`, and the command is
+   never taken over. The agent decides what to do with it.
+2. **The agent cannot act on them, but bounds its foreground commands itself**
+   (`native_foreground_timeout`): the stall goes to `ah agent monitor` at once, and Agent
+   Harbor **waits for the agent's own timeout**. When that timeout fires, the agent reports the
+   command as backgrounded (§ "Foreground or background" below), its tool call returns, and the
+   agent reads the queued event. A **late timer** guards against the agent's timeout never
+   firing, which third-party agents have been seen to do: if the command is still a foreground
+   command `native_timeout_grace` (default 2 minutes) after the longest bound the record states,
+   counted from the command's start, Agent Harbor takes it over as `auto_background` does.
+3. **The session has no `ah agent monitor`, or the agent has no verified stream tool, or its
+   version is not verified**: the fallback, `auto_background`, as before.
+
+A command already in the background, and `mode = "monitor"` or `mode = "auto_background"` set
+explicitly, resolve as they did before this decision.
 
 What is configurable under `[anti_halting.process_timeouts]`—and gated by the third-party agent's version-pinned capability model—is **how a non-terminating or stalled process timeout notification is delivered** to the agent:
 
@@ -1760,7 +1810,7 @@ What is configurable under `[anti_halting.process_timeouts]`—and gated by the 
 
 2. **`auto_background` mode (Auto-Backgrounding + Synthetic Tool Completion)**:
    - The command shim / passthrough recorder moves the non-terminating foreground command into `BackgroundProcessManager`, detaches the foreground stdout/stderr pipe, returns a synthetic exit code (`130`), and writes the `[AH-ANTI-HALT]` diagnostic block directly into the command's `tool_result` output.
-   - **When used**: Selected when `process_timeouts.mode = "auto_background"`, or under `mode = "auto"` for foreground commands in agent harnesses whose capability record indicates that a running foreground tool call blocks the agent from taking a turn or reading `ah agent monitor` output until the foreground command exits. Once backgrounded, subsequent periodic reminders while that background process remains alive follow the exponential-backoff `monitor` schedule above.
+   - **When used**: Selected when `process_timeouts.mode = "auto_background"`, or under `mode = "auto"` only as the fallback of § "Interrupt only as a last resort": for a foreground command in a session with no `ah agent monitor` or an unverified agent, or by the late timer when the agent's own foreground timeout did not fire. Once backgrounded, subsequent periodic reminders while that background process remains alive follow the exponential-backoff `monitor` schedule above.
 
 ```toml
 [anti_halting.process_timeouts]
@@ -1781,6 +1831,11 @@ backoff_multiplier = 2.0
 
 # Cap on the interval between periodic process timeout notifications
 max_notification_interval = "30m"
+
+# ☐ (2026-11-13) How long after the agent's own longest foreground-command
+# timeout (capability record `native_foreground_timeout`) the late timer waits
+# before taking a still-blocking command over (§ "Interrupt only as a last resort")
+native_timeout_grace = "2m"
 ```
 
 #### How the table is resolved, and what a reminder is
@@ -1836,6 +1891,10 @@ runs with (`crates/ah-command-trace-server/src/anti_halting/process_timeouts.rs`
   `mode = "auto"` → `monitor` when the capability record says the agent acts on
   `ah agent monitor` output during a foreground command, in-band otherwise — Claude Code, and
   every agent with no verified stream tool, an unverified version, or that is not known.
+  ☐ Replaced by the operator decision of 2026-11-13 (§ "Interrupt only as a last resort"):
+  `monitor` whenever the session has `ah agent monitor` and the agent either acts on it during
+  a foreground command or bounds its foreground commands itself, with the late timer as the
+  only in-band takeover for the latter; in-band only for the rest.
 - **Which agent, which version.** The record is looked up for the agent and version the
   **command itself** reports — Claude Code tags every shell of its Bash tool
   `AI_AGENT=claude-code_<version>_agent` (the version's dots as dashes), the exact version of
