@@ -349,7 +349,7 @@ interface Cookie {
 
 Error semantics:
 
-- All `browser.*` methods reject with `Error` whose `code` field is one of `TIMEOUT`, `NAVIGATION_FAILED`, `SELECTOR_NOT_FOUND`, `EVAL_ERROR`, `PROFILE_NOT_READY`, `INTERNAL`. The original Playwright error message is preserved on `.cause`.
+- All `browser.*` methods reject with `Error` whose `code` field is one of `TIMEOUT`, `NAVIGATION_FAILED`, `SELECTOR_NOT_FOUND`, `EVAL_ERROR`, `PROFILE_NOT_READY`, `SITE_MODE_REFUSED`, `INTERNAL`. The original Playwright error message is preserved on `.cause`. `SITE_MODE_REFUSED` (see [Site modes](#site-modes)) also carries `.refusal`: `{ url, method, mode, site, host }`.
 - Page-level events that are useful for debugging — `console`, `pageerror`, `dialog`, `permissionrequest` — are tee'd into the run's manifest under `events[]` regardless of whether the script subscribes to them.
 
 ### Profile resolution semantics
@@ -414,6 +414,96 @@ The Electron host enforces a per-invocation maximum:
 - Up to **5 MiB** total artifact output (configurable later; v1 hard-caps).
 - Up to **256 MiB** memory; the host SIGTERMs itself on OOM and the CLI exits with status 137.
 - A single open page; v1 does not allow multi-tab automation. Use the per-service automations when more is needed.
+
+### Site modes
+
+The profile's `siteModes` block
+([Agent-Browser-Profiles § Site modes](../Agent-Browsers/Agent-Browser-Profiles.md#site-modes)
+defines the format and the matching rules) gives each site a mode, BRW-AREQ3:
+`agent`, `read-only` or `operator-only`. The modes bind every agent-driven use
+of the profile, `ah browser` and every other command that drives the
+profile's pages; they do not restrict the person's own use of the profile
+(`operator-only` means the person may use the site and an agent may not).
+
+- **Which paths are bound.** A path is agent-driven when an agent, a
+  playbook or Agent Harbor itself decides what the browser loads or does;
+  it is person-driven when the person drives the window.
+
+  | Path                                                                                                                                                  | Driven by | Enforcement                                                                                                                                                                                                                      |
+  | ----------------------------------------------------------------------------------------------------------------------------------------------------- | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | `ah browser` (every per-page command, `run-script`, the collectors built on it)                                                                       | agent     | full, in the Electron host (below)                                                                                                                                                                                               |
+  | `ah ask` on the Electron browser (`submitResearchBrief`), provider automations (`startSession`)                                                       | agent     | full, in the Electron host                                                                                                                                                                                                       |
+  | sign-in checks (`verifyLoginStatus`), `ah threads` (`listThreads`, `getThread`)                                                                       | agent     | full, in the Electron host                                                                                                                                                                                                       |
+  | the chat-history backfill (`listConversationEnvelopes`, `fetchConversations`)                                                                         | agent     | full, in the Electron host                                                                                                                                                                                                       |
+  | the `awaitLogin` handoff's re-verify of the automation profile after the person signed in                                                             | agent     | full, in the Electron host                                                                                                                                                                                                       |
+  | `ah ask --browser chromium` and the sign-in check on that engine, the browser voice turn (`--browser-profile`, or a `--profile-dir` inside a profile) | agent     | refused: the real Chromium they launch cannot enforce the modes, so a profile that restricts any site is not driven (`SITE_MODE_REFUSED`, `reason: "engine-cannot-enforce"`), as the `local` and `playwright` backends refuse it |
+  | the forwarding-setup window with `--browser-profile` (`setupBrowserOpen`)                                                                             | agent     | the playbook only loads its settings origins and only acts on its settings and dialog origins; the session is refused unless each of them and the start URL is an `agent` site (`read-only` too, because the playbook writes)    |
+  | the `awaitLogin` sign-in window                                                                                                                       | person    | none: the person signs in, possibly through sites agents may not use                                                                                                                                                             |
+  | `ah browser-profiles login` (a system Chromium the person drives), the person's own browsing of the profile                                           | person    | none                                                                                                                                                                                                                             |
+
+  In the forwarding-setup window the person also signs in; pages the person
+  reaches there are the person's and are not restricted.
+
+- **Where.** One choke point: every Electron window the automation host opens
+  on an Agent Browser Profile is opened by one function
+  (`openBrowserAutomationInstance` in `electron-app/src/main/automation-rpc.ts`),
+  which reads the policy from the profile's own `metadata.json` before
+  anything is primed or loaded and binds the instance to it. A caller cannot
+  open a profile's pages without its modes, and a new path is bound unless it
+  declares that the person drives the window. `ah browser` also sends the
+  normalized block with `sessionOpen` (`options.siteModes`); it must match the
+  profile's, or the request is refused. The host decides every request of the
+  profile's Electron session in `webRequest.onBeforeRequest`, before the
+  request leaves the browser, by the instance whose window or popup sent it
+  (a person-driven window on the same session is not restricted; a request no
+  window owns, such as a service worker's, is decided by the policy of the
+  session's agent-driven instance). That covers every way an agent can reach
+  a site: `browser.goto` and the `--url` of the convenience commands, clicked
+  links and submit buttons, redirects (each hop is decided), script-driven
+  navigation, `window.open` popups, subresources, the page's own
+  `fetch`/XHR/beacons, WebSockets and `browser.fetch`. `browser.goto`,
+  `browser.fetch` and the start URL are also checked before any request is
+  made, so a refused site is never contacted. A navigation of any frame,
+  each of its redirects and a `window.open` popup are also refused before
+  they start (Electron's `will-frame-navigate`, `will-redirect` and window-open
+  handler), because a service worker the site registered in the persistent
+  profile would otherwise answer them without a request reaching the network
+  layer. A popup's window is built by the window-open handler itself
+  (`createWindow`), which installs the popup's navigation gate before control
+  returns to Chromium, so page script that opens `about:blank` and points the
+  popup at a refused site in the same step is refused too. A navigation that
+  commits on a refused site anyway is recorded as a refusal and its frame is
+  sent back to `about:blank`.
+- **What is refused.** `operator-only`: every request to the site.
+  `read-only`: every request whose method is not safe (RFC 9110 §9.2.1), such
+  as a `POST` form submission or a `POST` fetch, and every WebSocket
+  (`ws:`/`wss:`): its handshake is a `GET`, but any message sent over the
+  socket can write. A search form submitted with `GET` is a read and is
+  allowed.
+- **How the script learns it.** `browser.goto` and `browser.fetch` reject with
+  `SITE_MODE_REFUSED`. A refused top-level navigation that the script did not
+  start with `goto` (a clicked link or submit button, a redirect, page script)
+  makes the `browser.*` call during or after which it happened reject with
+  `SITE_MODE_REFUSED`; if the script returns first, the run ends with that
+  error (exit `1`, `error.code: "SITE_MODE_REFUSED"`, `error.refusal` in the
+  envelope). Refused subresources and page-initiated requests fail inside the
+  page as network errors and do not fail the run. Every refusal is recorded in
+  `events[]` as `{ "type": "site_mode_refused", "url": …, "text": … }`.
+- **How the other paths report it.** A host method whose page the modes
+  refuse before it opens answers JSON-RPC error `-32008` with
+  `data: { "code": "SITE_MODE_REFUSED", "refusal": { url, method, mode, site, host } }`
+  (or `reason: "engine-cannot-enforce"`), and a message starting
+  `SITE_MODE_REFUSED:`, which the command prints.
+- **Failing closed.** A malformed `siteModes` block refuses the profile on
+  every agent-driven path: `ah browser` (`instance new`, `doctor`'s
+  `profile_metadata` check and every per-page command) and every request the
+  CLI sends the automation host for that profile name the bad entry before
+  anything is launched, and the host refuses it again when it reads the
+  block. A host that does not confirm it enforces the modes (`sessionOpen`
+  answers `{ "instance_id": …, "site_modes_enforced": true }` when the
+  profile restricts a site) is not driven by `ah browser`. The local and
+  Playwright test backends (`AH_BROWSER_SCRIPT_BACKEND`) do not enforce site
+  modes and refuse a profile that restricts any site with `PROFILE_NOT_READY`.
 
 ### Integration with the rest of the platform
 

@@ -3,6 +3,7 @@
 
 //! AntiGravity session writer implementation.
 
+use crate::session_writer_registry::WriterLoss;
 use ah_core::{
     AgentSessionWriter, AgentType, ObservedEventKind, ObservedEventTimeline, Result as AhResult,
     SessionFileContent, SessionMetadata,
@@ -188,6 +189,16 @@ fn dirs_home() -> PathBuf {
 pub struct AntiGravitySessionWriter;
 
 impl AntiGravitySessionWriter {
+    /// What this writer loses of the history the model receives
+    /// ([`crate::session_writer_registry::production_writer_fidelity`]): it keeps thinking on
+    /// its planner response and skips the observed side effects that map to no step.
+    pub const HISTORY_LOSSES: &'static [WriterLoss] = &[
+        WriterLoss::FileModification,
+        WriterLoss::TerminalCommand,
+        WriterLoss::SubAgentBoundary,
+        WriterLoss::LlmRequest,
+    ];
+
     /// Create a new AntiGravity session writer.
     pub fn new() -> Self {
         Self

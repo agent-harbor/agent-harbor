@@ -425,7 +425,9 @@ Four mechanisms keep the catalog at the posture above.
      `validate_real_hosted_org_resource_ledger_clear` and
      `validate_real_hosted_request_definer` on the product definers;
    - `validate_real_hosted_badge_service_role` on the badge service role (NOLOGIN,
-     NOINHERIT, no parent, owning nothing, exactly the request role as a SET-only member)
+     NOINHERIT, no parent, owning nothing, exactly the request role as a SET-only member,
+     and no table, sequence, view, column or default privilege on anything but the five
+     badge relations, in any schema, since "it holds the badge relations alone")
      and `validate_real_hosted_badge_relation` on the five class B relations
      (`HOSTED_BADGE_RELATIONS`): the exact policy set, no request privilege at all, and
      exactly the badge role's and maintenance's grants;

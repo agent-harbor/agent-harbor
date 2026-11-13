@@ -263,7 +263,7 @@ These run inside the per-session context. Source: `src/agent/`.
   registry operations in `src/enroll/`): the operator surface for the
   enrollment registry, which replaced `ah enroll` (Login-First-Onboarding
   M6). The unattended form (`ah login --bootstrap-token[-file]`,
-  `--api-key-file`, `--identity-provider …`) writes an operator enrollment;
+  `--identity-provider …`) writes an operator enrollment;
   the subcommands `list`, `status`, `pause`, `resume`, `set-default`,
   `reload` and `share --team` manage enrollments; `ah logout --enrollment
 <NAME>` removes one; and `ah login service enable / disable / status /

@@ -662,7 +662,7 @@ async fn test_resume_adopts_handle_same_session_id() {
     let (launched_id, config) = &launched[0];
     assert_eq!(launched_id, "sess-adopt");
     assert!(config.resume_mode, "resume mode is set");
-    let args = config.to_cli_args();
+    let args = config.to_cli_args().unwrap();
     assert!(
         args.iter().any(|a| a == "--resume"),
         "mock-agent resume uses --resume flag, got: {args:?}"
@@ -720,7 +720,7 @@ async fn codex_resume_keeps_the_recorded_cli_version() {
         assert_eq!(launched.len(), 1, "exactly one process launched");
         (
             launched[0].1.session_file_path.clone().expect("regenerated rollout"),
-            launched[0].1.to_cli_args(),
+            launched[0].1.to_cli_args().unwrap(),
             launched[0].1.launch_prompt(),
         )
     };
@@ -769,7 +769,7 @@ async fn antigravity_resume_falls_back_to_prompt_replay() {
     let machine = ProductionResumeMachinery::new(factory, launcher.clone());
 
     assert_eq!(
-        ah_rest_server::resume_machinery::agent_type_for_name("agy"),
+        AgentType::for_software(ah_domain_types::AgentSoftware::AntiGravity),
         AgentType::AntiGravity
     );
     let mut ctx = make_context("sess-agy", tmp.path().join("ws"));
@@ -786,7 +786,7 @@ async fn antigravity_resume_falls_back_to_prompt_replay() {
         !config.resume_mode,
         "agy is launched fresh, not in resume mode"
     );
-    let args = config.to_cli_args();
+    let args = config.to_cli_args().unwrap();
     assert!(
         !args.iter().any(|arg| arg == "--resume" || arg.starts_with("--conversation")),
         "agy must not be handed a resume flag: {args:?}"

@@ -2297,6 +2297,45 @@
                 "string",
                 "null"
               ]
+            },
+            "gutter": {
+              "anyOf": [
+                {
+                  "anyOf": [
+                    {
+                      "description": "`\"auto\"` (the default): measured from the third-party agent's own screen.",
+                      "enum": [
+                        "auto"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "description": "The same number of blank columns at both ends, 0 to 4.",
+                      "format": "uint8",
+                      "maximum": 4.0,
+                      "minimum": 0.0,
+                      "type": "integer"
+                    },
+                    {
+                      "description": "`[<left>, <right>]`: the blank columns at the left and at the right end, each 0 to 4.",
+                      "items": {
+                        "format": "uint8",
+                        "maximum": 4.0,
+                        "minimum": 0.0,
+                        "type": "integer"
+                      },
+                      "maxItems": 2,
+                      "minItems": 2,
+                      "type": "array"
+                    }
+                  ],
+                  "description": "`tui.status-bar.gutter`."
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The blank columns at the two ends of the native views' status row: `\"auto\"` (the default) measures them from the third-party agent's own screen (SVSB-AREQ5); `<n>` sets both ends, `[<left>, <right>]` each, 0 to 4."
             }
           },
           "type": [

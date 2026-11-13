@@ -539,7 +539,7 @@
       approved effect still runs through the GW2 integration-effect executor
       (`operation_effects::send`/`lookup`); its durable record, and the
       proposal's, is now the server's database, on both backends:
-      - *Schema* (migration `20261112000200_connector_proposals`, SQLite and
+      - *Schema* (migration `20261113000900_connector_proposals`, SQLite and
         PostgreSQL). `connector_proposals`: one row per proposal keyed by its
         id (the effect's idempotency key), `org_id`, the session, connector,
         department and tool, `status`, `execution_state`, `claim_token`,
@@ -889,10 +889,10 @@
     - crates/ah-extensions/src/proposal/mod.rs - Proposal records, routing, authorization, the decision and claim state machine (claim tokens, leases), `hold_write_gated_call`
     - crates/ah-extensions/src/proposal/artifact.rs - Artifact rendering, atomic creation and single-handle appends
     - crates/ah-extensions/src/proposal/credential.rs - The connector proposal directory (formerly `ledger.rs`): its owner-only initialization and the approver credential
-    - crates/ah-local-db/migrations/20261112000200_connector_proposals.up.sql - The `connector_proposals` table and its effect log `connector_proposal_effects` (SQLite; `.down.sql` reverts)
-    - crates/ah-local-db/migrations/postgres/20261112000200_connector_proposals.up.sql - The same tables on PostgreSQL, with the hosted class U posture noted (`.down.sql` reverts)
-    - crates/ah-local-db/migrations/20261112000200_connector_proposals.down.sql - Drops both tables (SQLite)
-    - crates/ah-local-db/migrations/postgres/20261112000200_connector_proposals.down.sql - Drops both tables (PostgreSQL)
+    - crates/ah-local-db/migrations/20261113000900_connector_proposals.up.sql - The `connector_proposals` table and its effect log `connector_proposal_effects` (SQLite; `.down.sql` reverts)
+    - crates/ah-local-db/migrations/postgres/20261113000900_connector_proposals.up.sql - The same tables on PostgreSQL, with the hosted class U posture noted (`.down.sql` reverts)
+    - crates/ah-local-db/migrations/20261113000900_connector_proposals.down.sql - Drops both tables (SQLite)
+    - crates/ah-local-db/migrations/postgres/20261113000900_connector_proposals.down.sql - Drops both tables (PostgreSQL)
     - crates/ah-local-db/src/connector_proposals.rs - `ConnectorProposalStore`: insert-once, revision compare-and-swap with the claim logged in the same transaction, token-conditioned outcomes, superseded outcomes
     - crates/ah-local-db/tests/connector_proposals.rs - The storage guarantees on SQLite and PostgreSQL
     - crates/ah-local-db/tests/fixtures/migration_checksums.sha384 - Pins the new migration files (with `MIGRATION_CHECKSUM_MANIFEST_SHA384` in `tests/migration_policy.rs`)

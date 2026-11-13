@@ -316,6 +316,29 @@ impl AcpForkHost {
         Ok(session_id)
     }
 
+    /// Open an existing session with ACP `session/load`, for an agent that
+    /// advertises `loadSession`. The agent replays the session's history as
+    /// updates, which no turn of this host collects: a later [`Self::prompt`]
+    /// keeps only its own turn's updates.
+    pub async fn load_session(&self, session_id: &str, cwd: &Path) -> Result<()> {
+        self.peer
+            .request(
+                "session/load",
+                json!({
+                    "sessionId": session_id,
+                    "cwd": cwd.display().to_string(),
+                    "mcpServers": [],
+                }),
+                self.request_timeout,
+            )
+            .await
+            .with_context(|| format!("ACP session/load of {session_id}"))?;
+        self.turns_mut(|turns| {
+            turns.entry(session_id.to_string()).or_default();
+        });
+        Ok(())
+    }
+
     /// Run one prompt turn on `session_id` and return the agent's reply text.
     ///
     /// Safe to call concurrently for different sessions of this host: each

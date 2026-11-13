@@ -1,0 +1,44 @@
+#+TITLE: The enforcement self-test's shimless canary is refused, so test_enforcement_self_test_reports_veto_live fails
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ 0612f5df0 (a clean worktree of =origin/agents=), and the Public-Telemetry-Badges M2 tree based on cd47959e6; NixOS x86_64, both run from inside an Agent Harbor agent session, with =LD_PRELOAD= unset
+  :area: crates/ah-recorder/tests/enforcement_self_test.rs (the "shim is absent" half); tests/safety-harness (=veto_env_without_shim=)
+  :END:
+
+* Observed
+
+  #+begin_example
+  env -u LD_PRELOAD just test-rust-package-focused ah-recorder \
+    -E 'binary(enforcement_self_test) & test(=test_enforcement_self_test_reports_veto_live)'
+
+  panicked at crates/ah-recorder/tests/enforcement_self_test.rs:168:5:
+  a shell the shim is not loaded into is not veto-live: veto live: the canary was
+  refused before it ran and .../rw/session/veto-canary-... survived:
+  [AH-SAFETY] refused: rm -f -- .../veto-canary-... — rm: ... the session's
+  enforcement-self-test canary
+  #+end_example
+
+  The first half (the shim loaded) passes. The second half runs the canary
+  with =veto_env_without_shim=, which keeps the socket and the switch and drops
+  only the preload, yet the refusal still arrives, from the test's own
+  =RemovalPolicy= (it names the self-test canary). So something still loads
+  the command-trace shim into the sandboxed shell. It fails the same way on
+  the clean =origin/agents= worktree and on the M2 tree, in 1-2 s.
+
+  Not established: where the shim comes from. Both runs were inside an Agent
+  Harbor agent session (=AH_SESSION_ID= and =AH_CMDTRACE_SOCKET= set in the
+  environment), so the session's own shim setup reaching the sandboxed shell
+  is the first hypothesis. =notes/ux-hunt-queue-handoff.md= also lists this
+  test among the ah-recorder failures on unchanged code.
+
+* Expected
+
+  The milestone's Verification
+  (=milestones/2026-10-17-Agent-Safety-Prompts.milestones.org=,
+  =test_enforcement_self_test_reports_veto_live=): the shimless run is not
+  veto-live and carries no refusal line, whatever environment the test is
+  started from. If an outer session's shim is the cause, the harness has to
+  build the shimless environment so that no inherited setting loads it.

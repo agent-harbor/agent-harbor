@@ -984,6 +984,27 @@ impl RemoteProxyServer {
                 }
             }))
         };
+        // RLP-AREQ7: the accounts their organization refuses are re-checked
+        // until their access returns. A failure to build the client is
+        // logged and non-fatal: the marks then stand until an operator
+        // verifies the accounts.
+        let _rechecks = match super::recheck::OrganizationRefusalRechecker::new(
+            self.shared.accounts.clone(),
+            &self.shared.settings.routes,
+            self.shared.settings.upstream_ca_cert_path.as_deref(),
+        ) {
+            Ok(rechecker) => Some(AbortOnDrop(tokio::spawn(
+                rechecker.run(ah_credentials::account_health::recheck_poll_interval()),
+            ))),
+            Err(error) => {
+                tracing::warn!(
+                    error = %format!("{error:#}"),
+                    "cannot build the organization-refusal re-check client; refused accounts \
+                     are not re-checked"
+                );
+                None
+            }
+        };
         loop {
             let (stream, peer) = match self.listener.accept().await {
                 Ok(accepted) => accepted,

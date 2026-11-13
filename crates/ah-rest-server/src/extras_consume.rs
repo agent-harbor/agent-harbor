@@ -271,7 +271,7 @@ fn build_option_overrides(
 
 /// Render a stored option JSON scalar (`string`/`bool`/`int`) as the string form
 /// `${options.<key>}` interpolation substitutes.
-fn json_scalar_to_string(value: &Json) -> Option<String> {
+pub(crate) fn json_scalar_to_string(value: &Json) -> Option<String> {
     match value {
         Json::String(s) => Some(s.clone()),
         Json::Bool(b) => Some(b.to_string()),
@@ -389,7 +389,7 @@ fn translate_and_materialize(
 ///    deny; `Unknown` or a transport `Err` ⇒ recorded `Unknown` (still refused).
 ///    The returned source's lookups are then instant + non-blocking when
 ///    `resolve_enablement` consults it inline.
-async fn preresolve_paid_entitlements<F>(
+pub(crate) async fn preresolve_paid_entitlements<F>(
     merged: &Json,
     with_refs: &[String],
     org_id: &str,

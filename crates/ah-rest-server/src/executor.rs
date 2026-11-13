@@ -986,6 +986,7 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::Participant(_) => "participant",
         SessionEvent::ContextInjection(_) => "context_injection",
         SessionEvent::LoginRequired(_) => "login_required",
+        SessionEvent::ApprovalRequired(_) => "approval_required",
         SessionEvent::LinkSpans(_) => "link_spans",
         SessionEvent::SessionWaitingForRateLimitReset(_) => "session_waiting_for_rate_limit_reset",
         SessionEvent::SessionRateLimitWaitCompleted(_) => "session_rate_limit_wait_completed",
@@ -1002,6 +1003,7 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionRepoInventorySample(_) => "session_repo_inventory_sample",
         SessionEvent::SessionDeepResearchCompleted(_) => "session_deep_research_completed",
         SessionEvent::SessionGitCommitPatchId(_) => "session_git_commit_patch_id",
+        SessionEvent::SessionGitCommitMessageDigest(_) => "session_git_commit_message_digest",
         SessionEvent::AgentCacheReport(_) => "agent_cache_report",
         SessionEvent::LlmUsage(_) => "llm_usage",
         SessionEvent::AgentSessionReport(_) => "agent_session_report",
@@ -1464,41 +1466,19 @@ fn apply_grok_max_turns_env(
     Some(max_turns)
 }
 
-fn resumed_agent_cli_name(agent_type: &AgentType) -> anyhow::Result<&str> {
-    match agent_type {
-        AgentType::ClaudeCode => Ok("claude"),
-        AgentType::Codex => Ok("codex"),
-        AgentType::Goose => Ok("goose"),
-        AgentType::OpenCode => Ok("opencode"),
-        AgentType::Grok => Ok("grok"),
-        AgentType::Gemini => Ok("gemini"),
-        AgentType::Qwen => Ok("qwen"),
-        AgentType::Copilot => {
-            anyhow::bail!("Copilot session writing/resume is not supported")
-        }
-        AgentType::Cursor => {
-            anyhow::bail!("Cursor session writing/resume is not supported")
-        }
-        // `ah muse` exists (Muse campaign M4), but Muse has no session writer
-        // to seed a resumed session with until M5/M7.
-        AgentType::Muse => {
-            anyhow::bail!("Muse session writing/resume is not supported yet")
-        }
-        AgentType::CopilotChat => {
-            anyhow::bail!("VS Code Copilot Chat session writing/resume is not supported")
-        }
-        AgentType::Windsurf => {
-            anyhow::bail!("Windsurf Cascade session writing/resume is not supported")
-        }
-        AgentType::Zed => {
-            anyhow::bail!("Zed agent thread writing/resume is not supported")
-        }
-        AgentType::AntiGravity => Ok("agy"),
-        AgentType::MockAgent => anyhow::bail!("mock agent has no production resume executable"),
-        AgentType::Unknown(name) => {
-            anyhow::bail!("unknown agent '{name}' has no production resume executable")
-        }
+/// The `ah <agent>` launcher word of a resumed launch: the program of the
+/// agent's native resume recipe in the recovery capability registry
+/// (`ah_core::resume_recipe`), which is also the launcher's name. An agent
+/// without a recipe there (no registry entry, a protocol-only resume, the
+/// test mock) is refused: there is no production executable to resume it.
+pub fn resumed_agent_cli_name(agent_type: &AgentType) -> anyhow::Result<&'static str> {
+    if *agent_type == AgentType::MockAgent {
+        anyhow::bail!("mock agent has no production resume executable");
     }
+    let recipe = ah_core::resume_recipe(agent_type).map_err(|reason| {
+        anyhow::anyhow!("{} cannot be resumed: {reason}", agent_type.display_name())
+    })?;
+    Ok(recipe.recipe.program.as_str())
 }
 
 /// The environment of a resumed launch: the agent's own resume environment
@@ -1525,19 +1505,28 @@ fn append_branch_resume_launch(
     env_vars: &mut Vec<(String, String)>,
     extra_cli_args: &mut Vec<String>,
     resume: &ah_core::AgentLaunchConfig,
-) {
+) -> Result<(), ah_core::ResumeArgsError> {
     apply_resume_launch_env(env_vars, resume);
-    extra_cli_args.extend(resumed_agent_cli_args(resume));
+    extra_cli_args.extend(resumed_agent_cli_args(resume)?);
+    Ok(())
 }
 
 /// The launcher arguments that resume `config`'s session: the seeded session
 /// file (`--resume-session-file`), which the launcher carries into the home and
 /// working directory it runs the agent with before the agent starts, then a
-/// `--` and the agent-native resume arguments (without `--cwd`: the launch's
-/// own working directory is the fork's).
-fn resumed_agent_cli_args(config: &ah_core::AgentLaunchConfig) -> Vec<String> {
-    let args = config.to_cli_args();
-    let mut launcher = Vec::with_capacity(args.len() + 3);
+/// `--` and the agent-native resume arguments
+/// ([`ah_core::AgentLaunchConfig::resume_args`], rendered from the recovery
+/// capability registry) and the configuration's extra arguments. No `--cwd`:
+/// the launch's own working directory is the fork's.
+///
+/// # Errors
+///
+/// The resume cannot be rendered ([`ah_core::ResumeArgsError`]).
+pub fn resumed_agent_cli_args(
+    config: &ah_core::AgentLaunchConfig,
+) -> Result<Vec<String>, ah_core::ResumeArgsError> {
+    let native = config.resume_args()?;
+    let mut launcher = Vec::with_capacity(native.len() + config.extra_args.len() + 3);
     if config.resume_mode {
         if let Some(session_file) = &config.session_file_path {
             launcher.push("--resume-session-file".to_string());
@@ -1545,15 +1534,9 @@ fn resumed_agent_cli_args(config: &ah_core::AgentLaunchConfig) -> Vec<String> {
         }
     }
     launcher.push("--".to_string());
-    let mut args = args.into_iter();
-    while let Some(arg) = args.next() {
-        if arg == "--cwd" {
-            let _ = args.next();
-            continue;
-        }
-        launcher.push(arg);
-    }
-    launcher
+    launcher.extend(native);
+    launcher.extend(config.extra_args.iter().cloned());
+    Ok(launcher)
 }
 
 fn grok_max_turns_setting(session: &Session) -> Option<u64> {
@@ -4279,7 +4262,9 @@ impl TaskExecutor {
             extra_cli_args.push("--prompt-snapshot".to_string());
             extra_cli_args.push(path.to_string_lossy().into_owned());
         }
-        extra_cli_args.extend(resumed_agent_cli_args(launch_config));
+        extra_cli_args.extend(resumed_agent_cli_args(launch_config).with_context(|| {
+            format!("refusing to relaunch session {session_id}: its resume cannot be rendered")
+        })?);
         Ok(ResumedLaunchInputs {
             prompt: prompt.unwrap_or_default(),
             agent_type,
@@ -6249,7 +6234,9 @@ impl TaskExecutor {
         // after the `--` that ends the launcher's options. Its task prompt — the injected message
         // — is the turn it takes after resuming.
         if let Some(resume) = branch_resume.as_ref() {
-            append_branch_resume_launch(&mut env_vars, &mut extra_cli_args, resume);
+            append_branch_resume_launch(&mut env_vars, &mut extra_cli_args, resume).with_context(
+                || format!("refusing to launch session branch child {session_id} in resume mode"),
+            )?;
             info!(
                 session_id = %session_id,
                 session_file = %resume.session_file_path.as_deref().unwrap_or(Path::new("")).display(),
@@ -6278,26 +6265,60 @@ impl TaskExecutor {
         }
 
         self.side_effects.record(crate::side_effects::SideEffect::ScriptExecution);
-        let handle = self
-            .agent_executor
-            .spawn_agent_process_with_env_scrubbed(
-                session_id,
-                &agent_type,
-                &launch_model, // Use the model from agent config, normalized for OpenCode REST providers
-                &launch_prompt,
-                working_copy_mode, // Use configured working copy mode
-                Some(&std::path::PathBuf::from(
-                    &internal_session.session.workspace.mount_path,
-                )),
-                None, // snapshot_id: not needed, workspace is pre-provisioned
-                Some(tm_socket),
-                Some(session_socket_path),
-                env_vars,
-                env_remove,
-                extra_cli_args, // Pass sandbox and ACP configuration as CLI args
-                true,           // headless: REST API execution has no terminal
-            )
-            .await?;
+        // The only start of the agent launcher: the redacted launch capsule is
+        // committed and the one-shot launch fence consumed before the process
+        // exists (`managed_launch`, Agent Session Supervision SS-1).
+        let task_id = self.session_task_id(&internal_session.session).await.ok().flatten();
+        let managed = managed_launch::ManagedSpawn {
+            session: &internal_session.session,
+            task_id,
+            agent_type: &agent_type,
+            model: &launch_model, // The model from agent config, normalized for OpenCode REST providers
+            prompt: &launch_prompt,
+            working_copy_mode, // Use configured working copy mode
+            workspace: std::path::PathBuf::from(&internal_session.session.workspace.mount_path),
+            task_manager_socket: tm_socket,
+            session_socket: session_socket_path,
+            env_vars,
+            env_remove,
+            extra_cli_args, // Pass sandbox and ACP configuration as CLI args
+            headless: true, // REST API execution has no terminal
+        };
+        let handle = match self.spawn_managed_agent(managed).await {
+            Ok(handle) => handle,
+            Err(managed_launch::ManagedSpawnError::Refused(error)) => {
+                // Nothing was started: the session fails with the reason on its
+                // own record, as every other refused launch does.
+                let error = error.context(format!(
+                    "refusing to launch session {session_id}: its supervision obligation \
+                     could not be committed"
+                ));
+                error!("{error:#}");
+                let _ = self
+                    .session_store
+                    .add_session_event(
+                        session_id,
+                        SessionEvent::error(
+                            format!("{error:#}"),
+                            chrono::Utc::now().timestamp_millis() as u64,
+                        ),
+                    )
+                    .await;
+                drop(held);
+                self.fail_task_start_after_workspace_error(
+                    session_id,
+                    &mut internal_session,
+                    &working_copy_mode_str,
+                    false,
+                    &error,
+                )
+                .await?;
+                return Err(error);
+            }
+            // Whether a process exists is ambiguous until reconciled; the
+            // consumed fence stays outstanding and nothing launches again.
+            Err(managed_launch::ManagedSpawnError::Ambiguous(error)) => return Err(error),
+        };
 
         // Store the running task handle
         self.running_tasks.write().await.insert(session_id.to_string(), handle);
@@ -10985,10 +11006,16 @@ struct RecordedAgentLaunch {
 }
 
 /// The agent type an executor recording of a session running `agent` is
-/// labelled with: the session's own agent (the spelling `ah agent start`
-/// launches it by, mapped as a dormant resume maps it).
+/// labelled with: the session's own agent's canonical type
+/// (`AgentType::from_software`). Muse and Cursor recordings keep the label
+/// they had before the canonical conversion, their CLI name as an unknown
+/// agent, because no executor recording of them is read as their native
+/// session format yet.
 fn recorded_agent_type(agent: &ah_domain_types::AgentChoice) -> AgentType {
-    crate::resume_machinery::agent_type_for_name(agent.agent.software.cli_arg())
+    let software = agent.agent.software;
+    AgentType::from_software(software)
+        .filter(|agent_type| !matches!(agent_type, AgentType::Muse | AgentType::Cursor))
+        .unwrap_or_else(|| AgentType::Unknown(software.cli_arg().to_string()))
 }
 
 /// The version an executor recording of a session running `agent` records:
@@ -11780,6 +11807,8 @@ fn starting_point_filesystem_snapshot_reference(
         content_id: selected_artifact_id.unwrap_or_default().to_string(),
     }
 }
+
+mod managed_launch;
 
 #[cfg(test)]
 mod tests;

@@ -4,7 +4,7 @@
 //! The durable record of write-gated connector proposals and of the effects
 //! their approvals perform (`specs/Department-SaaS-Connectors.md` § Approval
 //! Proposals, "The proposal store is what runs"; migration
-//! `20261112000200_connector_proposals`).
+//! `20261113000900_connector_proposals`).
 //!
 //! The REST server owns what a proposal means (the `ah.connector-proposal.v1`
 //! document, the decision and claim state machine in

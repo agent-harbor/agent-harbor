@@ -45,6 +45,7 @@
 //! the parent's prefix.
 
 pub mod acp_host;
+pub mod agy;
 pub mod codex_app_server;
 pub mod jsonrpc;
 pub mod matrix;
@@ -186,7 +187,7 @@ pub enum SelectionError {
         /// The parent's agent.
         agent: AgentType,
         /// Why none of the mechanisms applies.
-        reason: &'static str,
+        reason: String,
     },
 }
 
@@ -250,7 +251,8 @@ pub fn fallback_fork_mechanism(agent: &AgentType) -> Result<ForkMechanism, Selec
             Err(SelectionError::NoForkMechanism {
                 agent: agent.clone(),
                 reason: "it forks only through ACP session/fork, and reconstruction would \
-                         overwrite its single session database",
+                         overwrite its single session database"
+                    .to_string(),
             })
         }
         Some(reason) => Err(SelectionError::NoForkMechanism {

@@ -16,7 +16,7 @@
   # on `claude-code-default-package` (nix/package-sets/tools.nix) refuse a
   # default below it. Not touched by scripts/update-agent-versions.py.
   claude-code-minimum = "2.1.280";
-  claude-code-default = "2.1.300";
+  claude-code-default = "2.1.312";
   claude-code = [
     "2.1.140"
     "2.1.141"

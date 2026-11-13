@@ -1254,6 +1254,10 @@ pub(crate) struct ElectronRpcClient {
     child: Child,
     next_id: AtomicU64,
     stdout_rx: Receiver<Result<String, String>>,
+    /// The host's `ready` notification confirmed it enforces site modes
+    /// ([`HOST_SITE_MODES_CAPABILITY`]); a request for a profile that
+    /// restricts a site is refused until it has.
+    host_enforces_site_modes: bool,
 }
 
 fn spawn_electron_stdout_reader(stdout: ChildStdout) -> Receiver<Result<String, String>> {
@@ -1487,6 +1491,29 @@ mod electron_rpc_timeout_tests {
             .expect_err("missing instance id must error");
         assert!(format!("{err}").contains("did not contain an instance id"));
         std::fs::write(&log_path, "session_open result shapes ok\n").expect("log");
+    }
+
+    /// A host that ignores `siteModes` (an older build returns the bare
+    /// instance id) must not be driven with a restricted profile.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn session_open_without_site_mode_confirmation_fails_closed() {
+        let log_path = test_log_path("session_open_without_site_mode_confirmation_fails_closed");
+        for unconfirmed in [
+            serde_json::json!("inst-1"),
+            serde_json::json!({"instance_id": "inst-1"}),
+            serde_json::json!({"instance_id": "inst-1", "site_modes_enforced": false}),
+            serde_json::json!({"instance_id": "inst-1", "site_modes_enforced": "true"}),
+        ] {
+            let err = ElectronRpcClient::ensure_site_modes_enforced(&unconfirmed)
+                .expect_err("unconfirmed site modes must fail closed");
+            assert!(format!("{err}").contains("site modes"), "{err}");
+        }
+        ElectronRpcClient::ensure_site_modes_enforced(
+            &serde_json::json!({"instance_id": "inst-1", "site_modes_enforced": true}),
+        )
+        .expect("confirmed");
+        std::fs::write(&log_path, "site mode confirmation ok\n").expect("log");
     }
 }
 
@@ -1772,6 +1799,292 @@ pub(crate) struct FetchConversationsResponse {
     pub(crate) throttle_stop: Option<BackfillThrottleStop>,
 }
 
+/// Fail closed on a profile whose per-site modes (`siteModes`, BRW-AREQ3)
+/// cannot be read, before the automation host is asked to open its pages.
+///
+/// Every agent-driven path that drives a profile through the Electron host
+/// (`ah browser`, `ah ask`, the chat-history backfill, the login checks, the
+/// forwarding-setup window with `--browser-profile`) sends its requests
+/// through [`ElectronRpcClient`], which calls this for every profile a
+/// request names. The host enforces the modes itself, reading the same
+/// `metadata.json` (specs/Browser-Automation/Browser-Command.md § Site
+/// modes); this check gives the operator the error before anything is
+/// launched, and keeps a malformed block from reaching a host that would
+/// refuse it anyway.
+pub(crate) fn ensure_profile_site_modes_readable(
+    profile_dir: &std::path::Path,
+) -> Result<agent_browser_profiles::SitePolicy> {
+    agent_browser_profiles::load_profile_site_policy(profile_dir).map_err(|err| {
+        // `err` names the metadata file and the bad entry.
+        anyhow!(
+            "{err}; agent-driven sessions will not open the browser profile at {} until it is \
+             fixed (see specs/Agent-Browsers/Agent-Browser-Profiles.md, Site modes)",
+            profile_dir.display(),
+        )
+    })
+}
+
+/// The Agent Browser Profile directories a host request names: `profilePath`,
+/// `loginProfilePath`, `profile` (a path, or `{ root }` for
+/// `sessionEvalScript`), and the profile owning a managed Chromium
+/// `userDataDir` (`<profile>/browsers/chromium`, top level for
+/// `setupBrowserOpen`, under `options.engine` for the real-Chromium engine).
+fn rpc_params_profile_dirs(params: &serde_json::Value) -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    fn text(value: Option<&serde_json::Value>) -> Option<&str> {
+        value.and_then(serde_json::Value::as_str)
+    }
+    for key in ["profilePath", "loginProfilePath"] {
+        if let Some(path) = text(params.get(key)) {
+            dirs.push(std::path::PathBuf::from(path));
+        }
+    }
+    match params.get("profile") {
+        Some(serde_json::Value::String(path)) => dirs.push(path.into()),
+        Some(object) => {
+            if let Some(root) = text(object.get("root")) {
+                dirs.push(root.into());
+            }
+        }
+        None => {}
+    }
+    let user_data_dirs = [
+        params.get("userDataDir"),
+        params
+            .get("options")
+            .and_then(|o| o.get("engine"))
+            .and_then(|e| e.get("userDataDir")),
+    ];
+    for user_data_dir in user_data_dirs.into_iter().filter_map(text) {
+        if let Some(root) = managed_chromium_profile_root(std::path::Path::new(user_data_dir)) {
+            dirs.push(root);
+        }
+    }
+    dirs
+}
+
+/// The profile directory owning a managed Chromium user-data directory
+/// (`<profile>/browsers/chromium`), or `None` for any other directory (a
+/// throw-away setup profile).
+///
+/// As in the host (`profileRootOfManagedChromiumDir` in
+/// `electron-app/src/main/browser-automation/site-modes.ts`), an existing
+/// directory is identified by what it is on disk: it is canonicalized
+/// (`realpath(3)`, which follows a symlink and, on a case-insensitive file
+/// system, returns the on-disk case), and the names are compared without
+/// case, so a different spelling of a profile's directory is still found.
+fn managed_chromium_profile_root(user_data_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let canonical = std::fs::canonicalize(user_data_dir).ok();
+    let user_data_dir = canonical.as_deref().unwrap_or(user_data_dir);
+    let browsers = user_data_dir.parent()?;
+    let named = |path: &std::path::Path, name: &str| {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(name))
+    };
+    (named(user_data_dir, "chromium") && named(browsers, "browsers"))
+        .then(|| browsers.parent().map(std::path::Path::to_path_buf))
+        .flatten()
+}
+
+/// [`ensure_profile_site_modes_readable`] for every profile `params` names;
+/// `true` when any of them restricts a site.
+fn ensure_rpc_params_site_modes_readable(params: &serde_json::Value) -> Result<bool> {
+    let mut restricted = false;
+    for dir in rpc_params_profile_dirs(params) {
+        restricted |= !ensure_profile_site_modes_readable(&dir)?.is_unrestricted();
+    }
+    Ok(restricted)
+}
+
+/// The value of the `ready` notification's `siteModes` field by which the
+/// automation host confirms that it reads and enforces every profile's site
+/// modes itself (`electron-app/src/main/automation-rpc.ts`).
+const HOST_SITE_MODES_CAPABILITY: &str = "profile-metadata";
+
+#[cfg(test)]
+mod site_modes_fail_closed_tests {
+    use super::{ensure_rpc_params_site_modes_readable, rpc_params_profile_dirs};
+    use serde_json::json;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    /// Every field a host request names a profile by is checked, including
+    /// the profile owning a managed Chromium `userDataDir`; a throw-away
+    /// setup directory names none.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn every_profile_a_request_names_is_found() {
+        let dirs = rpc_params_profile_dirs(&json!({
+            "profilePath": "/p/a",
+            "loginProfilePath": "/p/b",
+            "profile": { "name": "c", "root": "/p/c" },
+            "userDataDir": "/p/d/browsers/chromium",
+            "options": { "engine": { "userDataDir": "/p/e/browsers/chromium" } },
+        }));
+        let expected: Vec<PathBuf> =
+            ["/p/a", "/p/b", "/p/c", "/p/d", "/p/e"].iter().map(PathBuf::from).collect();
+        assert_eq!(dirs, expected);
+        assert_eq!(
+            rpc_params_profile_dirs(&json!({ "profile": "/p/f" })),
+            vec![PathBuf::from("/p/f")]
+        );
+        assert!(
+            rpc_params_profile_dirs(
+                &json!({ "userDataDir": "/tmp/ah-forwarding-setup/x/browser" })
+            )
+            .is_empty()
+        );
+    }
+
+    /// A profile's managed Chromium directory reached through a symlink, or
+    /// spelled in another case on a case-insensitive file system, is still
+    /// that profile's: a miss would skip its site modes.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn managed_chromium_dir_is_found_through_a_symlink_or_another_case() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let profile = root.join("p");
+        let chromium = profile.join("browsers/chromium");
+        std::fs::create_dir_all(&chromium).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&chromium, &link).unwrap();
+        assert_eq!(
+            rpc_params_profile_dirs(&json!({ "userDataDir": link })),
+            vec![profile.clone()]
+        );
+        let other_case = profile.join("Browsers/Chromium");
+        // Whatever the file system's case rule, the spelling is found: on a
+        // case-insensitive one it is the profile's directory, on a
+        // case-sensitive one the comparison ignores case (fail closed).
+        assert_eq!(
+            rpc_params_profile_dirs(&json!({ "userDataDir": other_case })),
+            vec![profile]
+        );
+    }
+
+    /// A host whose `ready` notification does not announce
+    /// `siteModes: "profile-metadata"` (an older Agent Harbor app, which
+    /// would open the profile's pages unrestricted) is sent no request for a
+    /// profile that restricts a site; an unrestricted profile still goes
+    /// through, and so does every request once the host announces it. A
+    /// shell script stands in for Electron and records every line it reads.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn host_without_site_modes_announcement_is_refused_restricted_profiles() {
+        use super::{ElectronLaunchConfig, ElectronRpcClient};
+        let temp = tempfile::TempDir::new().unwrap();
+        let restricted = temp.path().join("restricted");
+        let open = temp.path().join("open");
+        for dir in [&restricted, &open] {
+            std::fs::create_dir_all(dir.join("browsers/chromium")).unwrap();
+        }
+        std::fs::write(
+            restricted.join("metadata.json"),
+            r#"{"siteModes":{"sites":[{"site":"shop.example","mode":"operator-only"}]}}"#,
+        )
+        .unwrap();
+        #[cfg(target_os = "linux")]
+        let display =
+            crate::display_session::DisplaySession::for_test_wayland("wayland-test-site-modes");
+        #[cfg(not(target_os = "linux"))]
+        let display = crate::display_session::DisplaySession::ensure().expect("display session");
+
+        let cases = [
+            (false, r#"{}"#),
+            (false, r#"{"siteModes":"other"}"#),
+            (true, r#"{"siteModes":"profile-metadata"}"#),
+        ];
+        for (idx, (announced, ready_params)) in cases.into_iter().enumerate() {
+            let script = temp.path().join(format!("fake-electron-{idx}.sh"));
+            let received = temp.path().join(format!("received-{idx}.log"));
+            ah_test_process_tree::write_executable(
+                &script,
+                format!(
+                    "#!/bin/sh\n\
+                     echo '{{\"jsonrpc\":\"2.0\",\"method\":\"ready\",\"params\":{ready_params}}}'\n\
+                     exec cat > \"$1\"\n"
+                ),
+            )
+            .expect("write fake electron");
+            let config = ElectronLaunchConfig {
+                binary_path: script,
+                pre_args: vec![received.display().to_string()],
+            };
+            let mut client =
+                ElectronRpcClient::spawn(&config, &open, &display).expect("spawn fake electron");
+            client.wait_for_ready(Duration::from_secs(10)).expect("fake electron ready");
+
+            let to_restricted = json!({ "provider": "chatgpt", "profilePath": restricted });
+            let sent = client.send_rpc_request("verifyLoginStatus", to_restricted);
+            if announced {
+                sent.expect("a host that enforces site modes is sent the request");
+            } else {
+                let err = sent.expect_err("an older host must not drive a restricted profile");
+                assert!(err.to_string().contains("did not confirm"), "{err}");
+            }
+            let to_open = json!({ "provider": "chatgpt", "profilePath": open });
+            client
+                .send_rpc_request("verifyLoginStatus", to_open)
+                .expect("an unrestricted profile needs no announcement");
+            // The unrestricted request is sent last: once the host has
+            // recorded it, it has recorded everything it was sent.
+            let open_text = open.to_string_lossy().into_owned();
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let mut lines = String::new();
+            while std::time::Instant::now() < deadline {
+                lines = std::fs::read_to_string(&received).unwrap_or_default();
+                if lines.contains(&open_text) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            drop(client);
+            assert!(
+                lines.contains(&open_text),
+                "{ready_params}: host received {lines:?}"
+            );
+            let restricted_sent = lines.contains(&*restricted.to_string_lossy());
+            assert_eq!(
+                restricted_sent, announced,
+                "{ready_params}: host received {lines:?}"
+            );
+        }
+    }
+
+    /// A malformed `siteModes` block refuses the request before it is sent;
+    /// a valid or absent one lets it through.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn malformed_site_modes_refuse_the_request() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let profile = temp.path().join("p");
+        std::fs::create_dir_all(profile.join("browsers/chromium")).unwrap();
+        let params = json!({ "provider": "chatgpt", "profilePath": profile });
+        ensure_rpc_params_site_modes_readable(&params).expect("no metadata: unrestricted");
+        std::fs::write(
+            profile.join("metadata.json"),
+            r#"{"siteModes":{"sites":[{"site":"shop.example","mode":"operator-only"}]}}"#,
+        )
+        .unwrap();
+        ensure_rpc_params_site_modes_readable(&params).expect("a valid block passes");
+        std::fs::write(
+            profile.join("metadata.json"),
+            r#"{"siteModes":{"sites":[{"site":"shop.example","mode":"operator_only"}]}}"#,
+        )
+        .unwrap();
+        let setup = json!({ "userDataDir": profile.join("browsers/chromium") });
+        for request in [params, setup] {
+            let err = ensure_rpc_params_site_modes_readable(&request).unwrap_err().to_string();
+            assert!(err.contains("siteModes.sites[0].mode"), "{err}");
+            assert!(err.contains("agent-driven sessions will not open"), "{err}");
+        }
+    }
+}
+
 fn append_cdp_loopback_flags(cmd: &mut Command) {
     cmd.arg("--remote-debugging-port=0");
     cmd.arg("--remote-debugging-address=127.0.0.1");
@@ -1789,6 +2102,7 @@ impl ElectronRpcClient {
         profile_path: &std::path::Path,
         display_session: &crate::display_session::DisplaySession,
     ) -> Result<Self> {
+        ensure_profile_site_modes_readable(profile_path)?;
         Self::spawn_with_host_args(
             config,
             &[format!("--profile-path={}", profile_path.display())],
@@ -1894,6 +2208,7 @@ impl ElectronRpcClient {
             child,
             next_id: AtomicU64::new(1),
             stdout_rx,
+            host_enforces_site_modes: false,
         })
     }
 
@@ -1919,10 +2234,32 @@ impl ElectronRpcClient {
             if let Ok(notification) = serde_json::from_str::<JsonRpcNotification>(&line) {
                 if notification.method == "ready" {
                     debug!("Electron RPC server is ready");
+                    self.host_enforces_site_modes = notification
+                        .params
+                        .as_ref()
+                        .and_then(|params| params.get("siteModes"))
+                        .and_then(serde_json::Value::as_str)
+                        == Some(HOST_SITE_MODES_CAPABILITY);
                     return Ok(());
                 }
             }
         }
+    }
+
+    /// Fail closed before a request for a profile whose site modes cannot be
+    /// read, or that restricts a site while this host has not confirmed it
+    /// enforces the modes (an older Agent Harbor app would open the
+    /// profile's pages unrestricted).
+    fn ensure_site_modes_enforceable(&self, params: &serde_json::Value) -> Result<()> {
+        if ensure_rpc_params_site_modes_readable(params)? && !self.host_enforces_site_modes {
+            anyhow::bail!(
+                "the Electron automation host did not confirm that it enforces browser profiles' \
+                 site modes ({}); it is older than this `ah`. Update the Agent Harbor app (or \
+                 rebuild electron-app) before driving this profile",
+                agent_browser_profiles::SITE_MODES_KEY
+            );
+        }
+        Ok(())
     }
 
     /// Serialize and send a JSON-RPC request over the child's stdin, returning
@@ -1932,6 +2269,7 @@ impl ElectronRpcClient {
     /// research-brief, session) so the id allocation + build + write + flush +
     /// trace lives in exactly one place.
     fn send_rpc_request(&mut self, method: &str, params: serde_json::Value) -> Result<u64> {
+        self.ensure_site_modes_enforceable(&params)?;
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let request = JsonRpcRequest::new(method, params, id);
         let request_json = serde_json::to_string(&request)?;
@@ -1952,6 +2290,7 @@ impl ElectronRpcClient {
         method: &str,
         params: serde_json::Value,
     ) -> Result<u64> {
+        self.ensure_site_modes_enforceable(&params)?;
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let request = JsonRpcRequest::new(method, params, id);
         let request_json = serde_json::to_string(&request)?;
@@ -2356,6 +2695,19 @@ impl ElectronRpcClient {
         }
     }
 
+    /// Fail closed unless the `sessionOpen` result confirms that the host
+    /// enforces the site modes it was sent (`site_modes_enforced: true`).
+    fn ensure_site_modes_enforced(result: &serde_json::Value) -> Result<()> {
+        if result.get("site_modes_enforced").and_then(serde_json::Value::as_bool) == Some(true) {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "the Electron automation host did not confirm that it enforces the profile's site \
+             modes (siteModes); it is older than this `ah`. Update the Agent Harbor app (or \
+             rebuild electron-app) before driving this profile"
+        )
+    }
+
     /// Extract the instance id from a `sessionOpen` result, which the Electron
     /// side returns either as a bare string or as `{ "instance_id": "…" }`.
     fn instance_id_from_session_open_result(result: serde_json::Value) -> Result<String> {
@@ -2381,6 +2733,10 @@ impl ElectronRpcClient {
         eval_options: serde_json::Value,
         timeout: Duration,
     ) -> Result<serde_json::Value> {
+        // Per-site modes (BRW-AREQ3) only protect anything if the host
+        // enforces them. A host that predates them would accept and ignore
+        // the option, so it must confirm, or the run is refused.
+        let requires_site_modes = open_options.get("siteModes").is_some();
         let open_id = self.send_rpc_request(
             "sessionOpen",
             serde_json::json!({
@@ -2401,6 +2757,9 @@ impl ElectronRpcClient {
             };
             trace!(line = %line, "Received from Electron");
             if let Some(result) = Self::match_rpc_response(&line, open_id)? {
+                if requires_site_modes {
+                    Self::ensure_site_modes_enforced(&result)?;
+                }
                 break Self::instance_id_from_session_open_result(result)?;
             }
         };
@@ -3333,6 +3692,9 @@ impl BackfillHostSession {
         params: serde_json::Value,
         timeout: Duration,
     ) -> Result<T> {
+        // Before a host is started for the profile (fail closed, see
+        // ensure_profile_site_modes_readable).
+        ensure_profile_site_modes_readable(&self.profile_path)?;
         if self.calls.is_none() {
             self.start();
         }

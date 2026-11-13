@@ -4,7 +4,13 @@
  */
 
 import InstallCommand from '../ui/InstallCommand';
-import { docsUrl, loginUrl, releasesUrl } from '../../lib/constants';
+import {
+  docsUrl,
+  installDocsUrl,
+  linuxPortableUrl,
+  loginUrl,
+  macosDmgUrl,
+} from '../../lib/constants';
 
 /**
  * Closing call to action.
@@ -33,10 +39,22 @@ export default function CTASection() {
 
         <div className="flex flex-wrap items-center justify-center gap-x-8 gap-y-3">
           <a
-            href={releasesUrl}
+            href={macosDmgUrl}
             className="font-label text-sm font-bold text-primary hover:underline"
           >
-            All downloads →
+            Download for macOS (Apple Silicon) →
+          </a>
+          <a
+            href={linuxPortableUrl}
+            className="font-label text-sm font-bold text-primary hover:underline"
+          >
+            Download for Linux (x86_64) →
+          </a>
+          <a
+            href={installDocsUrl}
+            className="font-label text-sm font-medium text-on-surface-variant hover:text-primary transition-colors duration-300"
+          >
+            Distro packages and Homebrew
           </a>
           <a
             href={docsUrl}

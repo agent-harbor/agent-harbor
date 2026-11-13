@@ -1,0 +1,48 @@
+#+TITLE: Most short remote-proxy launches deliver no llm_usage record to the hub
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ 61e07e697 (agents); ah 0.6.17-dev (channel release); hub macbook-2012
+  :area: crates/llm-api-proxy/src/remote/usage_feed.rs; crates/llm-api-proxy/src/remote/injection.rs; crates/ah-cli/src/agent/remote_llm_proxy/usage_feed.rs; crates/ah-rest-server/src/proxy_usage.rs
+  :END:
+
+* Observed
+
+  The M12 live measurement (milestones/2026-10-14-Inbox-Prioritization.milestones.org)
+  launched 44 short sessions through the fleet proxy: =ah claude ... -- -p <prompt>
+  --output-format json= and =ah codex ... -- exec --json <prompt>=, each with one or
+  two provider requests and 8 to 18 seconds of wall time. All exited 0, and each
+  agent's own output reports the provider's usage of every request.
+
+  The hub holds an =llm_usage= event for 5 of the 44 sessions. 39 have none, in
+  =ah session timeline <id>= and on =GET /api/v1/sessions/{id}/events= alike.
+  None of the 15 Codex launches has one. Among the records that were
+  read in full, some have =source: remote-proxy= and one has =source: transcript=.
+  Where a record exists, its cache-read and cache-write tokens equal the
+  agent's own figures for that request.
+
+* Expected
+
+  Every provider request of a remote-proxy session reaches the hub as one
+  =llm_usage= record (specs/LLM-Request-Capture.md, the =llm_usage= record:
+  "a remote-proxy Claude Code session with one subagent call and one compaction
+  delivers each record once, live"). The per-session cost and cache figures
+  (=ah session cost=, the status row) depend on it.
+
+* Evidence
+
+  - Sessions named =mfp-*= on the hub, 2026-11-13 15:00–16:10 UTC. Their launch
+    records are in the measurement's =calls.jsonl= files (scripts/measure_manager_fork_live.py).
+  - Not yet narrowed down: whether the remote proxy fails to send the batch
+    before the capture session closes, the hub refuses records for a session that
+    has already ended, or the device-side feed drops them at exit. The
+    =transcript= record suggests that the device side sometimes runs and the
+    proxy side does not.
+
+* Related
+
+  - specs/3rd-Party-Agents/Prompt-Caching.md, the live Manager rows (the
+    measurement used the agents' own usage because of this)
+  - issues/2026-11-07-the-logs-do-not-tie-a-launch-to-the-account-the-remote-proxy-chose.org

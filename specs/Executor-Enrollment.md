@@ -196,8 +196,7 @@ ah executors mint-token --server <name>    # wraps POST /api/v1/executors/bootst
 ah login --server <url>                    # the unattended form: writes an operator enrollment
          [--fleet-url <url>]               # dedicated QUIC gateway (the mint's fleet_url)
          [--bootstrap-token <t>            # single-use capability; redeemed by the daemon
-          | --bootstrap-token-file <path>
-          | --api-key-file <path>]         # mints the token itself
+          | --bootstrap-token-file <path>]
          [--unless-enrolled]
          [--enrollment <name>]
          [--identity-provider spiffe|files|vault|exec]
@@ -354,10 +353,7 @@ server, the fleet URL and a `bootstrapTokenFile` (a token from
 `ah executors mint-token`, delivered as a systemd credential). Before the daemon
 starts, the unit runs
 `ah login --server … --bootstrap-token-file … --unless-enrolled`, so the first
-start redeems the token and later starts leave the enrolled identity alone. An
-entry may name an `apiKeyFile` instead: a revocable API key that the unattended `ah login`
-(`--api-key-file`) uses to mint a fresh token only while the host is not yet
-enrolled, for hosts whose secrets arrive too late for a 15-minute token.
+start redeems the token and later starts leave the enrolled identity alone.
 
 A second AH server added six months later involves zero NixOS
 configuration churn:
@@ -613,10 +609,9 @@ against a server that already has an `auto` row **promotes** that row to
 `operator` in place, keeping the existing SVID ([CLI/login.md](CLI/login.md#unattended-enrollment-and-enrollment-management)).
 This is the escape hatch for a user who wants their machine to stay
 enrolled on terms they control rather than the daemon's. A bootstrap token given with a
-promotion is not used when the `auto` row already holds an SVID, and
-`--api-key-file` mints none then: the row's staged bootstrap payload names the
-executor the SVID was issued to, and replacing it with the token's would make
-the `Hello` claim another executor.
+promotion is not used when the `auto` row already holds an SVID: the row's
+staged bootstrap payload names the executor the SVID was issued to, and
+replacing it with the token's would make the `Hello` claim another executor.
 The per-user daemon is told to drop the row's connection loop, and
 `ah server enrollment-agent` takes it over.
 

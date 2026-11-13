@@ -68,6 +68,7 @@
 //!
 //! - OpenCode project: https://github.com/sst/opencode
 
+use crate::session_writer_registry::WriterLoss;
 use ah_core::{
     AgentSessionWriter, AgentType, ObservedEventKind, ObservedEventTimeline, Result as AhResult,
     SessionFileContent, SessionMetadata,
@@ -335,6 +336,17 @@ pub struct OpenCodeSessionWriter {
 }
 
 impl OpenCodeSessionWriter {
+    /// What this writer loses of the history the model receives
+    /// ([`crate::session_writer_registry::production_writer_fidelity`]): it skips thinking and
+    /// the observed side effects that map to no part.
+    pub const HISTORY_LOSSES: &'static [WriterLoss] = &[
+        WriterLoss::Thinking,
+        WriterLoss::FileModification,
+        WriterLoss::TerminalCommand,
+        WriterLoss::SubAgentBoundary,
+        WriterLoss::LlmRequest,
+    ];
+
     /// Create a new OpenCode session writer with the minimal fallback schema.
     pub fn new() -> Self {
         Self {

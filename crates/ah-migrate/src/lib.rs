@@ -664,9 +664,16 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// * `manager_item_evaluations`: each waiting item's evaluation record.
 ///
+/// The messages agents sent from an agent mailbox (Communication-Channels.md
+/// EML-AREQ1; migration `20261113000100_email_agent_messages`), which only a
+/// server polling a mailbox of its own keeps:
+///
+/// * `email_agent_messages`: each sent message's `Message-ID`, thread and
+///   owner.
+///
 /// Write-gated connector proposals (Department-SaaS-Connectors.md § Approval
 /// Proposals, "The proposal store is what runs"; migration
-/// `20261112000200_connector_proposals`), a single-operator feature: a
+/// `20261113000900_connector_proposals`), a single-operator feature: a
 /// multi-tenant server answers `404` on every proposal route, so no hosted
 /// path reads or writes them:
 ///
@@ -680,7 +687,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 29] = [
+const UNSERVED_TENANT_TABLES: [&str; 30] = [
     "agents",
     "runtimes",
     "operations",
@@ -708,6 +715,7 @@ const UNSERVED_TENANT_TABLES: [&str; 29] = [
     "session_handles",
     "recording_summaries",
     "manager_item_evaluations",
+    "email_agent_messages",
     "connector_proposals",
     "connector_proposal_effects",
 ];

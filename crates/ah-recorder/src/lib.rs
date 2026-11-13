@@ -54,6 +54,9 @@ pub mod queued_writer;
 /// agent's own safety confirmation for a destructive command.
 /// @spec specs/Agent-Safety-Prompts.md § "Auto-accepting safety prompts"
 pub mod safety_prompt_gate;
+/// The gutter an agent keeps at the edges of its screen, measured from it.
+/// @spec specs/Session-Viewer-Status-Bar.md SVSB-AREQ5
+pub mod screen_gutter;
 /// The terminal model and screen snapshot a late-attaching follower is
 /// painted from.
 /// @spec specs/REST-Service/API.md § "Attach Session Terminal"

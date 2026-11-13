@@ -3,7 +3,7 @@
 
 //! The connector proposal store (`specs/Department-SaaS-Connectors.md`
 //! § Approval Proposals, "The proposal store is what runs"; migration
-//! `20261112000200_connector_proposals`) on both database backends.
+//! `20261113000900_connector_proposals`) on both database backends.
 //!
 //! What it proves, at the storage layer the REST server's state machine runs
 //! on: a proposal is recorded once; of many writers racing one revision

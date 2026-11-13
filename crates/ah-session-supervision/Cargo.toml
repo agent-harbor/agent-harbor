@@ -11,16 +11,21 @@ repository.workspace = true
 
 [dependencies]
 ah-activation-store = { workspace = true }
+ah-background-proc = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-local-db = { workspace = true }
 ah-process-output = { workspace = true }
+ah-recovery-capability = { workspace = true }
 anyhow = { workspace = true }
+chrono = { workspace = true }
+gethostname = { workspace = true }
 orgize = "0.10.0-alpha.10"
 regex = "1"
 rowan = "0.15"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }
@@ -36,3 +41,6 @@ path = "src/bin/model_check.rs"
 [[bin]]
 name = "ah-session-supervision-capabilities"
 path = "src/bin/capabilities.rs"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ah-proc-contain = { workspace = true }

@@ -26,7 +26,7 @@
 
 use ah_analytics::PublicBadgeRollup;
 use ah_badge_attribution::{
-    CommitStats, Inventory, PullRequestAttribution, RepoFingerprints, commit_event,
+    CommitStats, Inventory, PullRequestAttribution, RepoFingerprints, commit_event, commit_events,
     commit_patch_id_event, inventory_event, pull_request_event,
 };
 use ah_domain_types::telemetry_badge::{
@@ -117,6 +117,18 @@ fn commit(id: char, patch: char, lines: (u64, u64)) -> CommitStats {
         lines_removed: lines.1,
         doc_lines_delta: 0,
         patch_id_sha256: Some(std::iter::repeat_n(patch, 64).collect()),
+        message_digest_sha256: None,
+    }
+}
+
+/// A commit whose patch id is unavailable (a merge, an empty commit, or one
+/// a build before patch ids recorded), with the message digest of `message`
+/// when given, as the producers compute it.
+fn unpatched(id: char, message: Option<&str>, lines: (u64, u64)) -> CommitStats {
+    CommitStats {
+        patch_id_sha256: None,
+        message_digest_sha256: message.and_then(ah_badge_attribution::commit_message_digest),
+        ..commit(id, '0', lines)
     }
 }
 
@@ -477,6 +489,143 @@ async fn test_telemetry_badge_config_default_off_and_category_redaction() {
             .expect("public"),
         None
     );
+}
+
+/// The message rule end to end (`specs/Public-Telemetry-Badges.md` §
+/// "Commit & PR Deduplication Ledger", "Commits without a patch id"), over
+/// the production stores and real recorded events of alice's sessions:
+///
+/// * a legacy commit without a patch id or message digest (a build before
+///   both recorded it) and its rebased re-creation, which carries the
+///   message digest but no patch id, count twice until a later session
+///   re-observes the legacy commit with its digest; from the next bucket on
+///   they count once, at the legacy observation, with its lines;
+/// * the same message 15 days apart in the same repository counts twice,
+///   and in another repository it is another commit;
+/// * no message digest reaches the materialized rollup or the public
+///   rollup.
+#[tokio::test]
+async fn legacy_commits_without_a_patch_id_count_once_by_message() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut log = TestLog::new(
+        dir.path(),
+        "legacy_commits_without_a_patch_id_count_once_by_message",
+    );
+    let database = Arc::new(Database::open_in_memory().await.expect("database"));
+    let store = DatabaseSessionStore::new(Arc::clone(&database));
+    let task_id = "task-badge-messages";
+    TaskStore::new(database.pool(), &TenantContext::default())
+        .create(&CreateTaskParams {
+            id: Some(TaskId(task_id.to_string())),
+            prompt: "badge messages".to_string(),
+            workspace_path: None,
+            created_by_user_id: Some(ALICE.to_string()),
+        })
+        .await
+        .expect("alice's task");
+    let day = 86_400;
+    let widgets = fingerprints('a');
+    let gadgets = fingerprints('b');
+    let merge_message = "Merge branch 'feature' into dev\n\nResolves the parser conflict.\n";
+    let wip = "wip";
+    let digests: Vec<String> = [merge_message, wip]
+        .into_iter()
+        .filter_map(ah_badge_attribution::commit_message_digest)
+        .collect();
+
+    // A build before patch ids and message digests: the commit event alone.
+    session_with_events(&store, Some(task_id), SessionStatus::Completed, |id| {
+        vec![commit_event(
+            id,
+            &widgets,
+            &unpatched('1', None, (4, 1)),
+            NOW - 20 * day,
+        )]
+    })
+    .await;
+    // Its re-creation by a rebase, 2 days later: no patch id, the digest of
+    // the same message (CRLF line endings, as some tools write it). And
+    // "wip" twice, 15 days apart, in one repository, and once in another.
+    session_with_events(&store, Some(task_id), SessionStatus::Completed, |id| {
+        let crlf = merge_message.replace('\n', "\r\n");
+        [
+            (
+                &widgets,
+                unpatched('2', Some(&crlf), (9, 9)),
+                NOW - 18 * day,
+            ),
+            (&widgets, unpatched('3', Some(wip), (1, 0)), NOW - 40 * day),
+            (&widgets, unpatched('4', Some(wip), (1, 0)), NOW - 25 * day),
+            (&gadgets, unpatched('5', Some(wip), (1, 0)), NOW - 40 * day),
+        ]
+        .into_iter()
+        .flat_map(|(repo, commit, at)| commit_events(id, repo, &commit, at))
+        .collect()
+    })
+    .await;
+    let before = user_badge_rollup(&database, &store, &alice(), NOW).await.expect("rollup");
+    log.line(format!("before re-observation: {before:#?}"));
+
+    // A later session re-observes the legacy commit, with its digest.
+    session_with_events(&store, Some(task_id), SessionStatus::Completed, |id| {
+        commit_events(
+            id,
+            &widgets,
+            &unpatched('1', Some(merge_message), (4, 1)),
+            NOW - 3_600,
+        )
+    })
+    .await;
+    let after = user_badge_rollup(&database, &store, &alice(), NOW + 300).await.expect("rollup");
+    log.line(format!("after re-observation: {after:#?}"));
+    let materialized = BadgeUserRollupStore::new(database.pool())
+        .get(ALICE)
+        .await
+        .expect("get")
+        .expect("materialized");
+    save_telemetry_badge_config(&database, ALICE, &everything_on())
+        .await
+        .expect("enable");
+    let public = public_user_badge_rollup(&database, &store, &alice(), NOW + 600)
+        .await
+        .expect("public")
+        .expect("enabled");
+    let public_json = serde_json::to_string(&public).expect("json");
+
+    assert_eq!(
+        before.days_90.git.commits,
+        5,
+        "the legacy row has no digest yet, so each row counts; {}",
+        log.hint()
+    );
+    let quarter = &after.days_90.git;
+    assert_eq!(
+        quarter.commits,
+        4,
+        "the legacy commit and its rebase count once; \"wip\" 15 days apart twice, \
+         in another repository once more; {}",
+        log.hint()
+    );
+    assert_eq!(
+        (quarter.lines_added, quarter.lines_removed),
+        (4 + 1 + 1 + 1, 1),
+        "the merged commit keeps the legacy observation's lines; {}",
+        log.hint()
+    );
+    let week = &after.days_7.git;
+    assert_eq!(
+        week.commits, 0,
+        "counted at the legacy observation, 20 days ago, not at the re-observation"
+    );
+    for digest in &digests {
+        assert!(
+            !materialized.rollup.contains(digest.as_str()),
+            "{}",
+            log.hint()
+        );
+        assert!(!public_json.contains(digest.as_str()), "{}", log.hint());
+    }
+    assert_eq!(public.days_90.git.map(|git| git.commits), Some(4));
 }
 
 /// `GET /api/v1/analytics` replays the badge derivations (M2 registers them):

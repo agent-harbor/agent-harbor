@@ -30,6 +30,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::state::AppState;
 use ah_bot_manager::adapters::email::client::DkimResult;
 use ah_bot_manager::adapters::email::events::{ParsedEmailEvent, parse_email_event};
 use ah_bot_manager::adapters::email::smtp::build_reply;
@@ -41,6 +42,8 @@ use ah_bot_manager::{
 };
 use futures::StreamExt;
 use std::str::FromStr;
+
+use crate::email_agent_threads::{AgentThread, AgentThreads, ConversationEmailDispatcher};
 
 /// Trait implemented by the per-tenant dispatcher that consumes a
 /// parsed Email event.  Tests inject a [`ScriptedEmailDispatcher`];
@@ -55,6 +58,22 @@ pub trait EmailInboundDispatcher: Send + Sync {
         event: ParsedEmailEvent,
         client: Arc<dyn EmailApiClient>,
     ) -> anyhow::Result<()>;
+
+    /// Dispatch a reply to a thread an agent started
+    /// ([`crate::email_agent_threads`], EML-AREQ1) to the thread's owner.
+    /// The sender has no binding: the thread, not the address, is what
+    /// admits the message. The default hands it to [`Self::dispatch`], which
+    /// is right for a dispatcher with no notion of an owner.
+    async fn dispatch_thread_reply(
+        &self,
+        install: ChatOrgInstall,
+        event: ParsedEmailEvent,
+        client: Arc<dyn EmailApiClient>,
+        thread: AgentThread,
+    ) -> anyhow::Result<()> {
+        let _ = thread;
+        self.dispatch(install, event, client).await
+    }
 }
 
 /// Per-row Email API client resolver.  Tests use this to point each
@@ -256,6 +275,7 @@ pub fn install_to_org(install: &ChatOrgInstall) -> OrgInstall {
 /// constructs a canned reply via SMTP for every invocation.
 pub struct ScriptedEmailDispatcher {
     seen: std::sync::Mutex<Vec<(ChatOrgInstall, ParsedEmailEvent)>>,
+    thread_replies: std::sync::Mutex<Vec<(String, AgentThread)>>,
     reply_body: String,
 }
 
@@ -265,6 +285,7 @@ impl ScriptedEmailDispatcher {
     pub fn new(reply_body: impl Into<String>) -> Arc<Self> {
         Arc::new(Self {
             seen: std::sync::Mutex::new(Vec::new()),
+            thread_replies: std::sync::Mutex::new(Vec::new()),
             reply_body: reply_body.into(),
         })
     }
@@ -272,6 +293,15 @@ impl ScriptedEmailDispatcher {
     /// Snapshot of inbound events recorded so far.
     pub fn seen(&self) -> Vec<(ChatOrgInstall, ParsedEmailEvent)> {
         self.seen.lock().expect("scripted email dispatcher seen lock").clone()
+    }
+
+    /// The replies to agent threads dispatched so far: the `Message-ID` of
+    /// each reply and the thread (with its owner) it was dispatched to.
+    pub fn thread_replies(&self) -> Vec<(String, AgentThread)> {
+        self.thread_replies
+            .lock()
+            .expect("scripted email dispatcher thread lock")
+            .clone()
     }
 }
 
@@ -321,6 +351,20 @@ impl EmailInboundDispatcher for ScriptedEmailDispatcher {
         let _ = client.mark_as_seen(&org, event.uid).await;
         Ok(())
     }
+
+    async fn dispatch_thread_reply(
+        &self,
+        install: ChatOrgInstall,
+        event: ParsedEmailEvent,
+        client: Arc<dyn EmailApiClient>,
+        thread: AgentThread,
+    ) -> anyhow::Result<()> {
+        self.thread_replies
+            .lock()
+            .expect("scripted email dispatcher thread lock")
+            .push((event.parsed.message_id.clone(), thread));
+        self.dispatch(install, event, client).await
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -350,10 +394,13 @@ impl EmailInboundDispatcher for ScriptedEmailDispatcher {
 /// 7. **Project-bound sender** → delegate to inner (project context).
 /// 8. **User-bound sender (allowlist)** → delegate to inner (user
 ///    context).
-/// 9. **Unbound sender** → drop silently (logged INFO).  When
-///    `install_metadata.send_unbound_hint = true` is set, reply with a
-///    short "you need to bind first" hint.
-/// 10. **Delivery-failed recipient** → outbound suppression: when the
+/// 9. **Unbound sender replying to an agent thread** (AQ1) → delegate to
+///    the inner dispatcher's `dispatch_thread_reply`, for the thread's
+///    owner.  Requires a DKIM-authenticated message.
+/// 10. **Other unbound sender** → drop silently (logged INFO).  When
+///     `install_metadata.send_unbound_hint = true` is set, reply with a
+///     short "you need to bind first" hint.
+/// 11. **Delivery-failed recipient** → outbound suppression: when the
 ///     inner dispatcher would reply, we'd need to short-circuit.  We
 ///     instead refuse to invoke the inner dispatcher entirely so the
 ///     reply never happens — the rationale is documented above.
@@ -382,6 +429,10 @@ pub struct ProductionEmailDispatcher {
     /// M3: optional webhook-delivery store for recording DMARC drops.
     /// When `None`, drops are only logged.
     pub deliveries: Option<Arc<ah_bot_manager::ChatWebhookDeliveryStore>>,
+    /// AQ1: the messages agents sent from their mailboxes. Attached
+    /// ([`Self::attach_agent_threads`]) where agents send mail; without it a
+    /// message from an unbound sender is always dropped (the M2 behavior).
+    agent_threads: std::sync::OnceLock<AgentThreads>,
 }
 
 impl ProductionEmailDispatcher {
@@ -406,7 +457,49 @@ impl ProductionEmailDispatcher {
             dmarc_resolver: None,
             quarantine: Arc::new(QuarantineStore::new()),
             deliveries: None,
+            agent_threads: std::sync::OnceLock::new(),
         })
+    }
+
+    /// AQ1 (EML-AREQ1): let a message from an unbound sender through when it
+    /// replies to a thread an agent started, found in `threads`. Takes
+    /// effect once; returns whether `threads` was the one attached.
+    pub fn attach_agent_threads(&self, threads: AgentThreads) -> bool {
+        self.agent_threads.set(threads).is_ok()
+    }
+
+    /// The agent thread an unbound sender's message replies to, when it may
+    /// be dispatched: the message must be authenticated (its DKIM signature
+    /// for the sender's domain verified), because the thread's headers are
+    /// visible to everyone the agent wrote to, and a forged reply would
+    /// otherwise put text in front of the agent. A message failing the
+    /// gate never reaches here (see the DKIM/DMARC step of `dispatch`).
+    async fn agent_thread_of(
+        &self,
+        install: &ChatOrgInstall,
+        event: &ParsedEmailEvent,
+    ) -> Option<AgentThread> {
+        let threads = self.agent_threads.get()?;
+        if !matches!(event.dkim, DkimResult::Pass) {
+            tracing::info!(
+                install_id = install.id,
+                sender = %event.parsed.from,
+                dkim = ?event.dkim,
+                "email_inbound: unbound sender not authenticated; not matching it to a thread"
+            );
+            return None;
+        }
+        match threads.thread_of_reply(install, &event.parsed).await {
+            Ok(thread) => thread,
+            Err(err) => {
+                tracing::warn!(
+                    install_id = install.id,
+                    error = %err,
+                    "email_inbound: agent thread lookup failed; dropping"
+                );
+                None
+            }
+        }
     }
 
     /// M3: construct with DMARC enforcement + quarantine store +
@@ -438,6 +531,7 @@ impl ProductionEmailDispatcher {
             dmarc_resolver: Some(dmarc_resolver),
             quarantine,
             deliveries,
+            agent_threads: std::sync::OnceLock::new(),
         })
     }
 
@@ -734,7 +828,19 @@ impl EmailInboundDispatcher for ProductionEmailDispatcher {
                 self.inner.dispatch(install, event, client).await
             }
             _ => {
-                // Unbound — drop silently (optional hint per install
+                // Unbound.  A reply to a thread an agent started is
+                // dispatched to the thread's owner (EML-AREQ1), matched by
+                // its headers and not by the address.
+                if let Some(thread) = self.agent_thread_of(&install, &event).await {
+                    tracing::info!(
+                        install_id = install.id,
+                        sender = %sender,
+                        thread = %thread.thread_id,
+                        "email_inbound: reply to an agent thread — routing to its owner"
+                    );
+                    return self.inner.dispatch_thread_reply(install, event, client, thread).await;
+                }
+                // Otherwise drop silently (optional hint per install
                 // config).
                 tracing::info!(
                     install_id = install.id,
@@ -928,6 +1034,26 @@ impl ProductionEmailDispatcher {
         let _ = client.mark_as_seen(&org, event.uid).await;
         Ok(())
     }
+}
+
+/// The production email dispatcher of `state`: the M2 surface (commands,
+/// bindings, bounces) over [`ConversationEmailDispatcher`], which dispatches
+/// through the conversation path chat uses, with the agent threads of
+/// `state`'s database attached so replies to threads an agent started reach
+/// their owner (EML-AREQ1).
+pub fn production_email_dispatcher(state: &AppState) -> Arc<ProductionEmailDispatcher> {
+    let threads = AgentThreads::new(Arc::clone(&state.db));
+    let inner = ConversationEmailDispatcher::new(state.clone(), threads.clone());
+    let dispatcher = ProductionEmailDispatcher::new(
+        inner,
+        Arc::clone(&state.start_token_signer),
+        state.start_token_seen.clone(),
+        Arc::clone(&state.chat_bindings),
+        Arc::clone(&state.chat_project_bindings),
+        Arc::clone(&state.chat_org_installs),
+    );
+    dispatcher.attach_agent_threads(threads);
+    dispatcher
 }
 
 /// Long-running tokio task that drives the M1 single-install

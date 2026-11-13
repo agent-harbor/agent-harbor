@@ -811,10 +811,12 @@ the binary from BPP-M2 on: `resources/cli/ah-background` is a launcher that runs
 the helper and its bundled runtime in `resources/lib/ah-background/`
 ([Packaging.md](Packaging.md) §_Linux_ binary verification). A Linux packaged
 build made before BPP-M2 reports `missing`. That report is correct. An AppImage
-on its runtime's mount starts the Background Process through the image from
-BPP-M2i on, so a failed start or an exit of that child is reported with the
-image's path as the expected path; `missing` still names the launcher inside
-the mount ([Background Process Login Start From an AppImage](#background-process-login-start-from-an-appimage),
+on its runtime's mount or extraction directory starts the Background Process
+through the image from BPP-M2i on, so a failed start or an exit is reported
+with the image's path as the expected path; `missing` still names the
+launcher inside the mount. When `install` reports the login unit running,
+the GUI starts no child and reads the unit's state instead (Detection, below;
+[Background Process Login Start From an AppImage](#background-process-login-start-from-an-appimage),
 rule 3).
 
 Unpackaged and development runs are unchanged: they write the existing console
@@ -850,6 +852,34 @@ These outcomes are **healthy**:
 
 An exit the app sees after its own `before-quit` is not recorded. At logout the
 OS ends both processes, and that is not a fault of the Background Process.
+
+**The AppImage's login unit.** When the GUI starts nothing itself because
+`install` reported the login unit running
+([Background Process Login Start From an AppImage](#background-process-login-start-from-an-appimage),
+rule 3), there is no child to watch, so the GUI reads the unit once. The
+startup window then runs from the moment `install` returned. When it ends,
+and unless the app is quitting, the GUI runs
+`systemctl --user show agent-harbor-background.service --property=ActiveState,Result,ExecMainCode,ExecMainStatus`
+([org.freedesktop.systemd1(5)](https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.systemd1.html)):
+
+- `ActiveState=active` is healthy, and so is `inactive` with
+  `Result=success`, a Tier 1 that exited with code 0 (B5);
+- any other state (`failed`, `activating` while a restart is pending,
+  `inactive` with another `Result`) is `failed-to-start`. When
+  `ExecMainCode` is 1 (`CLD_EXITED`) the record's exit code is
+  `ExecMainStatus`; when it is 2 or 3 (`CLD_KILLED`, `CLD_DUMPED`) its signal
+  is the name of signal `ExecMainStatus`. `ranForMs` is `null`, and the last
+  output is the one line
+  `unavailable: the login unit's output is in the systemd journal (journalctl --user -u agent-harbor-background.service)`,
+  because the unit's output goes to the journal, not to the GUI's log file;
+- when `systemctl` fails or prints no `ActiveState`, nothing is recorded and
+  the failure is logged.
+
+Later exits of the unit's Tier 1 are not watched: systemd restarts it
+(`Restart=on-failure`, B6), and the next launch of the app reads the unit
+again. A unit that has reached its start limit is not `active`, so `install`
+reports `running: no` and the GUI falls back to its own child, which this
+section watches as above.
 
 **No restart.** The GUI keeps today's behavior (B4) and does not restart the
 Background Process. A startup defect would only fail again, and a missing file
@@ -1142,8 +1172,14 @@ is added when BPP-M2 ships the binary.
 > **Status:** ✓ Implemented (BPP-M2i, 2026-11-08): Option 1, `AppRun`
 > dispatch, approved 2026-11-08 by Zahary Karadjov (operator), with all three
 > of its defaults ([Decision](#open-questions-for-appimage-login-start)).
-> The implementation amendments of 2026-11-08 (BPP-M2i Spec Changes) await
-> the operator's confirmation.
+> The implementation amendments of 2026-11-08 were approved on 2026-11-12 by
+> Zahary Karadjov, as amended by the independent review of 2026-11-12. The
+> follow-up amendments of 2026-11-12 (BPP-M2i Spec Changes: the argument form
+> of extract-and-run, `NO_CLEANUP`, `APPIMAGE_SILENT_INSTALL`,
+> `ConditionFileIsExecutable=`, no direct start while the unit runs, the
+> `Environment=` escaping and the private extraction directory of
+> [rule 6](#recommendation)) were approved in principle on 2026-11-12 and
+> in their final text on 2026-11-13 by Zahary Karadjov.
 > ☐ NEEDS-HOST: the [Real runtime](#tests-1) test, on a Linux desktop that
 > can run the image's own runtime. This is BPP-M2i in
 > [2026-11-02-Background-Process-Packaging.milestones.org](../milestones/2026-11-02-Background-Process-Packaging.milestones.org),
@@ -1153,7 +1189,7 @@ is added when BPP-M2 ships the binary.
 > and `afterPack.cjs` (its installation), `electron-app/src/main/background-process.ts`
 > (`appImageBackgroundTarget`, the registration and the spawn),
 > `crates/ah-background/src/autostart.rs` (`appimage_background_spec`) and
-> `crates/ah-core/src/resident/autostart.rs` (`ConditionPathExists=`).
+> `crates/ah-core/src/resident/autostart.rs` (`ConditionFileIsExecutable=`).
 
 When the GUI runs from an AppImage, its login registration for the Background
 Process (B6) must name a program that still exists at the next login. Today it
@@ -1183,24 +1219,25 @@ quits.
 
 ### Facts (2026-11-05)
 
-| #   | Fact                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Source                                                                                                                                                                                                                                  |
-| --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A1  | Each packaged launch runs `<resourcesPath>/cli/ah-background install --binary <resourcesPath>/cli/ah-background` (B6). For an AppImage, `resourcesPath` is inside the image's mount. `render_linux_systemd_unit` writes that path into `ExecStart=` verbatim.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | `background-process.ts` `ensureBackgroundProcessRunning`; `crates/ah-core/src/resident/autostart.rs`                                                                                                                                    |
-| A2  | The AppImage runtime mounts the image at a new directory, `/tmp/.mount_<name><random>/`, on every launch, and removes the mount when the app's main process exits ([AppImage runtime](https://github.com/AppImage/type2-runtime), [AppImage specification](https://github.com/AppImage/AppImageSpec/blob/master/draft.md)). A10 gives the exact rule.                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | AppImage documentation                                                                                                                                                                                                                  |
-| A3  | The unit has `Restart=on-failure`, `RestartSec=5s`, and, since commit 96aac56a6e, `StartLimitIntervalSec=300` and `StartLimitBurst=5`. systemd counts an `ExecStart=` it cannot execute (status `203/EXEC`) as a failure. Such a unit is therefore started 5 times, about 5 s apart, at each login, and is then left failed with `Result=start-limit-hit`, which `ah-background`'s registration status reports ([systemd.service(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#Restart=), [systemd.unit(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#StartLimitIntervalSec=interval)). This is read from the documentation and the source and was not observed. The first draft of this section said the retries never stop; that was before 96aac56a6e. | `render_linux_systemd_unit`; `STARTUP_SERVICE_START_LIMIT_*`                                                                                                                                                                            |
-| A4  | The copy the GUI spawns also runs from the mount, and it gets `AH_BACKGROUND_AH_BIN=<resourcesPath>/cli/ah`. Whether it keeps working after the GUI quits depends on how long the runtime keeps serving the mount (A10). By A10 the spawned child inherits the GUI runtime's keepalive descriptor, because libuv's Linux spawn, which Node's `child_process` uses, closes no descriptor beyond the child's stdio; it would then hold the GUI's mount open itself. That is read from the sources and was not measured: home-pc cannot run the type-2 runtime, because `/lib64/ld-linux-x86-64.so.2` is a stub loader on NixOS.                                                                                                                                                                                                | `background-process.ts`; `electron-app/src/main/index.ts`                                                                                                                                                                               |
-| A5  | A Tier 1 started at login has no `AH_BACKGROUND_AH_BIN`, so it starts the daemon with the `ah` it finds on `PATH`. An AppImage puts nothing on `PATH`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | `crates/ah-background/src/lib.rs` `submit_task_to_daemon`                                                                                                                                                                               |
-| A6  | On NixOS an AppImage runs through `appimage-run`, which extracts it into `$XDG_CACHE_HOME/appimage-run/<sha256>/` and keeps that directory. The registration then works until that cache is removed. `$APPIMAGE` itself cannot be executed there unless NixOS's `programs.appimage.binfmt` routes it through `appimage-run`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | BPP-M2 smoke evidence (`login_registration_exec_start`)                                                                                                                                                                                 |
-| A7  | electron-builder's `AppRun` is a bash script whose `EXIT` trap `exec`s `$APPDIR/agent-harbor-gui` with its own arguments, so every start of the image reaches whatever file has that name. app-builder (`app-builder-bin` 5.0.0-alpha.10) writes `AppRun` from its built-in template. Its `appimage` command accepts `--template`, but app-builder-lib 25.1.8's `AppImageTarget` never passes it, and no [AppImage option](https://www.electron.build/appimage) replaces `AppRun`: `executableArgs` only changes the `.desktop` `Exec=` line (`AppRun --no-sandbox %U`). Electron 33 ships Node 20, which has no `process.execve` (added in Node 22.15 and 23.11), so the Electron main process cannot replace itself with the launcher.                                                                                     | `AppRun` of `Agent Harbor-0.6.16.AppImage`; `node_modules/app-builder-lib/out/targets/AppImageTarget.js`; [app-builder `appLauncher.go`](https://github.com/develar/app-builder/blob/master/pkg/package-format/appimage/appLauncher.go) |
-| A8  | The Linux helper is `resources/cli/ah-background`, an 807-byte launcher, plus `resources/lib/ah-background/`, 429 files and 106 MiB for x64 0.6.16. The launcher finds its runtime at `../lib/ah-background` relative to itself and starts it through its own loader with `--library-path`, so `AppRun`'s `LD_LIBRARY_PATH` does not affect how it loads. `runtime.json` lists the SHA-256 of every runtime file.                                                                                                                                                                                                                                                                                                                                                                                                            | `linux-unpacked/resources/` of the 0.6.16 x64 build; [Packaging.md](Packaging.md) §_Linux_                                                                                                                                              |
-| A9  | The AppImage's file name carries its version (`Agent Harbor-<version>.AppImage`), so a downloaded update is a new file at a new path. Agent Harbor ships no in-app updater. [AppImageLauncher](https://github.com/TheAssassin/AppImageLauncher) moves an image it integrates into its applications directory (`~/Applications` by default), and its "Remove" action deletes the file. It does not know about Agent Harbor's registration.                                                                                                                                                                                                                                                                                                                                                                                    | `electron-app/electron-builder.yml`; AppImageLauncher documentation                                                                                                                                                                     |
-| A10 | The runtime in the 0.6.16 image is AppImageKit's type-2 runtime: dynamically linked (`libz.so.1`, and `libfuse.so.2` through `dlopen`). It forks a FUSE daemon that serves the mount, sets `APPIMAGE`, `APPDIR` and `ARGV0`, and `exec`s `AppRun` in its own process. The daemon unmounts when every process holding the read end of its keepalive pipe has exited. That descriptor is not close-on-exec, so `AppRun`, the program it `exec`s and their children all keep the mount alive. With `APPIMAGE_EXTRACT_AND_RUN` set, the runtime extracts the whole image under `$TMPDIR` instead and removes it afterwards.                                                                                                                                                                                                      | `readelf -d` and `strings` of the 0.6.16 runtime; [AppImageKit `runtime.c`](https://github.com/AppImage/AppImageKit/blob/master/src/runtime.c)                                                                                          |
-| A11 | A probe on home-pc used nixpkgs' `squashfuse`, because the image's own runtime cannot run there. Mounting the 0.6.16 image (253 MB, gzip, 128 KiB blocks) took 0.05 s. The first `resources/cli/ah-background --help` from the new mount took 0.94 s, and later ones took 0.05 s. From `linux-unpacked/` the times were 0.37 s and 0.05 s. `squashfuse` used 8.7 MiB of resident memory afterwards. The image file was in the page cache. A cold start at login, and the runtime's own FUSE daemon, were not measured.                                                                                                                                                                                                                                                                                                       | home-pc, 2026-11-05                                                                                                                                                                                                                     |
-| A12 | `appimage-run` hashes the whole image with `sha256sum` on every start (1.5 s for the 0.6.16 image on home-pc, file cached), sets `APPIMAGE_SILENT_INSTALL=1` and `exec`s `$APPDIR/AppRun` with the arguments it was given.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | `appimage-exec.sh` of nixpkgs' `appimage-run`                                                                                                                                                                                           |
-| A13 | AppImageLauncher registers itself as the handler for AppImages. Executing an image it has not integrated shows a dialog that asks whether to run it once or integrate it ("Run once", "Integrate and run"). With `APPIMAGELAUNCHER_DISABLE` set, it runs the image directly.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | AppImageLauncher [README](https://github.com/TheAssassin/AppImageLauncher#readme), `src/binfmt-bypass/interpreter_main.cpp`, `src/ui/integration_dialog.ui`                                                                             |
-| A14 | `install` rewrites a registration whose arguments differ, in place, and then runs `systemctl --user start` on the unit. So every launch of the app re-registers it for the file the app now runs from, and also starts the registered command in the current session if it is not running.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | `crates/ah-core/src/resident/autostart.rs` `enable_linux`                                                                                                                                                                               |
-| A15 | Because `electron-builder.yml` gives the AppImage a `license`, its `AppRun` checks for `${XDG_CONFIG_HOME:-~/.config}/Agent Harbor/eulaAccepted` before it `exec`s anything, unless `APPIMAGE_SILENT_INSTALL` is set. When that file is missing and `zenity` or `kdialog` is installed, it shows the licence and starts the app only if the user agrees; it then creates the file.                                                                                                                                                                                                                                                                                                                                                                                                                                           | `AppRun` of `Agent Harbor-0.6.16.AppImage`; `electron-app/electron-builder.yml` `appImage.license`                                                                                                                                      |
-| A16 | With `APPIMAGE_EXTRACT_AND_RUN` the runtime extracts the image into `$TMPDIR/appimage_extracted_<md5 of the image>`, so every extracting start of the same image uses the same directory, and it removes that directory when the program it started exits, unless `NO_CLEANUP` is set. A GUI and a Tier 1 that both extract the same image therefore share one directory, and the first of them to exit removes it under the other. Read from the runtime and not observed.                                                                                                                                                                                                                                                                                                                                                  | `strings` of the 0.6.16 runtime (`/appimage_extracted_`, `NO_CLEANUP`); [AppImageKit `runtime.c`](https://github.com/AppImage/AppImageKit/blob/master/src/runtime.c)                                                                    |
+| #   | Fact                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Source                                                                                                                                                                                                                                  |
+| --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A1  | Each packaged launch runs `<resourcesPath>/cli/ah-background install --binary <resourcesPath>/cli/ah-background` (B6). For an AppImage, `resourcesPath` is inside the image's mount. `render_linux_systemd_unit` writes that path into `ExecStart=` verbatim.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | `background-process.ts` `ensureBackgroundProcessRunning`; `crates/ah-core/src/resident/autostart.rs`                                                                                                                                    |
+| A2  | The AppImage runtime mounts the image at a new directory, `/tmp/.mount_<name><random>/`, on every launch, and removes the mount when the app's main process exits ([AppImage runtime](https://github.com/AppImage/type2-runtime), [AppImage specification](https://github.com/AppImage/AppImageSpec/blob/master/draft.md)). A10 gives the exact rule.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | AppImage documentation                                                                                                                                                                                                                  |
+| A3  | The unit has `Restart=on-failure`, `RestartSec=5s`, and, since commit 96aac56a6e, `StartLimitIntervalSec=300` and `StartLimitBurst=5`. systemd counts an `ExecStart=` it cannot execute (status `203/EXEC`) as a failure. Such a unit is therefore started 5 times, about 5 s apart, at each login, and is then left failed with `Result=start-limit-hit`, which `ah-background`'s registration status reports ([systemd.service(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#Restart=), [systemd.unit(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#StartLimitIntervalSec=interval)). This is read from the documentation and the source and was not observed. The first draft of this section said the retries never stop; that was before 96aac56a6e.                                                                                                                                                                                                                                                                                                                                                                                            | `render_linux_systemd_unit`; `STARTUP_SERVICE_START_LIMIT_*`                                                                                                                                                                            |
+| A4  | The copy the GUI spawns also runs from the mount, and it gets `AH_BACKGROUND_AH_BIN=<resourcesPath>/cli/ah`. Whether it keeps working after the GUI quits depends on how long the runtime keeps serving the mount (A10). By A10 the spawned child inherits the GUI runtime's keepalive descriptor, because libuv's Linux spawn, which Node's `child_process` uses, closes no descriptor beyond the child's stdio; it would then hold the GUI's mount open itself. That is read from the sources and was not measured: home-pc cannot run the type-2 runtime, because `/lib64/ld-linux-x86-64.so.2` is a stub loader on NixOS.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | `background-process.ts`; `electron-app/src/main/index.ts`                                                                                                                                                                               |
+| A5  | A Tier 1 started at login has no `AH_BACKGROUND_AH_BIN`, so it starts the daemon with the `ah` it finds on `PATH`. An AppImage puts nothing on `PATH`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | `crates/ah-background/src/lib.rs` `submit_task_to_daemon`                                                                                                                                                                               |
+| A6  | On NixOS an AppImage runs through `appimage-run`, which extracts it into `$XDG_CACHE_HOME/appimage-run/<sha256>/` and keeps that directory. The registration then works until that cache is removed. `$APPIMAGE` itself cannot be executed there unless NixOS's `programs.appimage.binfmt` routes it through `appimage-run`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | BPP-M2 smoke evidence (`login_registration_exec_start`)                                                                                                                                                                                 |
+| A7  | electron-builder's `AppRun` is a bash script whose `EXIT` trap `exec`s `$APPDIR/agent-harbor-gui` with its own arguments, so every start of the image reaches whatever file has that name. app-builder (`app-builder-bin` 5.0.0-alpha.10) writes `AppRun` from its built-in template. Its `appimage` command accepts `--template`, but app-builder-lib 25.1.8's `AppImageTarget` never passes it, and no [AppImage option](https://www.electron.build/appimage) replaces `AppRun`: `executableArgs` only changes the `.desktop` `Exec=` line (`AppRun --no-sandbox %U`). Electron 33 ships Node 20, which has no `process.execve` (added in Node 22.15 and 23.11), so the Electron main process cannot replace itself with the launcher.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | `AppRun` of `Agent Harbor-0.6.16.AppImage`; `node_modules/app-builder-lib/out/targets/AppImageTarget.js`; [app-builder `appLauncher.go`](https://github.com/develar/app-builder/blob/master/pkg/package-format/appimage/appLauncher.go) |
+| A8  | The Linux helper is `resources/cli/ah-background`, an 807-byte launcher, plus `resources/lib/ah-background/`, 429 files and 106 MiB for x64 0.6.16. The launcher finds its runtime at `../lib/ah-background` relative to itself and starts it through its own loader with `--library-path`, so `AppRun`'s `LD_LIBRARY_PATH` does not affect how it loads. `runtime.json` lists the SHA-256 of every runtime file.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | `linux-unpacked/resources/` of the 0.6.16 x64 build; [Packaging.md](Packaging.md) §_Linux_                                                                                                                                              |
+| A9  | The AppImage's file name carries its version (`Agent Harbor-<version>.AppImage`), so a downloaded update is a new file at a new path. Agent Harbor ships no in-app updater. [AppImageLauncher](https://github.com/TheAssassin/AppImageLauncher) moves an image it integrates into its applications directory (`~/Applications` by default), and its "Remove" action deletes the file. It does not know about Agent Harbor's registration.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | `electron-app/electron-builder.yml`; AppImageLauncher documentation                                                                                                                                                                     |
+| A10 | The runtime in the 0.6.16 image is AppImageKit's type-2 runtime: dynamically linked (`libz.so.1`, and `libfuse.so.2` through `dlopen`). It forks a FUSE daemon that serves the mount, sets `APPIMAGE`, `APPDIR` and `ARGV0`, and `exec`s `AppRun` in its own process. The daemon unmounts when every process holding the read end of its keepalive pipe has exited. That descriptor is not close-on-exec, so `AppRun`, the program it `exec`s and their children all keep the mount alive. With `APPIMAGE_EXTRACT_AND_RUN` set, or with the argument `--appimage-extract-and-run`, the runtime extracts the whole image under `$TMPDIR` (`/tmp` when unset) instead (A16). The argument form removes the argument and sets only `APPIMAGE`, `APPDIR` and `ARGV0`, so the program it starts sees no `APPIMAGE_EXTRACT_AND_RUN`. When extracting, the runtime does not `exec` `AppRun`: it forks, runs `AppRun` in the child, waits for it, then removes the directory unless `NO_CLEANUP` is set, and exits with the child's exit status (or its own error status when the child was killed by a signal). The static [type2-runtime](https://github.com/AppImage/type2-runtime) (`src/runtime/runtime.c`) does the same. | `readelf -d` and `strings` of the 0.6.16 runtime; [AppImageKit `runtime.c`](https://github.com/AppImage/AppImageKit/blob/master/src/runtime.c)                                                                                          |
+| A11 | A probe on home-pc used nixpkgs' `squashfuse`, because the image's own runtime cannot run there. Mounting the 0.6.16 image (253 MB, gzip, 128 KiB blocks) took 0.05 s. The first `resources/cli/ah-background --help` from the new mount took 0.94 s, and later ones took 0.05 s. From `linux-unpacked/` the times were 0.37 s and 0.05 s. `squashfuse` used 8.7 MiB of resident memory afterwards. The image file was in the page cache. A cold start at login, and the runtime's own FUSE daemon, were not measured.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | home-pc, 2026-11-05                                                                                                                                                                                                                     |
+| A12 | `appimage-run` hashes the whole image with `sha256sum` on every start (1.5 s for the 0.6.16 image on home-pc, file cached), sets `APPIMAGE_SILENT_INSTALL=1` and `exec`s `$APPDIR/AppRun` with the arguments it was given.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | `appimage-exec.sh` of nixpkgs' `appimage-run`                                                                                                                                                                                           |
+| A13 | AppImageLauncher registers itself as the handler for AppImages. Executing an image it has not integrated shows a dialog that asks whether to run it once or integrate it ("Run once", "Integrate and run"). With `APPIMAGELAUNCHER_DISABLE` set, it runs the image directly.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | AppImageLauncher [README](https://github.com/TheAssassin/AppImageLauncher#readme), `src/binfmt-bypass/interpreter_main.cpp`, `src/ui/integration_dialog.ui`                                                                             |
+| A14 | `install` rewrites a registration whose arguments differ, in place, and then runs `systemctl --user start` on the unit. So every launch of the app re-registers it for the file the app now runs from, and also starts the registered command in the current session if it is not running.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | `crates/ah-core/src/resident/autostart.rs` `enable_linux`                                                                                                                                                                               |
+| A15 | Because `electron-builder.yml` gives the AppImage a `license`, its `AppRun` checks for `${XDG_CONFIG_HOME:-~/.config}/Agent Harbor/eulaAccepted` before it `exec`s anything, unless `APPIMAGE_SILENT_INSTALL` is set. When that file is missing and `zenity` or `kdialog` is installed, it shows the licence, and creates the file when the user agrees. `AppRun` runs under `set -e` and starts the app from its `EXIT` trap unless `isEulaAccepted` is 0. With `zenity` it sets that to 0 first, so when the dialog exits non-zero, because the user chose "Disagree" or because it could not open the display, `AppRun` exits with status 1 at that line and starts nothing; its `exit 0` branch for a refusal is never reached. With `kdialog` it leaves `isEulaAccepted` at 1, so the trap starts the app after a refusal or a dialog that could not open. The first draft of this section said declining exits 0.                                                                                                                                                                                                                                                                                                 | `AppRun` of `Agent Harbor-0.6.16.AppImage`; `electron-app/electron-builder.yml` `appImage.license`                                                                                                                                      |
+| A16 | When extracting (A10, the variable or the argument), the runtime extracts the image into `$TMPDIR/appimage_extracted_<md5 of the image>`, so every extracting start of the same image uses the same directory, and it removes that directory when the program it started exits, unless `NO_CLEANUP` is set. It keeps an existing file whose size matches the one in the image instead of writing it again, and creates missing directories with mode 0755. A GUI and a Tier 1 that both extract the same image into the same `$TMPDIR` therefore share one directory, and the first of them to exit removes it under the other; so does a second start that only finds Tier 1 already running (B5). Because the name is predictable, another local user can create `/tmp/appimage_extracted_<md5>` first and put files of the right sizes into it, which the runtime then runs. The x64 0.6.16 image extracts to 684 MiB. Read from the runtime and not observed.                                                                                                                                                                                                                                                       | `strings` of the 0.6.16 runtime (`/appimage_extracted_`, `NO_CLEANUP`); [AppImageKit `runtime.c`](https://github.com/AppImage/AppImageKit/blob/master/src/runtime.c)                                                                    |
+| A17 | `AppRun` prepends directories of `$APPDIR` to `PATH`, `LD_LIBRARY_PATH`, `XDG_DATA_DIRS` and `GSETTINGS_SCHEMA_DIR` and exports them, so the GUI's environment, and that of any child it spawns, carries them.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | `AppRun` of `Agent Harbor-0.6.16.AppImage`; app-builder's `templates/AppRun.sh`                                                                                                                                                         |
 
 ### Options
 
@@ -1212,10 +1249,12 @@ the image itself, with an argument that skips Electron:
 ```ini
 ExecStart=<$APPIMAGE> --background-process
 Environment="APPIMAGELAUNCHER_DISABLE=1"
-ConditionPathExists=<$APPIMAGE>
+Environment="APPIMAGE_SILENT_INSTALL=1"
+ConditionFileIsExecutable=<$APPIMAGE>
 ```
 
-At login the image's runtime mounts the image (A10). `AppRun` runs unchanged
+A GUI that runs from an extracted image adds the variables of
+[rule 6](#recommendation). At login the image's runtime mounts the image (A10). `AppRun` runs unchanged
 and `exec`s `agent-harbor-gui` (A7), which is now a dispatcher. With
 `--background-process` as its first argument, the dispatcher `exec`s
 `resources/cli/ah-background` from the same mount with the remaining
@@ -1238,8 +1277,19 @@ self=$(readlink -f -- "$0") || exit 1
 here=$(dirname -- "$self") || exit 1
 if [ "${1-}" = --background-process ]; then
   shift
-  # Only the login start needs it (A13); the app Tier 1 opens must not inherit it.
-  unset APPIMAGELAUNCHER_DISABLE
+  # Only the login start needs these (A13, A15); the app Tier 1 opens must not
+  # inherit them.
+  unset APPIMAGELAUNCHER_DISABLE APPIMAGE_SILENT_INSTALL
+  # Rule 6: the runtime extracted into the private directory; Tier 1 and the
+  # programs it starts get the temporary directory they would have had.
+  if [ -n "${AH_BACKGROUND_OUTER_TMPDIR+set}" ]; then
+    if [ -n "$AH_BACKGROUND_OUTER_TMPDIR" ]; then
+      export TMPDIR="$AH_BACKGROUND_OUTER_TMPDIR"
+    else
+      unset TMPDIR
+    fi
+    unset AH_BACKGROUND_OUTER_TMPDIR
+  fi
   if [ -n "${APPIMAGE-}" ]; then
     export AH_BACKGROUND_APP_BIN="$APPIMAGE"
   fi
@@ -1289,22 +1339,22 @@ launch as today, writes no login registration and removes one that points
 into an AppImage mount. It tells the user once that the tray and shortcuts
 start with the app, and that the `.deb` or `.rpm` starts them at login.
 
-| Situation                                 | Option 1: `AppRun` dispatch                                                                                                                                                                      | Option 2: `$APPIMAGE` through Electron                                                                                                                                     | Option 3: stable copy                                                                                                     | Option 4: no login start                                       |
-| ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
-| App quits, next login                     | Starts                                                                                                                                                                                           | Starts                                                                                                                                                                     | Starts                                                                                                                    | Nothing starts; this is stated                                 |
-| Resident cost at login                    | Tier 1, plus one FUSE daemon for the session (8.7 MiB for nixpkgs' `squashfuse`, A11; the runtime's own was not measured)                                                                        | An Electron main process for the whole session, plus a FUSE mount. Tier 1's sub-50 MiB budget (Auto-Daemonization.md §_Tier 1_) was set to exclude Electron. Not measured. | Tier 1 only                                                                                                               | None                                                           |
-| Time to start at login                    | Mount, then the helper read from the image: 0.94 s against 0.37 s from a directory, with the file cached (A11). Cold start not measured                                                          | Mount, then Electron's start, then the helper. Not measured                                                                                                                | The helper from a directory                                                                                               | None                                                           |
-| Needs at login                            | FUSE 2 and `/dev/fuse`, as the GUI does when it starts from the image                                                                                                                            | The same as Option 1                                                                                                                                                       | Nothing beyond the helper's own runtime                                                                                   | Nothing                                                        |
-| New version downloaded (new file, A9)     | The old file keeps starting at login until the new one is launched once; then the registration is rewritten (A14). A file replaced at the same path is followed at once                          | The same as Option 1                                                                                                                                                       | A new `<id>`. The old copy keeps starting until the new version is launched once, then it is removed when nothing uses it | Nothing to update                                              |
-| Image moved or renamed                    | `ConditionPathExists=` skips the unit at login until the app is launched from the new place. AppImageLauncher launches an image right after moving it, so integration re-registers at once (A14) | `203/EXEC` five times at each login, then failed (A3), until the app is launched from the new place                                                                        | Unaffected                                                                                                                | Unaffected                                                     |
-| Image deleted (AppImageLauncher "Remove") | The unit is skipped at every login. Its file stays until the user removes it or launches another copy of the app                                                                                 | `203/EXEC` five times at every login, then failed (A3), until the user removes the unit                                                                                    | The copy keeps starting Tier 1 for an app that is gone, unless [rule 5](#if-option-3-is-chosen) removes it                | Nothing left behind                                            |
-| AppImageLauncher installed (A13)          | `APPIMAGELAUNCHER_DISABLE=1` in the unit prevents its dialog at login                                                                                                                            | Shows its dialog at login for an image it has not integrated                                                                                                               | Not involved                                                                                                              | Not involved                                                   |
-| NixOS with `appimage-run` (A6)            | Falls back to today's registration of the extracted launcher (rule 2)                                                                                                                            | Does not start: `$APPIMAGE` cannot be executed directly; the unit would have to name `appimage-run`                                                                        | Starts: the runtime brings its own loader                                                                                 | Nothing starts                                                 |
-| What the GUI's own spawn runs from (A4)   | Its own mount, through `$APPIMAGE --background-process` (rule 3)                                                                                                                                 | A second mount, if routed through the flag                                                                                                                                 | The copy, which does not depend on the GUI's mount                                                                        | The mount, as today                                            |
-| `ah` for the login instance (A5)          | The image's own, set by the dispatcher                                                                                                                                                           | Can be set the same way                                                                                                                                                    | `PATH` only                                                                                                               | Not applicable                                                 |
-| Disk and cleanup                          | None. Nothing to verify or remove                                                                                                                                                                | None                                                                                                                                                                       | About 106 MiB for each version kept, plus copy, verification and cleanup code                                             | None                                                           |
-| Packaging change                          | The Electron executable is renamed and a dispatcher takes its name                                                                                                                               | None                                                                                                                                                                       | None                                                                                                                      | None                                                           |
-| Conflicts with an approved spec           | None                                                                                                                                                                                             | Tier 1's memory budget                                                                                                                                                     | None                                                                                                                      | "Start at startup" is on by default and Tier 1 is always alive |
+| Situation                                 | Option 1: `AppRun` dispatch                                                                                                                                                                            | Option 2: `$APPIMAGE` through Electron                                                                                                                                     | Option 3: stable copy                                                                                                     | Option 4: no login start                                       |
+| ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| App quits, next login                     | Starts                                                                                                                                                                                                 | Starts                                                                                                                                                                     | Starts                                                                                                                    | Nothing starts; this is stated                                 |
+| Resident cost at login                    | Tier 1, plus one FUSE daemon for the session (8.7 MiB for nixpkgs' `squashfuse`, A11; the runtime's own was not measured)                                                                              | An Electron main process for the whole session, plus a FUSE mount. Tier 1's sub-50 MiB budget (Auto-Daemonization.md §_Tier 1_) was set to exclude Electron. Not measured. | Tier 1 only                                                                                                               | None                                                           |
+| Time to start at login                    | Mount, then the helper read from the image: 0.94 s against 0.37 s from a directory, with the file cached (A11). Cold start not measured                                                                | Mount, then Electron's start, then the helper. Not measured                                                                                                                | The helper from a directory                                                                                               | None                                                           |
+| Needs at login                            | FUSE 2 and `/dev/fuse`, as the GUI does when it starts from the image                                                                                                                                  | The same as Option 1                                                                                                                                                       | Nothing beyond the helper's own runtime                                                                                   | Nothing                                                        |
+| New version downloaded (new file, A9)     | The old file keeps starting at login until the new one is launched once; then the registration is rewritten (A14). A file replaced at the same path is followed at once                                | The same as Option 1                                                                                                                                                       | A new `<id>`. The old copy keeps starting until the new version is launched once, then it is removed when nothing uses it | Nothing to update                                              |
+| Image moved or renamed                    | `ConditionFileIsExecutable=` skips the unit at login until the app is launched from the new place. AppImageLauncher launches an image right after moving it, so integration re-registers at once (A14) | `203/EXEC` five times at each login, then failed (A3), until the app is launched from the new place                                                                        | Unaffected                                                                                                                | Unaffected                                                     |
+| Image deleted (AppImageLauncher "Remove") | The unit is skipped at every login. Its file stays until the user removes it or launches another copy of the app                                                                                       | `203/EXEC` five times at every login, then failed (A3), until the user removes the unit                                                                                    | The copy keeps starting Tier 1 for an app that is gone, unless [rule 5](#if-option-3-is-chosen) removes it                | Nothing left behind                                            |
+| AppImageLauncher installed (A13)          | `APPIMAGELAUNCHER_DISABLE=1` in the unit prevents its dialog at login                                                                                                                                  | Shows its dialog at login for an image it has not integrated                                                                                                               | Not involved                                                                                                              | Not involved                                                   |
+| NixOS with `appimage-run` (A6)            | Falls back to today's registration of the extracted launcher (rule 2)                                                                                                                                  | Does not start: `$APPIMAGE` cannot be executed directly; the unit would have to name `appimage-run`                                                                        | Starts: the runtime brings its own loader                                                                                 | Nothing starts                                                 |
+| What the GUI's own spawn runs from (A4)   | Nothing while `install` reports the unit running; otherwise a mount of its own, through `$APPIMAGE --background-process` (rule 3)                                                                      | A second mount, if routed through the flag                                                                                                                                 | The copy, which does not depend on the GUI's mount                                                                        | The mount, as today                                            |
+| `ah` for the login instance (A5)          | The image's own, set by the dispatcher                                                                                                                                                                 | Can be set the same way                                                                                                                                                    | `PATH` only                                                                                                               | Not applicable                                                 |
+| Disk and cleanup                          | None with FUSE. When extracting (rule 6), one 684 MiB extraction per image version in the user's cache, kept between logins and removed once unused                                                    | None                                                                                                                                                                       | About 106 MiB for each version kept, plus copy, verification and cleanup code                                             | None                                                           |
+| Packaging change                          | The Electron executable is renamed and a dispatcher takes its name                                                                                                                                     | None                                                                                                                                                                       | None                                                                                                                      | None                                                           |
+| Conflicts with an approved spec           | None                                                                                                                                                                                                   | Tier 1's memory budget                                                                                                                                                     | None                                                                                                                      | "Start at startup" is on by default and Tier 1 is always alive |
 
 ### Recommendation
 
@@ -1315,72 +1365,148 @@ implements it.
 1. **What is registered.** When the app is packaged, `APPIMAGE` is an
    absolute path and `APPDIR` is a directory the image's own runtime made,
    the GUI registers `$APPIMAGE --background-process`, with
-   `APPIMAGELAUNCHER_DISABLE=1` and `ConditionPathExists=$APPIMAGE`, in place
-   of `install --binary <mount path>`. Those directories are the runtime's
-   mount (its name starts with `.mount_`) and, when `APPIMAGE_EXTRACT_AND_RUN`
-   is set, its extraction directory (its name starts with
-   `appimage_extracted_`, A16). The launcher in `APPDIR` runs
-   `install --appimage <path>`, which takes an absolute path and cannot be
-   combined with `--binary`. `AutostartSpec` gains the condition,
-   `condition_path_exists`: it is written into `[Unit]` with `%` doubled, read
-   back, and a unit whose condition differs is stale. A path systemd would not
-   read back unchanged is refused: one ending in whitespace or `\` (the unit
-   parser strips the first and joins the next line for the second) or with a
-   `..` component (systemd ignores such a condition). launchd and the Run key
-   cannot express it, so their renderers refuse a spec that has one. When the
-   GUI itself was started with `APPIMAGE_EXTRACT_AND_RUN` (a host without
-   FUSE), `install`, which inherits the GUI's environment, sees the variable
-   and the unit carries `APPIMAGE_EXTRACT_AND_RUN=1` too; each login then
-   extracts the whole image, which was not measured, and the shared directory
-   of A16 applies.
+   `APPIMAGELAUNCHER_DISABLE=1`, `APPIMAGE_SILENT_INSTALL=1` and
+   `ConditionFileIsExecutable=$APPIMAGE`, in place of
+   `install --binary <mount path>`. Those directories are the runtime's mount
+   (its name starts with `.mount_`) and its extraction directory (its name
+   starts with `appimage_extracted_`, A16). The name alone decides, because a
+   GUI started with the argument `--appimage-extract-and-run` has no
+   `APPIMAGE_EXTRACT_AND_RUN` in its environment (A10). The launcher in
+   `APPDIR` runs `install --appimage <path>`, which takes an absolute path and
+   cannot be combined with `--binary`; from an extraction directory it adds
+   `--extract-base <directory>` ([rule 6](#recommendation)). The mode is
+   passed as an argument rather than read by `install` from the environment
+   it inherits, because the argument form leaves no variable to read, and so
+   that the one decision the GUI makes governs both the registration and its
+   own start. `AutostartSpec` gains the condition,
+   `condition_file_is_executable`: it is written into `[Unit]` with `%`
+   doubled, read back, and a unit whose condition differs is stale, so a unit
+   written with the `ConditionPathExists=` of the first implementation is
+   rewritten. A path systemd would not read back unchanged is refused: one
+   ending in whitespace or `\` (the unit parser strips the first and joins
+   the next line for the second) or with a `..` component (systemd ignores
+   such a condition). launchd and the Run key cannot express it, so their
+   renderers refuse a spec that has one. `ConditionFileIsExecutable=` rather
+   than `ConditionPathExists=`: an image replaced at the same path by a file
+   without the execute bit is skipped too, instead of failing five times with
+   `203/EXEC` (A3).
 2. **NixOS.** When `APPDIR` is an `appimage-run` extraction directory (A6),
    `$APPIMAGE` may not be executable, so the GUI keeps today's registration of
    `$APPDIR/resources/cli/ah-background`. That directory stays until the
    `appimage-run` cache is removed.
-3. **The GUI's own spawn.** Under rule 1 the GUI spawns
-   `$APPIMAGE --background-process` instead of the launcher in its own mount,
-   so Tier 1 has a mount of its own that outlives the GUI, and A4 no longer
-   matters. The spawn carries `APPIMAGELAUNCHER_DISABLE=1`, as the unit does,
-   so AppImageLauncher does not ask again about the image the user is already
-   running (A13); the dispatcher removes it before Tier 1 starts. Background
-   Process Problems applies to that child with `$APPIMAGE` as `expectedPath`.
-   Its `missing` check still looks for the launcher in the GUI's own
-   directory, with that path as `expectedPath`, because an image that lacks it
-   could not start Tier 1 either. While the GUI runs, two mounts of the image
-   exist. Unless the spawn closes the GUI runtime's keepalive descriptor, the
-   child inherits it (A4, A10) and the GUI's mount also stays for as long as
-   Tier 1 runs; that was not measured, and the spawn does not close it. Under
-   `APPIMAGE_EXTRACT_AND_RUN` the child extracts into the GUI's own directory
-   (A16), so whichever exits first removes the other's files; the GUI's spawn
-   of the launcher from that directory, before this rule, had the same
-   problem. Under rule 2 the GUI spawns as today.
-4. **Moved or deleted images.** `ConditionPathExists=` makes systemd skip the
-   unit, with one journal line and no failure or retry
-   ([systemd.unit(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#ConditionPathExists=)).
+3. **The GUI's own start.** Under rule 1 the GUI waits for `install`, which
+   starts the unit in the running session (A14), and starts nothing itself
+   when `install` reports the unit running afterwards. `install` prints
+   `running: yes` on its standard output when the login supervisor reports
+   the registration running after it, and `running: no` otherwise. Tier 1
+   then inherits nothing from the GUI: neither the GUI runtime's keepalive
+   descriptor (A4, A10), which would hold the GUI's mount for as long as
+   Tier 1 runs, nor `AppRun`'s `PATH`, `LD_LIBRARY_PATH`, `XDG_DATA_DIRS` and
+   `GSETTINGS_SCHEMA_DIR` (A17). And no second Tier 1 races the unit's for
+   the instance lock. Background Process Problems then reads the unit's state
+   instead of watching a child
+   ([§ Detection](#background-process-problems)). Only when `install` fails or
+   reports `running: no` (no `systemd --user` manager, a `systemctl` that
+   cannot reach it, a unit that is skipped or failing) does the GUI spawn
+   `$APPIMAGE --background-process` itself, with the unit's variables:
+   `APPIMAGELAUNCHER_DISABLE=1`, so AppImageLauncher does not ask again about
+   the image the user is already running (A13), `APPIMAGE_SILENT_INSTALL=1`,
+   and the variables of rule 6 when extracting. The dispatcher removes the
+   first two before Tier 1 starts. This fallback child does inherit the GUI's
+   environment and keepalive descriptor; that is accepted on a host without a
+   user manager, where nothing else would start Tier 1. Background Process
+   Problems applies to it with `$APPIMAGE` as `expectedPath`. Its `missing`
+   check still looks for the launcher in the GUI's own directory, with that
+   path as `expectedPath`, because an image that lacks it could not start
+   Tier 1 either. Under rule 2 the GUI registers and spawns as today, without
+   waiting.
+4. **Moved or deleted images.** `ConditionFileIsExecutable=` makes systemd
+   skip the unit, with one journal line and no failure or retry, when the
+   image is missing, is not a regular file or is not executable
+   ([systemd.unit(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#ConditionFileIsExecutable=)).
    The next launch of the app from any path rewrites the registration (A14).
    Nothing removes the unit of a deleted image. A skipped unit does nothing,
    and Tier 1 could not open a deleted app anyway.
 5. **The daemon.** The dispatcher sets `AH_BACKGROUND_AH_BIN` to the image's
    own `ah`, so a Tier 1 started at login needs no `ah` on `PATH` (A5). The
    daemon it starts holds the mount open as well (A10).
+6. **Extract-and-run.** When `APPDIR` is an extraction directory, the host
+   has no working FUSE, so the login start must extract too, and the
+   directory it extracts into must survive the other starts of the same
+   image (A16). The GUI passes `install` the extraction base
+   `${XDG_CACHE_HOME:-$HOME/.cache}/agent-harbor/appimage-extract`, and the
+   unit, and the GUI's fallback spawn, carry four more variables:
+   - `APPIMAGE_EXTRACT_AND_RUN=1`, so the runtime extracts instead of
+     mounting. A variable rather than the argument, so `ExecStart=` is the
+     same in both modes.
+   - `NO_CLEANUP=1`, so a runtime whose Tier 1 exits, including a second
+     start that finds Tier 1 already running (B5), does not remove a
+     directory that other processes run from (A16). The dispatcher keeps it:
+     the GUI that Tier 1 opens extracts into the ordinary temporary
+     directory, which a GUI the user started may share, and must not remove
+     it from under that GUI when it quits. That GUI's extraction is then left
+     for the system's temporary-file cleanup.
+   - `TMPDIR=<base>`, the extraction base, so the runtime extracts into
+     `<base>/appimage_extracted_<md5>`, a directory only this user can
+     write: no other user can create it first (A16), and a GUI the user
+     starts, which extracts under `/tmp`, cannot remove it when it quits. The
+     base is under the user's cache directory, not `$XDG_RUNTIME_DIR`: that
+     is a memory-backed file system that logind limits to 10% of RAM by
+     default (`RuntimeDirectorySize=`,
+     [logind.conf(5)](https://www.freedesktop.org/software/systemd/man/latest/logind.conf.html#RuntimeDirectorySize=)),
+     too small for a 684 MiB extraction on many hosts. A directory on disk
+     also outlives the session, so the next login finds the extraction and
+     the runtime only checks the file sizes (A16) instead of extracting the
+     image again. `install` creates the base with mode 0700, and so does the
+     GUI before a fallback spawn. It is an absolute path, written into the
+     unit verbatim with `%` doubled.
+   - `AH_BACKGROUND_OUTER_TMPDIR=<the TMPDIR to restore>`: empty in the unit,
+     and the GUI's own `TMPDIR` (empty when unset) in its fallback spawn. The
+     dispatcher sets `TMPDIR` back to it, or unsets `TMPDIR` when it is
+     empty, and removes the variable, so Tier 1 and every program it starts
+     use the temporary directory they would have had.
 
-Under systemd, the runtime, `AppRun`, the dispatcher and the launcher each
-`exec` the next, so the unit's main process ends as `ah-background`. The FUSE
-daemon is a second process in the unit's control group. When Tier 1 exits,
-systemd stops the rest of the group
+   `NO_CLEANUP` means nothing removes an extraction, so `install` prunes the
+   base each time it registers with `--extract-base`, before it starts the
+   unit. It removes each directory directly in the base whose name is
+   `appimage_extracted_` followed by 32 lowercase hexadecimal digits, except
+   the one of the image being registered (named, as the runtime names it,
+   by the MD5 of the image file) and any directory a process of the user
+   still uses: one that a `/proc/<pid>/exe`, `/proc/<pid>/cwd`, a
+   `/proc/<pid>/fd/*` link or a `/proc/<pid>/maps` entry names a path in.
+   Nothing else in the base is touched, removal does not follow symbolic
+   links, and a directory that cannot be removed is logged and left; pruning
+   never makes `install` fail. The image being registered is never pruned,
+   so a login start extracting it while the GUI starts is safe. The one race
+   left is an extraction of another image file that begins between the check
+   and the removal; that start fails, is retried by the unit or reported, and
+   needs two versions of the app started within the same instant.
+
+Under systemd, from a mount (the runtime mounts the image), the runtime,
+`AppRun`, the dispatcher and the launcher each `exec` the next, so the unit's
+main process ends as `ah-background`. The FUSE daemon is a second process in
+the unit's control group. When Tier 1 exits, systemd stops the rest of the
+group
 ([systemd.kill(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.kill.html#KillMode=)),
 which unmounts the image, and a restart mounts it again at a new path 5 s
 later. A FUSE daemon killed with `SIGKILL` can leave an empty `/tmp/.mount_*`
-directory. This is read from the documentation and the runtime's source, and
-was not observed.
+directory. When extracting (rule 6), the runtime stays the unit's main
+process: it forks `AppRun`, whose `exec` chain ends as `ah-background`, waits
+for it, and exits with its status (A10). `Restart=on-failure` therefore sees
+Tier 1's exit status, or the runtime's own error status when Tier 1 was
+killed by a signal. When the unit stops, systemd signals every process of
+the group, the runtime included, and with `NO_CLEANUP` the extraction stays
+for the next start. This is read from the documentation and the runtime's
+source, and was not observed.
 
 Option 1 starts Tier 1 at login without an Electron process, like Option 3,
 but with nothing copied: no 106 MiB per version, no copy to verify, no state
-outside the image and nothing to clean up. It follows an image replaced at
-the same path, gives the login instance an `ah` (A5), gives the GUI's spawn a
-mount of its own (A4), and leaves a skipped unit rather than a running orphan
-when the image is deleted. It costs one FUSE daemon per session, needs FUSE
-at login, renames the Electron executable and needs the NixOS fallback.
+outside the image and nothing to clean up on a host with FUSE. It follows an
+image replaced at the same path, gives the login instance an `ah` (A5), keeps
+Tier 1 out of the GUI's mount and environment (A4, rule 3), and leaves a
+skipped unit rather than a running orphan when the image is deleted. It costs
+one FUSE daemon per session, needs FUSE at login or rule 6's extraction,
+renames the Electron executable and needs the NixOS fallback.
 
 The rename changes `process.execPath` to `agent-harbor-gui.bin`. That is what
 `index.ts` passes as the app path for a `.deb` or `.rpm`, and it still starts
@@ -1397,19 +1523,21 @@ run of the hook on the same tree, which only tests make, flips the fuses on
 the change is made before the image is built, so the blockmap and
 `latest-linux.yml` stay correct.
 
-The login start runs `AppRun`'s licence check before the dispatcher (A15). The
-GUI registers only after a start that passed it, so the file exists, and the
-check costs one `stat`. If the file has been removed since, the licence dialog
-appears at login. The unit does not set `APPIMAGE_SILENT_INSTALL=1`, which
-`appimage-run` sets (A12) and which would skip the check: the licence stays the
-user's to accept, as it is for every other start of the image. Agreeing starts
-Tier 1 and recreates the file; declining makes `AppRun` exit 0, which the
-unit's `Restart=on-failure` does not retry. The dispatcher therefore has
-nothing further to unset.
+The login start would run `AppRun`'s licence check before the dispatcher
+(A15). At login the check can fail even for a user who accepted the licence:
+if the file has been removed since, the dialog appears, and with `zenity`, if
+it cannot open the display or the user declines, `AppRun` exits 1, which
+`Restart=on-failure` retries, so up to five dialogs follow (A3). The unit
+therefore sets `APPIMAGE_SILENT_INSTALL=1`, as `appimage-run` does (A12), and
+skips the check. The GUI registers only after a start of the image that
+passed the check, or that the user started with the check turned off, so the
+licence was accepted for the image the unit starts. The dispatcher removes the
+variable, so the GUI that Tier 1 opens runs the check like every other start
+of the image.
 
 Option 3 remains the better choice only for hosts without FUSE, where Option 1
-extracts the whole image at each login. Those hosts cannot start the GUI from
-its image without extracting it either.
+keeps one extraction of each version in the user's cache (rule 6). Those
+hosts cannot start the GUI from its image without extracting it either.
 
 #### If Option 3 is chosen
 
@@ -1448,7 +1576,9 @@ section.
 ### Tests
 
 These are the tests BPP-M2i has for Option 1. Each was written, and seen to
-fail on the code before BPP-M2i, before the change it covers.
+fail on the code before the change it covers: the tests of the first
+implementation before BPP-M2i, and those of the amendments of 2026-11-12
+before those amendments.
 
 - **AppImage smoke** (`tests/linux_appimage_background_smoke.py`). home-pc
   cannot run the image's runtime, so the smoke runs the image through
@@ -1463,7 +1593,30 @@ fail on the code before BPP-M2i, before the change it covers.
   `AH_BACKGROUND_AH_BIN=<extraction>/resources/cli/ah`. From that start until
   10 s after the item appears, no process of the run may be the Electron
   executable and no window of the app may appear. The image built before the
-  dispatcher fails: the flag reaches Electron.
+  dispatcher fails: the flag reaches Electron. A third part covers rules 1, 3
+  and 6 from an extraction directory. It starts the GUI through an emulated
+  extract-and-run runtime, a script that does what the runtime's
+  extract-and-run branch does (A10, A16: the directory named by its own MD5
+  under `$TMPDIR`, the argument removed, `APPIMAGE`, `APPDIR` and `ARGV0`
+  set, a forked `AppRun` waited for, the directory removed unless
+  `NO_CLEANUP`) and runs `AppRun` with `appimage-run -w`; it refuses to start
+  without the argument or the variable, as a host without FUSE would. The
+  GUI is started with `--appimage-extract-and-run`, so its environment has
+  no `APPIMAGE_EXTRACT_AND_RUN`. The unit must then be rule 1's for the
+  emulated image, with rule 6's variables and the private base under the
+  run's `XDG_CACHE_HOME`; without a reachable user manager `install` reports
+  `running: no`, and the GUI's fallback child must give a tray item whose
+  owner maps the helper from the private base and carries `NO_CLEANUP=1`,
+  `APPIMAGE_EXTRACT_AND_RUN=1`, the run's own `TMPDIR` and no
+  `APPIMAGE_SILENT_INSTALL` or `AH_BACKGROUND_OUTER_TMPDIR`. After the GUI
+  quits, its own extraction must be gone and Tier 1 must still run from the
+  private base. After Tier 1 is stopped, the private extraction must remain;
+  the registered `ExecStart=`, run with the unit's environment, must start
+  Tier 1 from it again; and a second such start, which finds Tier 1 running,
+  must exit 0 and leave the directory. The smoke has no `systemd --user`
+  manager (its runtime directory is private), so the GUI's start while the
+  unit runs (`running: yes`, no child of the GUI) is left to the Real
+  runtime test.
 - **Dispatcher test** (`electron-app/src/main/__tests__/appimage-dispatch.test.ts`,
   unit project, real filesystem). It runs the real dispatcher script with
   `/bin/sh` in a temporary layout where `agent-harbor-gui.bin` and
@@ -1472,11 +1625,15 @@ fail on the code before BPP-M2i, before the change it covers.
   the smoke runs for real. With `--background-process` first, the helper gets
   the remaining arguments, `AH_BACKGROUND_APP_BIN=$APPIMAGE` and
   `AH_BACKGROUND_AH_BIN=<layout>/resources/cli/ah`, and no
-  `APPIMAGELAUNCHER_DISABLE`. Without it, Electron gets every argument
-  unchanged (`--no-sandbox` and a URL included), and the flag in a later
-  position is not dispatched. Through a `/usr/bin` symlink, as a `.deb` or
-  `.rpm` installs it, both reach the files beside the real script. It failed
-  before the dispatcher existed.
+  `APPIMAGELAUNCHER_DISABLE` or `APPIMAGE_SILENT_INSTALL`, while
+  `APPIMAGE_EXTRACT_AND_RUN` and `NO_CLEANUP` stay. `TMPDIR` is set back to
+  `AH_BACKGROUND_OUTER_TMPDIR`, removed when that is empty, and left alone
+  when it is unset; the marker variable is removed. Without the flag,
+  Electron gets every argument and variable unchanged (`--no-sandbox` and a
+  URL included), and the flag in a later position is not dispatched. Through
+  a `/usr/bin` symlink, as a `.deb` or `.rpm` installs it, both reach the
+  files beside the real script. It failed before the dispatcher existed, and
+  its 2026-11-12 cases failed before rule 6 and the A15 amendment.
 - **Packaging check** (`scripts/linux-background-package.py verify`, which
   `afterPack.cjs` runs, and `tests/linux_background_package_test.py`). The
   real hook runs on a tree holding the real pinned Electron and a portable
@@ -1489,23 +1646,48 @@ fail on the code before BPP-M2i, before the change it covers.
   output.
 - **Registration test** (Rust, real files,
   `crates/ah-background/tests/appimage_login_registration.rs`, and the
-  `ConditionPathExists=` rendering in `crates/ah-core/tests/resident_autostart.rs`).
-  `install --appimage <path>` writes a unit with
-  `ExecStart=<path> --background-process`, the `APPIMAGELAUNCHER_DISABLE`
-  environment and `ConditionPathExists=<path>` in `[Unit]`. The same call
-  again reports `unchanged`, and another path rewrites the same unit. With
-  `APPIMAGE_EXTRACT_AND_RUN` the unit carries that variable too. The 0.6.16
-  `install` rejects `--appimage`.
+  `ConditionFileIsExecutable=` and `Environment=` rendering in
+  `crates/ah-core/tests/resident_autostart.rs`). `install --appimage <path>`
+  writes a unit with `ExecStart=<path> --background-process`, exactly the
+  environment lines `APPIMAGELAUNCHER_DISABLE=1` and
+  `APPIMAGE_SILENT_INSTALL=1`, and `ConditionFileIsExecutable=<path>` in
+  `[Unit]`. The same call again reports `unchanged`, and another path
+  rewrites the same unit. With `--extract-base <base>` the unit carries rule
+  6's four variables, `TMPDIR` with `%` doubled and `$` kept, and dropping
+  it rewrites the unit. `--extract-base` is refused without `--appimage`,
+  relative, with a control character or twice. `install` reports
+  `running: yes` against a user manager whose unit is active and
+  `running: no` without a user bus. The extraction directory is named by
+  the image's MD5. Pruning, on real directories with real processes, removes
+  an unused extraction of another image and keeps the registered image's,
+  one that a process uses as its working directory, its executable, an
+  open file or only a mapping, every name that is not the runtime's, and a symbolic link and
+  what it points to; it removes the used ones once their processes exit. In
+  `ah-core`, the condition round-trips, a differing one is stale and so is a
+  unit with `ConditionPathExists=`, launchd and Run-key renderers refuse it,
+  and an `Environment=` value keeps `$` and doubles `%`, while a unit written
+  with `$$` is stale. The 0.6.16 `install` rejects `--appimage`.
 - **Main-process test** (`electron-app/src/main/__tests__/background-process.test.ts`,
-  and a case in `background-process-problems.test.ts`). With `APPIMAGE` set
-  and `APPDIR` named `.mount_*`, or `appimage_extracted_*` under
-  `APPIMAGE_EXTRACT_AND_RUN`, the GUI runs `install --appimage $APPIMAGE` and
-  spawns `$APPIMAGE --background-process` with `APPIMAGELAUNCHER_DISABLE=1`.
-  With `APPDIR` under `appimage-run`'s cache, for a `.deb` or `.rpm` and for an
-  unpackaged run, it registers and spawns the launcher as before. A spawned
-  image that exits 3 is recorded as `failed-to-start` with the image as
-  `expectedPath`. It failed before the change, because the GUI registered the
-  mount path.
+  and cases in `background-process-problems.test.ts`). With `APPIMAGE` set
+  and `APPDIR` named `.mount_*`, the GUI runs `install --appimage $APPIMAGE`
+  and, when `install` reports `running: no` or fails, spawns
+  `$APPIMAGE --background-process` with `APPIMAGELAUNCHER_DISABLE=1` and
+  `APPIMAGE_SILENT_INSTALL=1`, and not before `install` has answered. When
+  `install` reports `running: yes` it spawns nothing. With `APPDIR` named
+  `appimage_extracted_*`, with or without `APPIMAGE_EXTRACT_AND_RUN`, it
+  passes `--extract-base` with the base under `XDG_CACHE_HOME` or
+  `$HOME/.cache` (a relative `XDG_CACHE_HOME` is ignored), creates the base with mode 0700 and spawns with rule 6's
+  variables, `AH_BACKGROUND_OUTER_TMPDIR` being its own `TMPDIR` or empty.
+  With `APPDIR` under `appimage-run`'s cache or named `squashfs-root`, for a
+  `.deb` or `.rpm` and for an unpackaged run, it registers and spawns the
+  launcher as before. A spawned image that exits 3 is recorded as
+  `failed-to-start` with the image as `expectedPath`. When the unit runs, the
+  GUI spawns nothing and reads the unit once with `systemctl --user show`:
+  `active` and an exit 0 are healthy, a pending restart after exit code 3 and
+  a core dump on signal 6 are `failed-to-start` with that code or `SIGABRT`
+  and the journal line as output, and an unanswered `systemctl` records
+  nothing. The first cases failed before BPP-M2i, because the GUI registered
+  the mount path; the 2026-11-12 cases failed before those amendments.
 - **Real runtime** (☐ NEEDS-HOST: a Linux desktop with an FHS loader and FUSE 2).
   It runs the image through its own runtime and checks the unit. It quits the
   app, logs out and in, and sees the tray, with one FUSE daemon in the unit's
@@ -1513,7 +1695,14 @@ fail on the code before BPP-M2i, before the change it covers.
   image, logs in again, and sees the unit skipped with no `203/EXEC`; then it
   launches the image from the new place and sees the unit rewritten. It also
   measures the time to the tray at a cold login and the FUSE daemon's memory
-  (A11).
+  (A11). It then repeats the login start with the image started as
+  `--appimage-extract-and-run` and with FUSE unavailable: the unit carries
+  rule 6's variables, Tier 1 runs from the private base with the runtime as
+  the unit's main process, a second GUI start leaves Tier 1's files in place,
+  and the extraction stays after `systemctl --user stop`. With the user
+  manager running, `install` must report `running: yes`, the GUI must start
+  no child of its own, and Tier 1 must run in the unit's control group. The
+  planned host is an Incus Ubuntu container with a `systemd --user` manager.
 
 If Option 3 is chosen instead, the tests are the first draft's: the smoke
 requires a registered copy that starts after the extraction directory is
@@ -1534,6 +1723,11 @@ cleans up; and a Tier 1 test covers the deleted-image rule.
 > Electron, keeping an Electron main process resident), Option 3 (a verified
 > copy under `$XDG_DATA_HOME/agent-harbor/background/<id>/`, with cleanup and
 > the deleted-image rule) and Option 4 (no login start from an AppImage).
+>
+> **Amended (2026-11-12; approved 2026-11-13 by Zahary Karadjov, final
+> text):** the GUI's own start through `$APPIMAGE --background-process`
+> is now a fallback, made only when `install` does not report the unit
+> running (rule 3), and an image the runtime extracts follows rule 6.
 
 ## CLI Tool Integration
 

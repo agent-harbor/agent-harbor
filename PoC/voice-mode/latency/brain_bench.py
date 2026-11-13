@@ -147,6 +147,7 @@ def start_brain(facts, log_path, port_file, args):
             "--cwd", str(args.workspace)]
     if facts:
         argv.append("--prefetch-facts")
+    argv += brain_agent_argv(args)
     started = time.time()
     log = open(log_path, "w")
     proc = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
@@ -156,6 +157,22 @@ def start_brain(facts, log_path, port_file, args):
             raise RuntimeError(f"the brain did not start (exit {proc.poll()}); log: {log_path}")
         time.sleep(0.2)
     return proc, f"http://127.0.0.1:{port_file.read_text().strip()}", time.time() - started
+
+
+def brain_agent_argv(args):
+    """How the brain reaches its agent, passed through to brain/run.sh: nothing
+    by default (brain.py runs its --agent's ACP adapter itself);
+    --brain-ah-acp-server runs it through Agent Harbor's foreground ACP
+    server, which selects the account before starting the adapter
+    (agent-harbor specs/ACP.md, "Credentials"); --brain-agent-command names
+    another ACP agent command (brain.py --agent-command)."""
+    argv = []
+    if getattr(args, "brain_ah_acp_server", False):
+        argv.append("--ah-acp-server")
+    command = getattr(args, "brain_agent_command", None)
+    if command:
+        argv += ["--agent-command", command]
+    return argv
 
 
 def stop_brain(proc):
@@ -693,6 +710,11 @@ def main():
     ap.add_argument("--workspace", type=Path, default=WORKSPACE, help="the brain's --cwd (read-only)")
     ap.add_argument("--max-wait", type=float, default=120, help="conductor --max-wait (default %(default)s)")
     ap.add_argument("--brain-start-wait", type=float, default=240)
+    ap.add_argument("--brain-ah-acp-server", action="store_true",
+                    help="run the brain's agent through Agent Harbor's foreground ACP server (brain/run.sh "
+                         "--ah-acp-server), so the session's account is selected by Agent Harbor")
+    ap.add_argument("--brain-agent-command", metavar="CMD",
+                    help="the brain's ACP agent command (brain/run.sh --agent-command; default: its --agent's)")
     ap.add_argument("--idle-wait", type=float, default=900)
     ap.add_argument("--attempts", type=int, default=3)
     ap.add_argument("--talker-ssh")

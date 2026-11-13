@@ -2092,10 +2092,13 @@ pub(crate) async fn create_task_from_body(
                 ServerError::Internal(format!("Failed to build executor config: {e}"))
             })?;
 
-            let executor = ah_core::task_executor::AgentHarborExecutor::new(
+            // Off the async worker: the lookup probes each runtime it finds,
+            // and waits up to 20 s for one that hangs.
+            let executor = ah_core::task_executor::AgentHarborExecutor::new_async(
                 &ah_domain_types::NodejsInterpreter::Auto,
                 server_port,
             )
+            .await
             .map_err(|e| ServerError::Internal(format!("Failed to create executor: {e}")))?;
 
             task_store_db
@@ -2376,10 +2379,13 @@ pub(crate) async fn create_task_from_body(
                 ServerError::Internal(format!("Failed to build executor config: {e}"))
             })?;
 
-            let executor = ah_core::task_executor::ManagerHarnessExecutor::new(
+            // Off the async worker: the lookup probes each runtime it finds,
+            // and waits up to 20 s for one that hangs.
+            let executor = ah_core::task_executor::ManagerHarnessExecutor::new_async(
                 &ah_domain_types::NodejsInterpreter::Auto,
                 server_port,
             )
+            .await
             .map_err(|e| ServerError::Internal(format!("Failed to create executor: {e}")))?;
 
             let task_id_for_bg = task_id.clone();

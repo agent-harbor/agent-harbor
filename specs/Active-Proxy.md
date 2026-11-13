@@ -1172,6 +1172,54 @@ synthesized turn is reported as provider output, as an LLM API call, or as model
 tool use. The ledger holds only what Agent Harbor wrote, never request content,
 so it is kept under every session trust class.
 
+### Journal-feed turns (Manager option E)
+
+_Serves: [`FM-AREQ32`](Manager-Agent.md#fm-areq32-the-proxy-holds-a-manager-sessions-journal-feed-and-forwards-only-its-forks-real-turns)._
+
+☐ Proposed (operator design, 2026-11-13; under evaluation in
+[Manager Agent → How a Manager Session Is Made](Manager-Agent.md#how-a-manager-session-is-made-candidates-under-evaluation),
+option E). A Manager **baseline** session is fed each Manager Journal entry as a
+turn, and the proxy answers that turn itself with one fixed reply, without
+calling the provider. The baseline's conversation is thereby the journal and
+fixed replies only, and its in-process forks, whose requests the proxy
+forwards, all carry that prefix. The stage is part of the proxy in every mode,
+local or remote, which differ only in where a forwarded request goes
+([Unified-Capture-Path.md, UCP-AREQ1](Unified-Capture-Path.md#ucp-areq1-local-and-remote-mode-capture-an-agents-provider-traffic-the-same-way)).
+
+- **How entries arrive (operator design, 2026-11-13).** The proxy starts
+  `ah agent monitor` in the baseline session on the Manager Journal, as the
+  first-response monitor bootstrap starts it in any session
+  ([Agent-Notification-Channel.md](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)).
+  Each new journal entry reaches the agent as a monitor notification, and the
+  agent sends a request to act on it. No one prompts the baseline.
+- **What is answered.** Every request of the **baseline session** whose last
+  item is a monitor notification. The proxy tells the baseline from its forks
+  by session identity (Claude Code's `X-Claude-Code-Session-Id`), not by
+  content: a fork carries the baseline's notifications in its history, and
+  whatever a fork sends is forwarded.
+- **The reply takes no action.** It is fixed bytes per wire format: a minimal
+  assistant text, no tool use and no thinking. It is not empty, because some
+  agents reject an empty model response. It is recorded in the
+  synthesized-turn ledger like the monitor bootstrap, with
+  `origin: agent_harbor_synthesized`. The baseline's history is therefore the
+  journal, the notification events and these fixed replies.
+- **Agents.** This needs an agent that runs `ah agent monitor` as a stream
+  tool, which today is Claude Code (`Monitor`, 2.1.140–2.1.300). For an agent
+  without one, the server delivers each entry as a prompt carrying a feed
+  marker, read from the last user message only, and the proxy answers it in the
+  same way.
+- **Unlike the bootstrap, a feed turn is not folded out of later requests.**
+  The fork's requests must reach the provider carrying the fed entries and
+  their fixed replies, so the provider sees an assistant turn the model did not
+  write. This is the point of the design. It is the one place where Agent Harbor
+  bytes stand as an assistant turn in an upstream request, and the ledger is how
+  the request audit tells them from the model's own.
+- **Cache warming, optional.** Feed turns write no provider cache. A variant
+  forwards a feed request with `max_tokens: 1` so that the provider writes the
+  cache at that point, discards the provider's output and returns the fixed
+  reply. It costs one cache write of the entry and keeps Anthropic's 20-block
+  lookback within reach of the next fork.
+
 ### Injected notes
 
 The Active Proxy also **adds** to provider output: the `proxy-inject` delivery

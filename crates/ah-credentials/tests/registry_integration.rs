@@ -265,3 +265,60 @@ async fn test_default_account_for_agent() {
         log_path.display()
     );
 }
+
+/// RLP-AREQ7, `ah credentials note`: a note is set with its time, replaced,
+/// refused when invalid (the old one stays), and cleared so that neither its
+/// text nor its time remains in the saved registry.
+#[tokio::test]
+async fn set_note_sets_replaces_refuses_and_clears_the_note() {
+    let log_path = ah_credentials::test_utils::setup_test_logging(
+        "set_note_sets_replaces_refuses_and_clears_the_note",
+    );
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let registry = AccountRegistry::new(test_config(&temp_dir));
+    registry
+        .add_account(Account::new("work".to_string(), AgentSoftware::Claude))
+        .await
+        .unwrap();
+    let claude = AgentSoftware::Claude;
+    // What a fresh load of the saved registry holds for the account.
+    let saved = || async {
+        let fresh = AccountRegistry::new(test_config(&temp_dir));
+        fresh.load().await.unwrap();
+        let account = fresh.find_account("work").await.unwrap();
+        (account.note, account.note_at_ms)
+    };
+
+    registry
+        .set_note("work", &claude, Some("  unpaid invoice  "), 1_000)
+        .await
+        .unwrap();
+    registry.save().await.unwrap();
+    assert_eq!(
+        saved().await,
+        (Some("unpaid invoice".to_string()), Some(1_000))
+    );
+
+    registry.set_note("work", &claude, Some("paid"), 2_000).await.unwrap();
+    // A refused note changes nothing.
+    for bad in ["", "   ", "two\nlines", &"x".repeat(501)] {
+        assert!(registry.set_note("work", &claude, Some(bad), 3_000).await.is_err());
+    }
+    registry.save().await.unwrap();
+    assert_eq!(saved().await, (Some("paid".to_string()), Some(2_000)));
+
+    registry.set_note("work", &claude, None, 4_000).await.unwrap();
+    registry.save().await.unwrap();
+    assert_eq!(
+        saved().await,
+        (None, None),
+        "the cleared note leaves no trace"
+    );
+    // Clearing no note is not an error; an unknown account is.
+    registry.set_note("work", &claude, None, 5_000).await.unwrap();
+    assert!(registry.set_note("nobody", &claude, None, 5_000).await.is_err());
+    assert!(
+        std::fs::write(&log_path, "set_note lifecycle completed\n").is_ok(),
+        "the test log is writable"
+    );
+}

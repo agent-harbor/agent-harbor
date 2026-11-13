@@ -55,6 +55,17 @@
  *   value asks for `--headless` (or `--remote-debugging-port`), naming the
  *   variable and never its value, and a headless-only executable. The CLI
  *   recomputes every verdict from the raw numbers and strings.
+ * - **Site modes bind the agent's origins.** With `--browser-profile`, the
+ *   window runs in that Agent Browser Profile, whose per-site modes
+ *   (BRW-AREQ3, `siteModes` in its `metadata.json`) bind every agent-driven
+ *   use of it. The playbook (or setup agent) only loads the settings origins
+ *   and only acts on the settings and dialog origins, so
+ *   {@link siteModeRefusalForSetup} refuses the session before the browser
+ *   starts unless each of them, and the start URL, is an `agent` site there:
+ *   `read-only` is refused too, because the playbook writes settings. Pages
+ *   the person reaches while signing in are the person's, not the agent's,
+ *   and are not restricted (specs/Browser-Automation/Browser-Command.md
+ *   § Site modes, "Which paths are bound").
  * - **One test seam.** `placeWindow` moves the window, and only on a session
  *   whose settings origins are all loopback (a hermetic mock); a production
  *   session refuses it.
@@ -69,6 +80,11 @@ import { randomUUID } from 'crypto';
 import { readdirSync, readFileSync, statSync } from 'fs';
 import { basename, isAbsolute } from 'path';
 import type { BrowserContext, CDPSession, Locator, Page } from 'playwright';
+import {
+  loadProfileSitePolicy,
+  profileRootOfManagedChromiumDir,
+  siteModeForUrl,
+} from './browser-automation/site-modes';
 import {
   launchRealChromiumContext,
   STEALTH_INIT_SCRIPT,
@@ -246,7 +262,8 @@ export type SetupBrowserErrorKind =
   | 'window-closed'
   | 'too-many'
   | 'window-not-visible'
-  | 'stale-reference';
+  | 'stale-reference'
+  | 'site-mode-refused';
 
 /** A failed setup call. Its message is fixed text: never a parameter value. */
 export class SetupBrowserFailure extends Error {
@@ -468,6 +485,44 @@ export function validateSetupOpen(params: unknown): SetupOpenRequest {
     startUrl: obj.startUrl,
     timeoutMs: timeoutOf(obj.timeoutMs),
   };
+}
+
+/**
+ * Why the profile's site modes refuse a setup session, or `null` when they
+ * allow it (module documentation, "Site modes bind the agent's origins").
+ * A throw-away profile (no `<profile>/browsers/chromium` user-data
+ * directory) has no modes. A malformed `siteModes` block refuses the
+ * session: a typo never lifts a restriction.
+ */
+export function siteModeRefusalForSetup(request: SetupOpenRequest): SetupBrowserFailure | null {
+  const profileRoot = profileRootOfManagedChromiumDir(request.userDataDir);
+  if (profileRoot === null) {
+    return null;
+  }
+  let policy;
+  try {
+    policy = loadProfileSitePolicy(profileRoot);
+  } catch {
+    return new SetupBrowserFailure(
+      'invalid-params',
+      'the browser profile has an invalid siteModes block in its metadata.json; agent-driven sessions will not open this profile until it is fixed',
+    );
+  }
+  if (policy === undefined) {
+    return null;
+  }
+  const urls = [request.startUrl, ...request.settingsOrigins, ...request.dialogOrigins];
+  for (const url of urls) {
+    const matched = siteModeForUrl(policy, url);
+    if (matched !== null && matched.mode !== 'agent') {
+      const host = new URL(url).hostname;
+      return new SetupBrowserFailure(
+        'site-mode-refused',
+        `SITE_MODE_REFUSED: ${host} is ${matched.mode} in this browser profile's site modes; the setup playbook acts there, so it needs the agent mode`,
+      );
+    }
+  }
+  return null;
 }
 
 /** Parse a wire locator, refusing anything outside its small grammar. */
@@ -1245,6 +1300,10 @@ export class SetupBrowserSessions {
   /** Launch the window, open `startUrl`, and prove the window is visible. */
   async open(params: unknown): Promise<{ sessionId: string; evidence: VisibilityEvidence }> {
     const request = validateSetupOpen(params);
+    const siteModeRefusal = siteModeRefusalForSetup(request);
+    if (siteModeRefusal) {
+      throw siteModeRefusal;
+    }
     const env = this.env();
     const refusal = prelaunchRefusal(env, request.executablePath);
     if (refusal) {
