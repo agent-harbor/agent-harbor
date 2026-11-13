@@ -13960,7 +13960,7 @@ fn the_notification_hook_binding_names_the_session_and_an_absolute_database() {
 /// @tag notifications
 /// @tag agent-notification-channel
 /// @tag unit
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 #[serial_test::parallel(env)]
 async fn a_sandboxed_launch_binds_the_hook_to_a_session_scoped_drain_endpoint() {
@@ -14008,7 +14008,7 @@ async fn a_sandboxed_launch_binds_the_hook_to_a_session_scoped_drain_endpoint() 
 /// @tag notifications
 /// @tag agent-notification-channel
 /// @tag unit
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 #[serial_test::parallel(env)]
 async fn a_sandboxed_proxy_note_is_bound_to_its_own_drain_endpoint() {
@@ -14064,7 +14064,7 @@ async fn a_sandboxed_proxy_note_is_bound_to_its_own_drain_endpoint() {
 /// @tag notifications
 /// @tag agent-notification-channel
 /// @tag unit
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 #[serial_test::parallel(env)]
 async fn a_sandboxed_sessions_monitor_is_bound_to_its_own_endpoint() {
