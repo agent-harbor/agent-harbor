@@ -4698,6 +4698,10 @@ test-collect-windows-artifacts:
 test-release-linux-repo-packages:
     @"{{root-dir}}/tests/release-linux-repo-packages-test"
 
+# Validate that the install script refuses an Intel Mac and requests the arm64 DMG on Apple Silicon.
+test-install-script-intel-macos:
+    @"{{root-dir}}/tests/install-script-intel-macos-test"
+
 # Validate that the Homebrew cask is staged for Apple Silicon from the arm64 DMG alone.
 test-stage-homebrew-cask:
     @"{{root-dir}}/tests/stage-homebrew-tap-release-assets-test"
