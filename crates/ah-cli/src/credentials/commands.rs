@@ -332,20 +332,7 @@ pub enum CredentialCommands {
     /// why the provider refuses it and who resolves it), or remove it with
     /// `--clear`. `ah credentials status` shows it. At most 500 characters;
     /// never put a secret in it.
-    Note {
-        /// Account: `<agent>:<name>`, a registry name or an alias
-        account: String,
-        /// The note: one line of at most 500 characters. A new note replaces
-        /// the old one.
-        #[arg(required_unless_present = "clear", conflicts_with = "clear")]
-        text: Option<String>,
-        /// Remove the account's note
-        #[arg(long)]
-        clear: bool,
-        /// Emit JSON instead of human output
-        #[arg(long)]
-        json: bool,
-    },
+    Note(NoteArgs),
     /// Refresh the usage limits of every account (or one) now: an alias of
     /// `ah credentials status --refresh [ACCOUNT]`.
     #[command(name = "refresh-usage")]
@@ -655,6 +642,28 @@ pub struct RetireArgs {
     #[arg(long)]
     pub force: bool,
     /// Emit JSON (also accepted before the subcommand).
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `ah credentials note` (RLP-AREQ7, `specs/CLI/credentials.md` § `ah
+/// credentials note`). Its own struct, so that clap builds it in a separate
+/// stack frame: the derived `augment_subcommands` of `CredentialCommands` is
+/// the largest frame of the whole-CLI parse, and every option added inline to
+/// it spends the debug test thread's 2 MiB stack budget
+/// (`issues/2026-10-22-ah-cli-parsing-tests-overflow-their-test-thread-stack.org`).
+#[derive(Debug, Clone, Args)]
+pub struct NoteArgs {
+    /// Account: `<agent>:<name>`, a registry name or an alias
+    pub account: String,
+    /// The note: one line of at most 500 characters. A new note replaces the
+    /// old one.
+    #[arg(required_unless_present = "clear", conflicts_with = "clear")]
+    pub text: Option<String>,
+    /// Remove the account's note
+    #[arg(long)]
+    pub clear: bool,
+    /// Emit JSON instead of human output
     #[arg(long)]
     pub json: bool,
 }
@@ -1584,12 +1593,12 @@ impl CredentialsArgs {
                 )
                 .await
             }
-            CredentialCommands::Note {
+            CredentialCommands::Note(NoteArgs {
                 account,
                 text,
                 clear,
                 json,
-            } => {
+            }) => {
                 note_account(
                     &credentials_config,
                     &account,
