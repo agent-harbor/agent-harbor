@@ -83,12 +83,16 @@
     =ExecutorSessionAssignment=; =ah-activation-store= pins a
     =SessionObligation= live-reference kind; =ah-cli= maps it in the
     activation path; =ah-rest-server= checks the ledger tables at hosted boot.
-  - Not wired: no production launch path (=ah-cli/src/agent_launchers.rs=,
-    =ah-rest-server/src/executor.rs=) persists the launch capsule before spawn
-    or goes through the store's start fence; no crate depends on
-    =ah-session-supervision=; =ah-core= and =ah-proc-contain= carry no
-    supervision code; there is no coordinator service. M1's capsule
-    deliverable stays open for that reason.
+  - Not wired: the daemon REST first launch (=ah-rest-server/src/executor.rs=)
+    does not yet persist the launch capsule before spawn or go through the
+    store's start fence; M1's capsule deliverable, scoped to launches that run
+    inside the daemon, stays open for that reason. Launches outside the daemon
+    (=ah claude=, =ah agent start=, =ah ask=, other direct =ah <agent>= launchers
+    in =ah-cli/src/agent_launchers.rs=, sandboxed launches, the hosted
+    PostgreSQL ledger path) are owned by M4 and M5/M11, not by M1; they stay
+    unmanaged or =legacy_unmanaged= and claim no ledger row until routed. No
+    crate depends on =ah-session-supervision=; =ah-core= and =ah-proc-contain=
+    carry no supervision code; there is no coordinator service.
   - Verification: M1 has 168 entries; 97 are =passing= on the current tree
     (each records the =just test-rust-package= or =just test-rust-package-focused=
     command that ran it) and 71 are =pending=. 33 of the pending entries name
@@ -458,7 +462,7 @@
 
 *** Deliverables
     - [x] Add one canonical =SessionObligation= persistence model with SQLite and PostgreSQL parity; store desired state, observed liveness, terminal proof/action, generation, epoch, attempt, lease, backoff, and blocked reason explicitly rather than replaying unrelated status strings.
-    - [ ] Persist the §3 redacted immutable launch capsule before spawn and pin its AH/agent/runtime activation payload for the entire open obligation, including periods without a process; store credential references and environment key names, never secret values.
+    - [ ] Persist the §3 redacted immutable launch capsule before spawn for every launch that runs through the daemon (the REST first launch is the proof path) and pin its AH/agent/runtime activation payload for the entire open obligation, including periods without a process; store credential references and environment key names, never secret values.
     - [x] Persist stable process/substrate identity: execution id, runner manifest, PID plus birth identity where applicable, Unix process group/cgroup or VM/container id, Windows creation time/Job Object identity, daemon boot id, and host boot id.
     - [x] Add write-ahead =planned → allocated → launching → live= start transitions and durable recovery-attempt/instruction records with idempotency keys; allocation, spawn, and acknowledgement failure leaves a reconcilable intent rather than a duplicate launch/message.
     - [x] Add compare-and-swap claim APIs and indexes for startup/periodic selection so local, fleet, and HA supervisors share one exclusivity contract, including completion-versus-recovery races.
@@ -3685,13 +3689,14 @@
            additive-fingerprint test and the detached-daemon test. Each needs a manager
            decision: write the test against today's production code, or delete the entry if
            the code is not part of M1.
-      3. Production wiring: persist the redacted launch capsule before spawn through the store's start fence in the production launch paths, pin the activation payload, and add the dependency edges the library needs (=ah-cli=, =ah-rest-server=); no second launch path.
+      3. Production wiring: persist the redacted launch capsule before spawn through the store's start fence in the launches that run inside the daemon (the REST first launch in =ah-rest-server/src/executor.rs=), pin the activation payload, and add the dependency edges that path needs; no second launch path. CLI launchers, sandboxed launches and the hosted PostgreSQL ledger path are not M1 work: M4 owns launch admission for them and M5/M11 own hosted HA; until routed they stay unmanaged or =legacy_unmanaged= and claim no ledger row.
       4. NI-OD5: the ledger already treats =interrupted= as terminal-and-dormant (=session_obligations.rs:2982-2988=); check the rest of the ledger and add the test that a lost execution never closes an obligation.
       5. Gates for the touched crates: =just lint-specs=, =prek=, =just test-rust-package= per crate, and the =ah-session-supervision= TLC suite where =AH_TLA2TOOLS_JAR= is provided.
     - Open M1 requirements, none verified on the current tree (the bullets below):
-    - Route every in-scope production third-party-agent launch entrypoint through
-      one library-owned durable admission/pin/start boundary, and explicitly
-      classify and test any intentionally unmanaged surface.
+    - Every launch that runs inside the daemon goes through the library-owned
+      durable admission/pin/start boundary (the REST first launch is the proof
+      path); launches outside the daemon are classified unmanaged and claim no
+      ledger row until M4 routes them.
     - Complete independent review and fresh full affected/root/platform/lint/hook
       acceptance for the ACP correction; focused local results do not close M1.
       Retain the passing mandatory real-vendor only-LLM integration cell through production
@@ -4010,7 +4015,8 @@
 
 *** Deliverables
     - [ ] Add a reusable supervisor/runner library and daemon RPC that atomically accepts a committed obligation or continuation assignment, verifies operation/profile/checkpoint/epoch identity, spawns the per-session runner, and returns an attachable terminal/event handle; route REST, TUI, task, ask, and continuation-aware executor =LaunchSession= through it.
-    - [ ] Route direct =ah <agent>= launchers through the same boundary while preserving PTY/headless behavior, detach/reattach, AHR recording, question automation, and explicit unmanaged modes.
+    - [ ] Route direct =ah <agent>= launchers through the same boundary while preserving PTY/headless behavior, detach/reattach, AHR recording, question automation, and explicit unmanaged modes. Name the surfaces: =ah claude=, =ah agent start=, =ah ask=, every other direct =ah <agent>= launcher, and sandboxed launches. Until a surface is routed it stays unmanaged or =legacy_unmanaged= and claims no ledger row; no CLI-to-ledger transport exists outside this daemon RPC.
+    - [ ] Admit launches through the hosted PostgreSQL ledger path by the same daemon RPC, with SQLite/PostgreSQL parity; until then hosted launches stay unmanaged or =legacy_unmanaged= and claim no ledger row.
     - [ ] Make the runner survive/reconnect across daemon loss and publish an owner-only, secret-free, write-ahead manifest with obligation/execution/epoch, process birth, socket, runtime, native/remote, and containment identities.
     - [ ] Implement Unix containment and strong termination behind the existing =ProcessContainer= trait (=crates/ah-proc-contain/src/traits.rs=, extended as the contract suite requires): process group/cgroup/pidfd where available and VM/container provider STONITH, each confirming the exact tree is gone before replacement. The macOS (process-group/audit-token equivalent) and Windows (Job Object/process-creation identity, no accidental kill-on-daemon-close) controllers are completed and verified on their own hosts in M4m and M4w against the same contract suite, so M4 builds and passes on Linux.
     - [ ] Send heartbeats and structured lifecycle/completion evidence through the reconnecting protocol, spooling while the daemon is absent and replaying idempotently on reconnect.
@@ -4121,7 +4127,7 @@
     Supervision §4, §5, §7, and §9.
 
 *** Deliverables
-    - [ ] Implement one library-owned =SessionSupervisor= state machine for startup, periodic checks, explicit retry, dormant delivery, fleet takeover, and hosted HA; load obligations before stale-recording finalization and replace the unconditional =Stopped=/=Interrupted= marking of a lost execution (NI-OD5, spec section 2.1) with terminal/adopt/park/recover decisions.
+    - [ ] Implement one library-owned =SessionSupervisor= state machine for startup, periodic checks, explicit retry, dormant delivery, fleet takeover, and hosted HA (including the hosted PostgreSQL ledger path M4 admits launches through); load obligations before stale-recording finalization and replace the unconditional =Stopped=/=Interrupted= marking of a lost execution (NI-OD5, spec section 2.1) with terminal/adopt/park/recover decisions.
     - [ ] For local loss, execute the full order: claim → classify → bump epoch/fence → STONITH exact process/substrate → confirm gone → select last fenced snapshot/history cursor → reserve recovery generation → materialize native/remote continuation → launch/attach → verify same session identity → adopt → publish recovered.
     - [ ] Wire the current crash loop through the real controller, fenced snapshot, =ProductionResumeMachinery=, and adoption path; the resumer consumes the durable launch capsule and M2 strategy rather than short names or ambient configuration.
     - [ ] Reconcile uncertain local resources/processes by stable identity before allocation, and query remote provider state before action so active jobs attach, terminal jobs produce proof, resumable jobs resume, and ambiguity blocks visibly.
