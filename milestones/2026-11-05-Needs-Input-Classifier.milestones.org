@@ -279,6 +279,15 @@
 *** Deliverables
     - [ ] A lab test that runs real Claude Code against the scenario mock and compares its transcript lines with =ClaudeTranscript='s; then the Claude Code declaration names the ledger as its =sub_agent_report=.
 
+*** Hand-off (2026-11-13)
+    State: in progress. The lab and its scenario are on branch =wip/ni-m5-lab= (not on =agents=); the last run on 2.1.312 was stopped mid-build for the pin 21 fix, after the transcript-copy fix below, so whether it passes is not known. The lab is =tests/e2e-tests/acp-client-runs-scenario/tests/ni_m5_real_claude_lab.rs= with =tests/scenarios/session-state-lab/ni_m5_background_work.yaml=: real Claude Code in its TUI (=CompactionRun::launch_claude=) against the proxy, which scripts Claude Code's own tools by name (=Agent=, =Bash= with =run_in_background=, =ToolSearch= =select:Monitor=, then =Monitor= after a =toolRoundBoundaryFor: [claude]= boundary); the sub-agent's requests are the =sub_agent= role, matched by a marker in its prompt.
+    Findings:
+    - The dev shell pins Claude Code 2.1.300, which has no Monitor tool (=ToolSearch select:Monitor= answers "No matching deferred tools found"; with or without the remote flag cache). 2.1.312 and 2.1.322 have it. The lab was run with 2.1.312 from the store first on PATH; under the dev shell's own claude it cannot pass. Bumping the dev shell's claude-code (flake.nix) is the open decision.
+    - Claude Code offers tool search to a non-Anthropic endpoint only with =ENABLE_TOOL_SEARCH=true= (the lab sets it).
+    - On 2.1.312 the stand-in's shapes hold: Agent =toolUseResult= has =isAsync=, =status: async_launched=, =agentId=, =description= (plus =resolvedModel=, =prompt=, =outputFile=, =canContinueAgent=, =canReadOutputFile=); Bash has =backgroundTaskId=, =stdout=, =stderr=, =interrupted=; Monitor has =taskId=, =timeoutMs=, =persistent=; each end is a queue =enqueue= of a =<task-notification>= with =<task-id>= and =<status>=, then a =dequeue=; a Monitor event carries no =<status>=.
+    - Claude Code writes some records a second time (same =uuid=, no =toolUseResult=); the lab reads each once, as the recorder does.
+    Next: get the lab green on 2.1.312 (the ledger replay assertions), decide the dev shell's claude version, then change the Claude Code declaration's =sub_agent_report= to the task ledger (Live-Upgrades.md, crates/ah-agent-activity/src/declaration.rs) with its version probe.
+
 *** Verification
     - test_name: test_ni_m5_real_claude_background_agent_lab
       description: Real Claude Code against the scenario mock launches a background sub-agent, a background command and a Monitor; the transcript lines match the shapes the stand-in emits.
@@ -458,7 +467,8 @@
 
 ** NI-M8: Every recording runs its own ledger (operator decision, 2026-11-12)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
+   :completed: 2026-11-13
    :depends_on: NI-M4
    :END:
 
@@ -510,3 +520,10 @@
     - test_name: test_ni_m8_a_companion_continues_only_its_own_agents_session
       description: A companion whose launch continues the most recent Codex session (=codex resume --last=) does not follow a rollout another recording's agent runs, and follows one its own agent runs (review finding).
       status: passing (2026-11-12; red with the rule 3 check on continued sessions disabled)
+
+*** Hand-off (2026-11-13)
+    State: NI-M8 completed and pushed to =agents= (0612f5df0..cd1970cc9): dc33b4811, f4ebe0f74 and 9b3b8361f (spec), b8f83ef46 and cd1970cc9 (code), rebased onto ledger-miss's T0 (759ce1a27), which it needs: without T0 a companion whose agent cannot be attributed follows no transcript and its feed read the ledger's classes as known and empty.
+    Evidence: ah-agents focused 13/13 on the final tree (the NI-M8 tests, the /clear and continued-session tests, the T0 test), runner_prepare_upgrade_lu_m6 11/11, ah-tui activity_tree 5/5, clippy on the whole workspace at push. Each new test went red with its fix disabled. An adversarial review found a companion continuing another recording's Codex session, nested recordings, Windows pid placement, the lease listing for agents without a map, the descriptor-scan cost and a companion-lease removal race; all fixed in cd1970cc9 with the spec in 9b3b8361f. Not fixed (fail closed or bounded): registry entries without =procStart= are trusted by pid alone; the registry is re-read every pass.
+    Approval: the mechanism (session map, companion leases, nearest recording) is this session's reading of the operator's decision of 2026-11-12, to be confirmed.
+    Not verified: =command_trace_bridge::live_anti_halting= tests failed on this host with and without NI-M8 (code not touched); not run on a clean =agents=.
+    Follow-up (2026-11-13, blocked pin 21): two lease tests still asserted the exclusive lease NI-M8 replaced and failed on =agents=; rewritten to assert the guarantee they protect (no session attributed to two recordings) under rule 3: 6dccb6f8f (ah-tui =native_session_lease_tests=: Claude Code's second recorder joins, Gemini's degrades to no native ingestion) and 488e66c87 (ah-agents =a_root_created_after_one_launch_still_excludes_the_next=: the late-root launch is the first's companion on one tuple, and the first sees it). Both red with the companion join disabled.
