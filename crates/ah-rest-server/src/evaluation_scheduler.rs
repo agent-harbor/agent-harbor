@@ -70,9 +70,9 @@ use ah_lib_loader::AhLib;
 use ah_llm_cost::{CacheWarmth, WarmthConfidence, WarmthState};
 use ah_manager_agent::decision::{
     AutonomyCurve, CacheDeadline, ConsentDecision, DeadlineConfidence, DeadlineEvaluation,
-    DeadlineStep, DecisionContext, DecisionFramework, DecisionPoint, DecisionTimes, Evaluation,
-    EvaluationReason, ManagerLlm, OutstandingRequest, PromptAssembler, QuestionGate,
-    consent_boundary_from_categories, deadline_step, evaluation_at, fire_margin,
+    DeadlineStep, DecisionContext, DecisionError, DecisionFramework, DecisionPoint, DecisionTimes,
+    Evaluation, EvaluationReason, ManagerLlm, ManagerLlmError, OutstandingRequest, PromptAssembler,
+    QuestionGate, consent_boundary_from_categories, deadline_step, evaluation_at, fire_margin,
 };
 use ah_rest_api_contract::SessionEvent;
 
@@ -871,6 +871,12 @@ impl ManagerItemEvaluator {
             }
         };
         *decision_time = Some(deciding.elapsed());
+        // A Manager that asked the operator instead of deciding defers: its
+        // questions wait in the inbox, and the item keeps its schedule
+        // rather than being retried a minute later.
+        if let Err(DecisionError::Llm(ManagerLlmError::Deferred(why))) = &decided {
+            return Ok(EvaluationOutcome::Deferred(why.clone()));
+        }
         let mut outcome = decided?;
         // `deadline_step`'s rule holds at every evaluation, elapsed or at a
         // deadline: only what the boundary allowed is carried out, and a

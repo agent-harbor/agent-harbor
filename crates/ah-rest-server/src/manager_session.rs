@@ -16,17 +16,22 @@
 //! a baseline held by the LLM proxy) are under evaluation, and this loop
 //! does not depend on which one a host uses (§ The seed).
 //!
-//! A spawned session is ended whatever the evaluation's outcome, and also
-//! when the evaluation is cancelled: the scheduler cancels one whose Manager
-//! did not reply within the claim lifetime (§ How long it waits for the
-//! Manager's reply), and dropping [`SessionSpawnManagerLlm::respond`]'s
-//! future ends its session ([`EndGuard`]).
+//! A spawned session is ended once its reply is read or it ends without one,
+//! and also when the evaluation is cancelled: the scheduler cancels one
+//! whose Manager did not reply within the claim lifetime (§ How long it
+//! waits for the Manager's reply), and dropping
+//! [`SessionSpawnManagerLlm::respond`]'s future ends its session
+//! ([`EndGuard`]). A session that asks the operator instead (a question, a
+//! permission prompt or a login) is kept: the evaluation ends as a deferral
+//! and the session's wait stays in the inbox for the operator (§ An
+//! evaluation that asks the operator).
 //!
 //! The session's ended turn is an inbox item like any other's (§ The
-//! Manager's own waits, operator ruling of 2026-11-12). While its reply is
-//! read, the evaluation holds that item claimed as the session, so the
-//! scheduler passes it over instead of evaluating the reply in a new spawn;
-//! ending the session ends the item, and the claim with it.
+//! Manager's own waits, operator ruling of 2026-11-12). From its spawn until
+//! it is ended, the evaluation holds every item of the session claimed as
+//! the session ([`InboxClaims::hold_session`]), so the scheduler passes its
+//! reply over instead of evaluating it in a new spawn, however soon it
+//! would plan it.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -102,22 +107,11 @@ impl SessionSpawnManagerLlm {
         Self { host, claims }
     }
 
-    /// Claim `session`'s ended turn, `item`, as the session, so the
-    /// scheduler passes it over while its reply is read. The claim ends when
-    /// the ended session's item leaves the inbox, or lapses. Should the
-    /// scheduler have claimed it first, it is evaluated like any other item:
-    /// that costs an evaluation, not a decision.
-    fn hold_reply(&self, session: &str, item: &str) {
-        if let Err(held) = self.claims.claim(item, session, self.host.now_ms()) {
-            tracing::debug!(%session, claimant = %held.claimant, "the Manager session's reply is already claimed");
-        }
-    }
-
-    /// `session`'s events once its turn has ended: its reply. A session that
-    /// parks on a question, a permission prompt or a login, or that ends
-    /// without parking, did not reply; the wait is read as the inbox reads
-    /// it ([`crate::inbox::WaitFold`]).
-    async fn reply_of(&self, session: &str) -> Result<Vec<SessionEvent>, ManagerLlmError> {
+    /// How `session`'s turn went: its events once the turn ended (its
+    /// reply), or the wait it parked on to ask the operator. A session that
+    /// ends without parking did not reply. The wait is read as the inbox
+    /// reads it ([`crate::inbox::WaitFold`]).
+    async fn turn_of(&self, session: &str) -> Result<Turn, ManagerLlmError> {
         // Subscribe before reading, so an event stored between the read and
         // the wait wakes the wait; the read then sees it.
         let mut live = self.host.subscribe(session).await;
@@ -129,17 +123,10 @@ impl SessionSpawnManagerLlm {
             })?;
             if let Some(waiting) = crate::inbox::WaitFold::of(&events).waiting() {
                 match waiting.kind {
-                    ah_inbox::InboxItemKind::EndedTurn => {
-                        self.hold_reply(session, &waiting.item_id(session));
-                        return Ok(events);
-                    }
+                    ah_inbox::InboxItemKind::EndedTurn => return Ok(Turn::Replied(events)),
                     kind @ (ah_inbox::InboxItemKind::BlockedQuestion
                     | ah_inbox::InboxItemKind::PermissionGate
-                    | ah_inbox::InboxItemKind::LoginRequest) => {
-                        return Err(ManagerLlmError::Provider(format!(
-                            "the Manager session {session} waits on {kind:?} instead of deciding"
-                        )));
-                    }
+                    | ah_inbox::InboxItemKind::LoginRequest) => return Ok(Turn::Asked(kind)),
                     // Asking for feedback while it works.
                     ah_inbox::InboxItemKind::AsyncFeedback => {}
                 }
@@ -192,15 +179,38 @@ impl ManagerLlm for SessionSpawnManagerLlm {
             .map_err(|error| {
                 ManagerLlmError::Provider(format!("could not spawn a Manager session: {error:#}"))
             })?;
-        let _end = EndGuard {
+        // Held before its turn can end, so the scheduler cannot take its
+        // reply first.
+        if let Err(held) = self.claims.hold_session(&session, &session, self.host.now_ms()) {
+            tracing::warn!(%session, claimant = %held.claimant, "a new Manager session is already held");
+        }
+        let mut end = EndGuard {
             host: self.host.clone(),
+            claims: self.claims.clone(),
             session: Some(session.clone()),
         };
         // The host gives the session's events from its prompt on, so they
         // hold only this evaluation.
-        let events = self.reply_of(&session).await?;
-        Ok(reply_text(&events))
+        match self.turn_of(&session).await? {
+            Turn::Replied(events) => Ok(reply_text(&events)),
+            Turn::Asked(kind) => {
+                // Kept with its wait, which goes to the operator; the hold
+                // goes, as the Manager's own questions are not evaluated.
+                end.keep();
+                Err(ManagerLlmError::Deferred(format!(
+                    "the Manager session {session} asked the operator ({kind:?})"
+                )))
+            }
+        }
     }
+}
+
+/// How a spawned session's turn went.
+enum Turn {
+    /// It ended its turn: these are its events, its reply among them.
+    Replied(Vec<SessionEvent>),
+    /// It parked on a wait of this kind for the operator.
+    Asked(ah_inbox::InboxItemKind),
 }
 
 /// A session being spawned. Dropped before it exists, because the
@@ -228,11 +238,23 @@ impl Drop for PendingSpawn {
     }
 }
 
-/// Ends its session when dropped: at the end of the evaluation, or when the
-/// evaluation's future is dropped because it was cancelled.
+/// Ends its session, then releases the session's hold, when dropped: at
+/// the end of the evaluation, or when the evaluation's future is dropped
+/// because it was cancelled. A kept session ([`Self::keep`]) is only
+/// released.
 struct EndGuard {
     host: Arc<dyn ManagerSessionHost>,
+    claims: InboxClaims,
     session: Option<String>,
+}
+
+impl EndGuard {
+    /// Keep the session running: release its hold now, and do not end it.
+    fn keep(&mut self) {
+        if let Some(session) = self.session.take() {
+            self.claims.release_session(&session, &session);
+        }
+    }
 }
 
 impl Drop for EndGuard {
@@ -241,12 +263,17 @@ impl Drop for EndGuard {
             return;
         };
         let host = self.host.clone();
+        let claims = self.claims.clone();
         // Drop cannot wait; the end runs on its own. Outside a runtime
         // (which no evaluation runs outside of) there is nothing to run it
-        // on, and it is logged.
+        // on, and it is logged; the hold then lapses with the claim
+        // lifetime.
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
-                runtime.spawn(async move { host.end(&session).await });
+                runtime.spawn(async move {
+                    host.end(&session).await;
+                    claims.release_session(&session, &session);
+                });
             }
             Err(_) => {
                 tracing::warn!(%session, "no runtime to end the Manager session on");

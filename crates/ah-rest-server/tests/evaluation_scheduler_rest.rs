@@ -1709,15 +1709,19 @@ async fn e2e_a_session_cancelled_at_the_claim_lifetime_is_ended() {
     );
 }
 
-/// A session that parks on a question instead of ending its turn has not
-/// decided: nothing is delivered, and the session is ended. The twin of
-/// [`e2e_an_evaluation_runs_in_a_spawned_session_that_is_then_ended`] with a session
-/// that asks.
+/// A Manager session that asks the operator instead of deciding ends the
+/// evaluation as a deferral (operator decision, 2026-11-12, "An evaluation
+/// that asks the operator"): its question stays in the inbox for the
+/// operator, so the session is kept, not ended; nothing is delivered; and
+/// the item is not retried a minute later, as an evaluation that failed
+/// would be. The twin of
+/// [`e2e_an_evaluation_runs_in_a_spawned_session_that_is_then_ended`] with a
+/// session that asks.
 ///
 /// @tag inbox-prioritization
 /// @spec specs/Manager-Agent.md#the-evaluation-scheduler
 #[tokio::test]
-async fn e2e_a_session_that_parks_on_a_question_has_not_decided() {
+async fn e2e_a_session_that_asks_the_operator_defers_and_keeps_its_question() {
     let mut log = TestLog::new("evaluation-session-question");
     let host = Arc::new(ScriptedSpawnHost::new(SpawnTurn::Question(format!(
         r#"{{"action":"continue","message":"{CONTINUE}"}}"#
@@ -1732,15 +1736,31 @@ async fn e2e_a_session_that_parks_on_a_question_has_not_decided() {
         .expect("open")
         .forget();
     let spawned = host.spawns()[0].0.clone();
-    assert_eq!(
-        host.ended_within(1, DUE).await,
-        vec![spawned],
-        "the session is ended"
-    );
     let delivered = fixture.delivered_within(&session_id, QUIET, &mut log).await;
     assert!(
         delivered.is_empty(),
         "a session that asked delivers nothing: {delivered:?}"
+    );
+    assert!(
+        host.ended_within(1, QUIET).await.is_empty(),
+        "the session that asked is kept with its question"
+    );
+    let inbox = inbox_listing(&fixture).await;
+    let question = inbox["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|listed| listed["session"]["id"] == spawned.as_str())
+        .unwrap_or_else(|| panic!("the Manager's question is in the inbox: {inbox}"));
+    assert_eq!(question["kind"], "blocked_question", "{question}");
+
+    // A deferral keeps the item's schedule: no new spawn a minute later.
+    fixture.at(ChronoDuration::minutes(54 + 3));
+    let respawned = tokio::time::timeout(QUIET, host.spawned.acquire()).await;
+    assert!(
+        respawned.is_err(),
+        "a deferred item is not retried a minute later: {:?}",
+        host.spawns()
     );
 }
 
