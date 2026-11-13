@@ -61,24 +61,26 @@ system fills with the situation's context. Conventions:
   read the authoritative requirements there. This is spec-driven and keeps the goals authoritative
   and versioned. ("developer" = the Agent Harbor user who drives the project; not the end
   users of the software being built.)
-- **☐ Fork-from-Main-Manager execution (`FM-AREQ25`, `FM-AREQ26`).** When the Manager runs as a
-  long-lived canonical session (`@fleet-manager` or `@<plan-slug>`), its cached prefix already
-  holds the three file groups in the workspace root repository
-  ([Manager-Agent.md → Three-Part Context](Manager-Agent.md#the-managers-three-part-context-live-monitor-deltas-and-zero-compaction-rollover)):
+- **☐ Spawn-from-journal execution (`FM-AREQ25`, `FM-AREQ26`; operator decision, 2026-11-13,
+  replacing "Fork-from-Main-Manager execution").** Every invocation situation below spawns a
+  fresh Manager session whose seed holds the three file groups in the workspace root
+  repository, in a fixed order with the journal last and new entries appended, so each spawn
+  reads the previous spawn's prefix from the prompt cache
+  ([Manager-Agent.md → The seed](Manager-Agent.md#the-seed-fixed-order-append-only);
+  [Three-Part Context](Manager-Agent.md#the-managers-three-part-context-live-monitor-deltas-and-zero-compaction-rollover)):
   **(1) The Workspace Index** (`workspace-index-path`, default `.ah/workspace-index.md`),
   **(2) The Manager Behavior Files** (`AGENTS.md`, `.ah/manager/*.md`, `.ah/autonomy.md`), and
   **(3) The Manager Journal** (`manager-journal-dir`, injected into templates as
-  `{{MANAGER_JOURNAL_DIR}}`, defaulting to `.ah/manager-journal`), kept current in-context by
-  `ah agent monitor`. Every invocation situation below runs in a **short-lived fork of that
-  canonical Manager session**, inheriting its warm prompt cache, and enforces two rules:
-  1. **Read before deciding**: The fork MUST read all relevant spec files discovered in the
+  `{{MANAGER_JOURNAL_DIR}}`, defaulting to `.ah/manager-journal`). Each spawned session
+  enforces two rules:
+  1. **Read before deciding**: The session MUST read all relevant spec files discovered in the
      Workspace Index and all relevant files, commits, milestones, or issues referenced in the
      Manager Journal before deciding or answering.
-  2. **Manager Journal exit contract**: When the fork takes an action, makes a decision, or
+  2. **Manager Journal exit contract**: When the session takes an action, makes a decision, or
      resolves a blocker, it records at most 1–2 short (2–6 line), pointer-rich Org-mode entries
      in `{{MANAGER_JOURNAL_DIR}}/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` (validated by
-     `ah lint`), which `ah agent monitor` delivers back into the canonical Manager session
-     without polluting it with intermediate tool calls.
+     `ah lint`), which the next spawn's seed carries, while its intermediate tool calls stay
+     in its own history.
 
 ## Invocation Situations
 

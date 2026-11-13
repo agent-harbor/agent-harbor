@@ -11651,12 +11651,24 @@ impl FsCore {
         dst_offset: u64,
         len: u64,
     ) -> FsResult<u64> {
-        let nscope = self.branch_for_process(pid);
         if len == 0 {
             return Ok(0);
         }
 
-        let (src_info, dst_info) = {
+        // Resolve each handle's node in the branch the HANDLE was opened in
+        // (`Handle::branch`), not in `branch_for_process(pid)`. A
+        // copy_file_range can arrive on a process other than the one that
+        // opened the handles: the shell running `cat README > tmp` opens the
+        // `tmp` write handle, then forks+execs `cat`, which inherits that fd
+        // and — as a different pid, not associated with the branch the files
+        // live in — issues the copy with its own pid. Looking the handles'
+        // nodes up in the caller's branch answered NotFound → ENOENT, which
+        // `cat` reports as "README.md: No such file or directory" and does not
+        // fall back from, so a `cmd > tmp && mv tmp file` atomic save silently
+        // replaces the file with a truncated copy. The handle already records
+        // the branch its node_id lives in; use it. (Same "operated branch, not
+        // process branch" rule as the bbc5d280c4a dirent fix.)
+        let (src_info, src_branch, dst_info, dst_branch) = {
             let handles = self.handles.lock().unwrap();
             let src_handle_ref = handles.get(&src_handle).ok_or(FsError::InvalidArgument)?;
             let dst_handle_ref = handles.get(&dst_handle).ok_or(FsError::InvalidArgument)?;
@@ -11684,11 +11696,13 @@ impl FsCore {
                     src_stream,
                     src_handle_ref.path.clone(),
                 ),
+                src_handle_ref.branch,
                 (
                     dst_handle_ref.node_id,
                     dst_stream,
                     dst_handle_ref.path.clone(),
                 ),
+                dst_handle_ref.branch,
             )
         };
 
@@ -11700,7 +11714,7 @@ impl FsCore {
 
         if let Some(user_ref) = user.as_ref() {
             let nodes = self.nodes.lock().unwrap();
-            let node = nodes.get(nscope, &src_info.0).ok_or(FsError::NotFound)?;
+            let node = nodes.get(src_branch, &src_info.0).ok_or(FsError::NotFound)?;
             if !self.allowed_for_user(node, user_ref, true, false, false) {
                 return Err(FsError::AccessDenied);
             }
@@ -11708,7 +11722,7 @@ impl FsCore {
 
         if let Some(user_ref) = user.as_ref() {
             let nodes = self.nodes.lock().unwrap();
-            let node = nodes.get(nscope, &dst_info.0).ok_or(FsError::NotFound)?;
+            let node = nodes.get(dst_branch, &dst_info.0).ok_or(FsError::NotFound)?;
             if !self.allowed_for_user(node, user_ref, false, true, false) {
                 return Err(FsError::AccessDenied);
             }
@@ -11716,7 +11730,7 @@ impl FsCore {
 
         let src_content = {
             let nodes = self.nodes.lock().unwrap();
-            let node = nodes.get(nscope, &src_info.0).ok_or(FsError::NotFound)?;
+            let node = nodes.get(src_branch, &src_info.0).ok_or(FsError::NotFound)?;
             match &node.kind {
                 NodeKind::File { streams } => streams
                     .get(&src_info.1)
@@ -11728,7 +11742,7 @@ impl FsCore {
 
         let dst_content = {
             let mut nodes = self.nodes.lock().unwrap();
-            let node = nodes.get_mut(nscope, &dst_info.0).ok_or(FsError::NotFound)?;
+            let node = nodes.get_mut(dst_branch, &dst_info.0).ok_or(FsError::NotFound)?;
             match &mut node.kind {
                 NodeKind::File { streams } => {
                     let entry = streams.get_mut(&dst_info.1).ok_or(FsError::NotFound)?;
@@ -11752,7 +11766,7 @@ impl FsCore {
 
         {
             let mut nodes = self.nodes.lock().unwrap();
-            let node = nodes.get_mut(nscope, &dst_info.0).ok_or(FsError::NotFound)?;
+            let node = nodes.get_mut(dst_branch, &dst_info.0).ok_or(FsError::NotFound)?;
             match &mut node.kind {
                 NodeKind::File { streams } => {
                     if let Some(stream) = streams.get_mut(&dst_info.1) {

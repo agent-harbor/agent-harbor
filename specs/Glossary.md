@@ -314,9 +314,9 @@ refer to the canonical term and include the legacy name in parentheses.
 
 **Manager Journal**
 
-- **Definition**: The configurable directory (`manager-journal-dir`, default `.ah/manager-journal` in the workspace root repository, which follows the `-pm` / `spec` always-latest `mainline = "latest"` branch model) containing a scalable year/month hierarchy of short (2–6 line), timestamped, pointer-rich Org-mode entry files (`<manager-journal-dir>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` plus `<manager-journal-dir>/standing-state.org`) where Manager forks record significant decisions, progress transitions, and cross-campaign interventions with concrete artifact coordinates (`:REFS:` in the `:PROPERTIES:` drawer naming `repo`, branch, commit SHA, `specs/<Doc>.md#AREQ`, issue/PR ID). Validated by `ah lint`, streamed into the canonical Manager session via `ah agent monitor` (`manager_journal.entry`), and trimmed by age on zero-compaction rolling restarts (`FM-AREQ22`..`FM-AREQ26`).
-- **Code**: Planned; Git-tracked `.org` files under `<manager-journal-dir>/<YYYY>/<MM>/` linted by `ah lint` and watched by `ah agent monitor`.
-- **Notes**: See [Manager-Agent.md](Manager-Agent.md#fork-from-main-manager-execution-manager-journal-discipline-and-stale-resumption). Not to be confused with `ah session logs` (raw terminal/process output) or the **Workspace Feed** (`workspace_feed_events`, the substrate's raw event stream).
+- **Definition**: The configurable directory (`manager-journal-dir`, default `.ah/manager-journal` in the workspace root repository, which follows the `-pm` / `spec` always-latest `mainline = "latest"` branch model) containing a scalable year/month hierarchy of short (2–6 line), timestamped, pointer-rich Org-mode entry files (`<manager-journal-dir>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` plus `<manager-journal-dir>/standing-state.org`) where spawned Manager sessions record significant decisions, progress transitions, and cross-campaign interventions with concrete artifact coordinates (`:REFS:` in the `:PROPERTIES:` drawer naming `repo`, branch, commit SHA, `specs/<Doc>.md#AREQ`, issue/PR ID). Validated by `ah lint`, appended to every spawned Manager session's seed in a fixed order, and moved out of the seed by age at a zero-compaction rolling restart, which shifts the seed's baseline (`FM-AREQ22`..`FM-AREQ26`; operator decision, 2026-11-13).
+- **Code**: Planned; Git-tracked `.org` files under `<manager-journal-dir>/<YYYY>/<MM>/` linted by `ah lint`.
+- **Notes**: See [Manager-Agent.md](Manager-Agent.md#spawn-from-journal-execution-manager-journal-discipline-and-stale-resumption). Not to be confused with `ah session logs` (raw terminal/process output) or the **Workspace Feed** (`workspace_feed_events`, the substrate's raw event stream).
 
 ## Communication
 
@@ -480,7 +480,26 @@ agentic` sits inside.
 
 - **Definition**: A directory containing one or more VCS repositories that are managed together. Auto-detected by walking up from the current directory to find the top-most directory that directly contains VCS-root subdirectories. Can be explicitly marked with a `.ah-workspace` file.
 - **Code**: Auto-detection in `ah-core`; configuration in `.ah-workspace/config.toml`.
-- **Notes**: See [Workspaces.md](Workspaces.md). Each workspace on a server has one Manager Agent. Memory and task state are workspace-scoped. The Semantic Index is per-repository; workspace searches fan out to all constituent repo indexes.
+- **Notes**: See [Workspaces.md](Workspaces.md). Each workspace on a server has one Manager Agent. Memory and task state are workspace-scoped. The Semantic Index is per-repository; workspace searches fan out to all constituent repo indexes. A workspace is a named collection of repositories (around which Agent Harbor may create a synthetic workspace holding workspace-level state such as a journal and a shared `AGENTS.md`), or a repository that declares the collection ([Workspace-Repositories.md](Workspace-Repositories.md)). Agent Harbor does not assume a workspace is a Reprobuild workspace.
+
+**Named Starting Point**
+
+- **Definition**: A named definition of a workspace, or a subset of one (including a subset of a monorepo), that Agent Harbor prepares and keeps current, and that sessions start from. It states the source and selection, materializer, build recipe, cache algebra and tracked refs.
+- **Notes**: See [Named-Starting-Points.md](Named-Starting-Points.md). Extends the single-repository starting point of [Session-Starting-Points.md](Session-Starting-Points.md).
+
+**Contraction**
+
+- **Definition**: Deriving a smaller selection of a starting point's repositories for a session, to focus the agents or to admit an agent that is not admissible on the whole starting point. Removes repositories and, where necessary, cache entries. The result is recorded in the session's contraction record.
+- **Notes**: See [Named-Starting-Points.md](Named-Starting-Points.md#contraction-serves-nsp-areq6). Excluded content must not be reachable from the session; the enforcement strength follows [Workspace-Repositories.md](Workspace-Repositories.md) (access boundary on hosted executors, focus aid on developer machines).
+
+**Cache Algebra**
+
+- **Definition**: The abstract contract by which Agent Harbor treats build caches: `produce` per repository or selection, `combine` (only for composable caches), `compatible`, `contract`, and `export`/`import`. A workspace declares composable caches or whole-workspace caches only; Agent Harbor never decides whether two builds are interchangeable.
+- **Notes**: See [Named-Starting-Points.md](Named-Starting-Points.md#cache-algebra-serves-nsp-areq4).
+
+**Cache Backend**
+
+- **Definition**: The component that implements the cache algebra for a workspace (for example an adapter over Reprobuild; the plain default is whole-workspace). Distinct from the cloud, LLM and snapshot "providers".
 
 **Server**
 

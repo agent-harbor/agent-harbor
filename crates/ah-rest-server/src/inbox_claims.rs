@@ -23,6 +23,12 @@
 //!   operator's answer ends the item and the claim with it. A claim never
 //!   refuses the operator.
 //!
+//! - A Manager may also **hold a session**: every item of that session is
+//!   then claimed by the holder, including items that do not exist yet. An
+//!   evaluation holds the Manager session it spawned (`manager_session`),
+//!   so the reply that session ends its turn with is never evaluated in a
+//!   new spawn, however soon the scheduler would plan it.
+//!
 //! Claims are kept in memory. They live minutes at most, and a restart ends
 //! every evaluation in flight, so a claim that did not survive one guards
 //! nothing that still runs.
@@ -91,7 +97,7 @@ impl InboxClaims {
     /// Claim `item_id` for `claimant` at `now_ms`. Returns the claim when
     /// the item was unclaimed, its claim had lapsed, or `claimant` already
     /// held it (which renews it); otherwise the live claim another Manager
-    /// holds, as the error.
+    /// holds, as the error: a claim on the item, or a hold on its session.
     pub fn claim(
         &self,
         item_id: &str,
@@ -99,9 +105,12 @@ impl InboxClaims {
         now_ms: u64,
     ) -> Result<InboxClaim, InboxClaim> {
         let mut claims = self.lock();
-        if let Some(current) = claims
-            .get(item_id)
-            .filter(|current| current.live_at(now_ms) && current.claimant != claimant)
+        let session_hold = item_session(item_id).map(session_key);
+        if let Some(current) = [Some(item_id.to_string()), session_hold]
+            .iter()
+            .flatten()
+            .filter_map(|key| claims.get(key))
+            .find(|current| current.live_at(now_ms) && current.claimant != claimant)
         {
             return Err(current.clone());
         }
@@ -126,9 +135,36 @@ impl InboxClaims {
         false
     }
 
-    /// The live claim on `item_id` at `now_ms`, if any.
+    /// The live claim on `item_id` at `now_ms`, if any: the item's own
+    /// claim, else a hold on its session.
     pub fn holder(&self, item_id: &str, now_ms: u64) -> Option<InboxClaim> {
-        self.lock().get(item_id).filter(|claim| claim.live_at(now_ms)).cloned()
+        let claims = self.lock();
+        let session_hold = item_session(item_id).map(session_key);
+        [Some(item_id.to_string()), session_hold]
+            .iter()
+            .flatten()
+            .filter_map(|key| claims.get(key))
+            .find(|claim| claim.live_at(now_ms))
+            .cloned()
+    }
+
+    /// Hold every item of `session_id`, present and future, for `claimant`
+    /// at `now_ms`, as a claim on each would; it lapses like a claim.
+    /// Returns the hold, or the live hold another Manager has, as the
+    /// error. Claims already taken on the session's items stand.
+    pub fn hold_session(
+        &self,
+        session_id: &str,
+        claimant: &str,
+        now_ms: u64,
+    ) -> Result<InboxClaim, InboxClaim> {
+        self.claim(&session_key(session_id), claimant, now_ms)
+    }
+
+    /// Release `claimant`'s hold on `session_id`; another Manager's hold is
+    /// left alone. Returns whether a hold of `claimant` was released.
+    pub fn release_session(&self, session_id: &str, claimant: &str) -> bool {
+        self.release(&session_key(session_id), claimant)
     }
 
     /// End the claim on `item_id`, whoever holds it: the item left the
@@ -145,6 +181,18 @@ impl InboxClaims {
     pub fn prune_lapsed(&self, now_ms: u64) {
         self.lock().retain(|_, claim| claim.live_at(now_ms));
     }
+}
+
+/// The session an item id names: an item id is the session's id and the
+/// start of its wait, `<session>@<millis>` (`crate::inbox::Waiting::item_id`).
+fn item_session(item_id: &str) -> Option<&str> {
+    item_id.rsplit_once('@').map(|(session, _)| session)
+}
+
+/// The key a hold on `session_id` is kept under, beside the items' claims.
+/// No item id has it: an item id has its wait's start after the `@`.
+fn session_key(session_id: &str) -> String {
+    format!("{session_id}@")
 }
 
 #[cfg(test)]
