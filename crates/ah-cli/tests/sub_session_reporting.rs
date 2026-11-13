@@ -757,25 +757,19 @@ fn background_job_annotation(sandbox: bool, no_record: bool) {
     }
 }
 
-/// A session whose agent exits non-zero at a provider usage limit names the
-/// limit and its reset time in its report. The recorder sees only the exit
-/// code, which nobody's stop explains, so the execution ends `interrupted`
-/// (`specs/Session-Activity-States.md` § How an execution ends, decision 2),
-/// and its `session.finished` reports the run as a dormant one, `cancelled`
-/// (§ A stop or a lost execution does not end a session), which names no
-/// failure cause.
+/// A session that dies at a provider usage limit says so in its
+/// `session.finished` summary — the limit and its reset time, not only
+/// "interrupted after 1h32m" — and in its report. The recorder sees only the
+/// agent's non-zero exit code, which nobody's stop explains, so the execution
+/// ends `interrupted` (`specs/Session-Activity-States.md` § How an execution
+/// ends, decision 2); the parent is told so, that it can be resumed, and the
+/// cause (decision 3, NI-M7 (3)).
 ///
-/// Until decision 3 gives `session.finished` the sub-session's real status
-/// (`interrupted`, resumable) and its cause, that event names neither the
-/// limit nor its reset time; the report does, and is asserted here. Decision
-/// 3 restores the event's cause and reset-time assertion (the two land
-/// together; NI-M7 residuals in
-/// `milestones/2026-11-05-Needs-Input-Classifier.milestones.org`). The cause
-/// in `session.finished` for a run that did fail is
-/// `settlement::a_usage_limit_failure_names_its_cause_in_session_finished`.
+/// @spec specs/Sub-Session-Reporting.md
+/// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
 #[test]
 #[serial_test::parallel(env)]
-fn a_usage_limit_exit_names_its_cause_in_its_report() {
+fn a_usage_limit_exit_names_its_cause_in_session_finished() {
     let harness = Harness::new("usage-limit-cause");
     harness.fake_agent(
         "codex",
@@ -783,7 +777,7 @@ fn a_usage_limit_exit_names_its_cause_in_its_report() {
     );
     let id = harness.launch("codex", &["--non-interactive"], Some("parent-session-1"));
     let stored = harness.settled(&id);
-    assert_eq!(stored["outcome"], "cancelled", "{stored}");
+    assert_eq!(stored["outcome"], "interrupted", "{stored}");
     let expected = format!("usage limit reached: {CODEX_USAGE_LIMIT}");
     assert_eq!(
         stored["failure"].as_str(),
@@ -803,9 +797,21 @@ fn a_usage_limit_exit_names_its_cause_in_its_report() {
         .find(|line| line.contains("session.finished"))
         .unwrap_or_else(|| panic!("no session.finished: {events}"));
     assert!(
-        finished.contains("cancelled"),
-        "session.finished reports the interrupted run as dormant: {finished}"
+        finished.contains(&format!("{id} interrupted")),
+        "session.finished reports the run interrupted: {finished}"
     );
+    assert!(
+        finished.contains("try again at Oct 18th, 2026 6:58 AM"),
+        "session.finished names the cause and its reset time: {finished}"
+    );
+    assert!(
+        finished.contains(&format!("ah session resume {id}")),
+        "session.finished says the session can be resumed: {finished}"
+    );
+    let event: serde_json::Value = serde_json::from_str(finished)
+        .unwrap_or_else(|error| panic!("session.finished is not JSON ({error}): {finished}"));
+    assert_eq!(event["status"], "interrupted", "{finished}");
+    assert_eq!(event["resumable"], true, "{finished}");
 }
 
 /// The `outcome:` line reaches `session.finished`'s summary and

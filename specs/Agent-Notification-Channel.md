@@ -1059,7 +1059,16 @@ decision 3):
   `interrupted`), else `false`. A deleted session's notice is never resumable.
 
 The summary says both in words, so a reader that does not know the fields
-loses nothing. A line written before them carries neither. Like
+loses nothing. The queue derives both from the stored line, as it derives
+`supersession`, rather than storing them: the line's summary names the
+session's outcome word right after its subject id (`<unit> <id> <outcome> …`),
+and a deletion notice's source marks it never resumable. They are read only
+from a `session.finished` with `trust: substrate`; any other line carries
+neither. _Why derived:_ every build that opens the queue's table validates its
+columns exactly, so an added column would make a build one pin older refuse
+the whole store, while a derived field costs an older build nothing. So a line
+written before decision 3 reads as what it said then: `cancelled` and not
+resumable for a session that was stopped or interrupted. Like
 `supersession`, a drain-endpoint notice carries neither field, for the hooks
 that refuse unknown keys.
 

@@ -1596,8 +1596,10 @@ enum RecordedEnd {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RowSettlement {
     /// The row holds an operator's stop (`stopped`, `cancelled`, or a
-    /// `stopping` no recorder end followed): kept as written.
-    KeepOperatorStop,
+    /// `stopping` no recorder end followed): kept as written, and published
+    /// as the outcome it carries (`stopped` for a stop, `cancelled` for a
+    /// cancellation).
+    KeepOperatorStop(TerminalOutcome),
     /// The row holds a failure this execution observed and already wrote
     /// (an ACP agent's model error the bridge reported): kept as written
     /// over the recorder's `interrupted`, which only read the non-zero exit
@@ -1622,8 +1624,9 @@ impl RowSettlement {
     fn decide(row: Option<&str>, recorded: RecordedEnd) -> Self {
         use crate::run_sessions::DormantEnd;
         match (row, recorded) {
-            (Some("stopped" | "cancelled"), _) | (Some("stopping"), RecordedEnd::Outcome) => {
-                Self::KeepOperatorStop
+            (Some("cancelled"), _) => Self::KeepOperatorStop(TerminalOutcome::Cancelled),
+            (Some("stopped"), _) | (Some("stopping"), RecordedEnd::Outcome) => {
+                Self::KeepOperatorStop(TerminalOutcome::Stopped)
             }
             (Some("stopping"), _) => Self::Dormant(DormantEnd::Stopped),
             (Some("failed"), RecordedEnd::Dormant(DormantEnd::Interrupted)) => {
@@ -1635,12 +1638,18 @@ impl RowSettlement {
     }
 
     /// The outcome `session.finished` and the stored report carry for the
-    /// launch's own `outcome`: `cancelled` for a stop or a dormant end (no
-    /// outcome was reached), `failed` for a kept observed failure (with its
-    /// cause), and the launch's outcome otherwise.
+    /// launch's own `outcome`: the operator's stop or cancellation as the row
+    /// holds it, `stopped` or `interrupted` for a dormant end (no outcome was
+    /// reached, and the session can be resumed:
+    /// `specs/Session-Activity-States.md` § How an execution ends,
+    /// decision 3), `failed` for a kept observed failure (with its cause),
+    /// and the launch's outcome otherwise.
     fn published(self, outcome: TerminalOutcome) -> TerminalOutcome {
+        use crate::run_sessions::DormantEnd;
         match self {
-            Self::KeepOperatorStop | Self::Dormant(_) => TerminalOutcome::Cancelled,
+            Self::KeepOperatorStop(kept) => kept,
+            Self::Dormant(DormantEnd::Stopped) => TerminalOutcome::Stopped,
+            Self::Dormant(DormantEnd::Interrupted) => TerminalOutcome::Interrupted,
             Self::KeepObservedFailure => TerminalOutcome::Failed,
             Self::Outcome => outcome,
         }
@@ -1655,7 +1664,7 @@ impl RowSettlement {
         outcome: TerminalOutcome,
     ) {
         match self {
-            Self::KeepOperatorStop | Self::KeepObservedFailure => {
+            Self::KeepOperatorStop(_) | Self::KeepObservedFailure => {
                 // The row keeps its status; the launch's Git end is still
                 // this handle's to record (`specs/CLI/session.md` § "Launch
                 // wait").
@@ -2100,6 +2109,7 @@ impl LaunchSettlement {
                 report_store: self.report_store.as_deref(),
                 report_path: self.report_path.as_deref(),
                 recorded,
+                crash: self.recorder_status.is_crash(),
             },
         )
         .await;
@@ -2180,6 +2190,13 @@ struct TerminalDetail<'a> {
     /// (`specs/Session-Activity-States.md` § A stop or a lost execution does
     /// not end a session), or a crash read as the launch's observed failure.
     recorded: RecordedEnd,
+    /// Whether the launch's recorder read a crash (`interrupted` from a bare
+    /// non-zero exit code, `RecorderTerminalStatus::is_crash`). Only a
+    /// crash's `interrupted` names its cause in `session.finished`; one from
+    /// a `SIGTERM`, a `SIGHUP` or a lost recorder quotes no cause, because
+    /// the error its signalled tree ended with is not one
+    /// (`specs/Sub-Session-Reporting.md`, "The cause of a failure is named").
+    crash: bool,
 }
 
 /// Write a detached launch's terminal state everywhere a caller reads it: the
@@ -2242,6 +2259,13 @@ async fn publish_terminal_state(
                 finished.with_cause(detail.failure)
             }
         };
+    // An interrupted run names its cause only when it crashed: a lost
+    // execution's error is the one its signalled tree ended with.
+    let finished = if outcome == TerminalOutcome::Interrupted && !detail.crash {
+        finished.with_cause(None)
+    } else {
+        finished
+    };
     // `sessions` is `Some` exactly when this launch opened the session database
     // and ran its registration, so it is the honest answer to "does this run
     // have a registration to publish to". A launch that could not open the
@@ -4127,35 +4151,60 @@ mod tests {
                 false,
                 None,
                 "interrupted",
-                TerminalOutcome::Cancelled,
+                TerminalOutcome::Interrupted,
             ),
             (
                 Recorded::Stopped,
                 true,
                 None,
                 "stopped",
-                TerminalOutcome::Cancelled,
+                TerminalOutcome::Stopped,
             ),
             (
                 Recorded::Lost,
                 true,
                 None,
                 "interrupted",
-                TerminalOutcome::Cancelled,
+                TerminalOutcome::Interrupted,
             ),
             (
                 Recorded::Crash,
                 true,
                 Some("stopping"),
                 "stopped",
-                TerminalOutcome::Cancelled,
+                TerminalOutcome::Stopped,
             ),
             (
                 Recorded::Lost,
                 true,
                 Some("stopping"),
                 "stopped",
+                TerminalOutcome::Stopped,
+            ),
+            // NI-M7 (3): a kept operator's end is published as the row holds
+            // it, a cancellation as `cancelled` (not resumable) and a stop as
+            // `stopped`, whatever the recorder said.
+            (
+                Recorded::Crash,
+                false,
+                Some("cancelled"),
+                "cancelled",
                 TerminalOutcome::Cancelled,
+            ),
+            (
+                Recorded::Lost,
+                false,
+                Some("stopped"),
+                "stopped",
+                TerminalOutcome::Stopped,
+            ),
+            // A lost execution's `interrupted` quotes no cause.
+            (
+                Recorded::Lost,
+                false,
+                None,
+                "interrupted",
+                TerminalOutcome::Interrupted,
             ),
         ];
         let mut sessions_ids = Vec::new();
@@ -4256,10 +4305,23 @@ mod tests {
                 summary.contains(&format!("{session_id} {published}")),
                 "session.finished says {published}: {summary}"
             );
+            // A failure names its cause, and so does a crash's `interrupted`
+            // (NI-M7 (3), a usage limit's reset time); a lost execution's,
+            // a stop's and a cancellation's do not.
+            let crashed =
+                published == TerminalOutcome::Interrupted && matches!(recorded, Recorded::Crash);
             assert_eq!(
                 summary.contains(ERROR),
-                published == TerminalOutcome::Failed,
-                "only a failure names its cause: {summary}"
+                published == TerminalOutcome::Failed || crashed,
+                "only a failure or a crash names its cause: {summary}"
+            );
+            assert_eq!(
+                summary.contains("ah session resume"),
+                matches!(
+                    published,
+                    TerminalOutcome::Stopped | TerminalOutcome::Interrupted
+                ),
+                "a dormant end says it can be resumed: {summary}"
             );
         }
     }
@@ -4615,6 +4677,7 @@ mod tests {
                         conclusion_truncated: false,
                         background_terminated: false,
                         recorded: RecordedEnd::Outcome,
+                        crash: false,
                     },
                 )
                 .await;
