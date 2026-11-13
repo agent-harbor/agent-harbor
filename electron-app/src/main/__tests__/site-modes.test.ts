@@ -12,12 +12,16 @@
  */
 
 import { test, expect } from '@playwright/test';
-import { readFileSync } from 'fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import { fileURLToPath } from 'url';
 import {
   describeSiteModeRefusal,
   isUnrestrictedSitePolicy,
+  loadProfileSitePolicy,
   normalizedUrlHost,
+  parseSiteModesConfig,
   parseSitePolicy,
   siteModeForUrl,
   siteModePermitsMethod,
@@ -30,6 +34,7 @@ interface Vectors {
   cases: { policy: string; url: string; mode: string | null; site: string | null }[];
   requests: { policy: string; url: string; method: string; allowed: boolean }[];
   invalid_wire: { policy: unknown; error_contains: string }[];
+  invalid_configs: { config: unknown; error_contains: string }[];
 }
 
 const vectors = JSON.parse(
@@ -82,7 +87,79 @@ test.describe('site modes: shared vectors', () => {
   });
 });
 
+test.describe('site modes: the operator configuration', () => {
+  // The host reads metadata.json itself (loadProfileSitePolicy), so it
+  // parses the operator's spellings exactly as the Rust parser does.
+  test('every config normalizes to the same form as in Rust', () => {
+    for (const [name, entry] of Object.entries(vectors.policies)) {
+      expect(parseSiteModesConfig(entry.config), name).toEqual(entry.normalized);
+    }
+  });
+
+  test('every invalid config is rejected with the same reason as in Rust', () => {
+    expect(vectors.invalid_configs.length).toBeGreaterThan(10);
+    for (const c of vectors.invalid_configs) {
+      let message = '';
+      try {
+        parseSiteModesConfig(c.config);
+      } catch (error) {
+        expect(error, JSON.stringify(c.config)).toBeInstanceOf(SitePolicyError);
+        message = (error as Error).message;
+      }
+      expect(message, JSON.stringify(c.config)).toContain(c.error_contains);
+    }
+  });
+
+  test('a profile policy is read from metadata.json and fails closed', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'site-modes-profile-'));
+    try {
+      const metadata = join(dir, 'metadata.json');
+      expect(loadProfileSitePolicy(dir)).toBeUndefined();
+      writeFileSync(metadata, JSON.stringify({ profileName: 'p' }));
+      expect(loadProfileSitePolicy(dir)).toBeUndefined();
+      writeFileSync(
+        metadata,
+        JSON.stringify({ siteModes: { sites: [{ site: 'shop.example', mode: 'agent' }] } }),
+      );
+      expect(loadProfileSitePolicy(dir)).toBeUndefined();
+      writeFileSync(
+        metadata,
+        JSON.stringify({
+          siteModes: { sites: [{ site: 'Operator.Localhost.', mode: 'operator-only' }] },
+        }),
+      );
+      expect(loadProfileSitePolicy(dir)).toEqual({
+        default: 'agent',
+        sites: [{ site: 'operator.localhost', mode: 'operator-only' }],
+      });
+      for (const [text, needle] of [
+        [
+          JSON.stringify({ siteModes: { sites: [{ site: 'a.example', mode: 'operator_only' }] } }),
+          'siteModes.sites[0].mode',
+        ],
+        [JSON.stringify({ siteModes: null }), 'siteModes must be an object'],
+        ['{not json', 'is not valid JSON'],
+        ['[]', 'is not a JSON object'],
+      ]) {
+        writeFileSync(metadata, text);
+        expect(() => loadProfileSitePolicy(dir), text).toThrow(SitePolicyError);
+        expect(() => loadProfileSitePolicy(dir), text).toThrow(needle);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 test.describe('site modes: host behaviour', () => {
+  test('a read-only site refuses WebSockets; an agent site allows them', () => {
+    const refusal = siteModeRefusal(policy('mixed'), 'wss://shop.example/live', 'GET');
+    expect(refusal).toMatchObject({ mode: 'read-only', site: 'shop.example', method: 'GET' });
+    expect(describeSiteModeRefusal(refusal!)).toContain('a WebSocket can write');
+    expect(siteModeRefusal(policy('mixed'), 'wss://forum.shop.example/live', 'GET')).toBeNull();
+    expect(siteModeRefusal(policy('mixed'), 'ws://other.example/live', 'GET')).toBeNull();
+  });
+
   test('no policy refuses nothing', () => {
     expect(siteModeRefusal(undefined, 'https://shop.example/', 'POST')).toBeNull();
   });

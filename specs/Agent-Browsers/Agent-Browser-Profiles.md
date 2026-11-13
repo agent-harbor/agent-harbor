@@ -230,11 +230,11 @@ it and never rewrites it.
 
 Modes:
 
-| Mode            | An agent may…                                                                                                                                                                                                                                                                                                                       |
-| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `agent`         | use the site fully, within the session's capabilities.                                                                                                                                                                                                                                                                              |
-| `read-only`     | send only requests whose method is safe in the sense of [RFC 9110 §9.2.1](https://www.rfc-editor.org/rfc/rfc9110#section-9.2.1) (`GET`, `HEAD`, `OPTIONS`, `TRACE`): open pages, follow links, search with a form submitted by `GET`, fetch. A `POST` form, a `POST`/`PUT`/`PATCH`/`DELETE` fetch or XHR, and a beacon are refused. |
-| `operator-only` | send no request to the site at all (agents only read alert mail about it).                                                                                                                                                                                                                                                          |
+| Mode            | An agent may…                                                                                                                                                                                                                                                                                                                                                                                            |
+| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `agent`         | use the site fully, within the session's capabilities.                                                                                                                                                                                                                                                                                                                                                   |
+| `read-only`     | send only requests whose method is safe in the sense of [RFC 9110 §9.2.1](https://www.rfc-editor.org/rfc/rfc9110#section-9.2.1) (`GET`, `HEAD`, `OPTIONS`, `TRACE`): open pages, follow links, search with a form submitted by `GET`, fetch. A `POST` form, a `POST`/`PUT`/`PATCH`/`DELETE` fetch or XHR, a beacon and a WebSocket (`ws:`/`wss:`, which can write over its `GET` handshake) are refused. |
+| `operator-only` | send no request to the site at all (agents only read alert mail about it).                                                                                                                                                                                                                                                                                                                               |
 
 Fields:
 
@@ -280,16 +280,20 @@ A mode is decided by the request's destination host, not by the page that
 sends it: a page on an `agent` site cannot `POST` to a `read-only` site or
 load anything from an `operator-only` one.
 
-`siteModes` is validated strictly, and the commands that enforce it fail
-closed: `ah browser` refuses to drive a profile whose `siteModes` is malformed
-(an unknown mode, a URL in `site`, a duplicate), and reports which entry is
-wrong. The rest of the metadata stays readable, so a typo there does not break
+The modes bind every agent-driven use of the profile (`ah browser`, `ah ask`,
+the chat-history backfill, the sign-in checks, the forwarding-setup window),
+not the person's own use of it; which paths are which is listed in
+[Browser-Command.md § Site modes](../Browser-Automation/Browser-Command.md#site-modes).
+`siteModes` is validated strictly, and every agent-driven path fails closed:
+it refuses to drive a profile whose `siteModes` is malformed (an unknown mode,
+a URL in `site`, a duplicate), and reports which entry is wrong. The rest of the metadata stays readable, so a typo there does not break
 commands that never drive a page. Enforcement is described in
 [Browser-Command.md § Site modes](../Browser-Automation/Browser-Command.md#site-modes).
 The grammar has one owner on each side, `crates/agent-browser-profiles/src/site_modes.rs`
-(parsing, normalization) and `electron-app/src/main/browser-automation/site-modes.ts`
-(enforcement), which share the test vectors in
-`tests/fixtures/browser-site-modes/vectors.json`.
+(the CLI's parsing and checks) and `electron-app/src/main/browser-automation/site-modes.ts`
+(the automation host, which reads `metadata.json` itself and enforces it),
+which share the test vectors in `tests/fixtures/browser-site-modes/vectors.json`
+for parsing, normalization, matching and request decisions.
 
 ### Environment Variables
 

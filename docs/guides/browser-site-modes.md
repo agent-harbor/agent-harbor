@@ -1,9 +1,12 @@
 # Setting per-site modes on a browser profile
 
-An agent that drives a browser profile with `ah browser` can be told, site by
-site, how far it may go: use the site fully, only read it, or stay away from
-it altogether. You set this once, in the profile's `metadata.json`, and every
-`ah browser` command that uses the profile enforces it.
+An agent that drives a browser profile can be told, site by site, how far it
+may go: use the site fully, only read it, or stay away from it altogether.
+You set this once, in the profile's `metadata.json`, and every agent-driven
+use of the profile enforces it: `ah browser`, `ah ask`, `ah threads`, the
+chat-history backfill, the sign-in checks and the forwarding-setup window.
+Your own use of the profile is not restricted: `operator-only` means you may
+use the site and an agent may not.
 
 For the format's full definition and matching rules, see
 [`specs/Agent-Browsers/Agent-Browser-Profiles.md` § Site modes](../../specs/Agent-Browsers/Agent-Browser-Profiles.md#site-modes).
@@ -12,11 +15,11 @@ For how `ah browser` enforces it, see
 
 ## The three modes
 
-| Mode            | What an agent may do                                                                                    |
-| --------------- | ------------------------------------------------------------------------------------------------------- |
-| `agent`         | Everything (the default for a site you do not list).                                                    |
-| `read-only`     | Open pages, follow links, search with a `GET` form, fetch. No `POST` forms, no state-changing requests. |
-| `operator-only` | Nothing: no page, no request. Use it for a site whose terms forbid agents.                              |
+| Mode            | What an agent may do                                                                                                   |
+| --------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `agent`         | Everything (the default for a site you do not list).                                                                   |
+| `read-only`     | Open pages, follow links, search with a `GET` form, fetch. No `POST` forms, no state-changing requests, no WebSockets. |
+| `operator-only` | Nothing: no page, no request. Use it for a site whose terms forbid agents.                                             |
 
 ## Setting them
 
@@ -87,10 +90,22 @@ ah browser eval --profile purchasing --url https://auction.example.net/ --js doc
 }
 ```
 
+Commands other than `ah browser` report the same refusal in their error, as
+a message starting `SITE_MODE_REFUSED:`.
+
+## Which uses are bound
+
+| Use                                                                                     | Bound?                                                                                                           |
+| --------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `ah browser`, `ah ask`, `ah threads`, the chat-history backfill, sign-in checks         | Yes: every request is checked in the app's browser.                                                              |
+| `ah ask --browser chromium`, the browser voice turn                                     | Yes: they run a separate Chromium that cannot check requests, so they refuse a profile that restricts any site.  |
+| The forwarding-setup window (`--browser-profile`)                                       | Yes: the mail provider's settings (and dialog) sites it works on must be `agent` sites, or setup will not start. |
+| The sign-in window you complete yourself (a login request), `ah browser-profiles login` | No: you drive it.                                                                                                |
+
 ## When the block has a mistake
 
-`ah browser` will not drive a profile whose `siteModes` it cannot read, so a
-typo never lifts a restriction. The error names the entry:
+No agent-driven command will drive a profile whose `siteModes` it cannot
+read, so a typo never lifts a restriction. The error names the entry:
 
 ```text
 browser profile 'purchasing' has an invalid siteModes block in …/metadata.json:
@@ -104,11 +119,11 @@ modes as `ah browser` reads them (or the error).
 ## Limits
 
 - The modes are enforced by the Agent Harbor app's browser (the Electron
-  automation host). The `AH_BROWSER_SCRIPT_BACKEND=local|playwright` test
+  automation host), which reads them from `metadata.json` itself each time
+  it opens the profile. The `AH_BROWSER_SCRIPT_BACKEND=local|playwright` test
   backends refuse a profile that restricts any site rather than ignore the
-  modes, and an older app that does not enforce them is refused too.
+  modes, and `ah browser` refuses an older app that does not enforce them.
 - `ah browser run-script --os linux` runs inside a guest VM with the guest's
   own profiles; the modes of the host profile do not travel with it.
-- Today only `ah browser` enforces the modes. Other commands that open the
-  same profile for their own fixed sites (`ah ask`, the chat-history
-  backfill) do not consult them.
+- In the forwarding-setup window you also sign in yourself; the pages you
+  reach there are yours and are not restricted.
