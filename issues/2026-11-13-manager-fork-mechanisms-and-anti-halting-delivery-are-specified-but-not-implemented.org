@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: in-progress (nixos-ci-bare-001:fix-manager-fork-mechanisms-and-anti-halting)
+  :status: open
   :recorded: 2026-11-13
   :observed_in: agent-harbor @ c019e4cba (agents)
   :area: specs/Manager-Agent.md (FM-AREQ32, FM-AREQ33, How a Manager Session Is Made); specs/Active-Proxy.md (Journal-feed turns); specs/Persistent-Agents.md (How a fork is made, item 3); specs/Agent-Anti-Halting.md (AAH-AREQ2, AAH-AREQ3); specs/Unified-Capture-Path.md (UCP-AREQ1); crates/llm-api-proxy; crates/ah-agents/src/agent_fork; crates/ah-rest-server/src/manager_session.rs; crates/ah-command-trace-server/src/anti_halting
