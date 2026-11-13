@@ -2839,6 +2839,50 @@ jobs:
             --artifact-dir dist
 
   # --------------------------------------------------------------------------
+  # Public channels gate (PKG-AREQ3, specs/Packaging.md, "Release gate and
+  # daily check")
+  #
+  # The last job: the release is not finished until every public channel
+  # serves it. It probes the channels (scripts/check-public-channels.sh)
+  # until they do, for about 25 to 30 minutes at most, and fails the run
+  # naming the channel that does not. The work is the reusable workflow
+  # public-channels-gate.yml, which owns the job's runner and its
+  # `timeout-minutes` (a job that calls a reusable workflow cannot set one
+  # here) and declares no concurrency group.
+  #
+  # Adding a publishing job: put it in `needs` below, so the gate waits for it
+  # and a channel that job should have updated is judged only afterwards (the
+  # nixpkgs bump job is the next one). The pinning test is
+  # tests/public-channels-workflow-contract-test.
+  #
+  # `!cancelled()` and not `always()`: the gate runs when a publishing job
+  # failed or was skipped, because a channel left behind by it must fail the
+  # run and be named; but a cancelled run stays cancelled, the gate never
+  # runs after a cancellation (so it cannot be what keeps a cancelled release
+  # alive). It is skipped for a dry run, which publishes nothing. With
+  # `republish_tag` it runs for that tag: the republish refreshes channels and
+  # this checks them; it creates no tag and no release.
+  # --------------------------------------------------------------------------
+  public-channels-gate:
+    name: Public channels serve the release
+    needs:
+      [
+        publish,
+        build-and-upload-repos,
+        stage-homebrew-tap-release-assets,
+        generate-install-script,
+        create-docker-manifest,
+      ]
+    if: >-
+      ${{ !cancelled() && !inputs.dry_run
+      && (inputs.republish_tag != '' || startsWith(github.ref, 'refs/tags/v')) }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/public-channels-gate.yml
+    with:
+      tag: ${{ inputs.republish_tag || github.ref_name }}
+
+  # --------------------------------------------------------------------------
   # Dry-Run Summary (M5)
   #
   # When the workflow is triggered via workflow_dispatch with dry_run=true,

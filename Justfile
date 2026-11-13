@@ -4756,6 +4756,21 @@ test-ci-reclaim-nix-store:
 test-check-public-channels:
     @"{{root-dir}}/tests/check-public-channels-test"
 
+# Validate the release gate's retrying probe loop (lagging, converging,
+# unreadable, bounded retries) against recorded channel responses.
+test-public-channels-gate:
+    @"{{root-dir}}/tests/public-channels-gate-test"
+
+# Validate the daily check's issue handling (open, no-op, update, close, no
+# duplicates, gh failures) against a recording fake `gh`.
+test-sync-public-channels-issue:
+    @"{{root-dir}}/tests/sync-public-channels-issue-test"
+
+# Validate the structure of the release gate job, the reusable gate workflow
+# and the daily check workflow (needs, timeout, concurrency, if, permissions).
+test-public-channels-workflow-contract:
+    @bash "{{root-dir}}/tests/public-channels-workflow-contract-test"
+
 # Report the version each public release channel serves (default: latest tag).
 # Probes the live channels anonymously; exits non-zero if any lags or is unreadable.
 [positional-arguments]

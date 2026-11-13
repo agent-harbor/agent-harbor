@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# cspell:words splitlines lstrip rclone
+
+# Structure contract of the release gate and the daily check (PKG-AREQ3,
+# specs/Packaging.md, "Release gate and daily check"), by reading the real
+# workflow files (the repository's style for release.yml; there is no YAML
+# parser in the CI dev shell's Python, so the reads are textual and anchored).
+#
+#   release.yml  the last job `public-channels-gate` calls the reusable gate,
+#                waits for EVERY publishing job, runs after a failed or skipped
+#                publishing job but never after a cancellation, is skipped for
+#                a dry run, runs for a republish_tag, holds no concurrency
+#                group, and nothing waits for it (so it cannot hold up or
+#                cancel a publish job); release.yml cannot be told to use
+#                fixtures.
+#   gate         the reusable workflow has its own timeout-minutes, no
+#                concurrency group, read-only permissions, takes fixtures only
+#                from its own workflow_dispatch, and reaches the shell through
+#                env only.
+#   daily        a cron schedule and a manual trigger, issues: write on its one
+#                job only, env-only inputs, the issue script.
+#
+# No mock: the workflow files are the real ones.
+
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log_file="$(mktemp "${log_dir}/public-channels-workflow-contract.XXXXXX.log")"
+
+if ! python3 -I - "$root" >"$log_file" 2>&1 <<'PY'; then
+import re
+import sys
+
+root = sys.argv[1]
+checks = 0
+
+
+def read(path):
+    with open(f"{root}/{path}", encoding="utf-8") as f:
+        return f.read()
+
+
+def code(text):
+    """The text without comment lines."""
+    return "\n".join(l for l in text.splitlines() if not l.lstrip().startswith("#"))
+
+
+def check(cond, msg):
+    global checks
+    checks += 1
+    assert cond, msg
+
+
+def jobs_of(text):
+    body = text[re.search(r"^jobs:$", text, re.M).end():]
+    parts = re.split(r"^  ([a-z0-9-]+):$", body, flags=re.M)
+    return dict(zip(parts[1::2], parts[2::2]))
+
+
+def header(job_text):
+    return job_text.split("\n    steps:")[0] + "\n"
+
+
+def key(h, k):
+    m = re.search(r"^    " + k + r":(.*?)(?=^    [a-z-]+:|\Z)", h, re.M | re.S)
+    return m.group(1) if m else ""
+
+
+release = read(".github/workflows/release.yml")
+gate_wf = read(".github/workflows/public-channels-gate.yml")
+daily = read(".github/workflows/public-channels-daily.yml")
+rjobs = jobs_of(release)
+
+# ---- release.yml: the gate job ------------------------------------------------
+check("public-channels-gate" in rjobs, "release.yml has no public-channels-gate job")
+g = header(rjobs["public-channels-gate"])
+gc = code(g)
+check("uses: ./.github/workflows/public-channels-gate.yml" in gc, "the gate job must call the reusable gate workflow")
+check("tag: ${{ inputs.republish_tag || github.ref_name }}" in gc, "the gate must check the republished tag, else the pushed tag")
+check("fixtures" not in code(release).lower(), "release.yml must not be able to name fixtures")
+check(not re.search(r"^    (concurrency|timeout-minutes|runs-on):", g, re.M),
+      "a caller job holds no concurrency group (and cannot hold a timeout or runner)")
+check(re.search(r"^    permissions:\n      contents: read\n", g, re.M), "the gate job is read-only")
+check("write" not in gc, "the gate job has no write permission")
+
+# It waits for every publishing job: the four that publish, found by what they
+# do, plus the docker manifest.
+PUBLISHING_TOKENS = ("rclone", "wrangler", "just upload-repos", "gh release create", "gh release upload", "-cloudflare.sh",
+                     "HOMEBREW_TAP", "docker manifest")
+publishing = sorted(n for n, b in rjobs.items() if n != "public-channels-gate"
+                    and any(t in code(b) for t in PUBLISHING_TOKENS))
+check(len(publishing) >= 5, f"expected at least five publishing jobs, found {publishing}")
+needs = re.findall(r"[a-z0-9-]+", key(g, "needs"))
+for n in publishing:
+    check(n in needs, f"the gate must need the publishing job {n} (needs: {needs}); add it to `needs` of public-channels-gate")
+check("publish" in needs, "the gate must need `publish`")
+check("public-channels-gate" not in needs and len(needs) == len(set(needs)), "needs is a plain set of other jobs")
+
+# always()-correct: runs after failure or skip, never after a cancellation.
+cond = key(g, "if")
+check("!cancelled()" in cond, "the gate must use !cancelled(), so a cancelled run stays cancelled")
+check("always()" not in cond, "always() would run the gate after a cancellation")
+check("!inputs.dry_run" in cond, "a dry run publishes nothing: the gate must be skipped")
+check("inputs.republish_tag != ''" in cond and "startsWith(github.ref, 'refs/tags/v')" in cond,
+      "the gate runs for a republish_tag or a release tag, and for nothing else")
+check("success()" not in cond and ".result" not in cond,
+      "the gate must not require any upstream result to be success: a failed publishing job must make it fail, not skip it")
+
+# Nothing waits for the gate and nothing is cancelled because of it.
+for n, b in rjobs.items():
+    if n != "public-channels-gate":
+        check("public-channels-gate" not in header(b), f"{n} must not depend on the gate")
+check(re.search(r"^concurrency:\n  group: release-.*\n  # [^\n]*\n  cancel-in-progress: true", release, re.M),
+      "release.yml's own concurrency (cancel stale runs of a ref) is untouched")
+
+# A republish adds the gate, and still creates no tag or release (the job
+# graph under republish_tag is derived in tests/release-linux-repo-packages-test).
+check("inputs.republish_tag == ''" in key(header(rjobs["publish"]), "if"), "publish must stay closed to a republish")
+
+# ---- the reusable gate -----------------------------------------------------------
+gjobs = jobs_of(gate_wf)
+check(list(gjobs) == ["public-channels-gate"], f"the gate workflow has one job, got {list(gjobs)}")
+gh_ = header(gjobs["public-channels-gate"])
+check(not re.search(r"^concurrency:", gate_wf, re.M) and not re.search(r"^    concurrency:", gh_, re.M),
+      "the gate must hold no concurrency group (it would be shared with the caller's)")
+m = re.search(r"^    timeout-minutes: (\d+)$", gh_, re.M)
+check(m and 30 <= int(m.group(1)) <= 60, "the gate job needs its own timeout-minutes, above the retry budget and below an hour")
+check(re.search(r"^permissions:\n  contents: read\n", gate_wf, re.M) and re.search(r"^    permissions:\n      contents: read\n", gh_, re.M),
+      "the gate is read-only at both levels")
+check("write" not in code(gate_wf).replace("workflow_dispatch", ""), "the gate has no write permission")
+on = gate_wf[re.search(r"^on:$", gate_wf, re.M).start():re.search(r"^permissions:$", gate_wf, re.M).start()]
+call_part, dispatch_part = on.split("  workflow_dispatch:")
+check("workflow_call:" in call_part and "tag:" in call_part, "the gate is callable with a tag")
+check("fixtures_dir" not in call_part, "fixtures_dir must not be a workflow_call input")
+check("fixtures_dir:" in dispatch_part and "tag:" in dispatch_part, "the dispatch run takes a tag and a fixtures_dir")
+run = re.search(r"        run: \|\n((?:          [^\n]*\n|\n)+)", gate_wf).group(1)
+check("${{" not in run, "inputs must reach the shell through env, not interpolation")
+check('== /*' in run and "*..*" in run, "fixtures_dir is confined to the checkout")
+check("scripts/wait-for-public-channels.sh" in run, "the gate runs the retrying probe script")
+check("CHANNEL_FIXTURES_DIR" in run and "GATE_FIXTURES_DIR" in run, "the dry run feeds the probe fixtures")
+check(re.search(r"\^v\[0-9\]\+", run), "the tag is validated")
+
+# ---- CI runs the tests of the gate -------------------------------------------------
+ci = read(".github/workflows/ci.yml")
+for recipe in ("test-check-public-channels", "test-public-channels-gate", "test-sync-public-channels-issue",
+               "test-public-channels-workflow-contract"):
+    check(re.search(r"^\s+run: just " + recipe + r"$", ci, re.M), f"ci.yml must run `just {recipe}`")
+
+# ---- the daily check -----------------------------------------------------------------
+m = re.search(r"^  schedule:\n(?:    #[^\n]*\n)*    - cron: '([^']+)'", daily, re.M)
+check(m and len(m.group(1).split()) == 5, "the daily check needs a five-field cron")
+check(m.group(1).split()[2:] == ["*", "*", "*"], "the cron runs every day")
+check(re.search(r"^  workflow_dispatch:", daily, re.M), "the daily check can be run by hand")
+check(re.search(r"^permissions:\n  contents: read\n", daily, re.M), "read-only by default")
+djobs = jobs_of(daily)
+check(list(djobs) == ["check"], "one job")
+dh = header(djobs["check"])
+check(re.search(r"^    permissions:\n      contents: read\n      issues: write\n", dh, re.M), "issues: write on the job, nothing broader")
+check(len(re.findall(r"write", code(daily))) == 1, "exactly one write permission in the daily workflow")
+check(re.search(r"^    timeout-minutes: \d+$", dh, re.M), "the daily job has a timeout")
+check(re.search(r"^concurrency:\n  group: public-channels-daily\n  cancel-in-progress: false", daily, re.M),
+      "runs are serialised, never cancelled midway through an issue update")
+check("scripts/sync-public-channels-issue.sh" in daily and "scripts/wait-for-public-channels.sh" in daily,
+      "the daily check uses the shared probe loop and the issue script")
+check("GH_TOKEN: ${{ github.token }}" in daily, "the issue script runs with the job token")
+for run_block in re.findall(r"        run: \|\n((?:          [^\n]*\n|\n)+)", daily):
+    check("${{" not in run_block, "inputs and outputs must reach the shell through env, not interpolation")
+check("fixtures" not in code(daily).lower(), "the daily check always reads the live channels")
+
+print(f"{checks} checks")
+PY
+  printf 'public-channels workflow contract failed; log: %s\n' "$log_file" >&2
+  tail -n 5 "$log_file" >&2
+  exit 1
+fi
+
+printf 'ok: public-channels workflow contract (%s)\n' "$(tail -n 1 "$log_file")"
