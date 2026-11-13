@@ -45,6 +45,7 @@
 //! the parent's prefix.
 
 pub mod acp_host;
+pub mod agy;
 pub mod codex_app_server;
 pub mod jsonrpc;
 pub mod matrix;

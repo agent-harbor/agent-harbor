@@ -900,8 +900,9 @@ impl LlmApiCallData {
 /// event_tx.send(event_data)?;
 /// ```
 pub struct NotificationSocketServer {
-    /// Cross-platform IPC listener for accepting client connections.
-    listener: ah_ipc::IpcListener,
+    /// Cross-platform IPC listener for accepting client connections. `None`
+    /// for a server that delivers only to a sink ([`Self::sink_only`]).
+    listener: Option<ah_ipc::IpcListener>,
     /// Broadcast channel for publishing events to all connection handlers
     event_tx: broadcast::Sender<ExpectedEventRequest>,
     /// Shutdown flag for graceful termination
@@ -917,11 +918,13 @@ pub struct NotificationSocketServer {
     /// Where a connected recorder's [`ExpectedEventResponse::TurnContext`]
     /// frames land ([`Self::set_recorder_turn`]).
     recorder_turn: crate::otel::RecorderTurn,
-    /// Path to the socket file (for Unix cleanup)
+    /// Path to the socket file (for Unix cleanup); `None` when nothing was
+    /// bound.
     #[cfg(unix)]
-    socket_path: std::path::PathBuf,
-    /// The endpoint this server binds, for [`reads_usage_timing`].
-    endpoint: std::path::PathBuf,
+    socket_path: Option<std::path::PathBuf>,
+    /// The endpoint this server binds, for [`reads_usage_timing`]; `None`
+    /// when nothing was bound.
+    endpoint: Option<std::path::PathBuf>,
     /// The value of [`NOTIFICATION_USAGE_TIMING_ENV`] when the server was
     /// bound: the endpoints whose readers read
     /// [`ExpectedEventRequest::LlmUsageTiming`].
@@ -964,24 +967,47 @@ impl NotificationSocketServer {
         }
 
         let listener = ah_ipc::IpcListener::bind(socket_path)?;
-        // 256 channel capacity provides good buffer for bursty tool calls
-        let (event_tx, _) = broadcast::channel::<ExpectedEventRequest>(256);
-        let shutdown = Arc::new(AtomicBool::new(false));
 
         info!("Notification socket server bound to {:?}", socket_path);
 
-        Ok(Self {
+        Ok(Self::with_listener(Some(listener), Some(socket_path)))
+    }
+
+    /// A server that binds no socket: it delivers its notifications only over
+    /// the connections it makes itself ([`Self::attach_outbound`]).
+    ///
+    /// For a capture the macOS default sandbox runs: Seatbelt refuses the
+    /// sandboxed process every `bind(2)` (its profile denies `network-bind`),
+    /// and allowing it would let a sandboxed process put a listener where an
+    /// unsandboxed client connects. Such a capture only connects out, to the
+    /// recorder's sink (`specs/LLM-Request-Capture.md` § "The notification
+    /// sink", LRC-AREQ6).
+    pub fn sink_only() -> Self {
+        info!("Notification socket server created without a listener (sink delivery only)");
+        Self::with_listener(None, None)
+    }
+
+    fn with_listener(listener: Option<ah_ipc::IpcListener>, socket_path: Option<&Path>) -> Self {
+        // 256 channel capacity provides good buffer for bursty tool calls
+        let (event_tx, _) = broadcast::channel::<ExpectedEventRequest>(256);
+        Self {
             listener,
             event_tx,
-            shutdown,
+            shutdown: Arc::new(AtomicBool::new(false)),
             client_tracker: TaskTracker::new(),
             greeting: None,
             recorder_turn: crate::otel::RecorderTurn::default(),
             #[cfg(unix)]
-            socket_path: socket_path.to_path_buf(),
-            endpoint: socket_path.to_path_buf(),
+            socket_path: socket_path.map(Path::to_path_buf),
+            endpoint: socket_path.map(Path::to_path_buf),
             usage_timing_readers: std::env::var_os(NOTIFICATION_USAGE_TIMING_ENV),
-        })
+        }
+    }
+
+    /// Whether this server bound a listener of its own (it did unless it
+    /// was made with [`Self::sink_only`]).
+    pub fn has_listener(&self) -> bool {
+        self.listener.is_some()
     }
 
     /// Replace the declaration read from [`NOTIFICATION_USAGE_TIMING_ENV`]
@@ -1104,6 +1130,17 @@ impl NotificationSocketServer {
     ///
     /// Returns an error if the listener encounters an unrecoverable error.
     pub async fn run(mut self) -> Result<(), io::Error> {
+        // A sink-only server has nothing to accept: its one connection was
+        // made by `attach_outbound` and is tracked by `client_tracker`. It
+        // only waits for the shutdown flag, so callers drive both kinds the
+        // same way.
+        let Some(mut listener) = self.listener.take() else {
+            while !self.shutdown.load(Ordering::Relaxed) {
+                tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+            }
+            info!("Notification socket server (sink only) shut down");
+            return Ok(());
+        };
         info!("Notification socket server starting accept loop");
 
         loop {
@@ -1112,7 +1149,7 @@ impl NotificationSocketServer {
             }
 
             tokio::select! {
-                accept_result = self.listener.accept() => {
+                accept_result = listener.accept() => {
                     match accept_result {
                         Ok(stream) => {
                             debug!("Notification socket accepted new connection");
@@ -1122,7 +1159,7 @@ impl NotificationSocketServer {
                             let turn = self.recorder_turn.clone();
                             let usage_timing = reads_usage_timing(
                                 self.usage_timing_readers.as_deref(),
-                                &self.endpoint,
+                                self.endpoint.as_deref().unwrap_or(Path::new("")),
                             );
 
                             self.client_tracker.spawn(async move {
@@ -1149,7 +1186,9 @@ impl NotificationSocketServer {
 
         // Cleanup Unix socket file.
         #[cfg(unix)]
-        let _ = std::fs::remove_file(&self.socket_path);
+        if let Some(socket_path) = &self.socket_path {
+            let _ = std::fs::remove_file(socket_path);
+        }
         info!("Notification socket server shut down");
 
         Ok(())
@@ -2268,6 +2307,61 @@ mod tests {
             received.push(ExpectedEventRequest::from_ssz_bytes(&body).expect("decode a frame"));
         }
         assert_eq!(received, vec![call(b"first"), call(b"last")]);
+    }
+
+    /// A sink-only server binds nothing, delivers to the sink it attached to,
+    /// and its `run` ends on shutdown like a bound server's (LRC-AREQ6:
+    /// the capture the macOS default sandbox runs only connects out).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_sink_only_server_binds_nothing_and_delivers_to_its_sink() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sink_path = dir.path().join("sink.sock");
+        let mut sink = ah_ipc::IpcListener::bind(&sink_path).expect("bind the sink");
+        let server = NotificationSocketServer::sink_only();
+        assert!(!server.has_listener());
+        server
+            .attach_outbound(&sink_path, std::time::Duration::from_secs(5))
+            .await
+            .expect("attach to the sink");
+        let mut delivered = sink.accept().await.expect("the server connects to the sink");
+        let tx = server.event_sender();
+        let shutdown = server.shutdown_flag();
+        let tracker = server.client_tracker();
+        let run = tokio::spawn(server.run());
+        let call = ExpectedEventRequest::LlmApiCall(LlmApiCallData {
+            session_id: b"seatbelt".to_vec(),
+            model: b"only".to_vec(),
+            ..Default::default()
+        });
+        tx.send(call.clone()).expect("the sink is subscribed");
+        shutdown.store(true, Ordering::Relaxed);
+        tracker.close();
+        tokio::time::timeout(std::time::Duration::from_secs(5), tracker.wait())
+            .await
+            .expect("the sink handler drains and ends");
+        tokio::time::timeout(std::time::Duration::from_secs(5), run)
+            .await
+            .expect("run ends on shutdown")
+            .expect("run task")
+            .expect("run result");
+        let mut len = [0u8; 4];
+        delivered.read_exact(&mut len).await.expect("a frame");
+        let mut body = vec![0u8; u32::from_le_bytes(len) as usize];
+        delivered.read_exact(&mut body).await.expect("its body");
+        assert_eq!(
+            ExpectedEventRequest::from_ssz_bytes(&body).expect("decode"),
+            call
+        );
+        let entries: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("list")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![std::ffi::OsString::from("sink.sock")],
+            "nothing bound"
+        );
     }
 
     /// Attaching to a sink nobody bound fails once the budget is spent, so the

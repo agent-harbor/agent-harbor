@@ -583,6 +583,7 @@ pub async fn run_login_request_expiry_sweep_at(state: &AppState, now: String) ->
     let tenant = TenantContext::default();
     let store = LoginRequestStore::new(state.db.as_ref(), &tenant);
     let filter = LoginRequestFilter {
+        kind: None,
         task_id: None,
         session_id: None,
         provider: None,
@@ -607,6 +608,14 @@ pub async fn run_login_request_expiry_sweep_at(state: &AppState, now: String) ->
             continue;
         }
         let id_str = rec.id.0.to_string();
+        // An approval request or standing approval expires through its own
+        // path: audited, and (for a request) its parked session released.
+        if rec.kind != ah_local_db::RequestKind::Login {
+            if super::approvals::expire_record(state, &tenant, &rec).await.is_some() {
+                expired.push(id_str);
+            }
+            continue;
+        }
         match store.transition(rec.id, DbLoginStatus::Expired).await {
             Ok(_) => {
                 reap_login_surface(&id_str).await;
@@ -635,6 +644,13 @@ pub fn spawn_login_request_expiry_sweeper(state: AppState) -> tokio::task::JoinH
         loop {
             ticker.tick().await;
             let _ = run_login_request_expiry_sweep(&state).await;
+            // A granted step whose cancel window ran out runs on this tick too
+            // (a read of the request settles it sooner).
+            let _ = crate::handlers::approvals::run_granted_step_sweep_at(
+                &state,
+                chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+            )
+            .await;
         }
     })
 }
@@ -654,7 +670,7 @@ pub async fn post_login_surface_heartbeat(
     let id = parse_login_id(&login_id)?;
     let store = LoginRequestStore::new(state.db.as_ref(), &tenant_ctx);
     let record = store
-        .get(id)
+        .get_login(id)
         .await?
         .ok_or_else(|| ServerError::LoginNotFound(login_id.clone()))?;
 
@@ -708,16 +724,31 @@ async fn deliver_login_completion_to_session(state: &AppState, record: &LoginReq
         "Login to {} completed; the automation profile is authenticated. Retry the provider call.",
         record.provider
     );
+    deliver_system_message_to_session(state, &session_id, &message, &record.id.0.to_string()).await;
+}
 
+/// Deliver `message` into `session_id` through the unified
+/// [`Session::deliver`](ah_running_agent::Session::deliver) entry point with
+/// [`SessionDeliverer::System`](ah_running_agent::SessionDeliverer), resuming a
+/// session parked on a durable request (a login, an approval). `request_id`
+/// only names the request in the log. Best-effort: a session that is gone or a
+/// delivery that cannot reach a backend is logged and ignored, because the
+/// request's row stays authoritative for a requester that polls it.
+pub(crate) async fn deliver_system_message_to_session(
+    state: &AppState,
+    session_id: &str,
+    message: &str,
+    request_id: &str,
+) {
     // Resolve the session's authoritative persisted status to route push-vs-resume.
-    let status = match state.session_store.get_session(&session_id).await {
+    let status = match state.session_store.get_session(session_id).await {
         Ok(Some(internal)) => internal.session.status,
         Ok(None) => {
-            warn!(session_id = %session_id, "login-request session not found; skipping delivery");
+            warn!(session_id = %session_id, "request session not found; skipping delivery");
             return;
         }
         Err(err) => {
-            warn!(session_id = %session_id, error = %err, "failed to load login-request session for delivery");
+            warn!(session_id = %session_id, error = %err, "failed to load request session for delivery");
             return;
         }
     };
@@ -726,18 +757,18 @@ async fn deliver_login_completion_to_session(state: &AppState, record: &LoginReq
         state.session_store.clone(),
         state.task_controller.clone(),
         None,
-        &session_id,
+        session_id,
         status,
-        &message,
+        message,
         ah_running_agent::SessionDeliverer::System,
     )
     .await
     {
         warn!(
             session_id = %session_id,
-            login_id = %record.id.0,
+            request_id = %request_id,
             error = %err,
-            "failed to deliver login completion through Session::deliver"
+            "failed to deliver a request's outcome through Session::deliver"
         );
     }
 }
@@ -790,6 +821,7 @@ pub async fn list_login_requests(
     let status_filter = filters.status.as_ref().and_then(|s| s.parse::<DbLoginStatus>().ok());
 
     let filter = LoginRequestFilter {
+        kind: Some(ah_local_db::RequestKind::Login),
         task_id: filters.task_id.clone(),
         session_id: filters.session_id.clone(),
         provider: filters.provider.clone(),
@@ -817,7 +849,7 @@ pub async fn get_login_request(
     let store = LoginRequestStore::new(state.db.as_ref(), &tenant_ctx);
 
     let record = store
-        .get(id)
+        .get_login(id)
         .await?
         .ok_or_else(|| ServerError::LoginNotFound(login_id.clone()))?;
 
@@ -852,7 +884,7 @@ pub async fn get_login_enrollment(
     let id = parse_login_id(&login_id)?;
     let store = LoginRequestStore::new(state.db.as_ref(), &tenant_ctx);
     store
-        .get(id)
+        .get_login(id)
         .await?
         .ok_or_else(|| ServerError::LoginNotFound(login_id.clone()))?;
     let canonical_id = id.0.to_string();
@@ -943,7 +975,7 @@ pub async fn get_login_surface(
     // Tenant-scoped fetch: a request belonging to another tenant is invisible
     // (404), so a surface is never resolvable across tenants.
     let record = store
-        .get(id)
+        .get_login(id)
         .await?
         .ok_or_else(|| ServerError::LoginNotFound(login_id.clone()))?;
 
@@ -1377,7 +1409,7 @@ pub async fn transition_login_request(
     let store = LoginRequestStore::new(state.db.as_ref(), &tenant_ctx);
 
     let existing = store
-        .get(id)
+        .get_login(id)
         .await?
         .ok_or_else(|| ServerError::LoginNotFound(login_id.clone()))?;
 

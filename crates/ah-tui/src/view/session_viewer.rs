@@ -850,7 +850,7 @@ fn render_status_bar(
     theme: &Theme,
 ) {
     let indicators = view_model.status_bar_indicators();
-    let inset = view_model.status_row_inset();
+    let gutter = view_model.status_row_gutter();
 
     // Special state: the exit-confirmation prompt replaces the row with its
     // left group and the "ESC again" message (in error color)
@@ -867,7 +867,7 @@ fn render_status_bar(
         .as_ref()
         .and_then(|live| live.leader_followers.as_deref())
     {
-        render_leader_followers(frame, area, followers, theme, inset);
+        render_leader_followers(frame, area, followers, theme, gutter);
         return;
     }
 
@@ -886,7 +886,8 @@ fn render_status_bar(
     let mut area = area;
     if !notices.is_empty() {
         let notice = notices.join(" \u{b7} ");
-        area = crate::view::status_bar::render_relay_notice(frame, area, &notice, theme, inset);
+        area =
+            crate::view::status_bar::render_relay_notice(frame, area, &notice, theme, gutter.left);
     }
 
     let row = native_status_row(view_model, &indicators, theme);
@@ -919,7 +920,7 @@ fn native_status_row(
 ) -> crate::view::status_bar::StatusRow<SessionViewerMouseAction> {
     use crate::view::status_bar::{StatusRow, StatusWidget};
 
-    let inset = view_model.status_row_inset();
+    let gutter = view_model.status_row_gutter();
     let halts = Some(StatusWidget::halts(indicators, theme));
     let changes = StatusWidget::changes(indicators, theme);
     let cost = view_model
@@ -956,7 +957,7 @@ fn native_status_row(
             let leader =
                 StatusWidget::leader(&captions, theme, SessionViewerMouseAction::EnterLeader);
             StatusRow::new(
-                inset,
+                gutter,
                 [inbox, halts, changes, cost, cost_rate],
                 [context, leader],
             )
@@ -976,7 +977,7 @@ fn native_status_row(
                     )
                 })
                 .flatten();
-            StatusRow::new(inset, [halts, changes, cost, cost_rate], [context, switch])
+            StatusRow::new(gutter, [halts, changes, cost, cost_rate], [context, switch])
         }
     }
 }
@@ -989,12 +990,12 @@ fn render_leader_followers(
     area: Rect,
     followers: &[String],
     theme: &Theme,
-    inset: u16,
+    gutter: crate::view::status_bar::Gutter,
 ) {
-    let margin = usize::from(inset);
     let separator = "   ";
-    let room = (area.width as usize).saturating_sub(2 * margin);
-    let mut spans = vec![Span::raw(" ".repeat(margin))];
+    let room =
+        (area.width as usize).saturating_sub(usize::from(gutter.left) + usize::from(gutter.right));
+    let mut spans = vec![Span::raw(" ".repeat(usize::from(gutter.left)))];
     let mut used = 0;
     for (index, item) in followers.iter().enumerate() {
         let sep = if index == 0 { "" } else { separator };
@@ -1042,7 +1043,7 @@ fn render_exit_confirmation_footer(
 ) {
     use crate::view::status_bar::StatusWidget;
 
-    let margin = usize::from(view_model.status_row_inset());
+    let gutter = view_model.status_row_gutter();
     let msg = view_model
         .status_bar
         .exit_confirmation_message
@@ -1050,8 +1051,11 @@ fn render_exit_confirmation_footer(
         .unwrap_or("Press ESC again to exit");
     let prompt = format!(" \u{2022} {msg}");
     // Both gutters and the prompt (with its separator) come off the row first.
-    let health_budget = (area.width as usize)
-        .saturating_sub(2 * margin + unicode_width::UnicodeWidthStr::width(prompt.as_str()));
+    let health_budget = (area.width as usize).saturating_sub(
+        usize::from(gutter.left)
+            + usize::from(gutter.right)
+            + unicode_width::UnicodeWidthStr::width(prompt.as_str()),
+    );
     let left: Vec<StatusWidget<()>> = [
         Some(StatusWidget::halts(indicators, theme)),
         StatusWidget::changes(indicators, theme),
@@ -1066,7 +1070,7 @@ fn render_exit_confirmation_footer(
     } else {
         prompt
     };
-    let mut spans = vec![Span::raw(" ".repeat(margin))];
+    let mut spans = vec![Span::raw(" ".repeat(usize::from(gutter.left)))];
     spans.extend(health);
     spans.push(Span::styled(prompt, Style::default().fg(theme.error)));
     frame.render_widget(

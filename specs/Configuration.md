@@ -761,9 +761,8 @@ Rules:
   two compose: a security-critical key is both floor-clamped and, when a trusted
   layer pins it, non-overridable.
 
-The earlier [Admin-enforced values](#admin-enforced-values) section is the
-System-scope special case of this general rule; enforcement is no longer unique
-to the System scope.
+The [Admin-enforced values](#admin-enforced-values) section above is the
+System-scope special case of this general rule.
 
 ### Database Configuration Source
 
@@ -929,10 +928,9 @@ existing fail-open/closed behavior when the referenced file is absent.
 
 Organization structure — **roles**, **people**, **grants**, escalation chains,
 and spend envelopes — is expressed as ordinary configuration, resolved through
-the layered system above, rather than as a separate standalone file. This
-replaces the earlier standalone `.ah/org/org.toml` document (schema
-`ah.org-context.v1`); see [Organizational-Context.md](Organizational-Context.md)
-for the authority model that consumes it.
+the layered system above, rather than as a separate standalone file. See
+[Organizational-Context.md](Organizational-Context.md) for the authority model
+that consumes it.
 
 #### Sections
 
@@ -1438,8 +1436,8 @@ an Extension by pinning `extensions.<name>.enabled = true` (or **forbids** it wi
 pinned `false`) via the `extensions` fragment's `enforced` array
 ([Non-overridable pins](#non-overridable-pins-generalized)); the pin cannot be
 overridden by a higher-precedence layer. A developer pin can constrain their own
-agents. This replaces the former bespoke monotonic-floor reconciliation for
-Extensions — the general merge engine plus pins subsume it. Per-task
+agents. The general merge engine and pins are the whole mechanism; Extensions
+have no reconciliation of their own. Per-task
 `--with`/`--without` (and their REST/per-role equivalents) apply **after** the
 config layers merge, exactly as `manager.auto-answer` resolves after merge.
 
@@ -3131,8 +3129,12 @@ Session-viewer and built-in-multiplexer behavior (`SessionViewer`,
 The session viewer's status row (`TuiSection`, `crates/ah-config-types/src/ui.rs`),
 specified in [Session-Viewer-Status-Bar.md § Configuration](Session-Viewer-Status-Bar.md#configuration):
 `tui.status-bar.cost` (`"real"` | `"api-equivalent"`, default `"real"`; the cost
-popup's **Show real cost** checkbox writes it) and `tui.status-bar.cost-rate-window`
-(`"1m"` to `"5m"`, default `"5m"`). The viewer reads them from the user file only.
+popup's **Show real cost** checkbox writes it), `tui.status-bar.cost-rate-window`
+(`"1m"` to `"5m"`, default `"5m"`) and `tui.status-bar.gutter` (`"auto"` |
+`<n>` | `[<left>, <right>]`, each count 0 to 4, default `"auto"`: the native
+views' gutter measured from the third-party agent's own screen,
+[SVSB-AREQ5](Session-Viewer-Status-Bar.md#svsb-areq5)). The viewer reads them
+from the user file only.
 
 ### Behavior
 
@@ -4371,8 +4373,7 @@ system and org scopes, where it is pinned. See
 Agent Harbor selects a model for an agent only when the user asked for one; with
 no request, the agent chooses its own default. The rule, what counts as a
 request, and the few places that still use built-in model names are specified in
-[Model-Selection.md](Model-Selection.md). This replaces the former "Quality-first
-model defaults" policy, under which Agent Harbor injected a built-in model.
+[Model-Selection.md](Model-Selection.md).
 
 ### Built-in model names
 
@@ -4418,7 +4419,7 @@ for demanding reasoning and long-horizon work,
 as Google's most advanced model for complex tasks. The
 [API ID](https://ai.google.dev/gemini-api/docs/models/gemini-3.1-pro-preview)
 is a preview: capability takes precedence over release stability; no requirement
-for a stable-only model has been established. This replaces the Flash default.
+for a stable-only model has been established.
 xAI identifies [Grok 4.7](https://docs.x.ai/developers/models) as its flagship.
 [Copilot's model catalog](https://docs.github.com/en/copilot/reference/ai-models/supported-models)
 lists GPT-6 Astra; availability still depends on account policy.

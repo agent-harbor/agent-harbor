@@ -1,0 +1,82 @@
+#+TITLE: The Manager fork mechanisms and the anti-halting delivery decided on 2026-11-13 are specified but not implemented
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ c019e4cba (agents)
+  :area: specs/Manager-Agent.md (FM-AREQ32, FM-AREQ33, How a Manager Session Is Made); specs/Active-Proxy.md (Journal-feed turns); specs/Persistent-Agents.md (How a fork is made, item 3); specs/Agent-Anti-Halting.md (AAH-AREQ2, AAH-AREQ3); specs/Unified-Capture-Path.md (UCP-AREQ1); crates/llm-api-proxy; crates/ah-agents/src/agent_fork; crates/ah-rest-server/src/manager_session.rs; crates/ah-command-trace-server/src/anti_halting
+  :END:
+
+* Observed
+
+  On 2026-11-13 the operator stated four requirements (FM-AREQ32, FM-AREQ33, AAH-AREQ2,
+  AAH-AREQ3) and the specs now carry them with their designs. None is implemented. The gaps,
+  per area:
+
+  - *The proxy's journal-feed stage (FM-AREQ32, Active-Proxy.md § Journal-feed turns).* No
+    proxy mode answers a marked feed turn and forwards the rest. The seam is the monitor
+    bootstrap stage (crates/llm-api-proxy/src/mitm.rs, =apply_monitor_bootstrap=;
+    crates/llm-api-proxy/src/proxy.rs, the base-URL path), which already answers one request
+    itself. Missing: the marker read from the last user message only, the per-session
+    baseline designation by the server, the ledger records, the unfolded replay of feed turns
+    upstream, and the optional =max_tokens: 1= cache-warming variant.
+  - *Local and remote proxy parity (UCP-AREQ1).* Specified on 2026-11-01, still planned. Until
+    it lands the remote path has no capture on the device, so a feed stage would have to exist
+    in two places.
+  - *The Manager's production session host.* =ManagerSessionHost= has only test stand-ins. Its
+    production host (a baseline session, its feeding, and the fork) is open, and so is the
+    choice among options A to F, which the evaluation reports (M12 in
+    milestones/2026-10-14-Inbox-Prioritization.milestones.org).
+  - *The live measurement.* No harness launches the options through =ah= (with its account
+    selection) and reads cache-read and cache-write tokens from the =llm_usage= session events
+    per fork.
+  - *TUI-mode forks (FM-AREQ33, Persistent-Agents.md item 3).* Nothing starts a fork as its
+    own TUI process for a TUI parent (Claude Code =--resume --fork-session=, Codex =codex
+    fork=, agy =ForkConversation= then =agy --conversation=), and the multiplexer does not show
+    one. No fork of a TUI parent has been measured.
+  - *agy forks.* agy 1.5.5's =agy acp= serves no ACP =session/fork=. The language-server
+    =ForkConversation= path exists only as the measurement module
+    crates/ah-agents/src/agent_fork/agy.rs and is not offered by =select_fork_mechanism=
+    (=fallback_fork_mechanism= returns none or reconstruction for AntiGravity). A fork's system
+    instruction carries its own =Conversation ID=, so even when wired it reads no cache; the
+    rewind mode (=RevertToCascadeStep=) is unmeasured.
+  - *Agent versions.* The dev shell pins agy 1.2.3 (no =acp=), Claude Code 2.1.300 and opencode
+    1.14.31, while the fork matrix's rows were measured on Claude Code 2.1.272 and opencode
+    1.17.9, so =e2e_agent_fork_reproduces_parent_prefix= stops at its version check. The
+    operator approved bumping every agent to its recent versions (2026-11-13); that needs new
+    pins, recorded request archives (the coverage gate) and a re-measured matrix. The comments
+    in tests/e2e-tests/acp-client-runs-scenario/src/agent_types.rs and native_tui_harness.rs
+    that say agy has no ACP subcommand and no endpoint override are stale for 1.5.5.
+  - *Anti-halting delivery (AAH-AREQ2).* =mode = "auto"= still takes a Claude Code foreground
+    command over. Missing: =native_foreground_timeout= in the notification capability record
+    (crates/ah-agents/src/notification_capability/capability.rs), the new resolution in
+    =ProcessTimeouts::resolve=, the late timer and its =native_timeout_grace= setting.
+  - *Anti-halting detection (AAH-AREQ3).* Progress over the whole tree regardless of L0's
+    16-process cap, working leaves classified first, no blocked parent of a working descendant
+    as the focus, and =deadlock= only for a quiescent tree. Recorded as a defect in
+    issues/2026-11-03-anti-halt-treats-long-silent-builds-and-recordings-as-hung-and-kills-them.org.
+
+* Expected
+
+  Each requirement's =Observed= clause holds: per fork, the cache-read share is reported
+  through a local and through the remote proxy (FM-AREQ32); a fork of a TUI baseline is a
+  multiplexer pane with a measured prefix (FM-AREQ33); a Claude Code stall reaches the monitor
+  and the command is backgrounded by Claude Code's own timeout (AAH-AREQ2); a working build with
+  redirected output is never taken over (AAH-AREQ3).
+
+* Evidence
+
+  - The specs as of agent-harbor 2c4f83b0b and 7c5ab0fb0, and the commit that adds this issue.
+  - agy 1.5.5 against a local capture mock (2026-11-13): =session/fork= answers -32601; the
+    language server answers =ForkConversation= without a CSRF token; parent and fork requests
+    differ at character 8793 of 9070 of =systemInstruction= (=Conversation ID:=), tools and
+    contents identical.
+  - The =[AH-ANTI-HALT]= takeover of a healthy build, described in the 2026-11-03 issue.
+
+* Related
+
+  - milestones/2026-10-14-Inbox-Prioritization.milestones.org, M12 (the evaluation)
+  - specs/Manager-Agent.md, How a Manager Session Is Made: Candidates Under Evaluation
+  - specs/3rd-Party-Agents/Prompt-Caching.md, Measured Fork Matrix
+  - issues/2026-11-03-anti-halt-treats-long-silent-builds-and-recordings-as-hung-and-kills-them.org

@@ -210,3 +210,77 @@ fn rename_in_a_lower_only_subdir_under_posix_enforcement_from_another_branch() {
     assert!(core.getattr_in_branch(branch, &pid, p("/src/lib.rs")).is_ok());
     assert!(core.getattr_in_branch(branch, &pid, p("/src/sedTMPxx")).is_err());
 }
+
+// Regression (dogfood 2026-11-13): a symlink present in the workspace before the
+// session — the `.git -> ../.repo/projects/<repo>.git` gitlink every repo in a
+// `repro` workspace carries — has no node in the branch. `getattr_in_branch`
+// falls through to the lower, so `lstat` correctly reported a symlink of the
+// right size, but `readlink_in_branch` resolved only the branch's own nodes and
+// answered `NotFound`. Through the FUSE host that surfaced as `readlink(2)`
+// returning ENOENT for a link that plainly exists: `ls` printed `cannot read
+// symbolic link '.git': No such file or directory`, and every `realpath()` walk
+// of the link (git's lockfile probe among them) broke. Two concurrent dogfood
+// sessions on gpu-server-002 reported it independently.
+#[cfg(unix)]
+#[test]
+fn readlink_in_branch_reads_a_lower_only_symlink() {
+    let (temp, core, pid, branch) = overlay();
+    let p = Path::new;
+
+    // A relative, gitlink-style symlink that lives only on the lower layer
+    // (added after the core was built — the host lower is read live).
+    std::os::unix::fs::symlink("../.repo/projects/x.git", temp.path().join("lower/.git"))
+        .expect("create a lower-only symlink");
+
+    // lstat already classifies it as a symlink (the getattr lower fallback).
+    let attrs = core
+        .getattr_in_branch(branch, &pid, p("/.git"))
+        .expect("lstat the lower-only symlink");
+    assert!(
+        attrs.is_symlink,
+        "a lower-only link must lstat as a symlink"
+    );
+
+    // readlink must return its target, not ENOENT.
+    assert_eq!(
+        core.readlink_in_branch(branch, &pid, p("/.git"))
+            .expect("readlink a lower-only symlink"),
+        "../.repo/projects/x.git"
+    );
+
+    // A lower-only regular file is not a symlink: readlink(2) says EINVAL, not
+    // ENOENT — the distinction `realpath()` relies on to keep walking.
+    assert!(matches!(
+        core.readlink_in_branch(branch, &pid, p("/src/lib.rs")),
+        Err(FsError::InvalidArgument)
+    ));
+}
+
+// Regression (dogfood 2026-11-13): `listxattr(2)` on a file present only on the
+// lower layer answered ENOENT. The file plainly exists, so POSIX requires an
+// empty list, never ENOENT. Through the FUSE host the wrong errno made GNU `ls`
+// unable to classify the entry, so it printed a `?` after the mode bits of
+// every unmodified file in the workspace (`drwxr-xr-x? …`). `getxattr` for a
+// missing attribute must likewise be ENODATA (NotFound), the same answer an
+// in-branch file with no such attribute gives.
+#[test]
+fn xattr_queries_on_a_lower_only_file_do_not_answer_enoent() {
+    let (_temp, core, pid, _branch) = overlay();
+    let p = Path::new;
+
+    // `/src/lib.rs` is written into the lower by the `overlay()` helper and has
+    // no overlay node, so it is resolved through the lower fallback. The
+    // pid-scoped calls resolve against the process's own (default) branch.
+    let names = core
+        .xattr_list(&pid, p("/src/lib.rs"))
+        .expect("listxattr a lower-only file must not be ENOENT");
+    assert!(names.is_empty(), "a lower file with no xattrs lists none");
+
+    assert!(
+        matches!(
+            core.xattr_get(&pid, p("/src/lib.rs"), "user.absent"),
+            Err(FsError::NotFound)
+        ),
+        "getxattr of a missing attr on a lower-only file is ENODATA (NotFound), not an error"
+    );
+}

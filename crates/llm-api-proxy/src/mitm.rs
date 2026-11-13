@@ -1093,12 +1093,24 @@ impl TlsMitmProxy {
         ca_key_pem: &str,
     ) -> Result<Self> {
         let listen_addr = config.listen_addr;
-        let task_tracker = config.task_tracker.clone();
-        let interceptor = MitmInterceptor::from_config_with_ca(config, ca_cert_pem, ca_key_pem)?;
         let listener = TcpListener::bind(listen_addr)
             .await
             .with_context(|| format!("bind MITM listener {}", listen_addr))?;
+        Self::with_listener_and_ca(config, listener, ca_cert_pem, ca_key_pem)
+    }
 
+    /// [`Self::bind_with_ca`] on a listener the caller already holds
+    /// (`config.listen_addr` is not used): one bound by another process and
+    /// inherited, for a wrapper whose sandbox refuses it every `bind(2)`
+    /// (MACSB-AREQ2, `specs/Sandboxing/Local-Sandboxing-on-macOS.md`).
+    pub fn with_listener_and_ca(
+        config: TlsMitmConfig,
+        listener: TcpListener,
+        ca_cert_pem: &str,
+        ca_key_pem: &str,
+    ) -> Result<Self> {
+        let task_tracker = config.task_tracker.clone();
+        let interceptor = MitmInterceptor::from_config_with_ca(config, ca_cert_pem, ca_key_pem)?;
         Ok(Self {
             listener,
             interceptor,

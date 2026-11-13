@@ -1273,10 +1273,24 @@ drafts and receipts carry over a server restart. Limits: a delivery loop
 serves its dispatcher's organization and every organization it dispatched for
 since it started, so after a restart a platform bot resumes delivering a
 binding-resolved tenant's replies when that tenant's next message arrives.
-Email has no agent dispatch yet (the production email dispatcher's inner
-dispatcher is not constructed); when it gets one it must dispatch through the
-same path, and [Communication-Channels.md EML-AREQ1](Communication-Channels.md#eml-areq1-a-reply-to-a-thread-an-agent-started-reaches-that-agent-statusapproved)
-requires it for replies to threads an agent started.
+✓ (Acquisition Gaps AQ1) Email dispatches through this same path: the
+production email dispatcher's inner dispatcher
+(`ah_rest_server::email_agent_threads::ConversationEmailDispatcher`) hands each
+message to `ConversationTaskHandler`, under the launch settings of the
+mailbox's `channels` row, and a delivery per mailbox replies by email, threaded
+under the message it answers. A reply to a thread an agent started
+([Communication-Channels.md EML-AREQ1](Communication-Channels.md#eml-areq1-a-reply-to-a-thread-an-agent-started-reaches-that-agent-statusapproved))
+is matched by `In-Reply-To` / `References` and not by the sender's address, and
+admitted only when its DKIM signature verifies. A thread an agent session owns
+delivers the reply to that session itself, through the durable session
+delivery the REST prompt endpoint uses (pushed to it when it runs, after a
+resume when it has stopped; keyed by the reply's `Message-ID`, so a
+redelivered message reaches the session once). Only when the session cannot
+receive it (it is gone, belongs to another organization, no controller reaches
+it, or its resume failed and it is still dormant) is a new task of the
+thread's conversation started, whose prompt carries the thread so far.
+Replies to a thread owned by an agent name or a task, and mail from bound
+senders, are tasks of the conversation.
 
 ## Planned Changes: Shared Processing Execution Profile
 

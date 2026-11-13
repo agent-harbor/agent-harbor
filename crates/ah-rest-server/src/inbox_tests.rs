@@ -554,7 +554,13 @@ fn test_ni_m3_an_open_question_outlives_the_agent_and_a_turn_end_does_not() {
         AwaitingInputKind::QuestionPending,
         at(10),
     );
-    let questions = [question(10, "?"), login, pending];
+    let approval = SessionEvent::approval_required(
+        "approval-1",
+        "publication.approve",
+        "Send an introduction",
+        at(10),
+    );
+    let questions = [question(10, "?"), login, approval, pending];
     let exits = [
         SessionStatus::Stopped,
         SessionStatus::Interrupted,
@@ -862,6 +868,31 @@ fn test_wait_fold_parks_and_releases() {
     assert_eq!(
         WaitFold::of(&[parked(40), login]).waiting().map(|w| w.kind),
         Some(Kind::LoginRequest)
+    );
+
+    // An approval request (APR-AREQ1): its own kind, the step's summary as
+    // the item's text, and released like any park, by the decision's delivery.
+    let approval = SessionEvent::approval_required(
+        "a-1",
+        "publication.approve",
+        "Send an introduction to a new counterparty",
+        at(45),
+    );
+    assert!(WaitFold::is_relevant(&approval));
+    assert!(WaitFold::parks(&approval));
+    let waiting = WaitFold::of(&[parked(45), approval.clone()]);
+    assert_eq!(
+        waiting.waiting().map(|w| w.kind),
+        Some(Kind::ApprovalRequest)
+    );
+    assert_eq!(
+        waiting.waiting().and_then(|w| w.question.clone()).as_deref(),
+        Some("Send an introduction to a new counterparty")
+    );
+    let decided = SessionEvent::session_resumed(SessionDeliverer::System, at(46));
+    assert_eq!(
+        WaitFold::of(&[parked(45), approval, decided]).waiting(),
+        None
     );
 
     // Released by a resume, user input, a tool call or a terminal status;

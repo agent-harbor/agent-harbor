@@ -4,8 +4,8 @@
 # cspell:words fakeroot
 
 # Regression test for scripts/stage-homebrew-tap-release-assets.sh and the cask
-# template (specs/Packaging.md, PKG-AREQ1 and PKG-AREQ4;
-# issues/2026-11-12-the-homebrew-cask-is-never-staged-because-it-requires-an-intel-dmg-hash.org).
+# template (specs/Packaging.md, PKG-AREQ1 and PKG-AREQ4; the
+# staging script used to require an Intel DMG hash, so no cask was ever staged).
 #
 # The script staged the Homebrew cask only when an arm64 AND an x86_64 DMG hash
 # were both present. No release has carried an x86_64 DMG since v0.4.0, so it

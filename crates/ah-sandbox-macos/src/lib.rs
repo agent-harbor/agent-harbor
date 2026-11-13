@@ -67,6 +67,10 @@ mod macos {
         /// Loopback TCP ports denied even when the network is allowed (SDS5:
         /// the daemon's main REST port). See [`super::loopback_port_deny_rules`].
         deny_loopback_tcp_ports: Vec<u16>,
+        /// MACSB-AREQ2: with the network denied, loopback TCP ports the
+        /// workload may still connect to (its model endpoint, the capture
+        /// wrapper's listener, the host-side model egress relay).
+        allow_loopback_tcp_ports: Vec<u16>,
         deny_network: bool,
         deny_process_info_global: bool,
         allow_signal_same_group: bool,
@@ -99,6 +103,7 @@ mod macos {
                 allow_file_map_executable_subpaths: Vec::new(),
                 allow_unix_sockets: Vec::new(),
                 deny_loopback_tcp_ports: Vec::new(),
+                allow_loopback_tcp_ports: Vec::new(),
                 deny_network: true,
                 deny_process_info_global: false,
                 allow_signal_same_group: false,
@@ -179,6 +184,15 @@ mod macos {
         /// the rules are redundant and are not emitted.
         pub fn deny_loopback_tcp_ports(mut self, ports: impl IntoIterator<Item = u16>) -> Self {
             self.deny_loopback_tcp_ports.extend(ports);
+            self
+        }
+
+        /// With the network denied, still allow outbound TCP to these
+        /// loopback ports, and to no other address (MACSB-AREQ2). A port also
+        /// named by [`Self::deny_loopback_tcp_ports`] stays denied. With the
+        /// network allowed the rules are redundant and are not emitted.
+        pub fn allow_loopback_tcp_ports(mut self, ports: impl IntoIterator<Item = u16>) -> Self {
+            self.allow_loopback_tcp_ports.extend(ports);
             self
         }
 
@@ -322,6 +336,15 @@ mod macos {
             // Networking: deny by default
             if self.deny_network {
                 lines.push("(deny network*)".to_string());
+                // MACSB-AREQ2: the loopback carve-outs of a network-denied
+                // profile. Each rule carries a filter, so it would win over
+                // the unfiltered deny in either order (measured on macOS 26);
+                // they follow it anyway, so they hold under the last-rule
+                // reading too.
+                lines.extend(super::loopback_allow_rules(
+                    &self.allow_loopback_tcp_ports,
+                    &self.deny_loopback_tcp_ports,
+                ));
             }
 
             // Process info and signals
@@ -413,6 +436,9 @@ mod macos {
         pub fn deny_loopback_tcp_ports(self, _ports: impl IntoIterator<Item = u16>) -> Self {
             self
         }
+        pub fn allow_loopback_tcp_ports(self, _ports: impl IntoIterator<Item = u16>) -> Self {
+            self
+        }
         pub fn loopback_only(self) -> Self {
             self
         }
@@ -495,9 +521,64 @@ pub fn loopback_port_deny_rules(ports: &[u16]) -> Vec<String> {
         .collect()
 }
 
+/// The loopback carve-outs of a network-denied profile (MACSB-AREQ2,
+/// `specs/Sandboxing/Local-Sandboxing-on-macOS.md`): outbound TCP to each of
+/// `ports` on the loopback interface, one rule per distinct port in
+/// ascending order, except port `0` and any port in `denied` (the SDS5
+/// daemon port stays denied whatever else is allowed).
+///
+/// These are the only network rules Seatbelt can express this narrowly: a
+/// `remote ip` or `local ip` filter accepts only `localhost` or `*` as its
+/// host ("host must be * or localhost in network address", measured on
+/// macOS 26), so a remote model host cannot be named here at all. It is
+/// reached through the host-side egress relay on a loopback port instead.
+///
+/// There is deliberately no carve-out for listening: `(local ip
+/// "localhost:*")` also matches the wildcard address, so a profile that let
+/// the workload bind on loopback would let it bind `0.0.0.0` and accept
+/// connections from the network (measured on macOS 26). A listener the
+/// workload needs (the capture wrapper's) is bound outside the profile and
+/// inherited; `accept(2)` on it needs no rule.
+pub fn loopback_allow_rules(ports: &[u16], denied: &[u16]) -> Vec<String> {
+    let mut rules = Vec::new();
+    let mut ports: Vec<u16> = ports
+        .iter()
+        .copied()
+        .filter(|port| *port != 0 && !denied.contains(port))
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    rules.extend(
+        ports
+            .into_iter()
+            .map(|port| format!("(allow network-outbound (remote ip \"localhost:{port}\"))")),
+    );
+    rules
+}
+
 #[cfg(test)]
 mod loopback_port_tests {
-    use super::loopback_port_deny_rules;
+    use super::{loopback_allow_rules, loopback_port_deny_rules};
+
+    /// MACSB-AREQ2: one outbound rule per allowed port; port 0 and a denied
+    /// port get none, and nothing admits a bind or an inbound connection.
+    #[test]
+    fn loopback_allowances_name_each_allowed_port_once_and_never_a_denied_one() {
+        let rules = loopback_allow_rules(&[41733, 0, 3001, 41733, 8080], &[3001]);
+        assert_eq!(
+            rules,
+            vec![
+                "(allow network-outbound (remote ip \"localhost:8080\"))".to_string(),
+                "(allow network-outbound (remote ip \"localhost:41733\"))".to_string(),
+            ]
+        );
+        assert!(
+            rules
+                .iter()
+                .all(|rule| !rule.contains("network-bind") && !rule.contains("network-inbound"))
+        );
+        assert!(loopback_allow_rules(&[], &[]).is_empty());
+    }
 
     #[test]
     fn each_denied_loopback_port_gets_exactly_one_rule() {
@@ -617,6 +698,236 @@ mod tests {
             !probe(denied_port),
             "the denied loopback port must be unreachable"
         );
+    }
+
+    /// A network-denied profile from the builder, with what `nc` and
+    /// `perl` need to run, plus the given MACSB-AREQ2 port carve-outs.
+    fn offline_profile(ports: &[u16]) -> String {
+        SbplBuilder::new()
+            .allow_read_subpath("/")
+            .allow_exec_subpath("/usr/bin")
+            .allow_write_subpath("/dev")
+            .allow_process_fork()
+            .allow_loopback_tcp_ports(ports.iter().copied())
+            .build()
+    }
+
+    /// `nc -z` from inside `profile` to `127.0.0.1:port`: whether it
+    /// connected.
+    fn sandboxed_connect(profile: &str, port: u16) -> bool {
+        std::process::Command::new("/usr/bin/sandbox-exec")
+            .arg("-p")
+            .arg(profile)
+            .args(["/usr/bin/nc", "-z", "-G", "5", "127.0.0.1"])
+            .arg(port.to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("run sandbox-exec")
+            .success()
+    }
+
+    /// MACSB-AREQ2, enforced by the kernel: under a network-denied profile a
+    /// process connects to an allowed loopback port (the model endpoint's
+    /// stand-in) and is refused another loopback port with a live listener
+    /// (any other destination), which it would reach unsandboxed.
+    #[test]
+    fn only_the_allowed_loopback_port_is_reachable_under_a_network_denied_profile() {
+        let model = std::net::TcpListener::bind("127.0.0.1:0").expect("bind model");
+        let other = std::net::TcpListener::bind("127.0.0.1:0").expect("bind other");
+        let model_port = model.local_addr().expect("addr").port();
+        let other_port = other.local_addr().expect("addr").port();
+        let profile = offline_profile(&[model_port]);
+        assert!(profile.contains("(deny network*)"), "{profile}");
+        assert!(
+            sandboxed_connect(&profile, model_port),
+            "the allowed (model endpoint) port must be reachable:\n{profile}"
+        );
+        assert!(
+            !sandboxed_connect(&profile, other_port),
+            "every other destination stays denied:\n{profile}"
+        );
+        // The control: unsandboxed, the other port is reachable, so the
+        // refusal above is the profile's.
+        assert!(std::net::TcpStream::connect(("127.0.0.1", other_port)).is_ok());
+    }
+
+    /// Bind a listening socket on `address` from inside `profile`, with
+    /// `perl` (whose `IO::Socket::IP` reports the bind's outcome).
+    fn sandboxed_bind(profile: &str, address: &str) -> String {
+        use ah_process_output::ReliableOutput as _;
+        let out = std::process::Command::new("/usr/bin/sandbox-exec")
+            .arg("-p")
+            .arg(profile)
+            .args([
+                "/usr/bin/perl",
+                "-MIO::Socket::IP",
+                "-e",
+                r#"my $s = IO::Socket::IP->new(LocalHost => $ARGV[0], LocalPort => 0, Listen => 1); print $s ? "bound" : "err:$!";"#,
+            ])
+            .arg(address)
+            .reliable_output()
+            .expect("run sandbox-exec");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// MACSB-AREQ2, enforced by the kernel: the network-denied profile, with
+    /// its port carve-outs, refuses every bind, the loopback and the wildcard
+    /// addresses included, so a sandboxed workload cannot put a listener on
+    /// the network. A listener bound outside the profile and inherited (the
+    /// capture wrapper's) still accepts.
+    #[test]
+    fn a_network_denied_profile_binds_nothing_but_accepts_on_an_inherited_listener() {
+        let profile = offline_profile(&[8080]);
+        for address in ["127.0.0.1", "::1", "0.0.0.0", "::"] {
+            assert_eq!(
+                sandboxed_bind(&profile, address),
+                "err:Operation not permitted",
+                "a bind on {address} is refused:\n{profile}"
+            );
+        }
+        // The control: the same probe binds unsandboxed.
+        use ah_process_output::ReliableOutput as _;
+        let unsandboxed = std::process::Command::new("/usr/bin/perl")
+            .args([
+                "-MIO::Socket::IP",
+                "-e",
+                r#"my $s = IO::Socket::IP->new(LocalHost => "127.0.0.1", LocalPort => 0, Listen => 1); print $s ? "bound" : "err:$!";"#,
+            ])
+            .reliable_output()
+            .expect("run perl");
+        assert_eq!(String::from_utf8_lossy(&unsandboxed.stdout), "bound");
+
+        // Inherited: bound here, handed to the sandboxed process as fd 3,
+        // which accepts one connection and answers it.
+        use std::io::Read as _;
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::process::CommandExt as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let source = listener.as_raw_fd();
+        let mut command = std::process::Command::new("/usr/bin/sandbox-exec");
+        command.arg("-p").arg(&profile).args([
+            "/usr/bin/perl",
+            "-e",
+            r#"open(my $l, "+<&=", 3) or die "fd 3: $!"; alarm 10; accept(my $c, $l) or die "accept: $!"; syswrite($c, "accepted");"#,
+        ]);
+        // SAFETY: only async-signal-safe `dup2`/`fcntl` between fork and exec.
+        unsafe {
+            command.pre_exec(move || {
+                // `dup2` onto itself keeps close-on-exec, so a listener
+                // that already is fd 3 has the flag cleared instead.
+                if source == 3 {
+                    let flags = nix::libc::fcntl(3, nix::libc::F_GETFD);
+                    if flags < 0
+                        || nix::libc::fcntl(3, nix::libc::F_SETFD, flags & !nix::libc::FD_CLOEXEC)
+                            < 0
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                } else if nix::libc::dup2(source, 3) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().expect("run sandbox-exec");
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(15)))
+            .expect("timeout");
+        let mut answer = String::new();
+        let _ = stream.read_to_string(&mut answer);
+        let status = child.wait().expect("wait");
+        assert_eq!(
+            answer, "accepted",
+            "the inherited listener accepts under the profile ({status})"
+        );
+    }
+
+    /// An exact-path AF_UNIX allowance holds in a network-denied profile
+    /// although it precedes `(deny network*)`: a filtered rule wins over the
+    /// unfiltered deny (measured on macOS 26; the concern of
+    /// issue `2026-10-26-seatbelt-unix-socket-allowances-are-overridden-by-the-later-network-deny`,
+    /// closed). Another socket in the same directory stays
+    /// refused, so the allowance is the socket, not its directory.
+    #[test]
+    fn an_exact_unix_socket_allowance_holds_under_the_network_deny() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let allowed = dir.path().join("a.sock");
+        let other = dir.path().join("b.sock");
+        // Both listeners accept and close every connection, so a refusal
+        // below is the profile's, and a probe that connects returns.
+        for path in [&allowed, &other] {
+            let listener = std::os::unix::net::UnixListener::bind(path).expect("bind");
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    drop(stream);
+                }
+            });
+        }
+        let profile = SbplBuilder::new()
+            .allow_read_subpath("/")
+            .allow_exec_subpath("/usr/bin")
+            .allow_write_subpath("/dev")
+            .allow_process_fork()
+            .allow_unix_socket(allowed.to_string_lossy().into_owned())
+            .build();
+        let socket_rule = profile.find("remote unix-socket").expect("socket rule");
+        let deny = profile.find("(deny network*)").expect("network denied");
+        assert!(
+            socket_rule < deny,
+            "the allowance precedes the deny:\n{profile}"
+        );
+        let connect = |path: &std::path::Path| {
+            std::process::Command::new("/usr/bin/sandbox-exec")
+                .arg("-p")
+                .arg(&profile)
+                // `nc -z` does not support `-U` on macOS: connect, send
+                // nothing, and end when the listener closes.
+                .args(["/usr/bin/nc", "-U"])
+                .arg(path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("run sandbox-exec")
+                .success()
+        };
+        assert!(
+            connect(&allowed),
+            "the allowed socket is reachable:\n{profile}"
+        );
+        assert!(
+            !connect(&other),
+            "another socket in the same directory is not"
+        );
+        // The control: unsandboxed, that socket is reachable.
+        assert!(
+            std::process::Command::new("/usr/bin/nc")
+                .arg("-U")
+                .arg(&other)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("run nc")
+                .success()
+        );
+    }
+
+    /// The carve-outs follow `(deny network*)`, and a network-allowed
+    /// profile carries none of them.
+    #[test]
+    fn loopback_carve_outs_follow_the_network_deny_and_only_there() {
+        let profile = offline_profile(&[8080]);
+        let deny = profile.find("(deny network*)").expect("network denied");
+        let port = profile.find("(remote ip \"localhost:8080\")").expect("port carve-out");
+        assert!(deny < port, "{profile}");
+        assert!(!profile.contains("network-bind"), "{profile}");
+
+        let online = SbplBuilder::new().allow_network().allow_loopback_tcp_ports([8080]).build();
+        assert!(!online.contains("localhost:8080"), "{online}");
     }
 
     #[test]

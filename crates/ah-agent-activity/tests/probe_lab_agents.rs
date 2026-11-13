@@ -72,6 +72,25 @@ fn claude_code_passes_the_screen_checks() {
     check("claude", "claude-code");
 }
 
+/// NI-M5: Claude Code's sub-agent report is the task ledger. The probe's
+/// sub-agent check starts a background sub-agent in the real agent, and the
+/// ledger, reading the transcripts it wrote, counts it while it runs and ends
+/// it at its notification.
+#[test]
+#[ignore = "needs the agent installed and the scenario mock built (AH_PROBE_LAB_MOCK)"]
+fn claude_code_reports_its_sub_agent_through_the_ledger() {
+    let mock = std::env::var_os("AH_PROBE_LAB_MOCK")
+        .expect("AH_PROBE_LAB_MOCK names the llm-api-proxy binary");
+    let (executable, version) = declared_executable("claude", "claude-code")
+        .expect("no claude at its declared version on PATH or in AH_PROBE_LAB_AGENT_DIR");
+    let declaration = declaration_for("claude-code").unwrap();
+    assert_eq!(
+        LabScreenDriver::new(mock).sub_agent_check(&executable, declaration, &version),
+        Ok(true),
+        "claude-code {version}"
+    );
+}
+
 #[test]
 #[ignore = "needs the agent installed and the scenario mock built (AH_PROBE_LAB_MOCK)"]
 fn codex_passes_the_screen_checks() {
