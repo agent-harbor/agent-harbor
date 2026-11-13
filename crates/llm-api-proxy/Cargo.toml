@@ -10,6 +10,11 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+# TEST-ONLY: the Manager option E measurement stage (src/manager_feed_poc.rs).
+# No shipped binary enables it.
+manager-feed-poc = []
+
 [dependencies]
 # The shared limit-header table and model of the account limits dashboard
 # (passive recording of provider limit headers, `src/account_limits.rs`).
