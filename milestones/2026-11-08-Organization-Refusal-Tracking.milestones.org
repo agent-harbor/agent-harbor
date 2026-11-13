@@ -134,11 +134,10 @@
           dashboard (accounts come from the series). Panels "Accounts
           refused by their organization" and "Accounts whose organization
           refusal ended in the last 30 days". The table shows the latest
-          re-check's outcome, derived in PromQL from
-          =account_refusal_rechecks_total= (the outcome whose counter moved
-          last, since the refusal began: it handles an outcome's first count,
-          a counter that keeps rising, a counter reset after a proxy restart
-          and consecutive or alternating outcomes).
+          re-check's time and outcome from one series,
+          =account_refusal_last_recheck_timestamp_seconds{outcome}= (value:
+          when; label: the outcome), restricted to the accounts currently
+          refused (ORT1B).
     - [x] infra =services/monitoring/rules/=: an alert that fires while any
           account has =account_health_cause{cause="organization_refused"}= = 1,
           naming the account; resolves when the mark ends. Rule file
@@ -152,7 +151,7 @@
     ;; pointer is the command that runs the test from the infra checkout.
     - test_name: bash checks/org_refusal_alert_rule_test.sh
       description: infra test org_refusal_alert_rule_test: promtool rule test (infra services/monitoring/rule-tests/mcl-agent-harbor-org-refusal.test.yml, group org_refusal_alert_rule_test) fires for a refused account series and stays silent once it ends, a second account that is not refused never fires, and the replay fails against seven mutated copies of the rule
-      status: passing 2026-11-13
+      status: passing 2026-11-14
     - test_name: bash checks/control_plane_dashboard_refusal_panels_query.sh
-      description: infra test control_plane_dashboard_refusal_panels_query: the dashboard keeps its uid, schema version and unique panel ids, and each new panel's every query returns exactly the expected rows when promtool evaluates it against an ORT1 metrics fixture (refused, never re-checked, resolved and expired accounts); the last re-check outcome column is checked for the first re-check ever, a counter that keeps rising, refused -> inconclusive -> refused (the last, not the larger count) and its mirror, a counter reset below its old value, a restart that ends one outcome's series, a series reappearing at its old value, and an earlier episode's counter; eleven mutated dashboards are rejected
-      status: passing 2026-11-13
+      description: infra test control_plane_dashboard_refusal_panels_query: the dashboard keeps its uid, schema version and unique panel ids, and each new panel's every query returns exactly the expected rows when promtool evaluates it against an ORT1 metrics fixture (refused, never re-checked, resolved and expired accounts); the last re-check time and outcome come from one series per refused account, checked for an account never re-checked, one still refused, refused -> inconclusive -> refused, an outcome that changes between two scrapes, a scrape gap, both outcomes' series live at once (one row, the latest), and non-refused accounts that have a last-re-check series; twelve mutated dashboards are rejected
+      status: passing 2026-11-14
