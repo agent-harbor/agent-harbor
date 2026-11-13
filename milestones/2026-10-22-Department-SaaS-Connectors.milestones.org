@@ -299,32 +299,32 @@
     - spec: specs/Department-SaaS-Connectors.md
       sections: Read-Only Default vs. Write-Gated Tool Policies; The interceptor; Approval Proposals; `--with` Selection; Implementation; Key Integration Tests
       summary: Specifies the gateway as a stdio MCP proxy plus `POST /api/v1/proposals`, unclassified tools failing closed, the proposal artifact, the server-owned ledger, routing, authorization with the local approver credential, escalation and exactly-once execution. Review amendments: only the ledger's owner creates the ledger and the credential, before any session (requests never do), and every launcher initializes both before it builds any sandbox, with or without a connector, while the Linux sandbox itself creates the daemon's empty ledger directory before it forks (review fix 10); appends after the effect through one non-blocking handle; claim tokens and leases of at least the worst-case send time; 502/503/504 are ambiguous; org-config errors are not echoed; the line limit holds while reading; a proposal is bound to a known live session and held in the workspace the server recorded for it (decision B); write-gated connectors that declare credentials are refused at launch until M7 (decision C), and so are write-gated connectors launched without a session. Approval: the original specification and the review amendments were approved 2026-11-08 by operator (relayed by fm-mgr); the review-fix-10 amendment (every launcher initializes the ledger and credential before any sandbox, the Linux sandbox creates the empty ledger directory before it forks) was approved 2026-11-12 by operator (relayed by fm-mgr), which is the date recorded below for the whole entry. Batch 2 implements operator decision A (approved 2026-11-08 by operator, relayed by fm-mgr): "The ledger is what runs" becomes "The proposal store is what runs": proposals live in the server's database (`connector_proposals`, and the effect log `connector_proposal_effects` with one row per execution claim and its outcome), every transition is a compare-and-swap on a revision, an outcome is written only while the row's claim token is the executor's, a superseded executor's outcome is kept in its effect-log row, a proposal that cannot be recorded is not held and its artifact is removed, and a restarted server reads everything back; the per-proposal ledger files are retired and `connector-proposals/` holds only the approver credential. New "Hosted row-level security" paragraph: both tables are class U (forced tenant floor on `org_id`, no serving authority, boot posture check), the store scopes statements by `org_id` outside signed transactions. "Scope": the durable record is the proposal store, not `task_operations`.
-      commits: 61941e2bf 0354d69ee <uncommitted>
+      commits: 61941e2bf 0354d69ee 60b8d732d
       approval: approved 2026-11-12 by operator (relayed by fm-mgr)
     - spec: specs/Sandboxing/Local-Sandboxing-on-Linux.md
       sections: 5.2 Secrets & sensitive paths
       summary: The connector proposal ledger `connector-proposals/` is listed among the hidden Agent Harbor state, and a launch that names a daemon directory now creates that daemon's empty, owner-only (0700) ledger directory before it forks and refuses to launch if it cannot, so a workload can never create it and plant an approver credential; the `ah` launchers initialize the ledger and its credential before they build any sandbox (review fix 10). Batch 2 (decision A, approved 2026-11-08 by operator, relayed by fm-mgr) renames it the connector proposal directory, which now holds only the approver credential (the proposals moved to the database); the hiding and pre-creation rules are unchanged.
-      commits: 0354d69ee <uncommitted>
+      commits: 0354d69ee 60b8d732d
       approval: approved 2026-11-12 by operator (relayed by fm-mgr)
     - spec: specs/Sandboxing/Local-Sandboxing-on-macOS.md
       sections: 5.2 Secrets & sensitive paths
       summary: Names `connector-proposals/` in the enumeration of hidden Agent Harbor state; the hidden set was already specified as `ah_domain_types::agent_harbor_state`, which includes it, so no behaviour changes. Batch 2 (decision A) calls it the connector proposal directory, holding the approver credential, since the proposals moved to the database; no behaviour changes.
-      commits: 0354d69ee <uncommitted>
+      commits: 0354d69ee 60b8d732d
       approval: editorial
     - spec: specs/Sandboxing/Local-Sandboxing-on-Windows.md
       sections: 5.3 Secrets & sensitive paths
       summary: Names `connector-proposals/` in the enumeration of hidden Agent Harbor state; the hidden set was already specified as `ah_domain_types::agent_harbor_state`, which includes it, so no behaviour changes. Batch 2 (decision A) calls it the connector proposal directory, holding the approver credential, since the proposals moved to the database; no behaviour changes.
-      commits: 0354d69ee <uncommitted>
+      commits: 0354d69ee 60b8d732d
       approval: editorial
     - spec: specs/REST-Service/API.md
       sections: Proposals (write-gated connector tool calls)
       summary: Adds the proposal endpoints and wire types and the approver-credential rule. Review amendments: the credential is created only by the ledger's owner and only read by requests; `POST /api/v1/proposals` requires `session_id` naming a live session the server knows and takes the workspace from that session (no `workspace_path`; `400` blank, `403` unknown or ended, `422` no recorded workspace, no path in any answer); `422` without the org error; 502/503/504 as lost answers; claim tokens and leases; appends after the effect. Batch 2 (decision A): the approval is a compare-and-swap transition in the server's proposal store (`connector_proposals` and its effect log, on SQLite and PostgreSQL), every claim and outcome is in the effect log, a proposal that cannot be recorded is `500` and its artifact is removed, and the credential lives in the connector proposal directory.
-      commits: 61941e2bf 0354d69ee <uncommitted>
+      commits: 61941e2bf 0354d69ee 60b8d732d
       approval: approved 2026-11-08 by operator (relayed by fm-mgr)
     - spec: specs/CLI/proposals.md
       sections: ah proposals approve; ah proposals reject; ah extensions connector-gateway
       summary: Specifies `ah proposals list|show|approve|reject` and `ah extensions connector-gateway`. Review amendments: the approver credential is read (never created) beside the running daemon's database and sent only to that daemon; the gateway refuses an over-long line while reading and a non-UTF-8 line per line; the gateway takes no `--workspace` and binds each held call to `--session` (without one it refuses write-gated calls); launches refuse write-gated connectors without a session or with a declared credential; a 502/503/504 is reported as ambiguous. Batch 2 (decision A): a proposal's record is in the server's database, and the credential is read from the connector proposal directory.
-      commits: 61941e2bf 0354d69ee <uncommitted>
+      commits: 61941e2bf 0354d69ee 60b8d732d
       approval: approved 2026-11-08 by operator (relayed by fm-mgr)
     - spec: specs/CLI/README.md
       sections: Subcommand Index
@@ -344,17 +344,17 @@
     - spec: specs/Graph-Workflows.md
       sections: Shared operation API
       summary: The integration-effect path also performs approved connector proposals, keyed by tool name with the proposal id as idempotency key; for a proposal a 502, 503 or 504 answer is a lost answer, not a failure. Batch 2 (decision A): a proposal's durable record, and its effect's, is the proposal store (`connector_proposals` and the effect log `connector_proposal_effects`), whose claims and outcomes are compare-and-swap writes like `task_operations` dispatch claims.
-      commits: 61941e2bf 0354d69ee <uncommitted>
+      commits: 61941e2bf 0354d69ee 60b8d732d
       approval: approved 2026-11-08 by operator (relayed by fm-mgr)
     - spec: specs/Hosted-Tenant-Isolation.md
       sections: Registry
       summary: Implements operator decision A's hosted row-level-security treatment: `connector_proposals` and `connector_proposal_effects` are class U, converged by `ah-migrate` (`UNSERVED_TENANT_TABLES`) to the forced tenant floor on `org_id` with no request, worker or delivery-worker authority, and checked by the real-hosted boot (`REAL_HOSTED_UNSERVED_TENANT_TABLES`), following the established convention of the other single-operator tables.
-      commits: <uncommitted>
+      commits: 60b8d732d
       approval: approved 2026-11-08 by operator (relayed by fm-mgr)
     - spec: specs/State-Persistence.md
       sections: Schema-ownership index
       summary: Implements operator decision A: the schema-ownership index lists `connector_proposals` and `connector_proposal_effects`, owned by Department-SaaS-Connectors.md § Approval Proposals.
-      commits: <uncommitted>
+      commits: 60b8d732d
       approval: approved 2026-11-08 by operator (relayed by fm-mgr)
 
     Operator decision D (2026-11-08) approved the M3 amendments and the new
@@ -363,8 +363,8 @@
     the durable record (an `ah-local-db` proposals/effects table with both
     migrations, hosted row-level security decided and specified within M3);
     batch 2's amendments implement it, follow the existing class U convention
-    for the hosted treatment, and are recorded as approved by it. `<uncommitted>`
-    stands for the commit that carries batch 2. `0354d69ee` is the commit that carries
+    for the hosted treatment, and are recorded as approved by it. `60b8d732d`
+    is the commit that carries batch 2. `0354d69ee` is the commit that carries
     the first review batch; the review-fix-10 sandbox amendments in it were
     approved 2026-11-12.
 
