@@ -535,6 +535,73 @@ pub(crate) fn notification_agent_type(agent: AgentSoftware) -> Option<ah_core::A
     AgentType::from_software(software).filter(|agent_type| *agent_type != AgentType::Cursor)
 }
 
+/// Why the `ah agent monitor` a bootstrap would start for `binding` could not
+/// read its session, when this process can tell it could not; `None` when it
+/// can, and when this process cannot tell
+/// (`specs/Agent-Notification-Channel.md` § "Proxy first-response monitor
+/// bootstrap", "The session resolves").
+///
+/// The bound command reads the session's record in the binding's database
+/// inside the binding's organization, as every in-session reader does
+/// ([`super::monitor::resolve_target`]), and a session it does not find there
+/// is refused. A bootstrap for such a session puts a monitor into the
+/// agent's conversation that fails at once, and the agent then reports the
+/// failure and re-arms it (issue
+/// `2026-10-22-on-macos-a-default-sandboxed-ah-claude-fails-with-eperm-and-the-event-monitor-cannot-read-its-session`:
+/// a recorded launch that registered no session row). So the same lookup is
+/// made here, before the bootstrap is armed: a database that does not exist,
+/// or one that holds no such session in that organization, declines it.
+///
+/// A database this process cannot read (one an enclosing sandbox hides, a
+/// read that fails) proves nothing, and leaves the bootstrap armed: the
+/// monitor may read through the endpoint its launch binds outside the
+/// sandbox.
+pub(crate) async fn bootstrapped_monitor_cannot_resolve(
+    binding: &ah_agents::notification_capability::HookBinding,
+) -> Option<String> {
+    use ah_notification_routing::{AgentSessionRecords as _, SqliteAgentSessionRecords};
+    let database = binding.database();
+    match std::fs::metadata(database) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Some(format!(
+                "there is no daemon database at {}",
+                database.display()
+            ));
+        }
+        Ok(metadata) if metadata.is_file() => {}
+        // Hidden here (a Linux sandbox's `/dev/null`, a Seatbelt deny), or
+        // unreadable for another reason.
+        _ => return None,
+    }
+    let org = binding.tenant().map_or_else(super::monitor::authenticated_org, str::to_string);
+    let unknown = |error: &dyn std::fmt::Display| {
+        tracing::debug!(
+            component = "ah-cli",
+            operation = "monitor_bootstrap",
+            session_id = binding.session_id(),
+            "could not check the session record before the monitor bootstrap; arming it: {error}"
+        );
+        None
+    };
+    let pool = match super::monitor::open_session_pool(database).await {
+        Ok(pool) => pool,
+        Err(error) => return unknown(&format!("{error:#}")),
+    };
+    let resolved = SqliteAgentSessionRecords::new(pool.clone())
+        .resolve_within_org(&org, binding.session_id())
+        .await;
+    pool.close().await;
+    match resolved {
+        Ok(Some(_)) => None,
+        Ok(None) => Some(format!(
+            "{} holds no session `{}` in organization `{org}`",
+            database.display(),
+            binding.session_id()
+        )),
+        Err(error) => unknown(&error),
+    }
+}
+
 /// The first-response `ah agent monitor` bootstrap for this launch (Agent
 /// Notification Channel M9, `native-stream`;
 /// `specs/Agent-Notification-Channel.md` § "Proxy first-response monitor
@@ -598,6 +665,17 @@ pub(crate) async fn monitor_bootstrap_for_launch(
         );
         return None;
     };
+    if let Some(reason) = bootstrapped_monitor_cannot_resolve(binding).await {
+        tracing::warn!(
+            component = "ah-cli",
+            operation = "monitor_bootstrap",
+            agent = executor.name(),
+            session_id = binding.session_id(),
+            "the session is not bootstrapped: the ah agent monitor it would start could not \
+             read it ({reason})"
+        );
+        return None;
+    }
     let version = match probed_version {
         Some(version) => version,
         None => probe_agent_version(executor, AGENT_VERSION_PROBE_TIMEOUT).await,
