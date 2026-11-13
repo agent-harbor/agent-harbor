@@ -80,37 +80,78 @@ present.
 Every public channel, how a release reaches it, and how its version is read without
 credentials. The channel probe implements the "Version read from" column. The order is
 the order of checking ([PKG-AREQ2](#pkg-areq2-the-website-download-page-is-the-primary-channel-and-is-checked-first-statusproposed)).
-`<ver>` is the version without the `v` prefix.
+`<ver>` is the version without the `v` prefix. The channel numbers are identifiers
+that the probe, the issues and the milestones cite, so they are stable: number 2 is
+no longer a row of this table (see
+[Not a public channel](#not-a-public-channel-the-github-release-repository)) and is
+not reused.
 
-| #   | Channel                                                                                                                          | URL                                                                                                                                                | Published by                                                                                                                                                                                                                                             | Version read from                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| --- | -------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| 1   | Website (marketing site, Next.js static export in `apps/agent-harbor.com`)                                                       | `https://get.agent-harbor.com`                                                                                                                     | `.github/workflows/deploy-sites.yml`: a push to branch `live-marketing-website` runs `wrangler pages deploy` (manual promotion of `dev`; not part of `release.yml`)                                                                                      | The page renders no version number. Its download entries are the install one-liner (`installCommand`) and the "All downloads" / "Windows installer and distro packages" links (`releasesUrl`, `apps/agent-harbor.com/app/lib/constants.ts`). Read the link target: follow `releasesUrl` anonymously and take the tag it redirects to.                                                                                                                                                                        |
-| 2   | GitHub release repository (named "public" in `release.yml`; see [Observed state](#observed-state-2026-11-12) for its visibility) | `https://github.com/agent-harbor/agent-harbor-public/releases/latest`                                                                              | `release.yml` publish job, "Upload release to public repository" (`PUBLIC_RELEASE_REPO`, default `agent-harbor/agent-harbor-public`); carries the Windows installers, DMG and distro packages                                                            | The tag that `releases/latest` redirects to (readable with credentials only while the repository is internal).                                                                                                                                                                                                                                                                                                                                                                                               |
-| 3   | Direct downloads (Cloudflare R2)                                                                                                 | `https://downloads.agent-harbor.com`                                                                                                               | `release.yml` publish job: `scripts/upload-macos-cloudflare.sh` and `scripts/upload-linux-portable-cloudflare.sh`                                                                                                                                        | Versioned paths exist (HTTP 200 on HEAD): `macos/v<ver>/ah-macos-arm64.tar.gz`, `macos/v<ver>/AgentHarbor-<ver>-arm64.dmg`, `linux/v<ver>/agent-harbor-portable-<ver>-x86_64-linux.tar.gz`. Aliases `macos/latest/ah-macos-arm64.tar.gz`, `macos/latest/AgentHarbor-latest-arm64.dmg` and `linux/latest/agent-harbor-portable-latest-x86_64-linux.tar.gz` carry no version, so compare their `content-length` and checksum with the versioned file. There is no `latest.json` and directory URLs answer 404. |
-| 4   | APT                                                                                                                              | `https://apt.agent-harbor.com`                                                                                                                     | `release.yml` job `build-and-upload-repos` (`scripts/generate-repo-index.sh`, `scripts/upload-repo-cloudflare.sh`)                                                                                                                                       | `dists/stable/Release` and `dists/stable/main/binary-amd64/Packages`: the `Version:` of each package (`0:<ver>-1` for `agent-harbor-cli` and `agent-harbor-ai-tools`). `binary-arm64/Packages` exists and is empty.                                                                                                                                                                                                                                                                                          |
-| 5   | YUM                                                                                                                              | `https://yum.agent-harbor.com`                                                                                                                     | same job                                                                                                                                                                                                                                                 | `repodata/repomd.xml`, which names `repodata/<hash>-primary.xml.zst`; read each package's `<version ver= rel=>`.                                                                                                                                                                                                                                                                                                                                                                                             |
-| 6   | Arch (pacman)                                                                                                                    | `https://arch.agent-harbor.com` (root answers 404)                                                                                                 | same job (`scripts/build-arch-repo.sh`)                                                                                                                                                                                                                  | `x86_64/agent-harbor.db.tar.gz`, a tar of `<pkg>-<epoch>:<ver>-<rel>/desc` entries. `aarch64/agent-harbor.db.tar.gz` answers 404.                                                                                                                                                                                                                                                                                                                                                                            |
-| 7   | Alpine (apk)                                                                                                                     | `https://apk.agent-harbor.com` (root answers 404)                                                                                                  | same job (`scripts/build-alpine-repo.sh`)                                                                                                                                                                                                                | `v3.19/main/x86_64/APKINDEX.tar.gz`, whose `P:` and `V:` lines give `<pkg>` and `<ver>-r<rel>`. `v3.19/main/aarch64/APKINDEX.tar.gz` answers 404.                                                                                                                                                                                                                                                                                                                                                            |
-| 8   | Homebrew tap: formula `agent-harbor`, cask `agent-harbor`                                                                        | `https://github.com/agent-harbor/homebrew-tap` (`brew install agent-harbor/tap/agent-harbor`; `brew install --cask agent-harbor/tap/agent-harbor`) | `release.yml` job `stage-homebrew-tap-release-assets` (`scripts/stage-homebrew-tap-release-assets.sh`) stages the tarballs and cask on a `release-assets/*` branch; the tap's `publish-release-assets.yml` publishes the release and updates the formula | Formula: `RELEASE_VERSION` in `Formula/agent-harbor.rb`, plus the tap's latest release tag. Cask: `version` in `Casks/agent-harbor.rb`.                                                                                                                                                                                                                                                                                                                                                                      |
-| 9   | Install script                                                                                                                   | `https://install.agent-harbor.com` (also `/install.sh`)                                                                                            | `.github/workflows/nix-ci.yml` job `build-install-script` bundles `install/install.sh` and `install/lib/*`, and deploys it to the Cloudflare Pages project `agent-harbor-install` on every push to `dev`                                                 | The script embeds no version. On macOS it requests `macos/latest/AgentHarbor-latest-arm64.dmg` (or `macos/v<ver>/...` with `--version`); the native path installs from channels 4 to 7; the Nix path installs a store path baked in when the script was built. The probe checks that the defaults resolve to the latest version.                                                                                                                                                                             |
-| 10  | nixpkgs fork package `agent-harbor`                                                                                              | `https://github.com/agent-harbor/nixpkgs`, branch `agent-harbor`, `pkgs/by-name/ag/agent-harbor/package.nix`                                       | By hand today; the release workflow does not update it                                                                                                                                                                                                   | `version` in `package.nix`. Its URLs point at channel 3 (`linux/v<ver>/...x86_64-linux.tar.gz` and `macos/v<ver>/ah-macos-arm64.tar.gz`). Supports `x86_64-linux` and `aarch64-darwin` only.                                                                                                                                                                                                                                                                                                                 |
+| #   | Channel                                                                    | URL                                                                                                                                                | Published by                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Version read from                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| --- | -------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | Website (marketing site, Next.js static export in `apps/agent-harbor.com`) | `https://get.agent-harbor.com`                                                                                                                     | `.github/workflows/deploy-sites.yml`: a push to branch `live-marketing-website` runs `wrangler pages deploy` (manual promotion of `dev`; not part of `release.yml`)                                                                                                                                                                                                                                                                                                                                                                                                 | The page renders no version number. Its download entries are the install one-liner (`installCommand`) and the macOS and Linux download links (`macosDmgUrl`, `linuxPortableUrl`, `apps/agent-harbor.com/app/lib/constants.ts`), which are `latest` aliases on channel 3, so the site never names a version. Read the link targets: each alias must be the released file (compared with the versioned file as channel 3 is). A link to a GitHub `releases/latest` page, if the site ever has one, is read as a redirect to the tag. |
+| 3   | Direct downloads (Cloudflare R2)                                           | `https://downloads.agent-harbor.com`                                                                                                               | `release.yml` publish job: `scripts/upload-macos-cloudflare.sh` and `scripts/upload-linux-portable-cloudflare.sh`                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Versioned paths exist (HTTP 200 on HEAD): `macos/v<ver>/ah-macos-arm64.tar.gz`, `macos/v<ver>/AgentHarbor-<ver>-arm64.dmg`, `linux/v<ver>/agent-harbor-portable-<ver>-x86_64-linux.tar.gz`. Aliases `macos/latest/ah-macos-arm64.tar.gz`, `macos/latest/AgentHarbor-latest-arm64.dmg` and `linux/latest/agent-harbor-portable-latest-x86_64-linux.tar.gz` carry no version, so compare their `content-length` and checksum with the versioned file. There is no `latest.json` and directory URLs answer 404.                       |
+| 4   | APT                                                                        | `https://apt.agent-harbor.com`                                                                                                                     | `release.yml` job `build-and-upload-repos` (`scripts/check-repo-package-versions.sh`, `scripts/generate-repo-index.sh`, `scripts/upload-repo-cloudflare.sh`); the same job republishes an existing release from the release's package files when the workflow is dispatched with `republish_tag`                                                                                                                                                                                                                                                                    | `dists/stable/Release` and `dists/stable/main/binary-amd64/Packages`: the `Version:` of each package (`0:<ver>-1` for `agent-harbor-cli` and `agent-harbor-ai-tools`). `binary-arm64/Packages` exists and is empty.                                                                                                                                                                                                                                                                                                                |
+| 5   | YUM                                                                        | `https://yum.agent-harbor.com`                                                                                                                     | same job                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | `repodata/repomd.xml`, which names `repodata/<hash>-primary.xml.zst`; read each package's `<version ver= rel=>`.                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| 6   | Arch (pacman)                                                              | `https://arch.agent-harbor.com` (root answers 404)                                                                                                 | same job (`scripts/build-arch-repo.sh`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | `x86_64/agent-harbor.db.tar.gz`, a tar of `<pkg>-<epoch>:<ver>-<rel>/desc` entries. `aarch64/agent-harbor.db.tar.gz` answers 404.                                                                                                                                                                                                                                                                                                                                                                                                  |
+| 7   | Alpine (apk)                                                               | `https://apk.agent-harbor.com` (root answers 404)                                                                                                  | same job (`scripts/build-alpine-repo.sh`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | `v3.19/main/x86_64/APKINDEX.tar.gz`, whose `P:` and `V:` lines give `<pkg>` and `<ver>-r<rel>`. `v3.19/main/aarch64/APKINDEX.tar.gz` answers 404.                                                                                                                                                                                                                                                                                                                                                                                  |
+| 8   | Homebrew tap: formula `agent-harbor`, cask `agent-harbor`                  | `https://github.com/agent-harbor/homebrew-tap` (`brew install agent-harbor/tap/agent-harbor`; `brew install --cask agent-harbor/tap/agent-harbor`) | `release.yml` job `stage-homebrew-tap-release-assets` (`scripts/stage-homebrew-tap-release-assets.sh`) stages the tarballs and cask on a `release-assets/*` branch; the tap's `publish-release-assets.yml` publishes the release and updates the formula                                                                                                                                                                                                                                                                                                            | Formula: `RELEASE_VERSION` in `Formula/agent-harbor.rb`, plus the tap's latest release tag. Cask: `version` in `Casks/agent-harbor.rb`.                                                                                                                                                                                                                                                                                                                                                                                            |
+| 9   | Install script                                                             | `https://install.agent-harbor.com` (also `/install.sh`)                                                                                            | `.github/workflows/release.yml` job `generate-install-script` bundles `install/install.sh` and `install/lib/*` with the Nix store paths of the release's build (`scripts/generate-install-script.sh`) and deploys it to the Cloudflare Pages project `agent-harbor-install` (`--branch=main`): a release is what changes the live script. `nix-ci.yml` job `build-install-script` deploys a per-branch build (`--branch=<ref>`) to the same project; it is not what serves the domain (the live script carries the store paths of v0.6.17 while `dev` is at 0.6.16) | The script embeds no version. On macOS it requests `macos/latest/AgentHarbor-latest-arm64.dmg` (or `macos/v<ver>/...` with `--version`), and on an Intel Mac it stops with a message before any download; the native path installs from channels 4 to 7; the Nix path installs a store path baked in when the script was built. The probe checks that the defaults resolve to the latest version.                                                                                                                                  |
+| 10  | nixpkgs fork package `agent-harbor`                                        | `https://github.com/agent-harbor/nixpkgs`, branch `agent-harbor`, `pkgs/by-name/ag/agent-harbor/package.nix`                                       | By hand today; the release workflow does not update it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | `version` in `package.nix`. Its URLs point at channel 3 (`linux/v<ver>/...x86_64-linux.tar.gz` and `macos/v<ver>/ah-macos-arm64.tar.gz`). Supports `x86_64-linux` and `aarch64-darwin` only.                                                                                                                                                                                                                                                                                                                                       |
 
 Not in the table, and outside [PKG-AREQ1](#pkg-areq1-every-public-channel-serves-the-latest-release-statusproposed)
 until this spec adds them: the Docker image (`ghcr.io/agent-harbor/agent-harbor`) and
 the Nix flake of the product repository.
 
+### Not a public channel: the GitHub release repository
+
+<!-- provenance: developer -->
+
+The GitHub release repository `agent-harbor/agent-harbor-public` (formerly channel 2;
+`https://github.com/agent-harbor/agent-harbor-public/releases/latest`) is **not a
+public channel while the repository is internal**. Its visibility is `internal`, and
+an anonymous `releases/latest` answers HTTP 404 (verified 2026-11-13), so nobody
+without an account in the organisation can read or install from it.
+[PKG-AREQ1](#pkg-areq1-every-public-channel-serves-the-latest-release-statusproposed)
+to [PKG-AREQ4](#pkg-areq4-macos-releases-are-apple-silicon-only-and-every-channel-says-so-statusproposed)
+speak of public channels, so they do not apply to it until it is readable without an
+account. It becomes a public channel, and returns to the table, if the repository is
+made public. Making it public is a human decision, recorded in
+`issues/2026-11-13-the-github-release-repository-is-internal-so-channel-2-and-the-windows-installers-have-no-anonymous-source.org`;
+this specification does not make it.
+
+- _Published by:_ the `release.yml` publish job, step "Upload release to public
+  repository" (`PUBLIC_RELEASE_REPO`, default `agent-harbor/agent-harbor-public`). The
+  release carries the Windows installers, the DMG and the distro package files.
+- _Version read from:_ the tag that `releases/latest` redirects to (readable with
+  credentials only while the repository is internal).
+- _Probe:_ the channel probe still reports the row, as `github-release-repo`, second
+  in its output, with status `INFO`. `INFO` is informational: it never fails the
+  probe. If the repository is made public its page is readable anonymously, and the
+  probe then holds the row to the standard of a public channel (`OK`, or `LAGS` when
+  it serves another version).
+- _Windows:_ **there is currently no anonymous Windows download.** The Windows
+  installers (`Agent.Harbor.Setup.<ver>.exe`, `.msi`) exist only in the GitHub
+  releases of the two internal repositories, so no public channel offers them and the
+  website does not claim a Windows download. Whether to make the repository public
+  or to publish the installers on channel 3 is a human decision, not made here.
+
 ### Channel probe
 
 `scripts/check-public-channels.sh [<version>]` implements the "Version read from"
-column and prints one line per channel in the order above:
+column and prints one line per channel in the order above, plus, second, the
+informational row of the GitHub release repository
+([Not a public channel](#not-a-public-channel-the-github-release-repository)):
 `<channel> | <version found> | <source URL> | <status>`. It reads every channel
-anonymously, exits non-zero when any channel is not current, and its default
+anonymously, exits non-zero when any public channel is not current, and its default
 `<version>` is the highest `vX.Y.Z` tag of the product repository (read with the
 caller's git access, never from a channel, so a lagging channel cannot redefine
 "latest"). Status is `OK`, `LAGS` (another version, or the expected one is
-missing), `UNREADABLE` (not readable anonymously: a 404 counts) or `MACOS`
+missing), `UNREADABLE` (not readable anonymously: a 404 counts), `MACOS`
 ([PKG-AREQ4](#pkg-areq4-macos-releases-are-apple-silicon-only-and-every-channel-says-so-statusproposed)
-is violated). Where the table is silent the probe decides as follows:
+is violated) or `INFO` (informational, used only by the row of the GitHub release
+repository while it is not readable anonymously; `INFO` never affects the exit
+status and is not counted as a channel). Where the table is silent the probe decides
+as follows:
 
 - A package repository (channels 4 to 7) counts each package at its highest
   version, because that is what a package manager installs, and reports `LAGS`
@@ -121,9 +162,14 @@ is violated). Where the table is silent the probe decides as follows:
   and the cask. The install script is current when its default macOS DMG alias
   is current and its baked-in `aarch64-darwin` Nix store path names the expected
   version.
-- The website is read through the `releasesUrl` link target. It is `UNREADABLE`
-  while that target answers 404 anonymously, and `MACOS` while its page does not
-  say Apple Silicon.
+- The website is read through its download links: the `latest` aliases on
+  `downloads.agent-harbor.com` (each is checked as channel 3 checks its alias,
+  against the versioned file) and any GitHub `releases/latest` link (followed to
+  its tag). It is `UNREADABLE` while a link answers 404 anonymously or the page
+  has no download link, `LAGS` while an alias is not the released file, and
+  `MACOS` while its page names Intel, links an Intel macOS file, or does not say
+  Apple Silicon in its text (a link target such as `...-arm64.dmg` is not
+  wording).
 
 ### Observed state (2026-11-12)
 
@@ -131,8 +177,7 @@ What was true when this section was written, from the repository and by anonymou
 requests to the live URLs. The contract above is the target; this list is the evidence
 the later milestones start from, and it is replaced as the findings are fixed.
 
-- Release v0.6.17 (2026-11-08) is the latest tag. The public release repository,
-  channel 3, channels 4 to 7 (all `0.6.17` for `agent-harbor-cli`, `agent-harbor-ai-tools`)
+- Release v0.6.17 (2026-11-08) is the latest tag. Channel 3, channels 4 to 7 (all `0.6.17` for `agent-harbor-cli`, `agent-harbor-ai-tools`)
   and the Homebrew formula (`RELEASE_VERSION = "0.6.17"`, republished 2026-11-12) serve it.
   The nixpkgs fork package is at `0.6.16`.
 - **No download page exists at `agent-harbor.com/download`.** That host is the hosted
@@ -146,8 +191,8 @@ the later milestones start from, and it is replaced as the findings are fixed.
   are in `agent-harbor/agent-harbor-public`, which `release.yml` calls the public release
   repository but whose GitHub visibility is `internal`: its `releases/latest` also
   answers 404 anonymously. The site's download links are therefore dead for the people
-  the primary channel is for. The Windows installers have no anonymous download (the DMG
-  does, through `downloads.agent-harbor.com`).
+  the primary channel is for. There is no anonymous Windows download (the DMG does,
+  through `downloads.agent-harbor.com`).
 - The website says "Linux and macOS" without saying Apple Silicon only
   (PKG-AREQ4).
 - `install.sh` maps an Intel Mac to `AgentHarbor-latest-x86_64.dmg`, which answers 404,
@@ -167,6 +212,41 @@ the later milestones start from, and it is replaced as the findings are fixed.
   `just build-alpine-repo-unsigned`).
 - The website is published by promotion to `live-marketing-website`, outside the
   release workflow, so a release can finish while the website lags.
+
+### Causes and repository fixes (2026-11-13)
+
+The causes behind the observed state, as found in the release workflow runs and
+the code, and the fix for each. The list above stays as measured on 2026-11-12;
+a channel changes only when the fix is published (a release or a republish of
+v0.6.17 with `republish_tag`).
+
+- **APT and YUM, stale `1.0`.** `NixOS/bundlers` names its packages
+  `agent-harbor_1.0_amd64.deb` and `agent-harbor-1.0-1.x86_64.rpm` (placeholder
+  version `1.0`; `agent-harbor-fs` likewise). `scripts/collect-linux-artifacts.sh`
+  copied them into `dist/` beside the lightweight packages of the same names, the
+  `linux-repo-packages` artifact took every `dist/*.deb` and `dist/*.rpm`, and
+  `rclone sync` made the buckets match. Fixed: the bundler outputs are renamed
+  `<package>-nix...`, the repository artifact excludes them, and
+  `scripts/check-repo-package-versions.sh` fails the repository job on any package
+  file that is not the release version, before a repository is built.
+- **Website.** The links pointed at the internal repository. Fixed: they are the
+  anonymous `latest` aliases on channel 3, the text says Apple Silicon, and the
+  Windows installer claim is gone (see the next item).
+- **Windows installers and the release repository.** The Windows installers and the
+  distro package files exist only in the GitHub releases of
+  `agent-harbor/agent-harbor` and `agent-harbor/agent-harbor-public`, both
+  `internal`, so the repository is not a public channel
+  ([Not a public channel](#not-a-public-channel-the-github-release-repository); the
+  probe reports it as informational), there is currently no anonymous Windows
+  download, and the website cannot offer one until that repository is made public or
+  the installers are also published on channel 3. That is a human decision.
+- **Homebrew cask.** The staging script required an x86_64 DMG hash. Fixed: it stages
+  an Apple Silicon cask from the arm64 DMG and fails without one. The tap's
+  `publish-release-assets.yml` still copies only the formula to `main`, so the staged
+  cask never reaches the tap until that workflow also installs it (a change in
+  `agent-harbor/homebrew-tap`).
+- **Install script.** Fixed: an Intel Mac gets one message and a non-zero exit before
+  any download or Nix step; Apple Silicon under Rosetta 2 is still Apple Silicon.
 
 ## Related Hot-Upgrade Specs
 
@@ -715,6 +795,12 @@ Generated via [NixOS/bundlers](https://github.com/NixOS/bundlers) and
 the entire Nix closure — all dependencies are bundled from `/nix/store`.
 
 - Formats: `.deb`, `.rpm`, AppImage
+- Named `<package>-nix_<ver>_<arch>.deb` and `<package>-nix-<ver>-<rel>.<arch>.rpm`
+  (`scripts/collect-linux-artifacts.sh` renames the bundler's output, which uses a
+  placeholder version `1.0`). They are release assets only and are never input to
+  the APT, YUM, Arch or Alpine repositories: a placeholder `1.0` outranks every
+  `0.x` release, so one stray file there makes `apt install agent-harbor` install the
+  bundle ([Observed state](#observed-state-2026-11-12), APT and YUM).
 - Pro: zero external dependencies — works on any Linux regardless of system packages
 - Con: large (~77 MB) because the full Nix closure is embedded
 - AppImage variant uses squashfs for faster startup vs extraction
