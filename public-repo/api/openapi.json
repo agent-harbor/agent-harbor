@@ -17709,7 +17709,7 @@
               "string",
               "null"
             ],
-            "description": "Provider or execution error for a failed session."
+            "description": "Provider or execution error for a `failed` session, or the first error\nan `interrupted` session's execution recorded, such as\n`agent exited with status N` for an agent that crashed (exited with a\nnon-zero code nobody's stop explains). Absent for every other status."
           },
           "recent_events": {
             "type": "array",

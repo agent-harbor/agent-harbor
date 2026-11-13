@@ -498,7 +498,8 @@ pub(crate) fn refusal_for_hidden_database(
             "cannot read session `{session_id}`'s notification queue: the sandbox hides the \
              daemon database ({} — {how}) and the launch that built it handed this monitor no \
              monitor endpoint ({} with {}). Launch the agent through a launcher that hosts one: \
-             `ah sandbox --session-id <ID>` on Linux, or `ah agent start`'s Linux local sandbox",
+             `ah sandbox --session-id <ID>` on Linux, or `ah agent start`'s local sandbox on \
+             Linux or macOS",
             database.display(),
             crate::notification_drain::ENV_NOTIFICATION_MONITOR_SOCKET,
             crate::notification_drain::ENV_NOTIFICATION_DRAIN_SESSION_ID,

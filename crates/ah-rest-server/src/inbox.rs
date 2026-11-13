@@ -198,7 +198,7 @@ impl PublishedState {
     }
 
     /// The published state an activity observation carries, if it is one.
-    fn of_observation(name: &[u8], payload: &[u8]) -> Option<Self> {
+    pub(crate) fn of_observation(name: &[u8], payload: &[u8]) -> Option<Self> {
         (name == ah_agent_activity::STATE_EVENT.as_bytes())
             .then(|| Self::parse(payload))
             .flatten()

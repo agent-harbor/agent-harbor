@@ -51,10 +51,18 @@ impl RecorderStop {
 /// or launcher or received a `SIGTERM` ([`RecorderStop::for_lifecycle_reason`]),
 /// or when the agent died by a signal the recorder did not send
 /// (the OOM killer's `SIGKILL`, a `SIGSEGV`); otherwise `completed` for a
-/// zero exit code and `failed` for any other or an unknown one. Shared by the
-/// passthrough and the native PTY branches so the rule is unit-testable
-/// without a daemon client. Bug B in the 2026-05-30 platform security
-/// campaign findings — pre-fix, the Unix branch always emitted `Completed`.
+/// zero exit code, `interrupted` for any other code, and `failed` for an exit
+/// the recorder never saw (no code). Shared by the passthrough and the native
+/// PTY branches so the rule is unit-testable without a daemon client. Bug B in
+/// the 2026-05-30 platform security campaign findings — pre-fix, the Unix
+/// branch always emitted `Completed`.
+///
+/// A non-zero code no signal and no stop explains is a crash, a lost
+/// execution, not the `failed` outcome: the code alone cannot tell a crash
+/// from a deliberate error exit, and an outcome would end the session's
+/// turn-end wait (`specs/Session-Activity-States.md` § How an execution ends,
+/// decision 2). The exit is not lost: the daemon still records it as the
+/// session's `failure_reason` (`ah_server::recorder::agent_exit_failure_reason`).
 pub(super) fn terminal_status_for_exit(
     code: Option<u32>,
     signaled: bool,
@@ -65,8 +73,11 @@ pub(super) fn terminal_status_for_exit(
         Some(RecorderStop::Requested) => SessionStatus::Stopped,
         Some(RecorderStop::Lost) => SessionStatus::Interrupted,
         None if signaled => SessionStatus::Interrupted,
-        None if code == Some(0) => SessionStatus::Completed,
-        None => SessionStatus::Failed,
+        None => match code {
+            Some(0) => SessionStatus::Completed,
+            Some(_) => SessionStatus::Interrupted,
+            None => SessionStatus::Failed,
+        },
     }
 }
 
@@ -83,7 +94,10 @@ pub(super) fn settle_terminal_status(
 ) -> ah_rest_api_contract::types::SessionStatus {
     let status = terminal_status_for_exit(code, signaled, stop);
     if let Some(slot) = slot {
-        slot.record(status.clone());
+        // Only the `interrupted` read from a bare non-zero code is a crash:
+        // one from a stop the recorder saw or a signal death is not.
+        let crash = stop.is_none() && !signaled && code.is_some_and(|code| code != 0);
+        slot.record_end(status.clone(), crash);
     }
     status
 }
@@ -101,17 +115,39 @@ pub(super) fn settle_terminal_status(
 /// `interrupted` may equally carry a daemon's own startup mark from before
 /// this execution, which the launch's outcome must still replace.
 #[derive(Debug, Clone, Default)]
-pub struct RecorderTerminalStatus(
-    std::sync::Arc<std::sync::Mutex<Option<ah_rest_api_contract::types::SessionStatus>>>,
-);
+pub struct RecorderTerminalStatus(std::sync::Arc<std::sync::Mutex<Option<RecordedEnd>>>);
+
+/// What [`RecorderTerminalStatus`] holds: the status, and whether it is the
+/// `interrupted` of a crash ([`RecorderTerminalStatus::is_crash`]).
+#[derive(Debug, Clone)]
+struct RecordedEnd {
+    status: ah_rest_api_contract::types::SessionStatus,
+    crash: bool,
+}
 
 impl RecorderTerminalStatus {
-    /// Record `status` as the one the recorder emitted. A later recording in
-    /// the same launch replaces an earlier one: the last agent's end is the
-    /// session's.
+    /// Record `status` as the one the recorder emitted, for an end that is
+    /// not a crash (a stop, a lost execution, a signal death, an outcome). A
+    /// later recording in the same launch replaces an earlier one: the last
+    /// agent's end is the session's.
     pub fn record(&self, status: ah_rest_api_contract::types::SessionStatus) {
+        self.record_end(status, false);
+    }
+
+    /// Record the `interrupted` a recorder reads from its agent's non-zero
+    /// exit code when no stop and no signal explains it: a crash
+    /// (`specs/Session-Activity-States.md` § How an execution ends,
+    /// decision 2), as `settle_terminal_status` records it.
+    pub fn record_crash(&self) {
+        self.record_end(
+            ah_rest_api_contract::types::SessionStatus::Interrupted,
+            true,
+        );
+    }
+
+    fn record_end(&self, status: ah_rest_api_contract::types::SessionStatus, crash: bool) {
         if let Ok(mut slot) = self.0.lock() {
-            *slot = Some(status);
+            *slot = Some(RecordedEnd { status, crash });
         }
     }
 
@@ -119,7 +155,29 @@ impl RecorderTerminalStatus {
     /// failed before its agent exited, or was never run).
     #[must_use]
     pub fn get(&self) -> Option<ah_rest_api_contract::types::SessionStatus> {
-        self.0.lock().ok().and_then(|slot| slot.clone())
+        self.0.lock().ok().and_then(|slot| slot.as_ref().map(|end| end.status.clone()))
+    }
+
+    /// Whether the status the recorder emitted is the `interrupted` it read
+    /// from its agent's non-zero exit code alone ([`Self::record_crash`]),
+    /// rather than from a stop it was asked for, a lost terminal or launcher,
+    /// a `SIGTERM` it received, or a signal that killed the agent
+    /// (`RecorderStop::Lost`). Only such a crash can be the exit of an
+    /// agent that never started, which the launch that observed it settles
+    /// `failed` instead; a lost execution stays `interrupted` either way.
+    ///
+    /// A signal that killed the agent is told apart only where the recorder
+    /// sees it as one (the passthrough backend). The native PTY backend runs
+    /// its agent under the command supervisor, which exits `128 + signal` as
+    /// an ordinary code, so there such a death reads as a crash too. The
+    /// status is `interrupted` either way; the flag matters only for an agent
+    /// the launch also annotated `agent-not-started`.
+    #[must_use]
+    pub fn is_crash(&self) -> bool {
+        self.0
+            .lock()
+            .ok()
+            .is_some_and(|slot| slot.as_ref().is_some_and(|end| end.crash))
     }
 }
 
@@ -134,16 +192,19 @@ mod tests {
     /// the child process's exit code. Pre-fix the Unix branch hardcoded
     /// `Completed` regardless of exit, so failed reviewers (claude exit
     /// 1 on the 2026-05-30 platform security campaign) were filed as
-    /// successes.
+    /// successes. Only a zero exit is `completed`.
     #[test]
-    fn terminal_status_helper_maps_success_to_completed_and_failure_to_failed() {
+    fn terminal_status_helper_maps_only_a_zero_exit_to_completed() {
         assert_eq!(
             terminal_status_for_exit(Some(0), false, None),
             SessionStatus::Completed
         );
+        // NI-M7 (2): a non-zero code no stop explains is a crash
+        // (`test_ni_m7_2_a_non_zero_exit_no_stop_explains_is_interrupted`),
+        // never the `completed` this regression filed it as.
         assert_eq!(
             terminal_status_for_exit(Some(1), false, None),
-            SessionStatus::Failed
+            SessionStatus::Interrupted
         );
         assert_eq!(
             terminal_status_for_exit(None, false, None),
@@ -236,5 +297,97 @@ mod tests {
             ),
             SessionStatus::Stopped
         );
+    }
+
+    /// NI-M7 (2): an agent that exits with a non-zero code, was not killed by
+    /// a signal and was not stopped by the recorder crashed, as § States
+    /// names it: its execution is lost, `interrupted`, not the `failed`
+    /// outcome, so a turn end's wait outlives it. The code alone cannot tell
+    /// a crash from a deliberate error exit, so every such code reads this
+    /// way, in both backends (both settle through `settle_terminal_status`).
+    /// A zero exit stays `completed`, and an exit the recorder never saw
+    /// (no code) is not a code to read and stays `failed`.
+    ///
+    /// @tag session-lifecycle
+    /// @tag unit
+    /// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
+    #[test]
+    fn test_ni_m7_2_a_non_zero_exit_no_stop_explains_is_interrupted() {
+        // A plain error exit, a missing command, the shell's report of a
+        // signal death (not seen as one), and the largest code.
+        for code in [1, 2, 127, 143, 255] {
+            assert_eq!(
+                terminal_status_for_exit(Some(code), false, None),
+                SessionStatus::Interrupted,
+                "exit {code}"
+            );
+        }
+        assert_eq!(
+            terminal_status_for_exit(Some(0), false, None),
+            SessionStatus::Completed
+        );
+        assert_eq!(
+            terminal_status_for_exit(None, false, None),
+            SessionStatus::Failed
+        );
+        // The status the launch settles from is the same one.
+        let slot = RecorderTerminalStatus::default();
+        assert_eq!(
+            settle_terminal_status(Some(1), false, None, Some(&slot)),
+            SessionStatus::Interrupted
+        );
+        assert_eq!(slot.get(), Some(SessionStatus::Interrupted));
+        assert!(slot.is_crash(), "a bare non-zero code is a crash");
+    }
+
+    /// NI-M7 (2) and (1): the slot a launch settles from tells a crash's
+    /// `interrupted` (a non-zero code, no stop, no signal) from a lost
+    /// execution's (a `SIGTERM`, `SIGHUP` or lost launcher the recorder
+    /// received, or a signal death), so the launch can settle an agent that
+    /// never started `failed` without turning a reboot's `interrupted` during
+    /// startup into a failure.
+    ///
+    /// @tag session-lifecycle
+    /// @tag unit
+    /// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
+    #[test]
+    fn test_ni_m7_2_the_slot_tells_a_crash_from_a_lost_execution() {
+        // (code, signaled, stop, status, crash)
+        for (code, signaled, stop, status, crash) in [
+            (Some(127), false, None, SessionStatus::Interrupted, true),
+            (
+                Some(127),
+                false,
+                Some(RecorderStop::Lost),
+                SessionStatus::Interrupted,
+                false,
+            ),
+            (
+                Some(143),
+                false,
+                Some(RecorderStop::Lost),
+                SessionStatus::Interrupted,
+                false,
+            ),
+            (Some(15), true, None, SessionStatus::Interrupted, false),
+            (
+                Some(1),
+                false,
+                Some(RecorderStop::Requested),
+                SessionStatus::Stopped,
+                false,
+            ),
+            (Some(0), false, None, SessionStatus::Completed, false),
+            (None, false, None, SessionStatus::Failed, false),
+        ] {
+            let slot = RecorderTerminalStatus::default();
+            settle_terminal_status(code, signaled, stop, Some(&slot));
+            assert_eq!(slot.get(), Some(status), "{code:?} {signaled} {stop:?}");
+            assert_eq!(slot.is_crash(), crash, "{code:?} {signaled} {stop:?}");
+        }
+        let slot = RecorderTerminalStatus::default();
+        slot.record_crash();
+        slot.record(SessionStatus::Interrupted);
+        assert!(!slot.is_crash(), "a later recording replaces the crash");
     }
 }

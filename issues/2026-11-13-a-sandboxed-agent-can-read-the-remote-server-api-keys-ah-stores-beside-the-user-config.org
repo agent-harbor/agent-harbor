@@ -1,0 +1,52 @@
+#+TITLE: A sandboxed agent can read the remote-server API keys =ah= stores beside the user configuration (=keys/*.apikey= is outside the hidden set)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor =agents=, found while reviewing the macOS =ah <agent>= hiding of Agent Harbor's state (Local-Sandboxing-on-macOS.md §5.2); by reading the code, not by a live launch
+  :area: =crates/ah-domain-types/src/agent_harbor_state.rs= (the hidden set); =crates/ah-cli/src/server_catalog.rs= =store_api_key_file=; every sandbox backend that consumes the set
+  :END:
+
+* Observed
+
+  =ah server add <name> --api-key …= stores the key as
+  =<user-config-dir>/keys/<name>.apikey= (=store_api_key_file=, mode =0600=
+  in a =0700= directory). The user configuration directory is
+  =~/Library/Application Support/agent-harbor= on macOS
+  (=config_core::paths::platform_user_config_path=) and
+  =$XDG_CONFIG_HOME/agent-harbor= (default =~/.config/agent-harbor=) when the
+  =xdg= location is used, on every OS.
+
+  The hidden set (=ah_domain_types::agent_harbor_state=) names entries, not
+  Agent Harbor's directories: the databases, =chat-history.master.key=,
+  =sandbox-capability.key=, =step-up-factors.json=, =recordings/=, =vault/=
+  and the credential =vault/=. It does not name =keys/=. The macOS profiles
+  read =/= and deny only the set, so a sandboxed agent (same uid) can read
+  every stored server API key. On Linux,
+  =AgentHarborProtectedConfig::config_dirs= makes =~/.config/agent-harbor=
+  read-only "with everything in them (… keys)": readable, too.
+
+* Expected
+
+  =specs/Sensitive-Data-Sources.md= § "Session availability" ("The sandbox
+  removes every other path") keeps a session to the data it was granted. A
+  key that authenticates to an Agent Harbor REST server gives the agent the
+  user's access to that server — every session, its history and its
+  data-source grants — outside the governed path, which is what the hidden
+  set exists to prevent for the local daemon database.
+
+* Suggested direction
+
+  Add =keys= to the directory names hidden inside a state root and inside
+  each user configuration directory (both the platform location and the
+  =xdg= one), on every backend, and record it in the spec's list. Check
+  first whether any sandboxed workload legitimately reads a stored key (a
+  nested =ah= talking to a remote server from inside a session should use
+  the session's own scoped credentials, not the user's key).
+
+  Related, lower severity, for the same review: the macOS
+  =configure_macos_launcher= grants read and write on all of
+  =~/Library/Logs=, which holds =agent-harbor.log=; the spec does not
+  classify Agent Harbor's logs as sensitive, but a workload can read and
+  rewrite them.

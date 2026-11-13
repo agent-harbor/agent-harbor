@@ -205,9 +205,16 @@ with no follow-up command
     over its private close-on-exec pipe. The workload cannot reopen helper
     descriptors through `/proc`. Process names are quoted and labelled as
     agent-supplied, and namespace PIDs are identified as such.
-- **The cause of a failure is named.** `session.finished` for a failed session
-  carries the causal failure reason (for example a provider usage limit and its
-  reset time) in its summary, not only the duration. A usage limit is
+- **The cause of a failure is named.** `session.finished` for a failed or an
+  interrupted session carries the causal failure reason (for example a provider
+  usage limit and its reset time) in its summary, not only the duration. An
+  interrupted session is included because an agent that exits non-zero with no
+  signal or stop ends `interrupted` (operator decision, 2026-11-12,
+  [Session-Activity-States.md § How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12),
+  decision 2), and a usage limit is exactly such an exit; the reader still
+  needs the reset time to decide when to resume it. A stopped or cancelled
+  session was stopped on purpose, and the error its signalled tree ended with
+  is not a cause. A usage limit is
   recognised in the end of the failed session's log by the providers' own
   notice prefixes (the list `ah_agents::acp_session::usage_limit_text` keeps),
   at the start of a line, and named as `usage limit reached: <notice>`;

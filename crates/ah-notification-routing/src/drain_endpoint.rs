@@ -510,6 +510,8 @@ mod tests {
             retracted: false,
             supersedes,
             supersession,
+            status: None,
+            resumable: None,
         }
     }
 

@@ -3008,7 +3008,9 @@ echo "recorder_status=$status" > "$AFTER"
 fn expected_status(ending: AgentEnding) -> &'static str {
     match ending {
         AgentEnding::Exits(0) => "completed",
-        AgentEnding::Exits(_) => "failed",
+        // NI-M7 (2): a non-zero exit nobody stopped is a crash, a lost
+        // execution.
+        AgentEnding::Exits(_) => "interrupted",
         // NI-M7 (1): a `SIGTERM` is a reboot's or a logout's as far as the
         // launch can tell, a lost execution.
         AgentEnding::Sigterm => "interrupted",
@@ -3040,17 +3042,19 @@ fn a_recorded_launch_rerun_in_a_branch_view_settles_completed() -> anyhow::Resul
     Ok(())
 }
 
-/// The same with an agent that exits 3: the row reads `failed`, the recorder
-/// reports `Process exited with non-zero status: 3` and exits 1, and the
-/// daemon is the same live process.
+/// The same with an agent that exits 3: nobody stopped it, so it crashed and
+/// the row reads `interrupted` (NI-M7 (2)), the recorder reports
+/// `Process exited with non-zero status: 3` and exits 1, and the daemon is
+/// the same live process.
 ///
 /// @tag inbox-prioritization
 /// @tag integration
 /// @spec specs/CLI/server.md#signals-and-exit-status
 #[test]
-fn a_recorded_launch_rerun_in_a_branch_view_settles_failed() -> anyhow::Result<()> {
+fn a_recorded_launch_rerun_in_a_branch_view_settles_interrupted_on_a_non_zero_exit()
+-> anyhow::Result<()> {
     require_unshare!();
-    staged_recorded_run("recorded-view-rerun-failed", AgentEnding::Exits(3))?;
+    staged_recorded_run("recorded-view-rerun-non-zero", AgentEnding::Exits(3))?;
     Ok(())
 }
 
@@ -3265,8 +3269,9 @@ fn a_recorded_launch_in_its_own_zfs_clone_settles_completed() -> anyhow::Result<
     Ok(())
 }
 
-/// The same with an agent that exits 3: `failed`, the recorder reports the 3
-/// and exits 1, and the daemon is the same live process.
+/// The same with an agent that exits 3: `interrupted` (a crash, NI-M7 (2)),
+/// the recorder reports the 3 and exits 1, and the daemon is the same live
+/// process.
 ///
 /// @tag inbox-prioritization
 /// @tag integration
@@ -3274,9 +3279,10 @@ fn a_recorded_launch_in_its_own_zfs_clone_settles_completed() -> anyhow::Result<
 /// @spec specs/CLI/server.md#signals-and-exit-status
 #[test]
 #[serial_test::file_serial(zfs_snapshot_lifecycle)]
-fn a_recorded_launch_in_its_own_zfs_clone_settles_failed() -> anyhow::Result<()> {
+fn a_recorded_launch_in_its_own_zfs_clone_settles_interrupted_on_a_non_zero_exit()
+-> anyhow::Result<()> {
     zfs_run_or_skip!(zfs_recorded_run(
-        "recorded_zfs_failed",
+        "recorded_zfs_non_zero",
         &["--fs-snapshots", "zfs", "--working-copy", "cow-overlay"],
         AgentEnding::Exits(3)
     ));

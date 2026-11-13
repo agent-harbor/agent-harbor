@@ -1710,6 +1710,10 @@ pub fn session_status_for(outcome: TerminalOutcome) -> &'static str {
         TerminalOutcome::Succeeded => "completed",
         TerminalOutcome::Failed => "failed",
         TerminalOutcome::Cancelled => "cancelled",
+        // The dormant ends, which `from_status` reads back as themselves
+        // (decision 3).
+        TerminalOutcome::Stopped => "stopped",
+        TerminalOutcome::Interrupted => "interrupted",
     }
 }
 
@@ -2210,6 +2214,8 @@ mod tests {
             TerminalOutcome::Succeeded,
             TerminalOutcome::Failed,
             TerminalOutcome::Cancelled,
+            TerminalOutcome::Stopped,
+            TerminalOutcome::Interrupted,
         ] {
             let status = session_status_for(outcome);
             assert_eq!(
