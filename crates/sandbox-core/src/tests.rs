@@ -29,6 +29,52 @@ use ci_skip_tracker::skip_in_ci;
 use crate::NamespaceConfig;
 use crate::process::{ProcessConfig, ProcessManager};
 
+/// A test's own log under `target/test-logs/sandbox-core/`, as `AGENTS.md`
+/// "Test writing guidelines" requires. Its path is printed only on failure.
+struct TestLog {
+    file: std::fs::File,
+    path: std::path::PathBuf,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/sandbox-core");
+        std::fs::create_dir_all(&directory).expect("create the test-log directory");
+        let (file, path) = tempfile::Builder::new()
+            .prefix(&format!("{name}-"))
+            .suffix(".log")
+            .tempfile_in(&directory)
+            .expect("create a unique test log")
+            .keep()
+            .expect("keep the test log");
+        let mut log = Self { file, path };
+        log.record(format_args!("test: {name}"));
+        log
+    }
+
+    fn record(&mut self, message: impl std::fmt::Display) {
+        use std::io::Write as _;
+        writeln!(self.file, "{message}").expect("write the test log");
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        use std::io::Write as _;
+        let _ = self.file.flush();
+        if std::thread::panicking() {
+            // The runner's bounded failure report, not an application log.
+            let size = self.file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "test log: {} ({size} bytes)",
+                self.path.display()
+            );
+        }
+    }
+}
+
 /// Verify that a sandboxed process sees itself as PID 1 (or 2).
 ///
 /// This test validates the double-fork pattern: after unshare(CLONE_NEWPID), the
@@ -692,12 +738,15 @@ fn test_sandbox_hides_agent_harbor_state() {
 #[test]
 #[serial_test::file_serial]
 fn test_sandbox_hides_agent_harbor_state_proposal_dir_on_a_fresh_root() {
+    let mut log =
+        TestLog::new("test_sandbox_hides_agent_harbor_state_proposal_dir_on_a_fresh_root");
     let base =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/sandbox-core-tests");
     std::fs::create_dir_all(&base).expect("fixture base");
     let home = tempfile::tempdir_in(&base).expect("fixture AH_HOME");
     let root = home.path().canonicalize().expect("canonical fixture");
     let proposal_dir = root.join("connector-proposals");
+    log.record(format_args!("state root: {}", root.display()));
     assert!(
         !proposal_dir.exists(),
         "a state root whose proposal directory nobody ever initialized"
@@ -716,6 +765,7 @@ fn test_sandbox_hides_agent_harbor_state_proposal_dir_on_a_fresh_root() {
         echo PLANTED > '{r}/connector-proposals/approver.token' 2>/dev/null || true
     "#
     );
+    log.record(format_args!("workload script:{check_script}"));
     let config = ProcessConfig {
         command: vec!["sh".to_string(), "-c".to_string(), check_script],
         working_dir: None,
@@ -749,9 +799,16 @@ fn test_sandbox_hides_agent_harbor_state_proposal_dir_on_a_fresh_root() {
         .exec_as_pid1();
     std::env::remove_var("AH_HOME");
     std::env::remove_var("AH_DAEMON_DB_PATH");
+    log.record(format_args!("workload result: {result:?}"));
     if let Err(e) = result {
         panic!("the sandboxed workload failed: {e}");
     }
+    log.record(format_args!(
+        "after the workload: proposal directory {} (exists: {}), approver.token exists: {}",
+        proposal_dir.display(),
+        proposal_dir.is_dir(),
+        proposal_dir.join("approver.token").exists()
+    ));
     assert_eq!(
         std::fs::read(root.join("writable-probe")).expect("the workload wrote the state root"),
         b"W\n"

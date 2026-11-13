@@ -27,6 +27,9 @@
 //!   claim here is that the right `DraftApproval` notices are handed to the
 //!   router the server publishes through.
 
+#[path = "common/failure_log.rs"]
+mod failure_log;
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -55,6 +58,7 @@ use async_trait::async_trait;
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::{Extension, Json};
+use failure_log::FailureLog;
 use serde_json::{Value, json};
 
 const ORG: &str = r#"
@@ -165,12 +169,40 @@ impl Drop for HomeGuard {
 }
 
 struct Fixture {
+    /// The test's own log (`target/test-logs/connector_proposals/`): the
+    /// fixture's paths, every proposal step the test takes, and, when the
+    /// test fails, what reached the connector and the router. Its path is
+    /// printed only on failure.
+    log: Mutex<FailureLog>,
     _home: tempfile::TempDir,
     _guard: HomeGuard,
     workspace: tempfile::TempDir,
     state_dir: tempfile::TempDir,
     stub: StubMcpServer,
     router: Arc<RecordingRouter>,
+}
+
+impl Fixture {
+    /// Append one line to the test's log.
+    fn note(&self, args: std::fmt::Arguments<'_>) {
+        // A poisoned lock only means an earlier note panicked mid-write; the
+        // log is still worth appending to.
+        let mut log = self.log.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        log.record(args);
+    }
+}
+
+impl Drop for Fixture {
+    /// On failure, record the connector's and the router's view of the test
+    /// before the log reports its path (the log is dropped after this runs).
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let calls = self.stub.calls();
+            let notices = self.router.published.lock().map(|n| n.clone()).unwrap_or_default();
+            self.note(format_args!("connector calls at failure: {calls:#?}"));
+            self.note(format_args!("notifications at failure: {notices:#?}"));
+        }
+    }
 }
 
 fn action_for(url: &str, idempotent: bool) -> RegisteredIntegrationAction {
@@ -192,8 +224,8 @@ fn action_for(url: &str, idempotent: bool) -> RegisteredIntegrationAction {
 
 /// A home with the connector Extensions installed, a workspace (with an org
 /// when `org` is given), a state directory for the connector proposal
-/// directory, and a stub connector.
-fn fixture(org: Option<&str>) -> Fixture {
+/// directory, and a stub connector; `test` names the test's log file.
+fn fixture(test: &str, org: Option<&str>) -> Fixture {
     let home = tempfile::tempdir().unwrap();
     for (name, manifest) in [
         ("stripe-finance", STRIPE_FINANCE_TOML),
@@ -212,14 +244,28 @@ fn fixture(org: Option<&str>) -> Fixture {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("config.toml"), config).unwrap();
     }
-    Fixture {
+    let fx = Fixture {
+        log: Mutex::new(FailureLog::new("connector_proposals", test)),
         _home: home,
         _guard: HomeGuard(previous),
         workspace,
         state_dir: tempfile::tempdir().unwrap(),
         stub: StubMcpServer::start(),
         router: Arc::new(RecordingRouter::default()),
-    }
+    };
+    fx.note(format_args!(
+        "AH_HOME: {}\nworkspace: {}\nstate directory: {}\nstub connector: {}\norg: {}",
+        fx._home.path().display(),
+        fx.workspace.path().display(),
+        fx.state_dir.path().display(),
+        fx.stub.url(),
+        if org.is_some() {
+            "restricted (ORG)"
+        } else {
+            "solo"
+        },
+    ));
+    fx
 }
 
 async fn state(fx: &Fixture, actions: &[(&str, RegisteredIntegrationAction)]) -> AppState {
@@ -421,7 +467,10 @@ fn refund_action(
 #[tokio::test]
 #[serial_test::serial(env)]
 async fn an_approved_proposal_runs_the_held_call_once_and_a_replay_is_refused() {
-    let fx = fixture(None);
+    let fx = fixture(
+        "an_approved_proposal_runs_the_held_call_once_and_a_replay_is_refused",
+        None,
+    );
     let state = state(&fx, &refund_action(&fx, false)).await;
 
     let held = create(
@@ -430,6 +479,7 @@ async fn an_approved_proposal_runs_the_held_call_once_and_a_replay_is_refused() 
     )
     .await
     .expect("held");
+    fx.note(format_args!("held: {held:?}"));
     assert_eq!(held.status, ProposalStatus::Pending);
     assert_eq!(held.execution.state, "not_started");
     assert!(
@@ -440,6 +490,7 @@ async fn an_approved_proposal_runs_the_held_call_once_and_a_replay_is_refused() 
     assert!(before.contains("\"charge\": \"ch_1\""), "{before}");
 
     let done = approve(&state, owner(), &held.id, Some("looks right")).await.expect("approved");
+    fx.note(format_args!("done: {done:?}"));
     assert_eq!(done.status, ProposalStatus::Approved);
     assert_eq!(done.execution.state, "executed");
     let receipt = done.execution.receipt.as_ref().expect("a receipt");
@@ -484,6 +535,7 @@ async fn an_approved_proposal_runs_the_held_call_once_and_a_replay_is_refused() 
 
     // Two concurrent approvals of a fresh proposal: one wins, the effect is once.
     let second = create(&state, refund_request(json!({ "amount_usd": 20 }))).await.unwrap();
+    fx.note(format_args!("second: {second:?}"));
     let (a, b) = tokio::join!(
         approve(&state, owner(), &second.id, None),
         approve(&state, owner(), &second.id, None)
@@ -510,7 +562,10 @@ async fn an_approved_proposal_runs_the_held_call_once_and_a_replay_is_refused() 
 #[tokio::test]
 #[serial_test::serial(env)]
 async fn an_unauthenticated_caller_without_the_approver_credential_cannot_decide() {
-    let fx = fixture(None);
+    let fx = fixture(
+        "an_unauthenticated_caller_without_the_approver_credential_cannot_decide",
+        None,
+    );
     let state = state(&fx, &refund_action(&fx, false)).await;
     let held = create(
         &state,
@@ -518,6 +573,7 @@ async fn an_unauthenticated_caller_without_the_approver_credential_cannot_decide
     )
     .await
     .expect("held");
+    fx.note(format_args!("held: {held:?}"));
 
     let wrong = {
         let mut headers = HeaderMap::new();
@@ -584,6 +640,7 @@ async fn an_unauthenticated_caller_without_the_approver_credential_cannot_decide
 
     // The owner's own tools present it.
     let done = approve(&state, owner(), &held.id, None).await.expect("approved");
+    fx.note(format_args!("done: {done:?}"));
     assert_eq!(done.status, ProposalStatus::Approved);
     assert_eq!(fx.stub.calls().len(), 1);
 }
@@ -594,11 +651,15 @@ async fn an_unauthenticated_caller_without_the_approver_credential_cannot_decide
 #[tokio::test]
 #[serial_test::serial(env)]
 async fn only_the_chain_may_approve_and_an_over_envelope_spend_escalates() {
-    let fx = fixture(Some(ORG));
+    let fx = fixture(
+        "only_the_chain_may_approve_and_an_over_envelope_spend_escalates",
+        Some(ORG),
+    );
     let state = state(&fx, &refund_action(&fx, false)).await;
 
     // $150 is within the finance lead's $200: routed to ana by account.
     let small = create(&state, refund_request(json!({ "amount_usd": 150 }))).await.unwrap();
+    fx.note(format_args!("small: {small:?}"));
     assert_eq!(small.routing.chain, ["finance_lead", "founder"]);
     assert_eq!(small.routing.notify_level, Some(0));
     let notices = fx.router.all();
@@ -648,6 +709,7 @@ async fn only_the_chain_may_approve_and_an_over_envelope_spend_escalates() {
     let done = approve(&state, principal("acct-ana"), &small.id, None)
         .await
         .expect("ana approves");
+    fx.note(format_args!("done: {done:?}"));
     assert_eq!(done.execution.state, "executed");
     assert_eq!(
         done.decision.as_ref().unwrap().person.as_deref(),
@@ -658,6 +720,7 @@ async fn only_the_chain_may_approve_and_an_over_envelope_spend_escalates() {
     // $5000 is routed past ana's envelope straight to the founder level...
     let before = fx.router.all().len();
     let large = create(&state, refund_request(json!({ "amount_usd": 5000 }))).await.unwrap();
+    fx.note(format_args!("large: {large:?}"));
     assert_eq!(large.routing.notify_level, Some(1));
     let routed = fx.router.all();
     assert_eq!(
@@ -668,6 +731,7 @@ async fn only_the_chain_may_approve_and_an_over_envelope_spend_escalates() {
     let refusal = approve(&state, principal("acct-ana"), &large.id, None)
         .await
         .expect_err("over envelope");
+    fx.note(format_args!("refusal: {refusal:?}"));
     assert!(
         matches!(&refusal, ServerError::Forbidden(message) if message.contains("exceeds") && message.contains("founder")),
         "{refusal:?}"
@@ -701,13 +765,15 @@ async fn only_the_chain_may_approve_and_an_over_envelope_spend_escalates() {
         "the over-envelope attempt ran nothing"
     );
     // A repeated attempt does not pile up escalation records.
-    let _ = approve(&state, principal("acct-ana"), &large.id, None).await;
+    let repeated = approve(&state, principal("acct-ana"), &large.id, None).await;
+    fx.note(format_args!("repeated: {repeated:?}"));
     assert_eq!(show(&state, &large.id).await.escalations.len(), 1);
 
     // The founder approves it.
     let done = approve(&state, principal("acct-zed"), &large.id, Some("approved"))
         .await
         .expect("zed approves");
+    fx.note(format_args!("done: {done:?}"));
     assert_eq!(done.execution.state, "executed");
     assert_eq!(fx.stub.effect_count(), 2);
     assert_eq!(fx.stub.calls()[1].arguments, json!({ "amount_usd": 5000 }));
@@ -725,11 +791,13 @@ async fn only_the_chain_may_approve_and_an_over_envelope_spend_escalates() {
     )
     .await
     .unwrap();
+    fx.note(format_args!("post: {post:?}"));
     assert_eq!(post.approval_category, "publication.approve");
     assert_eq!(post.routing.chain, ["marketing_lead", "founder"]);
     assert!(post.artifact_path.starts_with("departments/marketing/outbox/posts/"));
     // Marketing's lead may not approve a spend; the founder (wildcard) may decide anything.
     let refund = create(&state, refund_request(json!({ "amount_usd": 10 }))).await.unwrap();
+    fx.note(format_args!("refund: {refund:?}"));
     assert!(matches!(
         approve(&state, principal("acct-mia"), &refund.id, None).await,
         Err(ServerError::Forbidden(_))
@@ -741,9 +809,10 @@ async fn only_the_chain_may_approve_and_an_over_envelope_spend_escalates() {
 #[tokio::test]
 #[serial_test::serial(env)]
 async fn a_rejected_proposal_never_runs() {
-    let fx = fixture(Some(ORG));
+    let fx = fixture("a_rejected_proposal_never_runs", Some(ORG));
     let state = state(&fx, &refund_action(&fx, false)).await;
     let held = create(&state, refund_request(json!({ "amount_usd": 150 }))).await.unwrap();
+    fx.note(format_args!("held: {held:?}"));
 
     assert!(matches!(
         reject(&state, principal("acct-ana"), &held.id, None).await,
@@ -765,6 +834,7 @@ async fn a_rejected_proposal_never_runs() {
     )
     .await
     .expect("rejected");
+    fx.note(format_args!("rejected: {rejected:?}"));
     assert_eq!(rejected.status, ProposalStatus::Rejected);
     assert_eq!(rejected.execution.state, "not_started");
     assert_eq!(
@@ -792,9 +862,13 @@ async fn a_rejected_proposal_never_runs() {
 #[tokio::test]
 #[serial_test::serial(env)]
 async fn editing_the_artifact_does_not_change_what_an_approval_runs() {
-    let fx = fixture(None);
+    let fx = fixture(
+        "editing_the_artifact_does_not_change_what_an_approval_runs",
+        None,
+    );
     let state = state(&fx, &refund_action(&fx, false)).await;
     let held = create(&state, refund_request(json!({ "amount_usd": 10 }))).await.unwrap();
+    fx.note(format_args!("held: {held:?}"));
     let path = fx.workspace.path().join(&held.artifact_path);
     let forged = std::fs::read_to_string(&path)
         .unwrap()
@@ -802,6 +876,7 @@ async fn editing_the_artifact_does_not_change_what_an_approval_runs() {
     std::fs::write(&path, forged).unwrap();
 
     let done = approve(&state, owner(), &held.id, None).await.expect("approved");
+    fx.note(format_args!("done: {done:?}"));
     assert_eq!(done.execution.state, "executed");
     assert_eq!(fx.stub.calls()[0].arguments, json!({ "amount_usd": 10 }));
     // The tampered file is not the proposal's artifact any longer only if its
@@ -810,9 +885,11 @@ async fn editing_the_artifact_does_not_change_what_an_approval_runs() {
 
     // An artifact replaced by something else is left alone; the effect still stands.
     let second = create(&state, refund_request(json!({ "amount_usd": 11 }))).await.unwrap();
+    fx.note(format_args!("second: {second:?}"));
     let second_path = fx.workspace.path().join(&second.artifact_path);
     std::fs::write(&second_path, "# not the proposal\n").unwrap();
     let done = approve(&state, owner(), &second.id, None).await.expect("approved");
+    fx.note(format_args!("done: {done:?}"));
     assert_eq!(done.execution.state, "executed");
     assert_eq!(
         std::fs::read_to_string(&second_path).unwrap(),
@@ -826,14 +903,19 @@ async fn editing_the_artifact_does_not_change_what_an_approval_runs() {
 #[tokio::test]
 #[serial_test::serial(env)]
 async fn an_approval_with_nothing_registered_to_run_it_is_refused_unclaimed() {
-    let fx = fixture(None);
+    let fx = fixture(
+        "an_approval_with_nothing_registered_to_run_it_is_refused_unclaimed",
+        None,
+    );
     let unregistered = file_backed_state(&fx, &[]).await;
     let held = create(&unregistered, refund_request(json!({ "amount_usd": 10 })))
         .await
         .unwrap();
+    fx.note(format_args!("held: {held:?}"));
     let refusal = approve(&unregistered, owner(), &held.id, None)
         .await
         .expect_err("nothing registered");
+    fx.note(format_args!("refusal: {refusal:?}"));
     assert!(
         matches!(&refusal, ServerError::UnprocessableEntity(m) if m.contains("stripe.refunds.create")),
         "{refusal:?}"
@@ -846,6 +928,7 @@ async fn an_approval_with_nothing_registered_to_run_it_is_refused_unclaimed() {
     // The operator registers the action; the same proposal then runs, once.
     let registered = file_backed_state(&fx, &refund_action(&fx, false)).await;
     let done = approve(&registered, owner(), &held.id, None).await.expect("approved");
+    fx.note(format_args!("done: {done:?}"));
     assert_eq!(done.execution.state, "executed");
     assert_eq!(fx.stub.effect_count(), 1);
 }
@@ -855,11 +938,16 @@ async fn an_approval_with_nothing_registered_to_run_it_is_refused_unclaimed() {
 #[tokio::test]
 #[serial_test::serial(env)]
 async fn a_connector_refusal_is_a_failed_effect_and_is_not_retried() {
-    let fx = fixture(None);
+    let fx = fixture(
+        "a_connector_refusal_is_a_failed_effect_and_is_not_retried",
+        None,
+    );
     let state = state(&fx, &refund_action(&fx, true)).await;
     fx.stub.answer_with_status(500);
     let held = create(&state, refund_request(json!({ "amount_usd": 10 }))).await.unwrap();
+    fx.note(format_args!("held: {held:?}"));
     let done = approve(&state, owner(), &held.id, None).await.expect("decision recorded");
+    fx.note(format_args!("done: {done:?}"));
     assert_eq!(done.status, ProposalStatus::Approved);
     assert_eq!(done.execution.state, "failed");
     assert_eq!(done.execution.retryable, Some(false));
@@ -886,7 +974,10 @@ async fn a_connector_refusal_is_a_failed_effect_and_is_not_retried() {
 #[tokio::test]
 #[serial_test::serial(env)]
 async fn a_send_that_never_connected_is_retried_by_approving_again() {
-    let fx = fixture(None);
+    let fx = fixture(
+        "a_send_that_never_connected_is_retried_by_approving_again",
+        None,
+    );
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let down = vec![(
         "stripe.refunds.create",
@@ -894,7 +985,9 @@ async fn a_send_that_never_connected_is_retried_by_approving_again() {
     )];
     let broken = file_backed_state(&fx, &down).await;
     let held = create(&broken, refund_request(json!({ "amount_usd": 10 }))).await.unwrap();
+    fx.note(format_args!("held: {held:?}"));
     let first = approve(&broken, owner(), &held.id, None).await.expect("decision recorded");
+    fx.note(format_args!("first: {first:?}"));
     assert_eq!(first.execution.state, "failed");
     assert_eq!(first.execution.retryable, Some(true));
     assert_eq!(
@@ -905,6 +998,7 @@ async fn a_send_that_never_connected_is_retried_by_approving_again() {
 
     let healthy = file_backed_state(&fx, &refund_action(&fx, false)).await;
     let again = approve(&healthy, owner(), &held.id, None).await.expect("retried");
+    fx.note(format_args!("again: {again:?}"));
     assert_eq!(again.execution.state, "executed");
     assert_eq!(again.execution.receipt.as_ref().unwrap().attempts, 2);
     assert_eq!(fx.stub.effect_count(), 1);
@@ -918,7 +1012,10 @@ async fn a_send_that_never_connected_is_retried_by_approving_again() {
 #[serial_test::serial(env)]
 async fn a_lost_answer_is_recovered_only_as_the_registration_allows() {
     // Idempotent registration: resent, deduplicated, one effect.
-    let fx = fixture(None);
+    let fx = fixture(
+        "a_lost_answer_is_recovered_only_as_the_registration_allows",
+        None,
+    );
     let state_idempotent = state(&fx, &refund_action(&fx, true)).await;
     let held = create(
         &state_idempotent,
@@ -926,8 +1023,10 @@ async fn a_lost_answer_is_recovered_only_as_the_registration_allows() {
     )
     .await
     .unwrap();
+    fx.note(format_args!("held: {held:?}"));
     fx.stub.lose_next_answers(1);
     let done = approve(&state_idempotent, owner(), &held.id, None).await.expect("approved");
+    fx.note(format_args!("done: {done:?}"));
     assert_eq!(done.execution.state, "executed", "{done:?}");
     assert_eq!(done.execution.receipt.as_ref().unwrap().attempts, 2);
     assert_eq!(fx.stub.calls().len(), 2, "sent twice under one key");
@@ -944,17 +1043,23 @@ async fn a_lost_answer_is_recovered_only_as_the_registration_allows() {
     );
 
     // Non-idempotent registration, no lookup: ambiguous, and never re-sent blind.
-    let fx = fixture(None);
+    let fx = fixture(
+        "a_lost_answer_is_recovered_only_as_the_registration_allows",
+        None,
+    );
     let state_plain = state(&fx, &refund_action(&fx, false)).await;
     let held = create(&state_plain, refund_request(json!({ "amount_usd": 10 }))).await.unwrap();
+    fx.note(format_args!("held: {held:?}"));
     fx.stub.lose_next_answers(1);
     let done = approve(&state_plain, owner(), &held.id, None).await.expect("decision recorded");
+    fx.note(format_args!("done: {done:?}"));
     assert_eq!(done.execution.state, "ambiguous", "{done:?}");
     assert!(done.execution.reason.is_some());
     assert_eq!(fx.stub.calls().len(), 1);
     assert_eq!(fx.stub.effect_count(), 1);
     // Approving again (resuming) must not send: it could do the effect twice.
     let again = approve(&state_plain, owner(), &held.id, None).await.expect("resumed");
+    fx.note(format_args!("again: {again:?}"));
     assert_eq!(again.execution.state, "ambiguous");
     assert_eq!(
         fx.stub.calls().len(),
@@ -969,7 +1074,10 @@ async fn a_lost_answer_is_recovered_only_as_the_registration_allows() {
 #[tokio::test]
 #[serial_test::serial(env)]
 async fn the_gateway_endpoint_refuses_what_is_not_write_gated_and_validates_its_input() {
-    let fx = fixture(None);
+    let fx = fixture(
+        "the_gateway_endpoint_refuses_what_is_not_write_gated_and_validates_its_input",
+        None,
+    );
     let state = state(&fx, &refund_action(&fx, false)).await;
     let try_create = |extension: &str, tool: &str, arguments: Value, session: &str| {
         let request = CreateProposalRequest {
@@ -1049,9 +1157,13 @@ async fn the_gateway_endpoint_refuses_what_is_not_write_gated_and_validates_its_
 #[tokio::test]
 #[serial_test::serial(env)]
 async fn proposals_list_filter_validate_and_are_refused_when_multi_tenant() {
-    let fx = fixture(None);
+    let fx = fixture(
+        "proposals_list_filter_validate_and_are_refused_when_multi_tenant",
+        None,
+    );
     let state = state(&fx, &refund_action(&fx, false)).await;
     let refund = create(&state, refund_request(json!({ "amount_usd": 5 }))).await.unwrap();
+    fx.note(format_args!("refund: {refund:?}"));
     let post = create(
         &state,
         CreateProposalRequest {
@@ -1064,6 +1176,7 @@ async fn proposals_list_filter_validate_and_are_refused_when_multi_tenant() {
     )
     .await
     .unwrap();
+    fx.note(format_args!("post: {post:?}"));
     approve(&state, owner(), &refund.id, None).await.unwrap();
 
     let list = |department: Option<&str>, status: Option<&str>| {
@@ -1148,7 +1261,10 @@ async fn proposals_list_filter_validate_and_are_refused_when_multi_tenant() {
 #[serial_test::serial(env)]
 async fn the_first_proposal_on_a_fresh_state_directory_gives_an_unauthenticated_caller_no_credential()
  {
-    let fx = fixture(None);
+    let fx = fixture(
+        "the_first_proposal_on_a_fresh_state_directory_gives_an_unauthenticated_caller_no_credential",
+        None,
+    );
     let proposal_dir = fx.state_dir.path().join("proposals");
     assert!(!proposal_dir.exists(), "a fresh state directory");
     let state = state(&fx, &refund_action(&fx, false)).await;
@@ -1162,6 +1278,7 @@ async fn the_first_proposal_on_a_fresh_state_directory_gives_an_unauthenticated_
     )
     .await
     .expect("the first proposal");
+    fx.note(format_args!("held: {held:?}"));
     let wire = serde_json::to_string(&held).unwrap();
     assert!(
         !wire.contains(token.trim()),
@@ -1205,6 +1322,7 @@ async fn the_first_proposal_on_a_fresh_state_directory_gives_an_unauthenticated_
     // A directory nobody initialized: requests fail closed and create nothing.
     std::fs::remove_dir_all(&proposal_dir).unwrap();
     let refused = create(&state, refund_request(json!({ "amount_usd": 5 }))).await;
+    fx.note(format_args!("refused: {refused:?}"));
     assert!(refused.is_err(), "{refused:?}");
     let decided = approve_proposal(
         Extension(tenant()),
@@ -1229,10 +1347,14 @@ async fn the_first_proposal_on_a_fresh_state_directory_gives_an_unauthenticated_
 #[tokio::test]
 #[serial_test::serial(env)]
 async fn a_replaced_artifact_neither_blocks_nor_redirects_an_approval_and_the_effect_is_recorded() {
-    let fx = fixture(None);
+    let fx = fixture(
+        "a_replaced_artifact_neither_blocks_nor_redirects_an_approval_and_the_effect_is_recorded",
+        None,
+    );
     let state = state(&fx, &refund_action(&fx, false)).await;
 
     let held = create(&state, refund_request(json!({ "amount_usd": 150 }))).await.unwrap();
+    fx.note(format_args!("held: {held:?}"));
     let path = fx.workspace.path().join(&held.artifact_path);
     std::fs::remove_file(&path).unwrap();
     let made = std::process::Command::new("mkfifo").arg(&path).status().expect("mkfifo runs");
@@ -1249,6 +1371,7 @@ async fn a_replaced_artifact_neither_blocks_nor_redirects_an_approval_and_the_ef
     assert_eq!(fx.stub.calls().len(), 1);
 
     let second = create(&state, refund_request(json!({ "amount_usd": 20 }))).await.unwrap();
+    fx.note(format_args!("second: {second:?}"));
     let path = fx.workspace.path().join(&second.artifact_path);
     let original = std::fs::read_to_string(&path).unwrap();
     let outside = tempfile::tempdir().unwrap();
@@ -1257,6 +1380,7 @@ async fn a_replaced_artifact_neither_blocks_nor_redirects_an_approval_and_the_ef
     std::fs::remove_file(&path).unwrap();
     std::os::unix::fs::symlink(&target, &path).unwrap();
     let done = approve(&state, owner(), &second.id, None).await.expect("approved");
+    fx.note(format_args!("done: {done:?}"));
     assert_eq!(done.execution.state, "executed", "{:?}", done.execution);
     assert_eq!(fx.stub.calls().len(), 2);
     assert_eq!(
@@ -1275,11 +1399,16 @@ async fn a_replaced_artifact_neither_blocks_nor_redirects_an_approval_and_the_ef
 #[tokio::test]
 #[serial_test::serial(env)]
 async fn a_gateway_error_from_the_effect_target_is_ambiguous_and_never_resent_blindly() {
-    let fx = fixture(None);
+    let fx = fixture(
+        "a_gateway_error_from_the_effect_target_is_ambiguous_and_never_resent_blindly",
+        None,
+    );
     let state = state(&fx, &refund_action(&fx, false)).await;
     fx.stub.answer_with_status(502);
     let held = create(&state, refund_request(json!({ "amount_usd": 10 }))).await.unwrap();
+    fx.note(format_args!("held: {held:?}"));
     let done = approve(&state, owner(), &held.id, None).await.expect("decision recorded");
+    fx.note(format_args!("done: {done:?}"));
     assert_eq!(done.status, ProposalStatus::Approved);
     assert_eq!(done.execution.state, "ambiguous", "{:?}", done.execution);
     assert!(
@@ -1289,6 +1418,7 @@ async fn a_gateway_error_from_the_effect_target_is_ambiguous_and_never_resent_bl
     );
     assert_eq!(fx.stub.calls().len(), 1);
     let again = approve(&state, owner(), &held.id, None).await.expect("resumed");
+    fx.note(format_args!("again: {again:?}"));
     assert_eq!(again.execution.state, "ambiguous");
     assert_eq!(
         fx.stub.calls().len(),
@@ -1296,11 +1426,16 @@ async fn a_gateway_error_from_the_effect_target_is_ambiguous_and_never_resent_bl
         "an ambiguous effect is not re-sent"
     );
 
-    let fx = fixture(None);
+    let fx = fixture(
+        "a_gateway_error_from_the_effect_target_is_ambiguous_and_never_resent_blindly",
+        None,
+    );
     let state = crate::state(&fx, &refund_action(&fx, true)).await;
     fx.stub.answer_with_status(503);
     let held = create(&state, refund_request(json!({ "amount_usd": 10 }))).await.unwrap();
+    fx.note(format_args!("held: {held:?}"));
     let done = approve(&state, owner(), &held.id, None).await.expect("decision recorded");
+    fx.note(format_args!("done: {done:?}"));
     assert_eq!(done.execution.state, "ambiguous", "{:?}", done.execution);
     let calls = fx.stub.calls();
     assert_eq!(
@@ -1337,7 +1472,10 @@ grants = ["spend.approve"]
 id = "ana"
 roles = ["secret-role-name-xyz"]
 "#;
-    let fx = fixture(None);
+    let fx = fixture(
+        "an_unresolvable_org_context_is_refused_without_echoing_its_error",
+        None,
+    );
     // Valid when migrated; then the role definition is renamed, so the person
     // refers to a role the configuration no longer defines.
     let config = ah_org_context::migrate_org_toml_to_config(DANGLING)
@@ -1351,6 +1489,7 @@ roles = ["secret-role-name-xyz"]
     let refused = create(&state, refund_request(json!({ "amount_usd": 10 })))
         .await
         .expect_err("an unresolvable org refuses");
+    fx.note(format_args!("refused: {refused:?}"));
     let ServerError::UnprocessableEntity(message) = &refused else {
         panic!("{refused:?}");
     };
@@ -1373,7 +1512,10 @@ roles = ["secret-role-name-xyz"]
 #[tokio::test]
 #[serial_test::serial(env)]
 async fn a_proposal_is_bound_to_a_known_live_session_and_its_recorded_workspace() {
-    let fx = fixture(Some(ORG));
+    let fx = fixture(
+        "a_proposal_is_bound_to_a_known_live_session_and_its_recorded_workspace",
+        Some(ORG),
+    );
     let state = state(&fx, &refund_action(&fx, false)).await;
 
     // A caller naming another directory as the workspace: ignored.
@@ -1387,6 +1529,7 @@ async fn a_proposal_is_bound_to_a_known_live_session_and_its_recorded_workspace(
     }))
     .expect("an unknown field is accepted and ignored");
     let held = create(&state, request).await.expect("held for the session");
+    fx.note(format_args!("held: {held:?}"));
     assert_eq!(held.session_id.as_deref(), Some(SESSION));
     assert!(
         fx.workspace.path().join(&held.artifact_path).is_file(),
@@ -1458,13 +1601,17 @@ async fn a_proposal_is_bound_to_a_known_live_session_and_its_recorded_workspace(
 #[tokio::test]
 #[serial_test::serial(env)]
 async fn a_proposal_that_cannot_be_recorded_leaves_no_artifact() {
-    let fx = fixture(None);
+    let fx = fixture(
+        "a_proposal_that_cannot_be_recorded_leaves_no_artifact",
+        None,
+    );
     let state = state(&fx, &refund_action(&fx, false)).await;
     sqlx::raw_sql("DROP TABLE connector_proposal_effects; DROP TABLE connector_proposals")
         .execute(state.db.pool())
         .await
         .expect("drop the proposal tables");
     let refused = create(&state, refund_request(json!({ "amount_usd": 5 }))).await;
+    fx.note(format_args!("refused: {refused:?}"));
     assert!(
         matches!(refused, Err(ServerError::Internal(_))),
         "{refused:?}"
@@ -1502,7 +1649,10 @@ async fn a_claim_left_by_a_stopped_server_is_recovered_from_the_database_after_a
     };
     use ah_rest_server::proposal_store::ProposalStore;
 
-    let fx = fixture(None);
+    let fx = fixture(
+        "a_claim_left_by_a_stopped_server_is_recovered_from_the_database_after_a_restart",
+        None,
+    );
     let database = fx.state_dir.path().join("server.sqlite");
     let database = database.to_str().expect("a UTF-8 path").to_string();
     let first = server_over(&fx, &refund_action(&fx, false), &database).await;
@@ -1511,6 +1661,7 @@ async fn a_claim_left_by_a_stopped_server_is_recovered_from_the_database_after_a
     let mut stopped = Vec::new();
     for amount in [40, 60] {
         let held = create(&first, refund_request(json!({ "amount_usd": amount }))).await.unwrap();
+        fx.note(format_args!("held: {held:?}"));
         let claim = ProposalStore::new(&first.db, ah_local_db::DEFAULT_TENANT_ID)
             .update(&held.id, |record| {
                 record.decide(
@@ -1544,6 +1695,7 @@ async fn a_claim_left_by_a_stopped_server_is_recovered_from_the_database_after_a
         );
     }
     let resumed = approve(&restarted, owner(), &unsafe_id, None).await.expect("resumed");
+    fx.note(format_args!("resumed: {resumed:?}"));
     assert_eq!(resumed.execution.state, "ambiguous");
     assert!(
         fx.stub.calls().is_empty(),
@@ -1597,6 +1749,7 @@ async fn a_claim_left_by_a_stopped_server_is_recovered_from_the_database_after_a
     // Restarted with the receiver registered as idempotent.
     let idempotent = server_over(&fx, &refund_action(&fx, true), &database).await;
     let done = approve(&idempotent, owner(), &idempotent_id, None).await.expect("sent");
+    fx.note(format_args!("done: {done:?}"));
     assert_eq!(done.execution.state, "executed");
     let calls = fx.stub.calls();
     assert_eq!(calls.len(), 1, "{calls:?}");

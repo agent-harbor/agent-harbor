@@ -3,6 +3,10 @@
 
 //! Smoke test to ensure key task flags appear in help output.
 
+#[path = "common/failure_log.rs"]
+mod failure_log;
+
+use ah_process_output::ReliableOutput;
 use assert_cmd::assert::OutputAssertExt;
 
 /// Tests task help output includes expected flags like --agent, --delivery.
@@ -227,11 +231,17 @@ fn test_session_help_describes_the_whole_command_group() {
 /// decision note, and the connector gateway's three flags.
 #[test]
 fn test_proposals_help_names_the_subcommands_and_documented_flags() {
+    let log = std::cell::RefCell::new(failure_log::FailureLog::new(
+        "cli_help_snapshots",
+        "test_proposals_help_names_the_subcommands_and_documented_flags",
+    ));
     let bin = option_env!("CARGO_BIN_EXE_ah").unwrap_or("target/debug/ah");
     let help_of = |args: &[&str]| {
         let mut cmd = std::process::Command::new(bin);
         cmd.args(args).arg("--help");
-        let output = cmd.assert().success().get_output().stdout.clone();
+        let output = cmd.reliable_output().expect("run ah --help");
+        log.borrow_mut().output(&format!("ah {} --help", args.join(" ")), &output);
+        let output = output.assert().success().get_output().stdout.clone();
         String::from_utf8_lossy(&output).into_owned()
     };
     let group = help_of(&["proposals"]);

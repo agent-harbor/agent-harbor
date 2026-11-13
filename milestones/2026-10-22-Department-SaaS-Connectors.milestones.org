@@ -861,6 +861,27 @@
       test(/sandbox::tests::/) | test(/daemon::runtime/) |
       test(/workspace_cmd/)` 85/85. `cargo fmt --all --check` clean; clippy
       `-D warnings` clean on the eight touched crates.
+    - *Merge of `agents` (#681, 2026-11-13).* `agents` disallows std's
+      `Command::output` and `Child::wait_with_output` (`clippy.toml`, #681:
+      they read a child's pipes through poll(2) and panic on `EAGAIN`). The
+      three `ah` runs in `connector_gateway_cli.rs` collect their output
+      with `ah_process_output::ReliableOutput::reliable_output`, as the
+      `cli_help_snapshots.rs` proposals test now does; no other M3 file
+      called either method. The merge also gave every M3 test its own log
+      file, as the `AGENTS.md` test guidelines require (no exemption for
+      unit tests), printed only on failure: `connector_proposals.rs` and
+      `task_create_extras_consume.rs` through the suite's
+      `tests/common/failure_log.rs`, like `connector_proposal_store.rs`,
+      recording the fixture and each proposal step and, on failure, the
+      connector's calls and the router's notices; `connector_gateway_cli.rs`
+      and the proposals test in `cli_help_snapshots.rs` through `ah-cli`'s
+      `tests/common/failure_log.rs`, recording every `ah` run's output plus
+      the gateway's stderr and what the stand-ins received; the
+      `proposal/tests.rs` unit tests (`test-logs/extension-proposals/`) and
+      `sandbox-core`'s proposal-directory test (`test-logs/sandbox-core/`)
+      through a small log of their own. `ah-local-db`'s
+      `connector_proposals.rs` and the `hosted_rls_boot.rs` test already
+      wrote one.
 
 
 *** Key Source Files

@@ -25,6 +25,9 @@
 //! manifests and the workspace are real directories and the database is a real
 //! in-memory one.
 
+#[path = "common/failure_log.rs"]
+mod failure_log;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -264,7 +267,12 @@ async fn verify_task_create_consumes_structured_extras_and_roles() {
 /// seam and an in-memory database; no test double.
 #[tokio::test]
 async fn a_write_gated_connector_with_a_cleartext_credential_is_refused_at_task_launch() {
+    let mut log = failure_log::FailureLog::new(
+        "task_create_extras_consume",
+        "a_write_gated_connector_with_a_cleartext_credential_is_refused_at_task_launch",
+    );
     let tmp = tempfile::tempdir().unwrap();
+    log.record(format_args!("fixture: {}", tmp.path().display()));
     let store_root = tmp.path().join("store");
     for (name, credential) in [("stripe-finance", true), ("stripe-plain", false)] {
         let dir = store_root.join(name);
@@ -307,6 +315,9 @@ async fn a_write_gated_connector_with_a_cleartext_credential_is_refused_at_task_
     .await
     .expect_err("a write-gated connector with a cleartext credential is refused");
     let message = format!("{err:#}");
+    log.record(format_args!(
+        "stripe-finance (with a credential) refused: {message}"
+    ));
     assert!(message.contains("'stripe-finance'"), "{message}");
     assert!(
         message.contains("cleartext") && message.contains("M7"),
@@ -339,6 +350,7 @@ async fn a_write_gated_connector_with_a_cleartext_credential_is_refused_at_task_
     .await
     .expect_err("a write-gated connector without a session is refused");
     let message = format!("{err:#}");
+    log.record(format_args!("stripe-plain (no session) refused: {message}"));
     assert!(message.contains("'stripe-plain'"), "{message}");
     assert!(message.contains("no Agent Harbor session id"), "{message}");
     assert!(!message.contains("cleartext"), "{message}");

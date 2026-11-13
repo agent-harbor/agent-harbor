@@ -96,14 +96,74 @@ fn approver(person: &str) -> Approver {
     }
 }
 
+/// Each test's own log (`test-logs/extension-proposals/` under the Cargo
+/// target directory, as `AGENTS.md` "Test writing guidelines" requires): what
+/// the test held and whether it passed. Its path is printed only on failure.
+struct TestLog {
+    file: std::fs::File,
+    path: std::path::PathBuf,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let target = std::env::var_os("CARGO_TARGET_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target")
+            });
+        let directory = target.join("test-logs/extension-proposals");
+        std::fs::create_dir_all(&directory).expect("create the test-log directory");
+        let (file, path) = tempfile::Builder::new()
+            .prefix(&format!("{name}-"))
+            .suffix(".log")
+            .tempfile_in(&directory)
+            .expect("create a unique test log")
+            .keep()
+            .expect("keep the test log");
+        let log = Self { file, path };
+        log.record(format_args!("test: {name}"));
+        log
+    }
+
+    fn record(&self, args: std::fmt::Arguments<'_>) {
+        use std::io::Write as _;
+        let mut file = &self.file;
+        file.write_fmt(args).expect("write the test log");
+        file.write_all(b"\n").expect("write the test log");
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        use std::io::Write as _;
+        let failed = std::thread::panicking();
+        let mut file = &self.file;
+        let _ = writeln!(file, "{}", if failed { "FAILED" } else { "PASS" });
+        if failed {
+            // The runner's bounded failure report, not an application log.
+            let size = self.file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "test log: {} ({size} bytes)",
+                self.path.display()
+            );
+        }
+    }
+}
+
 struct Fixture {
+    log: TestLog,
     workspace: tempfile::TempDir,
 }
 
-fn fixture() -> Fixture {
-    Fixture {
+/// A workspace on the real filesystem; `test` names the test's log.
+fn fixture(test: &str) -> Fixture {
+    let fx = Fixture {
+        log: TestLog::new(test),
         workspace: tempfile::tempdir().unwrap(),
-    }
+    };
+    fx.log.record(format_args!("workspace: {}", fx.workspace.path().display()));
+    fx
 }
 
 fn hold(
@@ -114,7 +174,8 @@ fn hold(
     arguments: Value,
 ) -> Result<HeldProposal, ProposalError> {
     let policy = connector_policy(manifest);
-    hold_write_gated_call(
+    fx.log.record(format_args!("hold {tool} {arguments}"));
+    let held = hold_write_gated_call(
         HoldRequest {
             extension: "stripe-finance",
             policy: &policy,
@@ -125,11 +186,14 @@ fn hold(
             workspace_root: fx.workspace.path(),
         },
         &HoldContext { org, now: now() },
-    )
+    );
+    fx.log.record(format_args!("held: {held:#?}"));
+    held
 }
 
 #[test]
 fn proposal_ids_are_ulids_and_are_validated_before_use_in_a_path() {
+    let _log = TestLog::new("proposal_ids_are_ulids_and_are_validated_before_use_in_a_path");
     let id = new_proposal_id(now());
     assert!(is_proposal_id(&id), "{id}");
     assert_eq!(id.len(), 31);
@@ -154,6 +218,7 @@ fn proposal_ids_are_ulids_and_are_validated_before_use_in_a_path() {
 
 #[test]
 fn the_amount_is_taken_strictly_from_a_json_number() {
+    let _log = TestLog::new("the_amount_is_taken_strictly_from_a_json_number");
     let args = json!({ "amount_usd": 150.5, "invoice": { "total_usd": 12 } });
     assert_eq!(extract_amount(&args, "$.amount_usd"), Ok(150.5));
     assert_eq!(extract_amount(&args, "$.invoice.total_usd"), Ok(12.0));
@@ -199,6 +264,7 @@ fn the_amount_is_taken_strictly_from_a_json_number() {
 
 #[test]
 fn a_spend_is_routed_to_the_first_level_whose_envelope_covers_it() {
+    let _log = TestLog::new("a_spend_is_routed_to_the_first_level_whose_envelope_covers_it");
     let org = org();
     let small = compute_routing(&org, RequestCategory::SpendApprove, Some(150.0));
     assert_eq!(small.chain, ["finance_lead", "founder"]);
@@ -224,6 +290,7 @@ fn a_spend_is_routed_to_the_first_level_whose_envelope_covers_it() {
 
 #[test]
 fn a_category_without_a_chain_routes_to_the_grant_holders() {
+    let _log = TestLog::new("a_category_without_a_chain_routes_to_the_grant_holders");
     // `legal.approve` has a chain here; strip it to leave only `default`...
     let mut org = org();
     org.escalation = None;
@@ -245,6 +312,8 @@ fn a_category_without_a_chain_routes_to_the_grant_holders() {
 
 #[test]
 fn an_exhausted_chain_routes_nowhere_and_a_solo_workspace_is_unrestricted() {
+    let _log =
+        TestLog::new("an_exhausted_chain_routes_nowhere_and_a_solo_workspace_is_unrestricted");
     let mut org = org();
     // Everybody in the chain has a small envelope.
     org.spend = Some(
@@ -268,7 +337,7 @@ fn an_exhausted_chain_routes_nowhere_and_a_solo_workspace_is_unrestricted() {
 
 #[test]
 fn only_the_chain_or_a_grant_holder_may_decide_and_the_envelope_gates_approval() {
-    let fx = fixture();
+    let fx = fixture("only_the_chain_or_a_grant_holder_may_decide_and_the_envelope_gates_approval");
     let org = org();
     let held = hold(
         &fx,
@@ -327,7 +396,7 @@ fn only_the_chain_or_a_grant_holder_may_decide_and_the_envelope_gates_approval()
 
 #[test]
 fn an_amount_over_the_approvers_envelope_is_refused_and_escalated_not_approved() {
-    let fx = fixture();
+    let fx = fixture("an_amount_over_the_approvers_envelope_is_refused_and_escalated_not_approved");
     let org = org();
     let held = hold(
         &fx,
@@ -378,7 +447,9 @@ fn an_amount_over_the_approvers_envelope_is_refused_and_escalated_not_approved()
 
 #[test]
 fn a_write_gated_call_writes_the_artifact_records_the_proposal_and_notifies_the_chain() {
-    let fx = fixture();
+    let fx = fixture(
+        "a_write_gated_call_writes_the_artifact_records_the_proposal_and_notifies_the_chain",
+    );
     let org = org();
     let held = hold(
         &fx,
@@ -449,7 +520,9 @@ fn a_write_gated_call_writes_the_artifact_records_the_proposal_and_notifies_the_
 
 #[test]
 fn a_person_without_an_account_is_notified_by_role_and_a_solo_workspace_by_the_fixed_role() {
-    let fx = fixture();
+    let fx = fixture(
+        "a_person_without_an_account_is_notified_by_role_and_a_solo_workspace_by_the_fixed_role",
+    );
     let held = hold(
         &fx,
         &org(),
@@ -499,7 +572,7 @@ fn a_person_without_an_account_is_notified_by_role_and_a_solo_workspace_by_the_f
 
 #[test]
 fn a_call_the_policy_does_not_gate_is_not_held() {
-    let fx = fixture();
+    let fx = fixture("a_call_the_policy_does_not_gate_is_not_held");
     for (tool, fragment) in [
         ("stripe.balance.get", "read-only"),
         ("stripe.payouts.create", "forbidden"),
@@ -517,7 +590,7 @@ fn a_call_the_policy_does_not_gate_is_not_held() {
 
 #[test]
 fn a_missing_or_malformed_amount_fails_closed_and_leaves_nothing() {
-    let fx = fixture();
+    let fx = fixture("a_missing_or_malformed_amount_fails_closed_and_leaves_nothing");
     for arguments in [
         json!({}),
         json!({ "amount_usd": "150" }),
@@ -563,7 +636,7 @@ fn a_missing_or_malformed_amount_fails_closed_and_leaves_nothing() {
 
 #[test]
 fn a_tool_with_no_amount_field_is_not_envelope_checked() {
-    let fx = fixture();
+    let fx = fixture("a_tool_with_no_amount_field_is_not_envelope_checked");
     let held = hold(
         &fx,
         &org(),
@@ -578,7 +651,7 @@ fn a_tool_with_no_amount_field_is_not_envelope_checked() {
 
 #[test]
 fn the_artifact_cannot_be_steered_outside_the_workspace() {
-    let fx = fixture();
+    let fx = fixture("the_artifact_cannot_be_steered_outside_the_workspace");
     let outside = tempfile::tempdir().unwrap();
     // The outbox is a symlink an agent planted, pointing outside the workspace.
     std::fs::create_dir_all(fx.workspace.path().join("departments/finance")).unwrap();
@@ -655,7 +728,7 @@ fn the_artifact_cannot_be_steered_outside_the_workspace() {
 /// the proposal store refuses the record).
 #[test]
 fn an_abandoned_proposal_leaves_no_artifact_behind() {
-    let fx = fixture();
+    let fx = fixture("an_abandoned_proposal_leaves_no_artifact_behind");
     let held = hold(
         &fx,
         &org(),
@@ -691,7 +764,7 @@ fn performed(id: &str) -> ExecutionReceipt {
 
 #[test]
 fn a_decision_is_once_and_approval_claims_the_effect_once() {
-    let fx = fixture();
+    let fx = fixture("a_decision_is_once_and_approval_claims_the_effect_once");
     let held = hold(
         &fx,
         &org(),
@@ -858,7 +931,7 @@ fn a_decision_is_once_and_approval_claims_the_effect_once() {
 /// database write: `ah_local_db`'s `connector_proposals` tests.)
 #[test]
 fn a_stale_executors_late_result_cannot_overwrite_a_newer_claim() {
-    let fx = fixture();
+    let fx = fixture("a_stale_executors_late_result_cannot_overwrite_a_newer_claim");
     let held = hold(
         &fx,
         &org(),
@@ -940,7 +1013,7 @@ fn a_stale_executors_late_result_cannot_overwrite_a_newer_claim() {
 
 #[test]
 fn the_decision_and_the_receipt_are_appended_to_the_artifact_only() {
-    let fx = fixture();
+    let fx = fixture("the_decision_and_the_receipt_are_appended_to_the_artifact_only");
     let held = hold(
         &fx,
         &org(),
@@ -998,7 +1071,7 @@ fn the_decision_and_the_receipt_are_appended_to_the_artifact_only() {
 #[cfg(unix)]
 #[test]
 fn an_append_refuses_a_symlinked_or_foreign_artifact() {
-    let fx = fixture();
+    let fx = fixture("an_append_refuses_a_symlinked_or_foreign_artifact");
     let held = hold(
         &fx,
         &org(),
@@ -1036,7 +1109,7 @@ fn an_append_refuses_a_symlinked_or_foreign_artifact() {
 #[cfg(unix)]
 #[test]
 fn an_append_neither_blocks_on_a_fifo_nor_writes_through_a_hard_link() {
-    let fx = fixture();
+    let fx = fixture("an_append_neither_blocks_on_a_fifo_nor_writes_through_a_hard_link");
     let record = hold(
         &fx,
         &org(),
@@ -1080,6 +1153,8 @@ fn an_append_neither_blocks_on_a_fifo_nor_writes_through_a_hard_link() {
 #[cfg(unix)]
 #[test]
 fn only_the_owner_creates_the_proposal_directory_and_its_approver_credential() {
+    let _log =
+        TestLog::new("only_the_owner_creates_the_proposal_directory_and_its_approver_credential");
     use std::os::unix::fs::PermissionsExt;
 
     let root = tempfile::tempdir().unwrap();
