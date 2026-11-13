@@ -447,6 +447,16 @@ impl AgentStatusArgs {
                     timestamp, account, e.trigger_status
                 );
             }
+            SessionEvent::SpendWarning(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] SPEND_WARNING ({} {} at {}%)",
+                    timestamp,
+                    String::from_utf8_lossy(&e.scope),
+                    String::from_utf8_lossy(&e.window),
+                    e.soft_warn_percent
+                );
+            }
             SessionEvent::ProxyRateLimitAbsorbed(e) => {
                 let timestamp = format_timestamp(e.timestamp);
                 println!(

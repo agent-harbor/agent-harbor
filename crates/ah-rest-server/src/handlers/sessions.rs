@@ -1413,6 +1413,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionEnded(_) => "session_ended",
         SessionEvent::ProxyCredentialRotated(_) => "proxy_credential_rotated",
         SessionEvent::ProxyRateLimitAbsorbed(_) => "proxy_rate_limit_absorbed",
+        SessionEvent::SpendWarning(_) => "spend_warning",
         SessionEvent::DispatcherRestarted(_) => "dispatcher_restarted",
         SessionEvent::AntiHaltingResumeConfirmed(_) => "anti_halting_resume_confirmed",
         SessionEvent::SessionLeadershipMigrated(_) => "session_leadership_migrated",
@@ -1540,6 +1541,13 @@ fn event_label(event: &SessionEvent) -> String {
         SessionEvent::ProxyRateLimitAbsorbed(event) => {
             format!("Proxy absorbed rate limit ({} attempts)", event.attempts)
         }
+        SessionEvent::SpendWarning(event) => format!(
+            "Spend warning: {} {} at {}% of limit {}",
+            String::from_utf8_lossy(&event.scope),
+            String::from_utf8_lossy(&event.window),
+            event.soft_warn_percent,
+            event.limit
+        ),
         SessionEvent::DispatcherRestarted(event) => {
             format!("Dispatcher restarted (seq {})", event.restart_seq)
         }

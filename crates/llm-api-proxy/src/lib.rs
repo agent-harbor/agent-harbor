@@ -59,6 +59,7 @@ pub mod secret_shielding;
 /// Halt Discovery HD-AREQ2: a session that stops making LLM requests is
 /// noticed, and the silence is classified by how its last exchange ended.
 pub mod silence;
+pub mod spend_gate;
 pub mod subscription_mode;
 /// The capture wrapper's stderr reservation while the agent draws on the
 /// terminal they share, and the stops that end it.

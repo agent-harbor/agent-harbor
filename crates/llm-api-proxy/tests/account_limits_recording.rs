@@ -221,7 +221,11 @@ impl ProxyProcess {
             url: format!("http://127.0.0.1:{port}"),
             stdout,
             _child: child,
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                // Local server on 127.0.0.1: bypass any ambient HTTP(S)_PROXY.
+                .no_proxy()
+                .build()
+                .expect("local test client"),
         }
     }
 
@@ -873,6 +877,7 @@ impl Mitm {
                 ..AccountCacheCapture::default()
             },
             monitor_bootstrap: None,
+            spend_gate: None,
             notification_injector: None,
             task_tracker: None,
             collection_mode: None,
@@ -891,6 +896,9 @@ impl Mitm {
     /// an agent launched behind the MITM does.
     fn client(&self, host: &str, http1_only: bool) -> reqwest::Client {
         let builder = reqwest::Client::builder()
+            // Connect straight to the local listener: an ambient HTTPS_PROXY must
+            // not intercept the client.
+            .no_proxy()
             .use_rustls_tls()
             .tls_built_in_root_certs(false)
             .add_root_certificate(

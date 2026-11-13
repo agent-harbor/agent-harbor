@@ -317,6 +317,7 @@ impl ProxiedSession {
             capture_attribution: Default::default(),
             account_cache: Default::default(),
             monitor_bootstrap: bootstrap,
+            spend_gate: None,
             notification_injector: None,
             task_tracker: None,
             collection_mode: None,
@@ -328,6 +329,9 @@ impl ProxiedSession {
         let root = reqwest::Certificate::from_pem(ca.cert_pem.as_bytes()).expect("CA cert");
         let builder = || {
             reqwest::Client::builder()
+                // Connect straight to the local listener: an ambient HTTPS_PROXY must
+                // not intercept the client.
+                .no_proxy()
                 .use_rustls_tls()
                 .tls_built_in_root_certs(false)
                 .add_root_certificate(root.clone())

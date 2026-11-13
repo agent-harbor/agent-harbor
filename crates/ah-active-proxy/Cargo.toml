@@ -30,6 +30,9 @@ ah-domain-types = { workspace = true }
 ah-llm-cost = { workspace = true }
 # Feature `otel`: the span model and W3C trace context of the transaction span.
 ah-otel = { workspace = true, optional = true }
+# Post-turn spend settlement of item transactions (`src/settlement.rs`): the
+# turn gate that records the provider's usage in the spend ledger.
+ah-spend-gate = { workspace = true }
 # Keyed candidate digests: the precondition every correction proposal names
 # and the deployment-keyed original/delivered digests of the audit record
 # (`specs/Active-Proxy.md` §"Audit and observability"). Blake3 is the digest
@@ -61,6 +64,8 @@ zeroize = "1.8"
 # The unit tests cover the `otel` feature's transaction span
 # (`transaction::tests`).
 ah-active-proxy = { path = ".", features = ["otel"] }
+# The settlement test records the turn in a real spend ledger.
+ah-local-db = { workspace = true }
 # Schema oracles only: every fixture event must deserialize through the same
 # provider SDK types llm-api-proxy already uses, so the fragmentation corpus
 # cannot drift into shapes a real provider never emits.
@@ -69,4 +74,5 @@ async-openai = "0.29"
 # Real HTTP/2 DATA framing for the M2c transport tests: the same `h2` 0.4
 # server and client stack the MITM runs, over an in-memory duplex.
 h2 = "0.4"
+tempfile = { workspace = true }
 tokio = { workspace = true }
