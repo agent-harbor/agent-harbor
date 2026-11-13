@@ -391,6 +391,18 @@ impl Server {
         // keeps this unported global supervisor disabled until its complete
         // catalog, worker policy, and PostgreSQL store contract lands.
         let start_unported_global_supervisors = should_start_unported_global_supervisors(&config);
+
+        // Email Channel (AQ1, EML-AREQ1): a server that wires no email
+        // dispatcher of its own gets the production one, whose inner
+        // dispatcher sends messages through the conversation dispatch path
+        // chat uses, and which routes replies to threads an agent started to
+        // their owner. The mailbox-agent tables are single-user for now, so
+        // a real-hosted server keeps none.
+        if start_unported_global_supervisors && state.email_dispatcher.is_none() {
+            state.email_dispatcher =
+                Some(crate::email_inbound::production_email_dispatcher(&state));
+        }
+
         if start_unported_global_supervisors {
             let sweeper = crate::github_inbound::spawn_pause_sweeper(state.clone());
             dependency_tasks.push(task_names::GITHUB_PAUSE_SWEEPER, sweeper.abort_handle());

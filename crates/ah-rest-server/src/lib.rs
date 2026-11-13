@@ -55,6 +55,7 @@ pub mod devcontainer_image_launcher;
 pub mod domain_approvals;
 pub mod durable_session_inspection;
 pub mod editor_retarget;
+pub mod email_agent_threads;
 pub mod email_inbound;
 pub mod endpoint_brokers;
 pub mod enrollment;
