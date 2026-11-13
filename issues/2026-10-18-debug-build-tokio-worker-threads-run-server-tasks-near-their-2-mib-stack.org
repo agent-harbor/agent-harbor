@@ -94,3 +94,16 @@
   - =2d0402799= closed =issues/2026-10-17-two-wa5-e2e-tests-overflow-the-test-threads-stack.org=.
   - =crates/ah-core/src/async_entrypoint.rs= (the entrypoint half of the same bug
     class, with its measurement).
+
+* Additional evidence, 2026-11-13 (a7e8e49fab2)
+
+  Three more =ah-rest-server= tests abort with "fatal runtime error: stack
+  overflow" (SIGABRT) in the full package run, and again when run by name on
+  clean =origin/agents=: =feedback_channel_symmetry
+  test_a_request_left_undelivered_by_a_stopped_server_is_delivered_once_after_restart=,
+  =feedback_channel_symmetry test_a_retraction_that_fails_transiently_is_retried_until_it_succeeds=
+  and =hosted_boot_pg rest_server_agent_execution_routes_stay_reachable=.
+  =gw_operations e2e_gw_operation_contract_and_idempotency= (recorded in
+  =issues/2026-11-07-gw-operations-e2e-test-overflows-its-stack.org=) overflows
+  the same way.
+
