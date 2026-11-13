@@ -41,6 +41,7 @@ use tracing::{debug, warn};
 
 /// How long the delivery thread waits for writability before it re-checks
 /// whether its writer was closed.
+#[cfg(unix)]
 const WRITABLE_WAIT: Duration = Duration::from_millis(250);
 /// The wait between attempts on a non-blocking destination that has no
 /// descriptor to poll.

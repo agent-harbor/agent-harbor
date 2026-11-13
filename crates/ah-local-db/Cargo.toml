@@ -97,6 +97,11 @@ ah-connectivity = { workspace = true }
 # chosen by it. `ah-credentials` depends on this crate; a dev-dependency cycle
 # is permitted and no type of this crate crosses into it.
 ah-credentials = { workspace = true }
+# Spend Circuit-Breakers M2: the ledger test prices its turns with the real
+# usage normaliser and built-in price table. Dev-only: the library takes the
+# cost as an argument, so neither this crate's normal dependencies nor the
+# `platform` workspace's lockfile include the pricing crate.
+ah-llm-cost = { workspace = true }
 # RAR4 verification: account lifecycle events are written to and replayed from
 # real `.ahr` frames (`ah-recorder` reaches this crate through `ah-core`; the
 # same permitted dev-dependency cycle).

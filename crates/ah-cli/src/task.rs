@@ -7311,11 +7311,13 @@ exit {}
             cmd.env("HOME", home);
         }
 
-        // Set AH_HOME for database operations if provided
-        if let Some(ah_home_path) = ah_home {
-            cmd.env("AH_HOME", ah_home_path);
-            cmd.env("AH_DAEMON_DB_PATH", ah_home_path.join("daemon.sqlite"));
-        }
+        // Set AH_HOME for database operations. A caller that does not inspect
+        // it still gets one of its own: the child's state database was
+        // otherwise the developer's (`%LOCALAPPDATA%\agent-harbor\state.db`).
+        let own_ah_home = tempfile::TempDir::new()?;
+        let ah_home_path = ah_home.unwrap_or(own_ah_home.path());
+        cmd.env("AH_HOME", ah_home_path);
+        cmd.env("AH_DAEMON_DB_PATH", ah_home_path.join("daemon.sqlite"));
 
         if let Some(prompt_text) = prompt {
             cmd.arg("--prompt").arg(prompt_text);

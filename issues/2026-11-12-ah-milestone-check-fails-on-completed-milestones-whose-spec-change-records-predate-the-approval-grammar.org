@@ -1,0 +1,58 @@
+#+TITLE: =ah milestone check= fails on completed milestones whose Spec Changes records predate the approval grammar
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-12
+  :observed_in: =fm-campaign= workspace on xps-nixos, agents @ the FM1 per-entry approval gate commit ("feat(milestone): enforce per-entry spec approval gate")
+  :area: =crates/ah-cli/src/milestone.rs= (=ah milestone check=), =milestones/*.milestones.org= Spec Changes records
+  :END:
+
+* Observed
+
+  FM1 added the per-entry specification approval gate described in
+  =ah-lib/specs/Milestones-Files.md= § Review Record. In the default
+  =[milestones] spec-approval = "required"= mode, =ah milestone check= applies
+  the gate to every *completed* milestone of a plan. Several plans written
+  before the gate existed carry completed milestones whose Spec Changes
+  entries do not have the structured =spec= / =summary= / =commits= /
+  =approval= fields, or whose =approval:= text does not match the grammar.
+  =ah milestone check= now fails on each of them:
+
+  - =milestones/2026-10-22-Workspace-Templates-and-Org-Chart.milestones.org=
+  - =milestones/2026-11-02-Background-Process-Packaging.milestones.org=
+    (e.g. =approval: ... (operator answer in the bg-packaging driver session)=)
+  - =milestones/2026-11-04-Fleet-Observability.milestones.org= (e.g. =(D6)=)
+  - =milestones/2026-11-04-Session-Routing.milestones.org=
+  - =milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org=
+    (FM0 and FM1P, whose records are plain =- =specs/...= (§...)= bullets)
+
+  The =milestone-lint= hook runs =ah lint=, not =ah milestone check=, and the
+  agent loops run =ah milestone complete= only on their target milestone, so
+  no hook or loop is red today. Anyone running =ah milestone check= on these
+  plans sees a failure that is about record format, not about a milestone
+  that closed without approval.
+
+* Expected
+
+  The spec makes the gate apply to completed milestones in =check=, and makes
+  unstructured records a failure in every mode. It does not say how plans
+  that predate the grammar migrate. The operator has ruled out retroactive
+  approvals (2026-11-04), so the old records cannot simply be rewritten as
+  =approved=. Not specified. Proposed: the owners of each plan convert the
+  old bullets to structured entries, using =approval: editorial= only where
+  that is true and otherwise recording the approval evidence that exists
+  (date, approver, relay). Any milestone left without real approval evidence
+  is reported to the operator rather than marked approved.
+
+* Evidence
+
+  Found by the FM1 review agent, which ran the gate over the existing plans
+  after implementing it (review notes, 2026-11-12). The gate and its tests are
+  =test_milestone_per_entry_spec_approval_gate= in
+  =crates/ah-cli/src/milestone.rs= and =crates/ah-cli/tests/milestone_spec_approval.rs=.
+
+* Related
+
+  - =ah-lib/specs/Milestones-Files.md= § Review Record
+  - =milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org= § FM1

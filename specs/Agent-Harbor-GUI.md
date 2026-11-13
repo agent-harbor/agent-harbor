@@ -1562,7 +1562,7 @@ The bundled CLI tools are made available through multiple mechanisms:
 
    ```bash
    # GUI provides wrapper scripts that execute bundled CLI
-   # Example: /Applications/AgentHarbor.app/Contents/Resources/cli/ah
+   # Example: /Applications/Agent Harbor.app/Contents/Resources/cli/ah
    # This ensures CLI always uses the same version as the GUI
    ```
 

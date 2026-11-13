@@ -381,6 +381,7 @@ members = [
   "crates/ah-win-short-names",
   "crates/ah-workflows",
   "crates/ah-workspace-delta",
+  "crates/ah-workspace-template",
   "crates/amp-poc-backend",
   "crates/browser-credentials-migration",
   # Testing tools
@@ -678,6 +679,7 @@ ah-win-image = { path = "./crates/ah-win-image" }
 ah-win-short-names = { path = "./crates/ah-win-short-names" }
 ah-workflows = { path = "./crates/ah-workflows" }
 ah-workspace-delta = { path = "./crates/ah-workspace-delta" }
+ah-workspace-template = { path = "./crates/ah-workspace-template" }
 amp-poc-backend = { path = "./crates/amp-poc-backend" }
 # The shared harness for the live-recorder anti-halting tests (the real
 # `ah agent record` session, its queue and the stand-in agent harnesses).
@@ -1053,6 +1055,27 @@ sqlx-core = { git = "https://github.com/agent-harbor/sqlx", branch = "v0.8.0-num
 # carried: Cargo ignores the dangling member of a git dependency, but
 # Nix's `importCargoLock` vendoring loads the workspace and fails on it.
 openssl-src = { git = "https://github.com/agent-harbor/openssl-src-no-apps-windows-patch", rev = "9c8c9216e3341085a5337b6faea4e960ff4af9ca" }
+
+# tokio 1.52.3 plus three commits (agent-harbor #679). On a host short of
+# memory or processes, two tokio paths panic, and under `panic = "abort"`
+# that killed the `ah` wrapper, its session and its sub-agents:
+# - `Driver::turn` panicked on any `epoll_wait` error but EINTR (a sibling
+#   of tokio-rs/tokio#6620, there for EFAULT/EINVAL). It now waits out
+#   EAGAIN/ENOMEM (1 ms per turn, panicking as before after about ten seconds
+#   of them in a row).
+# - `spawn_blocking` panicked ("OS can't spawn worker thread") when the
+#   blocking pool had no thread and the OS refused one with EAGAIN. The start
+#   is now retried for about 2 s while the pool has no blocking thread. The
+#   fork also backports tokio-rs/tokio#8408 (in 1.54), without which a
+#   multi-thread runtime's scheduler workers count as blocking threads and a
+#   task whose thread fails to start is stranded instead. With it, the worker
+#   `block_in_place` hands its core to panicked when its thread could not
+#   start; it now stays queued, as in 1.52.3.
+# The fork, `blocksense-network/tokio` branch `agent-harbor-1.52.3`, is the
+# `tokio-1.52.3` tag plus those commits, pinned here by revision. The driver
+# and pool change is proposed upstream; drop this patch once a tokio release
+# carries it.
+tokio = { git = "https://github.com/blocksense-network/tokio", rev = "15756c882a7b9ab8e0a7bb51972e708a45e5afb1" }
 
 # Optimize cryptographic dependencies even in dev/test builds. Argon2id is a
 # deliberately memory-hard, CPU-heavy KDF; compiled unoptimized it runs ~10-50x

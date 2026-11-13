@@ -73,12 +73,17 @@ fn enroll_daemon_subcommands_are_no_longer_m9_todo_stubs() {
         verbs.extend(["enable", "disable", "restart"]);
     }
 
+    // The control socket too: its default directory is under
+    // `$XDG_RUNTIME_DIR`, which `--state-dir` does not move.
+    let control_socket = state.path().join("enrollment-daemon.ctl.sock");
     for verb in verbs {
         let out = std::process::Command::new(&ah)
             .args([
                 "login",
                 "--state-dir",
                 &state.path().to_string_lossy(),
+                "--control-socket",
+                &control_socket.to_string_lossy(),
                 "service",
                 verb,
             ])

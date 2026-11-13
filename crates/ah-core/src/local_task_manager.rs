@@ -4342,7 +4342,9 @@ mod tests {
     #[cfg(unix)]
     use ah_process_output::ReliableOutput;
     use std::io::Write;
-    use std::path::{Path, PathBuf};
+    #[cfg(unix)]
+    use std::path::Path;
+    use std::path::PathBuf;
     use std::time::SystemTime;
     use tokio::io::AsyncWriteExt;
 
@@ -4916,6 +4918,7 @@ esac
     }
 
     /// The first terminal state `watcher` reports, within a bounded wait.
+    #[cfg(unix)]
     async fn wait_for_terminal_state(
         watcher: &mut tokio::sync::watch::Receiver<TaskState>,
     ) -> TaskState {

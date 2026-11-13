@@ -456,10 +456,11 @@ mod fuse_impl {
         );
 
         // Check for existing mount and unmount if needed
-        if let Ok(status) = client.status_agentharborfs_fuse() {
+        let mount_point_bytes = mount_point.to_string_lossy().into_owned().into_bytes();
+        if let Ok(status) = client.status_agentharborfs_fuse(&mount_point_bytes) {
             if AgentHarborFsFuseState::from_code(status.state) == AgentHarborFsFuseState::Running {
                 info!("Unmounting existing AgentHarborFS FUSE mount before reconfiguration");
-                let _ = client.unmount_agentharborfs_fuse();
+                let _ = client.unmount_agentharborfs_fuse(&mount_point_bytes);
             }
         }
 
@@ -612,7 +613,9 @@ mod fuse_impl {
                     FuseState::Daemon(daemon) => {
                         info!("Unmounting AgentHarborFS FUSE via daemon");
 
-                        if let Err(e) = daemon.client.unmount_agentharborfs_fuse() {
+                        if let Err(e) = daemon.client.unmount_agentharborfs_fuse(
+                            daemon.mount_point.to_string_lossy().as_bytes(),
+                        ) {
                             warn!("Failed to unmount AgentHarborFS FUSE via daemon: {}", e);
                             // Try force unmount as fallback
                             force_unmount(&daemon.mount_point).await;

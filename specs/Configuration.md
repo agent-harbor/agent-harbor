@@ -1263,17 +1263,28 @@ does not load, refuses the capture. Typed as
 
 ### `[milestones]` Section
 
-Milestone-driven execution policy (M19). Today it carries one table: the
-mapping from a milestone's `:complexity:` annotation to the **tier** its
-sessions run at.
+Milestone-driven execution policy (M19). It carries the mapping from a
+milestone's `:complexity:` annotation to the **tier** its sessions run at, and
+the per-entry specification approval policy of the completion gate.
 
 ```toml
+[milestones]
+spec-approval = "required"
+
 [milestones.complexity-tiers]
 small = "cheap"
 medium = "standard"
 large = "heavy"
 ```
 
+- `milestones.spec-approval`: `"required"` (the default, also when the key or
+  the section is absent) or `"advisory"`. Under `"required"`,
+  `ah milestone complete`, `ah review milestone` and `ah milestone check`
+  refuse a milestone whose `*** Spec Changes` entry is still `pending`;
+  `"advisory"` reports the pending entries and lets the gate pass. Malformed
+  entries fail in both modes. Any other value is a configuration error. The
+  record grammar is
+  [Milestones-Files.md → Review Record](../ah-lib/specs/Milestones-Files.md#review-record).
 - `milestones.complexity-tiers`: `:complexity:` value ⇒ tier name. Keys are
   matched case-insensitively; values are passed through verbatim, because the
   tier vocabulary belongs to whoever wrote the task's `agents[]`.

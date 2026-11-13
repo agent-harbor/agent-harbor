@@ -6,6 +6,7 @@
 // way so macOS builds don't trip `-D warnings` on now-unused imports.
 #[cfg(not(target_os = "macos"))]
 use ah_process_output::ReliableOutput;
+#[cfg(not(target_os = "macos"))]
 use std::fs;
 #[cfg(not(target_os = "macos"))]
 use std::process::Command;

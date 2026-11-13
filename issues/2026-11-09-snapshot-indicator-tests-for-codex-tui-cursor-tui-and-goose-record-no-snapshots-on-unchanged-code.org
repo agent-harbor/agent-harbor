@@ -119,3 +119,45 @@
   find out why Cursor ignores the Enter (the tip line, or input arriving
   before the composer accepts it) and fix the submit in the harness, or in
   the recorder's input path if the keys are lost there.
+
+* Why the prompt went unsubmitted (2026-11-12)
+
+  The recorder typed the test's prompt (=ah agent record --initial-input=)
+  a fixed delay after it spawned the agent, and the harness's fallback
+  Enter followed at its first poll. Both can arrive before Cursor is ready:
+
+  - *Before Cursor reads keys itself.* In a bare PTY, cursor-agent takes
+    its terminal out of line (canonical) mode 2.3 to 2.6 s after it starts;
+    the recorder typed at 2.5 s after spawning the command supervisor, so
+    earlier still for Cursor. Typed in line mode, the prompt is echoed by
+    the terminal (the failed run's screen shows it above Cursor's banner),
+    and the Enter that follows is turned into a line feed (=ICRNL=). Cursor
+    reads =text\n=, and a lone =\n= is a newline in its composer, not a
+    submit (its text input inserts a newline for ="\n"= and submits only on
+    a return key).
+  - *Before its composer listens.* Cursor's text input turns bracketed
+    paste on (=ESC [?2004h=) when it mounts, after the terminal is already
+    raw; keys read before that never reach the composer.
+
+  The fix: =--initial-input= now waits until the program reads its
+  terminal key by key (=PtyInputModeProbe=, =tcgetattr= on the PTY
+  master) and has turned bracketed paste on, at most 10 s, then applies
+  its delay. Claude Code and Codex turn bracketed paste on too. The
+  harness's fallback Enter now waits until the prompt has been visible,
+  unsubmitted, for 15 s, and prints the screen when it fires.
+
+  With the fix, =snapshot_indicator_cursor_tui= passed three runs of
+  three on a host at load 60 to 130 (102 s, 146 s, 97 s); in each the
+  recorder's own Enter submitted the prompt, and Cursor had answered
+  before the harness's fallback fired (the screen it printed shows the
+  submitted prompt and the reply). =snapshot_indicator_codex_tui= and
+  =snapshot_indicator_claude_code= pass. The recorder tests in
+  =crates/ah-cli/tests/recorder_initial_input_waits_for_the_prompt.rs=
+  fail without the fix (=61 62 63 0a= where =61 62 63 0d= is expected),
+  and each of the two readiness conditions, removed alone, fails its own
+  test.
+
+  The Claude config's 10 s submit delay and its welcome-screen resubmit
+  (=claude_prompt_waiting_on_welcome=, whose sample screen shows the
+  prompt echoed above Claude's banner) look like workarounds for the same
+  cause. They are left as they are here.

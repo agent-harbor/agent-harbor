@@ -434,6 +434,9 @@ fn file_mode<'a>(
 /// One stage-0 entry of the user's index with the stat data Git recorded for
 /// it, as `git ls-files --stage --debug` prints it. The index stores every
 /// stat field truncated to 32 bits: https://git-scm.com/docs/index-format
+// The stat fields are compared only on unix (`index_matches`); elsewhere just
+// the object id is.
+#[cfg_attr(not(unix), allow(dead_code))]
 struct IndexEntry {
     oid: String,
     ctime: (u32, u32),
@@ -3875,6 +3878,8 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         f.start().await;
         f.finish().await;
+        // Only the unix-only fingerprint assertion below reads it.
+        #[cfg_attr(not(unix), allow(unused_variables))]
         let pinned = text(
             &repo,
             &["for-each-ref", "--format=%(refname)", "refs/ah/session-git"],

@@ -1275,7 +1275,8 @@ since it started, so after a restart a platform bot resumes delivering a
 binding-resolved tenant's replies when that tenant's next message arrives.
 Email has no agent dispatch yet (the production email dispatcher's inner
 dispatcher is not constructed); when it gets one it must dispatch through the
-same path.
+same path, and [Communication-Channels.md EML-AREQ1](Communication-Channels.md#eml-areq1-a-reply-to-a-thread-an-agent-started-reaches-that-agent-statusapproved)
+requires it for replies to threads an agent started.
 
 ## Planned Changes: Shared Processing Execution Profile
 

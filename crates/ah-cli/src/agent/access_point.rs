@@ -7152,8 +7152,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::parallel(env)]
+    #[serial_test::serial(env)]
     async fn access_point_terminal_states_discharge_workspace_cleanup() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        // Its daemon database, Git workspace and runtime directory: this test's own.
+        let _profile = crate::test_env::TestUserProfile::enter();
         let log = FailureLog::new("access-point-terminal-cleanup");
         for terminal_state in [SessionState::Completed, SessionState::Failed] {
             let (_repo, workspace, workspace_path) =
@@ -7189,8 +7192,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::parallel(env)]
+    #[serial_test::serial(env)]
     async fn access_point_stale_removal_detaches_then_discharges_workspace_cleanup() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        // Its daemon database, Git workspace and runtime directory: this test's own.
+        let _profile = crate::test_env::TestUserProfile::enter();
         let log = FailureLog::new("access-point-stale-cleanup");
         let (_repo, workspace, workspace_path) = test_git_cleanup_obligation(&log, "stale-session");
         let cleanup = access_point_workspace_cleanup(&workspace)
@@ -7231,8 +7237,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::parallel(env)]
+    #[serial_test::serial(env)]
     async fn access_point_terminal_and_stale_cleanup_share_one_lifecycle_fence() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        // Its daemon database, Git workspace and runtime directory: this test's own.
+        let _profile = crate::test_env::TestUserProfile::enter();
         let log = FailureLog::new("access-point-cleanup-lifecycle-fence");
         let (_repo, workspace, workspace_path) =
             test_git_cleanup_obligation(&log, "terminal-stale-race");
@@ -7305,8 +7314,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::parallel(env)]
+    #[serial_test::serial(env)]
     async fn access_point_cleanup_failure_remains_retryable_across_terminal_and_stale_paths() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        // Its daemon database, Git workspace and runtime directory: this test's own.
+        let _profile = crate::test_env::TestUserProfile::enter();
         let log = FailureLog::new("access-point-cleanup-failure-retryable");
         let branch_id = format!("m19-missing-{}", uuid::Uuid::new_v4());
         let planned_clone = format!("pool/work-ah_branch_{branch_id}");
@@ -7375,8 +7387,11 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::parallel(env)]
+    #[serial_test::serial(env)]
     async fn access_point_launch_rollback_restores_ownership_when_cleanup_fails() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        // Its daemon database, Git workspace and runtime directory: this test's own.
+        let _profile = crate::test_env::TestUserProfile::enter();
         let log = FailureLog::new("access-point-launch-rollback-ownership");
         let branch_id = format!("m19-rollback-missing-{}", uuid::Uuid::new_v4());
         let planned_clone = format!("pool/work-ah_branch_{branch_id}");

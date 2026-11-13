@@ -18,6 +18,9 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "common/user_profile.rs"]
+mod user_profile;
+
 use ah_recorder::{AhrEvent, AhrReader};
 use ah_rest_api_contract::types::SessionEvent;
 
@@ -147,6 +150,7 @@ fn e2e_recorded_session_ahr_carries_fused_tool_events() {
         // The recorder's own state root: it lists the native session it pins
         // in `$AH_HOME/recorded-native-sessions.jsonl`, which must never be
         // the real user's.
+        .envs(user_profile::user_profile_env(&tmp.path().join("profile")))
         .env("AH_HOME", tmp.path().join("ah-home"));
 
     let output = run_with_timeout(cmd, Duration::from_secs(60));
@@ -257,6 +261,7 @@ fn e2e_passthrough_recorded_session_ahr_carries_fused_tool_events() {
         // The recorder's own state root: it lists the native session it pins
         // in `$AH_HOME/recorded-native-sessions.jsonl`, which must never be
         // the real user's.
+        .envs(user_profile::user_profile_env(&tmp.path().join("profile")))
         .env("AH_HOME", tmp.path().join("ah-home"));
 
     let output = run_with_timeout(cmd, Duration::from_secs(60));
@@ -371,6 +376,7 @@ fn e2e_local_claude_recording_excludes_ambient_same_workspace_session() {
         // The recorder's own state root too: it lists the native session it
         // pins in `$AH_HOME/recorded-native-sessions.jsonl`, which must never
         // be the real user's.
+        .envs(user_profile::user_profile_env(&tmp.path().join("profile")))
         .env("AH_HOME", &ah_home);
     let output = run_with_timeout(command, Duration::from_secs(60));
 
@@ -546,6 +552,7 @@ fn e2e_remote_command_never_consumes_changed_host_native_session() {
         .env("AH_REMOTE_COMMAND_EXEC_SOCKET", &socket_path)
         // Never the real user's state root (the ledger of recorded native
         // sessions lives there).
+        .envs(user_profile::user_profile_env(&tmp.path().join("profile")))
         .env("AH_HOME", tmp.path().join("ah-home"));
 
     let output = run_with_timeout(command, Duration::from_secs(60));

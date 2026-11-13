@@ -584,8 +584,9 @@ ah review milestone <ID> [FILE] [OPTIONS]
 DESCRIPTION
   Review a milestone's changes and, on pass, close it. Runs the integrity +
   completion gate — `ah lint` plus the same checks as `ah milestone check`
-  (structural integrity, all deliverables `[x]`, verification criteria
-  satisfied), i.e. the `ah milestone complete` check-then-close logic — and ONLY
+  (structural integrity, all deliverables `[x]`, verification criteria and
+  per-entry specification approval satisfied), i.e. the `ah milestone complete`
+  check-then-close logic — and ONLY
   if every gate passes flips the milestone's `:status:` to `completed`. On any
   failure it exits non-zero, prints the failing gate, and leaves `:status:`
   unchanged.
@@ -595,6 +596,11 @@ DESCRIPTION
   `ah review milestone <ID>`). The gate lives in one place — `ah review
   milestone` delegates to the same mechanism as `ah milestone complete` — so the
   loop never hand-edits `:status:`.
+
+  Uses the normal layered milestone approval policy, including the explicit
+  global `--config` file, and checks the target's per-entry approvals even when
+  it is already completed. The approval gate is independent of proposed
+  diff-based review-record tracing.
 
   Auto-discovers the milestone file if FILE is omitted.
 

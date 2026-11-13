@@ -14,6 +14,9 @@ use std::{
     process::Command,
 };
 
+#[path = "common/user_profile.rs"]
+mod user_profile;
+
 fn scenario_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join(format!("../../tests/scenarios/session/{name}.yaml"))
@@ -48,7 +51,9 @@ fn isolated_agent_harbor_dirs(test_run_dir: &Path) -> (PathBuf, PathBuf) {
 
 fn apply_isolated_agent_harbor_env(cmd: &mut Command, test_run_dir: &Path) {
     let (fake_home, ah_state) = isolated_agent_harbor_dirs(test_run_dir);
-    cmd.env("_AH_TEST_HOME", fake_home).env("AH_HOME", ah_state);
+    cmd.env("_AH_TEST_HOME", fake_home).env("AH_HOME", ah_state).envs(
+        user_profile::user_profile_env(&test_run_dir.join(".test-profile")),
+    );
 }
 
 fn parse_task_events_from_stdout(stdout: &str) -> Vec<SessionEvent> {
