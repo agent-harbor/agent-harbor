@@ -164,12 +164,15 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 19] = [
 /// (`20261111000100_recording_summaries`), which only a single-user server
 /// keeps, and the Manager's evaluation records
 /// (`20261112000100_manager_item_evaluations`), which only a server with a
-/// Manager installed keeps (no real-hosted server installs one yet). The
+/// Manager installed keeps (no real-hosted server installs one yet), and the
+/// write-gated connector proposals and their effect log
+/// (`20261112000200_connector_proposals`), which only a single-operator server
+/// keeps (a multi-tenant one answers `404` on every proposal route). The
 /// feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 24] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 26] = [
     "agents",
     "runtimes",
     "operations",
@@ -194,6 +197,8 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 24] = [
     "session_handles",
     "recording_summaries",
     "manager_item_evaluations",
+    "connector_proposals",
+    "connector_proposal_effects",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and
@@ -5105,9 +5110,10 @@ impl DefaultServerDependencies {
                  X-Forwarded-For and X-Forwarded-Proto; prefer a proxy address no local agent uses"
             );
         }
-        // Department SaaS Connectors M3: the proposal ledger exists before any
-        // request (`handlers::proposals::initialize_configured_ledger`).
-        crate::handlers::proposals::initialize_configured_ledger(&config);
+        // Department SaaS Connectors M3: the connector proposal directory and
+        // its approver credential exist before any request
+        // (`handlers::proposals::initialize_configured_approver_credential`).
+        crate::handlers::proposals::initialize_configured_approver_credential(&config);
         let step_up_factors = match &config.step_up_factors_path {
             Some(path) => crate::data_access::step_up::StepUpFactorStore::open(path.clone()),
             None => crate::data_access::step_up::StepUpFactorStore::in_memory(),

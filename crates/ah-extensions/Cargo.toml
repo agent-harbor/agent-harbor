@@ -95,6 +95,6 @@ test-support = []
 [target.'cfg(unix)'.dependencies]
 # Nonblocking open allows rejecting FIFOs without hanging before fstat.
 libc = { workspace = true }
-# The proposal ledger refuses a directory another user owns: compared with this
+# The connector proposal directory refuses one another user owns: compared with this
 # process's effective uid (the crate forbids `unsafe`, so not raw `libc`).
 nix = { workspace = true, features = ["user"] }

@@ -595,11 +595,13 @@ pub struct ServerConfig {
     /// password can be set, so password sign-in is refused.
     pub webui_password_path: Option<PathBuf>,
 
-    /// The directory of the connector proposal ledger: the server-owned,
-    /// authoritative record of every held write-gated tool call
-    /// (`specs/Department-SaaS-Connectors.md` §"Approval proposals", milestone
-    /// M3; `ah_extensions::proposal::ProposalLedger`). `None` uses
-    /// `connector-proposals/` under the Agent Harbor home (`$AH_HOME`).
+    /// The connector proposal directory, holding the approver credential the
+    /// local owner presents to decide a write-gated tool proposal
+    /// (`specs/Department-SaaS-Connectors.md` §"Approval Proposals", milestone
+    /// M3; `ah_extensions::proposal::ApproverCredentialDir`). The proposals
+    /// themselves are in the server's database. `None` uses
+    /// `connector-proposals/` beside the daemon database or under the Agent
+    /// Harbor home (`$AH_HOME`).
     pub connector_proposals_dir: Option<PathBuf>,
 
     /// The WebUI sign-in mode, relying party and passkey file (Self-Hosted-Fleet

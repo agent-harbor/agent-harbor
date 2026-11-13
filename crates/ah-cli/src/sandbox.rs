@@ -5367,40 +5367,41 @@ fn bind_sandbox_drain_endpoints(
     endpoints
 }
 
-/// Create the connector proposal ledger and its approver credential, as their
-/// owner, for the daemon whose state lives in `daemon_dir` (`None`: the daemon
-/// this process's environment names), and return the ledger directory.
+/// Create the connector proposal directory and its approver credential, as
+/// their owner, for the daemon whose state lives in `daemon_dir` (`None`: the
+/// daemon this process's environment names), and return the directory.
 ///
 /// Runs before every sandbox is built, whether or not the launch has a
 /// connector (`specs/Department-SaaS-Connectors.md` § "Approval Proposals",
 /// "The approver credential"). The Linux sandbox hides only the Agent Harbor
-/// state that exists when it starts, so a ledger first created after a
+/// state that exists when it starts, so a directory first created after a
 /// sandbox started (by the daemon's first start, or by a later connector
 /// launch) would be a path that sandbox's workload could have created
 /// itself, approver credential included, and
-/// `ah_extensions::proposal::ProposalLedger::initialize` cannot tell a
+/// `ah_extensions::proposal::ApproverCredentialDir::initialize` cannot tell a
 /// credential it wrote from one of the same user's processes wrote. Created
 /// here, both are hidden from every workload. Fail closed: a sandbox must not
 /// start when they cannot be created.
 #[cfg(target_os = "linux")]
-pub(crate) fn initialize_connector_proposal_ledger(daemon_dir: Option<&Path>) -> Result<PathBuf> {
-    let ledger = match daemon_dir {
+pub(crate) fn initialize_connector_proposal_dir(daemon_dir: Option<&Path>) -> Result<PathBuf> {
+    let directory = match daemon_dir {
         Some(dir) => dir.join(ah_domain_types::agent_harbor_state::CONNECTOR_PROPOSALS_DIR_NAME),
-        None => ah_rest_server::handlers::proposals::default_ledger_dir().ok_or_else(|| {
+        None => ah_rest_server::handlers::proposals::default_proposal_dir().ok_or_else(|| {
             anyhow::anyhow!(
-                "refusing to start a sandbox: the connector proposal ledger's directory cannot \
-                 be resolved"
+                "refusing to start a sandbox: the connector proposal directory cannot be resolved"
             )
         })?,
     };
-    ah_rest_server::handlers::proposals::initialize_ledger(&ledger).with_context(|| {
-        format!(
-            "refusing to start a sandbox: the connector proposal ledger {} could not be \
-             initialized",
-            ledger.display()
-        )
-    })?;
-    Ok(ledger)
+    ah_rest_server::handlers::proposals::initialize_approver_credential(&directory).with_context(
+        || {
+            format!(
+                "refusing to start a sandbox: the connector proposal directory {} could not be \
+                 initialized",
+                directory.display()
+            )
+        },
+    )?;
+    Ok(directory)
 }
 
 // New API with single config struct to reduce argument count
@@ -5441,9 +5442,9 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
     // without per-program escape hatches.
     // Every sandbox this function builds, `ah agent start`'s (also the one a
     // daemon task launches) and `ah sandbox run`'s (sandbox jobs and
-    // execution sessions), with or without connectors: the proposal ledger
+    // execution sessions), with or without connectors: the connector proposal directory
     // and its approver credential exist before the workload can start.
-    initialize_connector_proposal_ledger(args.agent_harbor_daemon_dir)?;
+    initialize_connector_proposal_dir(args.agent_harbor_daemon_dir)?;
 
     let real_uid = nix::unistd::Uid::current().as_raw();
     let real_gid = nix::unistd::Gid::current().as_raw();
@@ -10362,23 +10363,23 @@ mod tests {
 
     /// Department SaaS Connectors M3 review: a sandbox launched with no
     /// connector, on a state root no daemon ever ran for, finds the
-    /// connector proposal ledger and its approver credential already created
+    /// connector proposal directory and its approver credential already created
     /// by its launcher, before any workload process exists, on both launch
     /// paths (`ah agent start` builds its sandbox with
     /// `create_sandbox_from_args_with_cgroup_root`, `ah sandbox run` with
-    /// `create_sandbox`). Before, a ledger was created only at daemon start
+    /// `create_sandbox`). Before, the directory was created only at daemon start
     /// and on a launch with a connector, so such a workload could create
     /// `connector-proposals/approver.token` itself and the daemon would later
     /// adopt it. Nothing is mocked: the sandboxes are built (not started) and
-    /// the ledger is read from the real filesystem.
+    /// the directory is read from the real filesystem.
     ///
     /// @tag sandbox
     /// @tag unit
     /// @spec specs/Department-SaaS-Connectors.md
     #[cfg(target_os = "linux")]
     #[test]
-    fn test_sandbox_without_connectors_creates_proposal_ledger_before_the_workload_starts() {
-        use ah_extensions::proposal::ledger::APPROVER_TOKEN_FILE;
+    fn test_sandbox_without_connectors_creates_proposal_dir_before_the_workload_starts() {
+        use ah_extensions::proposal::credential::APPROVER_TOKEN_FILE;
         use std::os::unix::fs::PermissionsExt as _;
 
         let scratch = tempfile::tempdir().expect("tempdir");
@@ -10387,14 +10388,18 @@ mod tests {
         std::fs::create_dir_all(&workspace).expect("workspace");
         let mode_of =
             |path: &Path| std::fs::metadata(path).expect("stat").permissions().mode() & 0o777;
-        let assert_ledger = |daemon_dir: &Path, path: &str| -> String {
-            let ledger = daemon_dir.join("connector-proposals");
+        let assert_proposal_dir = |daemon_dir: &Path, path: &str| -> String {
+            let proposal_dir = daemon_dir.join("connector-proposals");
             assert!(
-                ledger.is_dir(),
-                "{path}: the ledger exists before the sandbox starts"
+                proposal_dir.is_dir(),
+                "{path}: the proposal directory exists before the sandbox starts"
             );
-            assert_eq!(mode_of(&ledger), 0o700, "{path}: the ledger is owner-only");
-            let token = ledger.join(APPROVER_TOKEN_FILE);
+            assert_eq!(
+                mode_of(&proposal_dir),
+                0o700,
+                "{path}: the proposal directory is owner-only"
+            );
+            let token = proposal_dir.join(APPROVER_TOKEN_FILE);
             assert_eq!(
                 mode_of(&token),
                 0o600,
@@ -10433,7 +10438,7 @@ mod tests {
             agent_harbor_daemon_dir: Some(&run_root),
         })
         .expect("ah sandbox run builds its sandbox");
-        let first = assert_ledger(&run_root, "ah sandbox run");
+        let first = assert_proposal_dir(&run_root, "ah sandbox run");
 
         // `ah agent start`.
         let start_root = scratch.path().join("fresh-start-state");
@@ -10454,11 +10459,11 @@ mod tests {
             Some(&start_root),
         )
         .expect("ah agent start builds its sandbox");
-        assert_ledger(&start_root, "ah agent start");
+        assert_proposal_dir(&start_root, "ah agent start");
 
         // A later launch (or the daemon starting) keeps the credential its
         // owner created: it is never replaced.
-        initialize_connector_proposal_ledger(Some(&run_root)).expect("again");
-        assert_eq!(assert_ledger(&run_root, "a later launch"), first);
+        initialize_connector_proposal_dir(Some(&run_root)).expect("again");
+        assert_eq!(assert_proposal_dir(&run_root, "a later launch"), first);
     }
 }

@@ -11,9 +11,11 @@
 //!   caller names no workspace; `session_workspace`): it re-evaluates the
 //!   connector's `[connector_policy]` itself (the request only names the
 //!   connector and the tool), writes the Markdown artifact, records the proposal
-//!   in the server-owned ledger, and publishes a `DraftApproval` notification to
-//!   the escalation chain. The external API is not called.
-//! - `GET /api/v1/proposals` and `GET /api/v1/proposals/{id}` read the ledger.
+//!   in the server's database ([`crate::proposal_store`]), and publishes a
+//!   `DraftApproval` notification to the escalation chain. The external API is
+//!   not called.
+//! - `GET /api/v1/proposals` and `GET /api/v1/proposals/{id}` read the
+//!   proposal store.
 //! - `POST /api/v1/proposals/{id}/approve` and `…/reject` decide it. Approval
 //!   is authorized against the org context
 //!   ([`ah_extensions::proposal::authorize_decision`]) and then performs the held
@@ -21,8 +23,10 @@
 //!   path ([`crate::operation_effects`], `specs/Graph-Workflows.md` GW2): the
 //!   effect is sent to the integration action the operator registered under the
 //!   tool's name, with the proposal id as its idempotency key, and recovered
-//!   after a lost answer only as the registration allows. The receipt is
-//!   appended to the proposal artifact.
+//!   after a lost answer only as the registration allows. Every transition
+//!   (the decision, each execution claim, each outcome) is a compare-and-swap
+//!   in the proposal store, and every claim and outcome is in its effect log.
+//!   The receipt is then appended to the proposal artifact.
 //!
 //! # Where the call runs
 //!
@@ -47,17 +51,18 @@
 //! credential** ([`APPROVER_HEADER`]): the write gate exists to stop the
 //! requesting agent from performing the effect itself, and the agent reaches
 //! this API unauthenticated, so deciding as the local owner needs a secret in the
-//! sandbox-hidden ledger directory that the agent does not hold. An approval over the caller's envelope is
-//! refused (`403`) and escalated: the next chain level that covers the amount is
-//! notified and the attempt is recorded on the proposal.
+//! sandbox-hidden connector proposal directory that the agent does not hold. An
+//! approval over the caller's envelope is refused (`403`) and escalated: the
+//! next chain level that covers the amount is notified and the attempt is
+//! recorded on the proposal.
 
 use std::path::{Path as FsPath, PathBuf};
 
 use ah_extensions::builtin::InstalledWithBuiltins;
 use ah_extensions::proposal::{
-    self, Approver, DecisionError, DraftApprovalNotice, ExecutionClaimError, ExecutionReceipt,
-    ExecutionState, HoldContext, HoldRequest, LedgerError, NoticeRecipient, ProposalError,
-    ProposalLedger, ProposalRecord, Verdict, artifact,
+    self, Approver, ApproverCredentialDir, CredentialDirError, DecisionError, DraftApprovalNotice,
+    ExecutionClaimError, ExecutionReceipt, ExecutionState, HoldContext, HoldRequest,
+    NoticeRecipient, ProposalError, ProposalRecord, Verdict, artifact,
 };
 use ah_local_db::{DEFAULT_TENANT_ID, TenantContext};
 use ah_org_context::OrgContext;
@@ -78,6 +83,7 @@ use crate::error::ServerError;
 use crate::middleware::tenant::RequestPrincipal;
 use crate::operation_effects::{self, LookupOutcome, SendOutcome};
 use crate::operation_registry::RegisteredIntegrationAction;
+use crate::proposal_store::{ProposalStore, ProposalStoreError};
 use crate::state::AppState;
 
 /// How many sends a proposal's effect may take under one idempotency key
@@ -91,66 +97,71 @@ const LOCAL_OWNER_SUBJECT: &str = "owner";
 /// The request header carrying the approver credential of the local owner.
 pub const APPROVER_HEADER: &str = "x-ah-proposal-approver";
 
-/// The file, in the ledger directory, holding the approver credential.
-pub use ah_extensions::proposal::ledger::APPROVER_TOKEN_FILE;
+/// The file, in the connector proposal directory, holding the approver
+/// credential.
+pub use ah_extensions::proposal::credential::APPROVER_TOKEN_FILE;
 
-/// The ledger directory of a daemon whose database is `daemon_db_path`: the
-/// directory beside it that every sandbox hides
-/// (`ah_domain_types::agent_harbor_state`).
-pub fn ledger_dir_beside(daemon_db_path: &FsPath) -> PathBuf {
+/// The connector proposal directory of a daemon whose database is
+/// `daemon_db_path`: the directory beside it, holding the approver credential,
+/// that every sandbox hides (`ah_domain_types::agent_harbor_state`).
+pub fn proposal_dir_beside(daemon_db_path: &FsPath) -> PathBuf {
     daemon_db_path.with_file_name("connector-proposals")
 }
 
-/// Where the ledger lives when nothing configures it: beside the daemon
-/// database, as the daemon itself places it, else under the Agent Harbor home.
-pub fn default_ledger_dir() -> Option<PathBuf> {
+/// Where the connector proposal directory lives when nothing configures it:
+/// beside the daemon database, as the daemon itself places it, else under the
+/// Agent Harbor home.
+pub fn default_proposal_dir() -> Option<PathBuf> {
     ah_local_db::Database::default_daemon_path()
         .ok()
-        .map(|db| ledger_dir_beside(&db))
+        .map(|db| proposal_dir_beside(&db))
         .or_else(|| ah_core::ah_base_config_dir().map(|dir| dir.join("connector-proposals")))
 }
 
-/// Create the proposal ledger at `ledger_dir` and its approver credential,
-/// owner-only, when either is missing.
+/// Create the connector proposal directory at `dir` and the approver
+/// credential in it, owner-only, when either is missing.
 ///
-/// The ledger's owner calls this **before any sandboxed session can start**:
-/// the daemon at startup (and every server whose configuration names a ledger
-/// directory, when it is built), and every launcher before it builds any
+/// The directory's owner calls this **before any sandboxed session can
+/// start**: the daemon at startup (and every server whose configuration names
+/// the directory, when it is built), and every launcher before it builds any
 /// sandbox, with or without a connector (`ah_cli::sandbox::create_sandbox`;
-/// also a launch that puts a connector behind the gateway). A sandbox hides only the state
-/// paths that exist when it starts, so a ledger first created by a request
-/// (which the requesting agent itself can make) would be visible to that
-/// agent together with the credential in it. Request handling therefore never
-/// creates either ([`ProposalLedger::open`], [`read_approver_token`]).
-pub fn initialize_ledger(ledger_dir: &FsPath) -> Result<(), LedgerError> {
-    ProposalLedger::initialize(ledger_dir).map(|_| ())
+/// also a launch that puts a connector behind the gateway). A sandbox hides
+/// only the state paths that exist when it starts, so a directory first
+/// created by a request (which the requesting agent itself can make) would be
+/// visible to that agent together with the credential in it. Request handling
+/// therefore never creates either ([`ApproverCredentialDir::open`],
+/// [`read_approver_token`]).
+pub fn initialize_approver_credential(dir: &FsPath) -> Result<(), CredentialDirError> {
+    ApproverCredentialDir::initialize(dir).map(|_| ())
 }
 
-/// [`initialize_ledger`] for a server whose configuration names a ledger
-/// directory (and that is not multi-tenant, where proposals do not exist).
-/// Called when the server is built, before it serves a request; a failure is
-/// logged, and proposal requests then fail closed on the missing ledger.
-pub fn initialize_configured_ledger(config: &crate::config::ServerConfig) {
+/// [`initialize_approver_credential`] for a server whose configuration names
+/// the connector proposal directory (and that is not multi-tenant, where
+/// proposals do not exist). Called when the server is built, before it serves
+/// a request; a failure is logged, and proposal requests then fail closed on
+/// the missing directory.
+pub fn initialize_configured_approver_credential(config: &crate::config::ServerConfig) {
     if config.deployment_mode == DeploymentMode::MultiTenant {
         return;
     }
     let Some(dir) = &config.connector_proposals_dir else {
         return;
     };
-    if let Err(error) = initialize_ledger(dir) {
+    if let Err(error) = initialize_approver_credential(dir) {
         tracing::error!(
             %error,
-            "the connector proposal ledger could not be initialized; connector proposals are \
+            "the connector proposal directory could not be initialized; connector proposals are \
              unavailable until it is fixed"
         );
     }
 }
 
-/// The approver credential in `ledger_dir`, if its owner created one. Only
-/// reads: a missing ledger or credential is `None`, never created. This is
-/// what `ah proposals approve|reject` presents to this machine's daemon.
-pub fn read_approver_token(ledger_dir: &FsPath) -> Result<Option<String>, LedgerError> {
-    ProposalLedger::open(ledger_dir)?.approver_token()
+/// The approver credential in the connector proposal directory `dir`, if its
+/// owner created one. Only reads: a missing directory or credential is
+/// `None`, never created. This is what `ah proposals approve|reject` presents
+/// to this machine's daemon.
+pub fn read_approver_token(dir: &FsPath) -> Result<Option<String>, CredentialDirError> {
+    ApproverCredentialDir::open(dir)?.approver_token()
 }
 
 /// Compare two secrets without stopping at the first differing byte.
@@ -162,18 +173,19 @@ fn secrets_equal(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Whether `headers` carry the approver credential of `ledger`. Only reads the
-/// credential: a request never creates it ([`initialize_ledger`] does, before
-/// any session exists), so with none on disk nothing a caller presents matches.
-fn presents_approver_token(headers: &HeaderMap, ledger: &ProposalLedger) -> bool {
+/// Whether `headers` carry the approver credential in `directory`. Only reads
+/// the credential: a request never creates it
+/// ([`initialize_approver_credential`] does, before any session exists), so
+/// with none on disk nothing a caller presents matches.
+fn presents_approver_token(headers: &HeaderMap, directory: &ApproverCredentialDir) -> bool {
     let Some(presented) = headers.get(APPROVER_HEADER).and_then(|v| v.to_str().ok()) else {
         return false;
     };
-    match ledger.approver_token() {
+    match directory.approver_token() {
         Ok(Some(expected)) => secrets_equal(presented.trim().as_bytes(), expected.as_bytes()),
         Ok(None) => {
             tracing::warn!(
-                ledger = %ledger.dir().display(),
+                directory = %directory.dir().display(),
                 "the proposal approver credential does not exist (the daemon creates it at \
                  startup); a decision without signing in is refused"
             );
@@ -204,34 +216,45 @@ fn ensure_supported(state: &AppState) -> ServerResult<()> {
     Ok(())
 }
 
-/// The ledger directory: the configured one, else `connector-proposals/` under
-/// the Agent Harbor home.
-fn ledger_dir(state: &AppState) -> ServerResult<PathBuf> {
+/// The connector proposal directory: the configured one, else
+/// `connector-proposals/` beside the daemon database or under the Agent
+/// Harbor home.
+fn proposal_dir(state: &AppState) -> ServerResult<PathBuf> {
     state
         .config
         .connector_proposals_dir
         .clone()
-        .or_else(default_ledger_dir)
+        .or_else(default_proposal_dir)
         .ok_or_else(|| {
             ServerError::Internal(
-                "no directory is configured for the connector proposal ledger and the Agent \
-                 Harbor home cannot be resolved"
+                "no directory is configured for the connector proposal approver credential and \
+                 the Agent Harbor home cannot be resolved"
                     .to_string(),
             )
         })
 }
 
-fn open_ledger(state: &AppState) -> ServerResult<ProposalLedger> {
-    ProposalLedger::open(ledger_dir(state)?).map_err(ledger_error)
+/// The connector proposal directory, which its owner must have initialized:
+/// a request never creates it, so a missing or unsafe one fails closed.
+fn open_credential_dir(state: &AppState) -> ServerResult<ApproverCredentialDir> {
+    ApproverCredentialDir::open(proposal_dir(state)?)
+        .map_err(|error| ServerError::Internal(error.to_string()))
 }
 
-fn ledger_error(error: LedgerError) -> ServerError {
+/// The proposals of the caller's organization.
+fn proposal_store(state: &AppState, tenant: &TenantContext) -> ProposalStore {
+    ProposalStore::new(&state.db, tenant.org_id().as_str())
+}
+
+fn store_error(error: ProposalStoreError) -> ServerError {
     match error {
-        LedgerError::InvalidId(id) => {
+        ProposalStoreError::InvalidId(id) => {
             ServerError::BadRequest(format!("'{id}' is not a proposal id"))
         }
-        LedgerError::NotFound(id) => ServerError::NotFound(format!("proposal {id}")),
-        LedgerError::Exists(id) => ServerError::Conflict(format!("proposal {id} already exists")),
+        ProposalStoreError::NotFound(id) => ServerError::NotFound(format!("proposal {id}")),
+        ProposalStoreError::Exists(id) => {
+            ServerError::Conflict(format!("proposal {id} already exists"))
+        }
         other => ServerError::Internal(other.to_string()),
     }
 }
@@ -311,7 +334,7 @@ fn approver_for(
                 return Err(ServerError::Forbidden(format!(
                     "deciding a proposal without signing in needs the local approver credential \
                      (the `{APPROVER_HEADER}` header, which `ah proposals approve|reject` reads \
-                     from {APPROVER_TOKEN_FILE} in the proposal ledger directory); a sandboxed \
+                     from {APPROVER_TOKEN_FILE} in the connector proposal directory); a sandboxed \
                      agent does not hold it, so it cannot approve its own proposal"
                 )));
             }
@@ -465,7 +488,7 @@ fn wire_execution(state: &ExecutionState) -> ProposalExecution {
     }
 }
 
-/// The wire view of a ledger record: everything but the workspace's absolute
+/// The wire view of a proposal record: everything but the workspace's absolute
 /// path.
 pub(crate) fn to_wire(record: &ProposalRecord) -> Proposal {
     let outcome = match record.routing.outcome {
@@ -643,9 +666,7 @@ fn proposal_error(error: ProposalError) -> ServerError {
         ProposalError::InvalidArguments(_)
         | ProposalError::Amount(_)
         | ProposalError::UnsafePath(_) => ServerError::BadRequest(error.to_string()),
-        ProposalError::Artifact(_) | ProposalError::Ledger(_) => {
-            ServerError::Internal(error.to_string())
-        }
+        ProposalError::Artifact(_) => ServerError::Internal(error.to_string()),
     }
 }
 
@@ -680,7 +701,10 @@ pub async fn create_proposal(
         ServerError::Forbidden(message) => ServerError::UnprocessableEntity(message),
         other => other,
     })?;
-    let ledger = open_ledger(&state)?;
+    // Fail closed when the owner never initialized the directory of the
+    // approver credential: nobody could decide the proposal as the owner, and
+    // the server's state is not what it must be.
+    open_credential_dir(&state)?;
 
     let extension = request.extension.clone();
     let held = blocking(move || {
@@ -696,13 +720,24 @@ pub async fn create_proposal(
             },
             &HoldContext {
                 org: &org,
-                ledger: &ledger,
                 now: Utc::now(),
             },
         )
     })
     .await?
     .map_err(proposal_error)?;
+    // Recorded before anyone is told or the agent is answered; a proposal
+    // that cannot be recorded is abandoned, its artifact removed.
+    if let Err(error) = proposal_store(&state, &tenant_ctx).insert(&held.record).await {
+        let abandoned = held.clone();
+        blocking(move || abandoned.abandon()).await?;
+        tracing::error!(
+            proposal_id = %held.record.id,
+            %error,
+            "a held proposal could not be recorded; its artifact was removed"
+        );
+        return Err(store_error(error));
+    }
 
     let published = publish_notices(&state, &tenant_ctx, held.notices.clone()).await;
     tracing::info!(
@@ -751,6 +786,7 @@ pub struct ProposalListQuery {
     tag = "proposals"
 )]
 pub async fn list_proposals(
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Query(query): Query<ProposalListQuery>,
 ) -> ServerResult<Json<ProposalListResponse>> {
@@ -763,23 +799,18 @@ pub async fn list_proposals(
             ))
         })?),
     };
-    let ledger = open_ledger(&state)?;
-    let entries = blocking(move || ledger.list()).await?.map_err(ledger_error)?;
+    let entries = proposal_store(&state, &tenant_ctx)
+        .list(status, query.department.as_deref())
+        .await
+        .map_err(store_error)?;
     let proposals = entries
         .into_iter()
         .filter_map(|entry| match entry {
             Ok(record) => Some(record),
             Err(err) => {
-                tracing::warn!(error = %err, "skipping an unreadable proposal ledger entry");
+                tracing::warn!(error = %err, "skipping an unreadable stored proposal");
                 None
             }
-        })
-        .filter(|record| status.is_none_or(|status| record.status == status))
-        .filter(|record| {
-            query
-                .department
-                .as_deref()
-                .is_none_or(|department| record.department == department)
         })
         .map(|record| to_wire(&record))
         .collect();
@@ -799,12 +830,12 @@ pub async fn list_proposals(
     tag = "proposals"
 )]
 pub async fn get_proposal(
+    Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ServerResult<Json<Proposal>> {
     ensure_supported(&state)?;
-    let ledger = open_ledger(&state)?;
-    let record = blocking(move || ledger.get(&id)).await?.map_err(ledger_error)?;
+    let record = proposal_store(&state, &tenant_ctx).get(&id).await.map_err(store_error)?;
     Ok(Json(to_wire(&record)))
 }
 
@@ -1049,19 +1080,14 @@ async fn decide(
 ) -> ServerResult<Json<Proposal>> {
     ensure_supported(&state)?;
     require_note(verdict, note.as_deref())?;
-    let ledger = open_ledger(&state)?;
+    let credential_dir = open_credential_dir(&state)?;
+    let store = proposal_store(&state, &tenant);
 
     // The record names the workspace whose org context decides who may act.
-    let known = {
-        let ledger = ledger.clone();
-        let id = id.clone();
-        blocking(move || ledger.get(&id)).await?.map_err(ledger_error)?
-    };
+    let known = store.get(&id).await.map_err(store_error)?;
     let org = org_context(&state, &tenant, &known.workspace_root).await?;
-    let holds_approver_token = {
-        let ledger = ledger.clone();
-        blocking(move || presents_approver_token(&headers, &ledger)).await?
-    };
+    let holds_approver_token =
+        blocking(move || presents_approver_token(&headers, &credential_dir)).await?;
     let (approver, org) = approver_for(&principal, &tenant, org, holds_approver_token)?;
 
     // An approval with nothing registered to run it would approve into the
@@ -1084,77 +1110,73 @@ async fn decide(
         .as_ref()
         .map_or(proposal::EXECUTION_CLAIM_LEASE_SECONDS, claim_lease_seconds);
 
-    // The one locked transition: authorize, then decide (or resume), so of two
-    // concurrent decisions exactly one wins and the other reads the result.
+    // The one compare-and-swap transition: authorize, then decide (or resume),
+    // so of two concurrent decisions exactly one is written and the other is
+    // re-applied to what it wrote (and finds the proposal decided).
     let now = Utc::now();
-    let claim = {
-        let ledger = ledger.clone();
-        let (approver, note, id) = (approver.clone(), note.clone(), id.clone());
-        blocking(move || {
-            ledger.update(&id, |record| -> Result<Claim, Refusal> {
-                match (record.status, verdict) {
-                    (proposal::ProposalStatus::Pending, _) => {
-                        match proposal::authorize_decision(&org, &approver, record, verdict) {
-                            Ok(()) => {}
-                            Err(error @ DecisionError::SpendEnvelopeExceeded { .. }) => {
-                                // Not approved: escalated, and the attempt kept.
-                                let mut escalation_index = None;
-                                let mut notices = Vec::new();
-                                if let Some((entry, escalation_notices)) =
-                                    proposal::escalation_for(&org, record, &approver, &error, now)
-                                {
-                                    let known = record.escalations.iter().any(|e| {
-                                        e.from_person == entry.from_person
-                                            && e.from_subject == entry.from_subject
-                                            && e.to_role == entry.to_role
-                                    });
-                                    if !known {
-                                        record.escalations.push(entry);
-                                        escalation_index = Some(record.escalations.len() - 1);
-                                    }
-                                    notices = escalation_notices;
-                                }
-                                return Ok(Claim::Escalated {
-                                    error,
-                                    record: record.clone(),
-                                    notices,
-                                    escalation_index,
+    let claim = store
+        .update(&id, |record| -> Result<Claim, Refusal> {
+            match (record.status, verdict) {
+                (proposal::ProposalStatus::Pending, _) => {
+                    match proposal::authorize_decision(&org, &approver, record, verdict) {
+                        Ok(()) => {}
+                        Err(error @ DecisionError::SpendEnvelopeExceeded { .. }) => {
+                            // Not approved: escalated, and the attempt kept.
+                            let mut escalation_index = None;
+                            let mut notices = Vec::new();
+                            if let Some((entry, escalation_notices)) =
+                                proposal::escalation_for(&org, record, &approver, &error, now)
+                            {
+                                let known = record.escalations.iter().any(|e| {
+                                    e.from_person == entry.from_person
+                                        && e.from_subject == entry.from_subject
+                                        && e.to_role == entry.to_role
                                 });
+                                if !known {
+                                    record.escalations.push(entry);
+                                    escalation_index = Some(record.escalations.len() - 1);
+                                }
+                                notices = escalation_notices;
                             }
-                            Err(error) => return Err(Refusal::Decision(error)),
+                            return Ok(Claim::Escalated {
+                                error,
+                                record: record.clone(),
+                                notices,
+                                escalation_index,
+                            });
                         }
-                        record
-                            .decide(&approver, verdict, note.as_deref(), now, lease)
-                            .map_err(Refusal::Decision)?;
-                        Ok(match verdict {
-                            Verdict::Approve => Claim::Approved(record.clone()),
-                            Verdict::Reject => Claim::Rejected(record.clone()),
-                        })
+                        Err(error) => return Err(Refusal::Decision(error)),
                     }
-                    (proposal::ProposalStatus::Approved, Verdict::Approve) => {
-                        // A retry of an unfinished effect: the same
-                        // authorization, then a new claim (refused once the
-                        // effect happened, or while another claim is live).
-                        proposal::authorize_decision(&org, &approver, record, verdict)
-                            .map_err(Refusal::Decision)?;
-                        let prior = record.execution.clone();
-                        record.begin_execution(now, lease).map_err(Refusal::Claim)?;
-                        Ok(Claim::Resumed {
-                            record: record.clone(),
-                            prior,
-                        })
-                    }
-                    (status, _) => Err(Refusal::Decision(DecisionError::AlreadyDecided {
-                        id: record.id.clone(),
-                        status: status.as_str(),
-                    })),
+                    record
+                        .decide(&approver, verdict, note.as_deref(), now, lease)
+                        .map_err(Refusal::Decision)?;
+                    Ok(match verdict {
+                        Verdict::Approve => Claim::Approved(record.clone()),
+                        Verdict::Reject => Claim::Rejected(record.clone()),
+                    })
                 }
-            })
+                (proposal::ProposalStatus::Approved, Verdict::Approve) => {
+                    // A retry of an unfinished effect: the same
+                    // authorization, then a new claim (refused once the
+                    // effect happened, or while another claim is live).
+                    proposal::authorize_decision(&org, &approver, record, verdict)
+                        .map_err(Refusal::Decision)?;
+                    let prior = record.execution.clone();
+                    record.begin_execution(now, lease).map_err(Refusal::Claim)?;
+                    Ok(Claim::Resumed {
+                        record: record.clone(),
+                        prior,
+                    })
+                }
+                (status, _) => Err(Refusal::Decision(DecisionError::AlreadyDecided {
+                    id: record.id.clone(),
+                    status: status.as_str(),
+                })),
+            }
         })
-        .await?
-        .map_err(ledger_error)?
-        .map_err(ServerError::from)?
-    };
+        .await
+        .map_err(store_error)?
+        .map_err(ServerError::from)?;
 
     match claim {
         Claim::Escalated {
@@ -1209,32 +1231,26 @@ async fn decide(
                     ));
                 }
             };
-            // The effect first: the ledger, not the workspace artifact, is
-            // authoritative, so nothing the agent can do to its artifact may
-            // delay or fail the call an approver approved.
+            // The effect first: the proposal store, not the workspace
+            // artifact, is authoritative, so nothing the agent can do to its
+            // artifact may delay or fail the call an approver approved.
             let finished = perform(&record, &action, attempts, may_have_sent).await;
-            let recorded = {
-                let ledger = ledger.clone();
-                let (id, finished) = (id.clone(), finished.clone());
-                blocking(move || {
-                    ledger.update(&id, |record| {
-                        record.record_execution(&token, finished)?;
-                        Ok::<_, ExecutionClaimError>(record.clone())
-                    })
-                })
-                .await?
-                .map_err(ledger_error)?
-            };
+            let recorded = store
+                .record_execution(&id, &token, finished.clone())
+                .await
+                .map_err(store_error)?;
             let recorded = match recorded {
                 Ok(recorded) => recorded,
                 Err(stale) => {
                     // This executor outlived its claim's lease and a later
                     // approval took the effect over; what that claim records
-                    // stands, and this outcome is only logged.
+                    // stands. This outcome is kept, superseded, in the
+                    // claim's own effect-log entry, and logged.
                     tracing::warn!(
                         proposal_id = %id,
                         outcome = ?finished,
-                        "an execution outcome arrived after its claim was taken over; not recorded"
+                        "an execution outcome arrived after its claim was taken over; it is kept \
+                         in the effect log as superseded and does not change the proposal"
                     );
                     return Err(ServerError::Conflict(stale.to_string()));
                 }
@@ -1276,9 +1292,10 @@ fn claim_lease_seconds(action: &RegisteredIntegrationAction) -> i64 {
         .max(proposal::EXECUTION_CLAIM_LEASE_SECONDS)
 }
 
-/// Append a section to the proposal artifact. The ledger is authoritative, so
-/// an artifact that cannot be appended to (the agent replaced or removed it)
-/// is logged, not an error: the decision and the effect stand. The append is
+/// Append a section to the proposal artifact. The proposal store is
+/// authoritative, so an artifact that cannot be appended to (the agent
+/// replaced or removed it) is logged, not an error: the decision and the
+/// effect stand. The append is
 /// bounded ([`ARTIFACT_APPEND_TIMEOUT`]): it opens without blocking on a FIFO
 /// ([`artifact::append_section`]), and a filesystem that stalls anyway cannot
 /// hold the answer back.

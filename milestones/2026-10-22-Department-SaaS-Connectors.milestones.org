@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Finish M3 with its second batch, operator decision A (2026-11-08): record proposals and their effects in an ah-local-db table with SQLite and Postgres migrations, decide and specify hosted row-level security, and keep the ledger's claim-then-record state machine (issues/2026-11-06-connector-proposals-are-not-in-the-durable-operation-effect-log.org). Everything else in M3 is implemented, tested and its spec changes approved (decision D). The write gate binds the agent's MCP route; until M7 (approved) brokers credentials, write-gated connectors that declare credentials are refused at launch (decision C). M4 (Finance connectors) depends on M3 and starts once M3 is completed; its connectors have write-gated tools and credentials, so they cannot be launched until M7 lifts the decision C refusal; an approved call reaches a connector as an MCP tools/call over HTTP, so M4's connectors need an HTTP endpoint (or a stdio executor). A live check of the seven OAuth providers needs registered OAuth applications (human step).
-  :last_updated: 2026-11-08
-  :current_milestone: M3
+  :next_steps: M7 next (operator order, before M4): close the connector runtime enforcement residuals of M2 and M3 — broker materialization (which lifts decision C's launch refusal of write-gated connectors that declare credentials), live shielding (blocked on a human spec decision for the connector-policy-to-proxy-session configuration surface), tools/list filtering, the chat-binding fallback, and stdio or http/sse transports for approved calls; break it into sub-milestones when a human assigns it. M3 is completed: proposals and their effects are recorded in ah-local-db (connector_proposals, connector_proposal_effects; SQLite and PostgreSQL), hosted as class U (decision A). M4 (Finance connectors) depends on M3 and follows M7; its connectors have write-gated tools and credentials, so they cannot be launched until M7 lifts the decision C refusal, and an approved call reaches a connector as an MCP tools/call over HTTP, so M4's connectors need an HTTP endpoint (or a stdio executor). A live check of the seven OAuth providers needs registered OAuth applications (human step).
+  :last_updated: 2026-11-12
+  :current_milestone: M7
   :executive_summary: Turnkey SaaS connectors and extension presets (--with <connector>) for Finance & Billing (Stripe, QuickBooks, Xero, Mercury/Brex), Marketing & CRM (HubSpot, Salesforce, GA4/Search Console, CMS/Social), and Legal & Knowledge (Google Workspace, Notion, DocuSign/PandaDoc), with vault OAuth/credential brokering, outbound secret shielding, write-gated tool approval proposals, and webhook triggers.
   :status: active
   :END:
@@ -276,56 +276,55 @@
 
 ** M3: Read-Only vs Write-Gated Tool Gateway and Approval Proposals
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: M1, M2
    :complexity: large
    :END:
 
    The deliverables are implemented and their tests pass, and every spec change
-   below is approved (operator decision D, 2026-11-08). M3 is not complete:
-   operator decision A (an `ah-local-db` proposals/effects table with SQLite and
-   Postgres migrations, and the hosted row-level-security decision, specified
-   within M3) is the second batch of M3 work and has not started; until it lands
-   the proposal ledger file is the durable record
-   (`issues/2026-11-06-connector-proposals-are-not-in-the-durable-operation-effect-log.org`,
-   `in_progress`).
+   below is approved (operator decisions A and D, 2026-11-08). The second batch
+   carried out operator decision A: proposals and their effects are recorded in
+   `ah-local-db` tables with SQLite and PostgreSQL migrations, the proposal
+   ledger files are retired, and the hosted row-level-security treatment is
+   decided and specified (class U, the forced tenant floor with no serving
+   authority).
 
 *** Deliverables
     - [X] Implement the Connector Tool Gateway interceptor in `crates/ah-rest-server/` and `crates/ah-cli/` enforcing `[connector_policy]`: allow `read_only_tools` immediately, reject `forbidden_tools` fail-closed, and intercept `write_gated_tools`.
     - [X] On a `write_gated_tools` invocation, write a structured Markdown proposal artifact to `<artifact_dir>/prop_<ULID>.md`, evaluate `OrgContext::escalation_chain(approval_category)` (`spend.approve`, `publication.approve`, `legal.approve`) and `OrgContext::spend_envelope` (extracting `amount_field` when configured), and enqueue a `DraftApproval` notification.
     - [X] Add `ah proposals list|show|approve|reject` in `crates/ah-cli/` and `POST /api/v1/proposals/{id}/{approve,reject}` in `crates/ah-rest-server/` to execute approved proposals idempotently via the shared operation executor and append the execution receipt to the proposal artifact.
-    - [ ] Operator decision A (second batch): record proposals and their effects in an `ah-local-db` table (SQLite and Postgres migrations), decide and specify hosted row-level security, and keep the ledger's locked claim-then-record state machine (claim tokens included).
+    - [X] Operator decision A (second batch): record proposals and their effects in an `ah-local-db` table (SQLite and Postgres migrations), decide and specify hosted row-level security, and keep the ledger's locked claim-then-record state machine (claim tokens included).
 
 *** Spec Changes
     - spec: specs/Department-SaaS-Connectors.md
-      sections: Read-Only Default vs. Write-Gated Tool Policies; The interceptor; Approval Proposals; `--with` Selection
-      summary: Specifies the gateway as a stdio MCP proxy plus `POST /api/v1/proposals`, unclassified tools failing closed, the proposal artifact, the server-owned ledger, routing, authorization with the local approver credential, escalation and exactly-once execution. Review amendments: only the ledger's owner creates the ledger and the credential, before any session (requests never do), and every launcher initializes both before it builds any sandbox, with or without a connector, while the Linux sandbox itself creates the daemon's empty ledger directory before it forks (review fix 10); appends after the effect through one non-blocking handle; claim tokens and leases of at least the worst-case send time; 502/503/504 are ambiguous; org-config errors are not echoed; the line limit holds while reading; a proposal is bound to a known live session and held in the workspace the server recorded for it (decision B); write-gated connectors that declare credentials are refused at launch until M7 (decision C), and so are write-gated connectors launched without a session. Approval: the original specification and the review amendments were approved 2026-11-08 by operator (relayed by fm-mgr); the review-fix-10 amendment (every launcher initializes the ledger and credential before any sandbox, the Linux sandbox creates the empty ledger directory before it forks) was approved 2026-11-12 by operator (relayed by fm-mgr), which is the date recorded below for the whole entry.
-      commits: 61941e2bf 0354d69ee
+      sections: Read-Only Default vs. Write-Gated Tool Policies; The interceptor; Approval Proposals; `--with` Selection; Implementation; Key Integration Tests
+      summary: Specifies the gateway as a stdio MCP proxy plus `POST /api/v1/proposals`, unclassified tools failing closed, the proposal artifact, the server-owned ledger, routing, authorization with the local approver credential, escalation and exactly-once execution. Review amendments: only the ledger's owner creates the ledger and the credential, before any session (requests never do), and every launcher initializes both before it builds any sandbox, with or without a connector, while the Linux sandbox itself creates the daemon's empty ledger directory before it forks (review fix 10); appends after the effect through one non-blocking handle; claim tokens and leases of at least the worst-case send time; 502/503/504 are ambiguous; org-config errors are not echoed; the line limit holds while reading; a proposal is bound to a known live session and held in the workspace the server recorded for it (decision B); write-gated connectors that declare credentials are refused at launch until M7 (decision C), and so are write-gated connectors launched without a session. Approval: the original specification and the review amendments were approved 2026-11-08 by operator (relayed by fm-mgr); the review-fix-10 amendment (every launcher initializes the ledger and credential before any sandbox, the Linux sandbox creates the empty ledger directory before it forks) was approved 2026-11-12 by operator (relayed by fm-mgr), which is the date recorded below for the whole entry. Batch 2 implements operator decision A (approved 2026-11-08 by operator, relayed by fm-mgr): "The ledger is what runs" becomes "The proposal store is what runs": proposals live in the server's database (`connector_proposals`, and the effect log `connector_proposal_effects` with one row per execution claim and its outcome), every transition is a compare-and-swap on a revision, an outcome is written only while the row's claim token is the executor's, a superseded executor's outcome is kept in its effect-log row, a proposal that cannot be recorded is not held and its artifact is removed, and a restarted server reads everything back; the per-proposal ledger files are retired and `connector-proposals/` holds only the approver credential. New "Hosted row-level security" paragraph: both tables are class U (forced tenant floor on `org_id`, no serving authority, boot posture check), the store scopes statements by `org_id` outside signed transactions. "Scope": the durable record is the proposal store, not `task_operations`.
+      commits: 61941e2bf 0354d69ee <uncommitted>
       approval: approved 2026-11-12 by operator (relayed by fm-mgr)
     - spec: specs/Sandboxing/Local-Sandboxing-on-Linux.md
       sections: 5.2 Secrets & sensitive paths
-      summary: The connector proposal ledger `connector-proposals/` is listed among the hidden Agent Harbor state, and a launch that names a daemon directory now creates that daemon's empty, owner-only (0700) ledger directory before it forks and refuses to launch if it cannot, so a workload can never create it and plant an approver credential; the `ah` launchers initialize the ledger and its credential before they build any sandbox (review fix 10).
-      commits: 0354d69ee
+      summary: The connector proposal ledger `connector-proposals/` is listed among the hidden Agent Harbor state, and a launch that names a daemon directory now creates that daemon's empty, owner-only (0700) ledger directory before it forks and refuses to launch if it cannot, so a workload can never create it and plant an approver credential; the `ah` launchers initialize the ledger and its credential before they build any sandbox (review fix 10). Batch 2 (decision A, approved 2026-11-08 by operator, relayed by fm-mgr) renames it the connector proposal directory, which now holds only the approver credential (the proposals moved to the database); the hiding and pre-creation rules are unchanged.
+      commits: 0354d69ee <uncommitted>
       approval: approved 2026-11-12 by operator (relayed by fm-mgr)
     - spec: specs/Sandboxing/Local-Sandboxing-on-macOS.md
       sections: 5.2 Secrets & sensitive paths
-      summary: Names `connector-proposals/` in the enumeration of hidden Agent Harbor state; the hidden set was already specified as `ah_domain_types::agent_harbor_state`, which includes it, so no behaviour changes.
-      commits: 0354d69ee
+      summary: Names `connector-proposals/` in the enumeration of hidden Agent Harbor state; the hidden set was already specified as `ah_domain_types::agent_harbor_state`, which includes it, so no behaviour changes. Batch 2 (decision A) calls it the connector proposal directory, holding the approver credential, since the proposals moved to the database; no behaviour changes.
+      commits: 0354d69ee <uncommitted>
       approval: editorial
     - spec: specs/Sandboxing/Local-Sandboxing-on-Windows.md
       sections: 5.3 Secrets & sensitive paths
-      summary: Names `connector-proposals/` in the enumeration of hidden Agent Harbor state; the hidden set was already specified as `ah_domain_types::agent_harbor_state`, which includes it, so no behaviour changes.
-      commits: 0354d69ee
+      summary: Names `connector-proposals/` in the enumeration of hidden Agent Harbor state; the hidden set was already specified as `ah_domain_types::agent_harbor_state`, which includes it, so no behaviour changes. Batch 2 (decision A) calls it the connector proposal directory, holding the approver credential, since the proposals moved to the database; no behaviour changes.
+      commits: 0354d69ee <uncommitted>
       approval: editorial
     - spec: specs/REST-Service/API.md
       sections: Proposals (write-gated connector tool calls)
-      summary: Adds the proposal endpoints and wire types and the approver-credential rule. Review amendments: the credential is created only by the ledger's owner and only read by requests; `POST /api/v1/proposals` requires `session_id` naming a live session the server knows and takes the workspace from that session (no `workspace_path`; `400` blank, `403` unknown or ended, `422` no recorded workspace, no path in any answer); `422` without the org error; 502/503/504 as lost answers; claim tokens and leases; appends after the effect.
-      commits: 61941e2bf 0354d69ee
+      summary: Adds the proposal endpoints and wire types and the approver-credential rule. Review amendments: the credential is created only by the ledger's owner and only read by requests; `POST /api/v1/proposals` requires `session_id` naming a live session the server knows and takes the workspace from that session (no `workspace_path`; `400` blank, `403` unknown or ended, `422` no recorded workspace, no path in any answer); `422` without the org error; 502/503/504 as lost answers; claim tokens and leases; appends after the effect. Batch 2 (decision A): the approval is a compare-and-swap transition in the server's proposal store (`connector_proposals` and its effect log, on SQLite and PostgreSQL), every claim and outcome is in the effect log, a proposal that cannot be recorded is `500` and its artifact is removed, and the credential lives in the connector proposal directory.
+      commits: 61941e2bf 0354d69ee <uncommitted>
       approval: approved 2026-11-08 by operator (relayed by fm-mgr)
     - spec: specs/CLI/proposals.md
       sections: ah proposals approve; ah proposals reject; ah extensions connector-gateway
-      summary: Specifies `ah proposals list|show|approve|reject` and `ah extensions connector-gateway`. Review amendments: the approver credential is read (never created) beside the running daemon's database and sent only to that daemon; the gateway refuses an over-long line while reading and a non-UTF-8 line per line; the gateway takes no `--workspace` and binds each held call to `--session` (without one it refuses write-gated calls); launches refuse write-gated connectors without a session or with a declared credential; a 502/503/504 is reported as ambiguous.
-      commits: 61941e2bf 0354d69ee
+      summary: Specifies `ah proposals list|show|approve|reject` and `ah extensions connector-gateway`. Review amendments: the approver credential is read (never created) beside the running daemon's database and sent only to that daemon; the gateway refuses an over-long line while reading and a non-UTF-8 line per line; the gateway takes no `--workspace` and binds each held call to `--session` (without one it refuses write-gated calls); launches refuse write-gated connectors without a session or with a declared credential; a 502/503/504 is reported as ambiguous. Batch 2 (decision A): a proposal's record is in the server's database, and the credential is read from the connector proposal directory.
+      commits: 61941e2bf 0354d69ee <uncommitted>
       approval: approved 2026-11-08 by operator (relayed by fm-mgr)
     - spec: specs/CLI/README.md
       sections: Subcommand Index
@@ -344,13 +343,28 @@
       approval: approved 2026-11-08 by operator (relayed by fm-mgr)
     - spec: specs/Graph-Workflows.md
       sections: Shared operation API
-      summary: The integration-effect path also performs approved connector proposals, keyed by tool name with the proposal id as idempotency key; for a proposal a 502, 503 or 504 answer is a lost answer, not a failure.
-      commits: 61941e2bf 0354d69ee
+      summary: The integration-effect path also performs approved connector proposals, keyed by tool name with the proposal id as idempotency key; for a proposal a 502, 503 or 504 answer is a lost answer, not a failure. Batch 2 (decision A): a proposal's durable record, and its effect's, is the proposal store (`connector_proposals` and the effect log `connector_proposal_effects`), whose claims and outcomes are compare-and-swap writes like `task_operations` dispatch claims.
+      commits: 61941e2bf 0354d69ee <uncommitted>
+      approval: approved 2026-11-08 by operator (relayed by fm-mgr)
+    - spec: specs/Hosted-Tenant-Isolation.md
+      sections: Registry
+      summary: Implements operator decision A's hosted row-level-security treatment: `connector_proposals` and `connector_proposal_effects` are class U, converged by `ah-migrate` (`UNSERVED_TENANT_TABLES`) to the forced tenant floor on `org_id` with no request, worker or delivery-worker authority, and checked by the real-hosted boot (`REAL_HOSTED_UNSERVED_TENANT_TABLES`), following the established convention of the other single-operator tables.
+      commits: <uncommitted>
+      approval: approved 2026-11-08 by operator (relayed by fm-mgr)
+    - spec: specs/State-Persistence.md
+      sections: Schema-ownership index
+      summary: Implements operator decision A: the schema-ownership index lists `connector_proposals` and `connector_proposal_effects`, owned by Department-SaaS-Connectors.md § Approval Proposals.
+      commits: <uncommitted>
       approval: approved 2026-11-08 by operator (relayed by fm-mgr)
 
     Operator decision D (2026-11-08) approved the M3 amendments and the new
     M7; the amendments that implement decisions B and C are covered by the same
-    decision and recorded the same way. `0354d69ee` is the commit that carries
+    decision and recorded the same way. Operator decision A (2026-11-08) decided
+    the durable record (an `ah-local-db` proposals/effects table with both
+    migrations, hosted row-level security decided and specified within M3);
+    batch 2's amendments implement it, follow the existing class U convention
+    for the hosted treatment, and are recorded as approved by it. `<uncommitted>`
+    stands for the commit that carries batch 2. `0354d69ee` is the commit that carries
     the first review batch; the review-fix-10 sandbox amendments in it were
     approved 2026-11-12.
 
@@ -380,15 +394,15 @@
       description: An unauthenticated decision with no, a wrong or a foreign credential is 403 and changes nothing; the credential is owner-only; the owner's credential decides
       status: passed 2026-11-08
 
-    - test_name: the_first_proposal_on_a_fresh_ledger_gives_an_unauthenticated_caller_no_credential
+    - test_name: the_first_proposal_on_a_fresh_state_directory_gives_an_unauthenticated_caller_no_credential
       file: crates/ah-rest-server/tests/connector_proposals.rs
-      description: On a fresh state directory the credential exists before any request; the first proposal and approvals with missing or bogus credentials neither create, replace nor reveal it and decide nothing; with the ledger missing no request creates it
-      status: passed 2026-11-08
+      description: On a fresh state directory the credential exists before any request; the first proposal and approvals with missing or bogus credentials neither create, replace nor reveal it and decide nothing; with the connector proposal directory missing no request creates it (renamed from ..._on_a_fresh_ledger_... in batch 2)
+      status: passed 2026-11-13
 
     - test_name: a_replaced_artifact_neither_blocks_nor_redirects_an_approval_and_the_effect_is_recorded
       file: crates/ah-rest-server/tests/connector_proposals.rs
-      description: An artifact replaced by a FIFO or a symlink neither hangs the approval nor receives a write, and the effect is recorded as executed in the ledger
-      status: passed 2026-11-08
+      description: An artifact replaced by a FIFO or a symlink neither hangs the approval nor receives a write, and the effect is recorded as executed in the proposal store
+      status: passed 2026-11-13
 
     - test_name: a_gateway_error_from_the_effect_target_is_ambiguous_and_never_resent_blindly
       file: crates/ah-rest-server/tests/connector_proposals.rs
@@ -407,28 +421,28 @@
 
     - test_name: a_stale_executors_late_result_cannot_overwrite_a_newer_claim
       file: crates/ah-extensions/src/proposal/tests.rs
-      description: An executor whose claim lease lapsed and was taken over cannot record its late outcome (failed or executed) over the newer claim's executed record
-      status: passed 2026-11-08
+      description: An executor whose claim lease lapsed and was taken over cannot record its late outcome (failed or executed) over the newer claim's executed record (batch 2: on the record alone; the database-level check is proposal_store_on_sqlite/_postgres)
+      status: passed 2026-11-13
 
     - test_name: an_append_neither_blocks_on_a_fifo_nor_writes_through_a_hard_link
       file: crates/ah-extensions/src/proposal/tests.rs
       description: Appending to an artifact replaced by a FIFO returns instead of blocking, and a hard link to a file elsewhere carrying the marker is refused and left untouched
       status: passed 2026-11-08
 
-    - test_name: only_the_owner_creates_the_ledger_and_its_approver_credential
+    - test_name: only_the_owner_creates_the_proposal_directory_and_its_approver_credential
       file: crates/ah-extensions/src/proposal/tests.rs
-      description: ProposalLedger::open never creates the ledger and refuses a symlinked or group/other-accessible directory; initialize creates it owner-only with a 0600 credential that is never replaced
-      status: passed 2026-11-08
+      description: ApproverCredentialDir::open never creates the connector proposal directory and refuses a symlinked or group/other-accessible one; initialize creates it owner-only with a 0600 credential that is never replaced (renamed from only_the_owner_creates_the_ledger_... in batch 2)
+      status: passed 2026-11-13
 
-    - test_name: test_sandbox_without_connectors_creates_proposal_ledger_before_the_workload_starts
+    - test_name: test_sandbox_without_connectors_creates_proposal_dir_before_the_workload_starts
       file: crates/ah-cli/src/sandbox.rs
-      description: Review fix 10. On fresh state roots, building a sandbox with no connector on either launch path (create_sandbox for ah sandbox run, create_sandbox_from_args_with_cgroup_root for ah agent start) leaves the ledger directory (0700) and the approver credential (0600) already created before any workload process exists; a later launch keeps the same credential
-      status: passed 2026-11-08
+      description: Review fix 10. On fresh state roots, building a sandbox with no connector on either launch path (create_sandbox for ah sandbox run, create_sandbox_from_args_with_cgroup_root for ah agent start) leaves the connector proposal directory (0700) and the approver credential (0600) already created before any workload process exists; a later launch keeps the same credential (renamed from ..._creates_proposal_ledger_... in batch 2)
+      status: passed 2026-11-13
 
-    - test_name: test_sandbox_hides_agent_harbor_state_proposal_ledger_on_a_fresh_root
+    - test_name: test_sandbox_hides_agent_harbor_state_proposal_dir_on_a_fresh_root
       file: crates/sandbox-core/src/tests.rs
-      description: Review fix 10. On a fresh AH_HOME with no ledger, a sandboxed workload that proves it can write the state root tries to create connector-proposals/approver.token; afterwards the host has the owner-only ledger directory the launch created before forking and no planted credential in it
-      status: passed 2026-11-08
+      description: Review fix 10. On a fresh AH_HOME with no connector proposal directory, a sandboxed workload that proves it can write the state root tries to create connector-proposals/approver.token; afterwards the host has the owner-only directory the launch created before forking and no planted credential in it (renamed from ..._proposal_ledger_... in batch 2)
+      status: passed 2026-11-13
 
     - test_name: connector_proposals_dir_is_created_owner_only_and_an_existing_one_is_kept
       file: crates/ah-domain-types/src/agent_harbor_state.rs
@@ -470,27 +484,143 @@
       description: Through the real proxy, a line over the limit and a non-UTF-8 line each get a JSON-RPC error and the proxy forwards the next valid call (with a_line_over_the_limit_is_dropped_while_it_is_read for the bounded reader)
       status: passed 2026-11-08
 
+
+    - test_name: connector_proposal_store_on_sqlite
+      file: crates/ah-local-db/tests/connector_proposals.rs
+      description: Decision A, storage layer on a SQLite file: insert once; org-scoped reads and writes; 16 writers racing one revision write exactly one claim and log exactly it; only the live claim token records an outcome, a taken-over executor's outcome is kept superseded in its effect row; the CHECK constraints refuse a claim token without executing and an unknown status; a claimed proposal and its open effect row survive closing and reopening the database
+      status: passed 2026-11-13
+
+    - test_name: connector_proposal_store_on_postgres
+      file: crates/ah-local-db/tests/connector_proposals.rs
+      description: The same scenarios on PostgreSQL (the ephemeral cluster), reopened through a new pool
+      status: passed 2026-11-13
+
+    - test_name: malformed_writes_are_refused_before_they_reach_the_database
+      file: crates/ah-local-db/src/connector_proposals.rs
+      description: A row of another organization, a write that does not advance the revision and a logged claim that is not the row's are errors, and nothing is written
+      status: passed 2026-11-13
+
+    - test_name: proposal_store_on_sqlite
+      file: crates/ah-rest-server/tests/connector_proposal_store.rs
+      description: Decision A, the real ProposalRecord state machine over the store on SQLite: 16 concurrent approvals decide and claim once; 8 concurrent take-overs of the lapsed claim claim once; a stale executor gets StaleClaim and its outcome is kept superseded; bad, unknown and duplicate ids are refused; a document that disagrees with its row is corrupt in get and list; a live claim is read back and not taken over after reopening, and its holder records the outcome
+      status: passed 2026-11-13
+
+    - test_name: proposal_store_on_postgres
+      file: crates/ah-rest-server/tests/connector_proposal_store.rs
+      description: The same scenarios on PostgreSQL
+      status: passed 2026-11-13
+
+    - test_name: a_claim_left_by_a_stopped_server_is_recovered_from_the_database_after_a_restart
+      file: crates/ah-rest-server/tests/connector_proposals.rs
+      description: Restart recovery through the REST handlers: claims a stopped server left in a SQLite database are read back by a new server; approving again sends nothing to a non-idempotent receiver (ambiguous), the stopped executor's late outcome is refused and kept superseded, and an idempotent receiver is sent the call once under the proposal id
+      status: passed 2026-11-13
+
+    - test_name: a_proposal_that_cannot_be_recorded_leaves_no_artifact
+      file: crates/ah-rest-server/tests/connector_proposals.rs
+      description: With the proposal tables gone, holding a call is 500, its artifact is removed, nobody is notified and nothing runs
+      status: passed 2026-11-13
+
+    - test_name: an_abandoned_proposal_leaves_no_artifact_behind
+      file: crates/ah-extensions/src/proposal/tests.rs
+      description: HeldProposal::abandon removes the artifact the hold wrote (replaces a_ledger_failure_leaves_no_artifact_behind)
+      status: passed 2026-11-13
+
+    - test_name: hosted_connector_proposals_are_unserved_and_tenant_floored
+      file: crates/ah-rest-server/tests/hosted_rls_boot.rs
+      description: Decision A's hosted RLS on a real migrated hosted PostgreSQL: the request login, signed for org B or unsigned, gets permission denied on both tables; with a transient rolled-back grant, signed B sees and changes only B's proposal and claim, cannot insert for org A, unsigned sees nothing; the hosted boot accepts the posture and refuses a request SELECT on either table and NO FORCE RLS on the effect log, naming the relation
+      status: passed 2026-11-13
+
 *** Implementation Details
     Integrate the write-gated proposal queue with the existing `OrgContext`
     authority and spend-envelope resolver (`crates/ah-org-context/src/lib.rs`)
     and the durable operation effect log (`crates/ah-local-db/`).
 
-    - *Plan requirement not yet met: the durable operation effect log.* The
-      approved effect runs through the GW2 integration-effect executor
-      (`operation_effects::send`/`lookup`), and its durable record is the
-      proposal ledger file plus the appended artifact receipt, not an
-      `ah-local-db` row. Operator decision A (2026-11-08) settles it: an
-      `ah-local-db` proposals/effects table with SQLite and Postgres migrations,
-      with hosted row-level security decided and specified within M3. That is
-      this milestone's second batch and is not started;
-      `issues/2026-11-06-connector-proposals-are-not-in-the-durable-operation-effect-log.org`
-      is `in_progress` until it lands.
+    - *The durable operation effect log (batch 2, operator decision A).* The
+      approved effect still runs through the GW2 integration-effect executor
+      (`operation_effects::send`/`lookup`); its durable record, and the
+      proposal's, is now the server's database, on both backends:
+      - *Schema* (migration `20261112000200_connector_proposals`, SQLite and
+        PostgreSQL). `connector_proposals`: one row per proposal keyed by its
+        id (the effect's idempotency key), `org_id`, the session, connector,
+        department and tool, `status`, `execution_state`, `claim_token`,
+        `revision`, the whole `ProposalRecord` as a JSON `document`, and
+        times; CHECK constraints keep the state vocabulary and tie a claim
+        token to `executing` exactly. `connector_proposal_effects`: the effect
+        log, one row per execution claim (`proposal_id`, `claim_token`,
+        `org_id`, when claimed, the lease), completed with the outcome
+        (`executed`/`failed`/`ambiguous`, the result JSON, when) and a
+        `superseded` flag; it cascades with its proposal. No foreign key to
+        `sessions`: a proposal outlives its session.
+      - *Storage guarantees* (`ah_local_db::ConnectorProposalStore`): insert
+        once; `compare_and_swap` on `revision`, which also inserts the effect
+        row of a newly taken claim in the same transaction;
+        `record_outcome` conditioned on the revision **and** on
+        `execution_state = 'executing' AND claim_token = ?`, completing the
+        claim's effect row in the same transaction; `record_superseded` for
+        a stale executor's outcome. Each transaction writes first (no
+        deferred SQLite read-then-promote). Every statement is `org_id =
+        ?`-scoped, on the pool (single-operator store, no signed
+        transaction).
+      - *State machine over it* (`ah_rest_server::proposal_store::ProposalStore`):
+        `update` reads, applies the `ProposalRecord` transition, and
+        compare-and-swaps, re-applying the transition to what a concurrent
+        writer left (bounded at 64 rounds), so of concurrent approvals exactly
+        one claims; a transition that takes a new claim logs it.
+        `record_execution` applies `record_execution` (the token check in the
+        record) and writes with the token check in SQL; a stale executor gets
+        `StaleClaim` (`409`) and its outcome is kept, superseded. Reads check
+        that the document matches its row (schema, id, state columns) and
+        report a mismatch as corrupt instead of executing it. The handlers
+        (`handlers/proposals.rs`) use it for create, list, show and decide;
+        `list`/`get` now take the caller's `TenantContext`. Creating records
+        the proposal before notifying or answering, and abandons it (removes
+        the artifact) if recording fails.
+      - *Ledger fate: retired.* The database replaces every role of the
+        per-proposal JSON files (record, lock, list, the fsync'd claim), so
+        `ProposalLedger` is gone. The directory `connector-proposals/` stays,
+        holding only `approver.token`: the module is now
+        `ah_extensions::proposal::credential` (`ApproverCredentialDir`, the
+        same owner-only creation, open-never-creates and symlink/foreign/
+        group-accessible refusals), and the server's helpers are
+        `initialize_approver_credential`, `read_approver_token`,
+        `proposal_dir_beside`, `default_proposal_dir`. Its sandbox hiding,
+        the launchers' pre-creation and the Linux sandbox's backstop are
+        unchanged. M3 never shipped, so no ledger file is imported; files a
+        pre-batch-2 development build left in the directory are ignored. No
+        name in code, tests or current spec text still calls the directory a
+        ledger: the review renamed the remaining ones (the sandbox-core and
+        `ah-cli` sandbox tests, now `..._proposal_dir_...`, their variables,
+        the sandbox-core launch comments and error text, and test comments in
+        `ah-domain-types`, `ah-cli` and `ah-rest-server`).
+      - *`hold_write_gated_call` no longer records* (it is synchronous and the
+        store is async): `HoldContext` lost its `ledger`, the caller records
+        `HeldProposal::record` and calls `HeldProposal::abandon` on failure;
+        `ProposalError::Ledger` is gone. `ExecutionState::as_str` gives the
+        state tokens the columns use.
+      - *Hosted row-level security: class U, the existing convention.*
+        Proposals are single-operator (multi-tenant answers `404`), so both
+        tables join `UNSERVED_TENANT_TABLES` in `ah-migrate` (forced tenant
+        floor on `org_id`: ENABLE+FORCE RLS, `ah_tenant_isolation` and the gated
+        `ah_maintenance_read`, maintenance's gated SELECT, no request, worker
+        or delivery-worker authority) and `REAL_HOSTED_UNSERVED_TENANT_TABLES`
+        in the real-hosted boot posture check, exactly as
+        `manager_item_evaluations` and `recording_summaries` did; the platform
+        guardrail (`every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap`)
+        accepts them because they are forced. No new pattern was needed.
+        Specified in Department-SaaS-Connectors.md ("Hosted row-level
+        security") and the Hosted-Tenant-Isolation.md registry.
+      - The issue
+        `issues/2026-11-06-connector-proposals-are-not-in-the-durable-operation-effect-log.org`
+        is resolved and deleted (closure is deletion; the commit carrying
+        batch 2 names it).
 
     - *What was built.* The pure tier decision
       (`ah_extensions::capability::evaluate_connector_tool`); the proposal
       library (`crates/ah-extensions/src/proposal/`: artifact rendering, its
-      atomic creation and single-handle appends, the server-owned ledger and its
-      owner-only initialization, routing and escalation, authorization, the
+      atomic creation and single-handle appends, the approver credential's
+      directory and its owner-only initialization (the per-proposal ledger of
+      batch 1, until batch 2 moved the records to the database), routing and
+      escalation, authorization, the
       decision/claim state machine); the REST gateway and decisions
       (`crates/ah-rest-server/src/handlers/proposals.rs`); the stdio interceptor
       (`ah extensions connector-gateway`, `crates/ah-cli/src/extras/gateway.rs`)
@@ -592,7 +722,8 @@
           (a) `ah_cli::sandbox::create_sandbox`, which builds every sandbox of
           `ah agent start` (also the daemon's tasks) and of `ah sandbox run`
           (sandbox jobs and execution sessions), first runs
-          `initialize_connector_proposal_ledger` (dir and token, as the owner,
+          `initialize_connector_proposal_ledger`, now
+          `initialize_connector_proposal_dir` (dir and token, as the owner,
           for the launch's daemon directory; refused if it cannot). (b) As a
           backstop for sandboxes built elsewhere, sandbox-core's `launch`
           creates the daemon's empty owner-only `connector-proposals/` before
@@ -684,30 +815,87 @@
       test(/extras_launch/) | test(/proposals/) | test(/start::/) |
       test(/daemon::runtime/)` 352/355, the same 3 `agent::start::tests`
       failures as above.
+    - *Test runs (batch 2, 2026-11-12/13;* `just test-rust-package-focused`*,
+      ephemeral PostgreSQL).* `ah-local-db` full package 782/784: the 2
+      failures were the new `connector_proposal_store_on_{sqlite,postgres}`,
+      a defect in the test (its other-organization probe presented a row of
+      the wrong organization), fixed; rerun `binary(connector_proposals) |
+      binary(migration_policy) | test(/connector_proposals/)` 7/7.
+      `ah-extensions` 224/224; `ah-org-context` 48/48; `ah-rest-api-contract`
+      395/395 (5 skipped); `ah-rest-client` 41/41 (3 skipped); `ah-migrate`
+      7/7. `ah-rest-server` `binary(connector_proposals) |
+      binary(connector_proposal_store) | binary(task_create_extras_consume) |
+      test(/proposals/) | test(/extras_consume/) | test(/openapi/) |
+      (binary(hosted_rls_boot) & test(/unserved|connector_proposals/))` 33/35:
+      two existing tests built a second server over a new in-memory database
+      and no longer saw the proposal (they had shared the on-disk ledger); they
+      now open one SQLite file (`file_backed_state`); rerun
+      `binary(connector_proposals) | binary(connector_proposal_store) |
+      (binary(hosted_rls_boot) & test(/unserved|connector_proposals/))` 22/22.
+      `ah-cli` `binary(connector_gateway_cli) | binary(cli_help_snapshots) |
+      test(/extras::/) | test(/workspace_cmd/) | test(/proposals/) |
+      test(/daemon::runtime/) | test(/sandbox::tests::/)` 88/88. `cargo fmt
+      --all --check` clean; `cargo clippy --locked --no-deps --all-targets -D
+      warnings` clean for `ah-local-db`, `ah-extensions`, `ah-org-context`,
+      `ah-rest-server`, `ah-cli`, `ah-domain-types`, `ah-migrate`.
+    - *Review of batch 2 (2026-11-13).* Fixes made by the review: the
+      remaining "ledger" names of the connector proposal directory were
+      renamed (see "Ledger fate"); `connector_proposal_store.rs` writes a
+      per-test log (`tests/common/failure_log.rs`), as the test guidelines
+      require; `a_proposal_that_cannot_be_recorded_leaves_no_artifact` now
+      asserts the outbox exists, so an artifact written elsewhere cannot
+      pass it vacuously; both `.down.sql` migrations are listed in Key
+      Source Files. Reruns (`just test-rust-package-focused`, ephemeral
+      PostgreSQL): `ah-local-db` full 784/784; `ah-migrate` 7/7;
+      `ah-extensions` 224/224 (225 in batch 1: the ledger's
+      `the_ledger_refuses_bad_ids_duplicates_and_tampered_entries` went with
+      the ledger, its claims now in `proposal_store_on_{sqlite,postgres}`);
+      `ah-org-context` 48/48; `ah-domain-types` `test(/connector_proposals_dir/) |
+      test(/agent_harbor_state/)` 14/14; `sandbox-core`
+      `test(/hides_agent_harbor_state/)` 2/2; `ah-rest-server`
+      `binary(connector_proposals) | binary(connector_proposal_store) |
+      binary(task_create_extras_consume) | test(/proposals/) |
+      test(/extras_consume/) | test(/openapi/) | (binary(hosted_rls_boot) &
+      test(/unserved|connector_proposals/))` 35/35; `ah-cli`
+      `binary(connector_gateway_cli) | test(/extras::/) | test(/proposals/) |
+      test(/sandbox::tests::/) | test(/daemon::runtime/) |
+      test(/workspace_cmd/)` 85/85. `cargo fmt --all --check` clean; clippy
+      `-D warnings` clean on the eight touched crates.
 
 
 *** Key Source Files
     - crates/ah-extensions/src/capability.rs - The pure tool-tier decision (`evaluate_connector_tool`)
     - crates/ah-extensions/src/proposal/mod.rs - Proposal records, routing, authorization, the decision and claim state machine (claim tokens, leases), `hold_write_gated_call`
     - crates/ah-extensions/src/proposal/artifact.rs - Artifact rendering, atomic creation and single-handle appends
-    - crates/ah-extensions/src/proposal/ledger.rs - The server-owned ledger, its owner-only initialization and the approver credential
+    - crates/ah-extensions/src/proposal/credential.rs - The connector proposal directory (formerly `ledger.rs`): its owner-only initialization and the approver credential
+    - crates/ah-local-db/migrations/20261112000200_connector_proposals.up.sql - The `connector_proposals` table and its effect log `connector_proposal_effects` (SQLite; `.down.sql` reverts)
+    - crates/ah-local-db/migrations/postgres/20261112000200_connector_proposals.up.sql - The same tables on PostgreSQL, with the hosted class U posture noted (`.down.sql` reverts)
+    - crates/ah-local-db/migrations/20261112000200_connector_proposals.down.sql - Drops both tables (SQLite)
+    - crates/ah-local-db/migrations/postgres/20261112000200_connector_proposals.down.sql - Drops both tables (PostgreSQL)
+    - crates/ah-local-db/src/connector_proposals.rs - `ConnectorProposalStore`: insert-once, revision compare-and-swap with the claim logged in the same transaction, token-conditioned outcomes, superseded outcomes
+    - crates/ah-local-db/tests/connector_proposals.rs - The storage guarantees on SQLite and PostgreSQL
+    - crates/ah-local-db/tests/fixtures/migration_checksums.sha384 - Pins the new migration files (with `MIGRATION_CHECKSUM_MANIFEST_SHA384` in `tests/migration_policy.rs`)
+    - crates/ah-rest-server/src/proposal_store.rs - `ProposalStore`: the proposal state machine over the database (retried compare-and-swap transitions, claim-token-checked outcomes, document/row consistency)
+    - crates/ah-rest-server/tests/connector_proposal_store.rs - The state machine over the store on SQLite and PostgreSQL: concurrent approvals and take-overs, stale executors, restart
+    - crates/ah-migrate/src/lib.rs - `UNSERVED_TENANT_TABLES` gains both tables: the forced tenant floor with no serving authority on hosted PostgreSQL
+    - crates/ah-rest-server/src/dependencies.rs - `REAL_HOSTED_UNSERVED_TENANT_TABLES` gains both tables: the real-hosted boot refuses a drifted posture
+    - crates/ah-rest-server/tests/hosted_rls_boot.rs - `hosted_connector_proposals_are_unserved_and_tenant_floored`: the request login and the tenant floor on hosted PostgreSQL
     - crates/ah-extensions/src/proposal/tests.rs - Proposal library tests
     - crates/ah-extensions/src/gateway_launch.rs - Putting a connector's MCP server behind the gateway at launch (`--session`), and the launch refusals of decisions B and C
     - crates/ah-extensions/src/test_support.rs - Connector manifest fixtures and the recording stub MCP endpoint for tests
     - crates/ah-org-context/src/lib.rs - Escalation chain/levels and spend-envelope verification for proposals
     - crates/ah-rest-api-contract/src/proposals.rs - Proposal wire types (`CreateProposalRequest` requires `session_id`, carries no workspace)
-    - crates/ah-rest-server/src/handlers/proposals.rs - Gateway endpoint bound to the requesting session, proposal reads, approval/rejection, claim leases and effect dispatch
+    - crates/ah-rest-server/src/handlers/proposals.rs - Gateway endpoint bound to the requesting session, recording in the proposal store, proposal reads, approval/rejection, claim leases and effect dispatch
     - crates/ah-rest-server/src/extras_consume.rs - Server launch path: gateway wrapping and launch refusals
-    - crates/ah-cli/src/agent/extras_launch.rs - CLI launch path: gateway wrapping, launch refusals and ledger initialization before the sandbox
+    - crates/ah-cli/src/agent/extras_launch.rs - CLI launch path: gateway wrapping, launch refusals and the approver credential's initialization before the sandbox
     - crates/ah-cli/src/extras/gateway.rs - The stdio MCP interceptor (`ah extensions connector-gateway`) and its bounded line reader
     - crates/ah-cli/src/proposals_cmd.rs - `ah proposals list|show|approve|reject`, local-daemon-only credential
-    - crates/ah-cli/src/daemon/runtime.rs - Initializes the ledger and credential at daemon startup
-    - crates/ah-cli/src/sandbox.rs - Initializes the ledger and credential before every sandbox it builds (`initialize_connector_proposal_ledger`)
-    - crates/sandbox-core/src/process/mod.rs - Creates the daemon's ledger directory before forking, so the hiding always covers it
+    - crates/ah-cli/src/daemon/runtime.rs - Initializes the connector proposal directory and credential at daemon startup
+    - crates/ah-cli/src/sandbox.rs - Initializes the connector proposal directory and credential before every sandbox it builds (`initialize_connector_proposal_dir`)
+    - crates/sandbox-core/src/process/mod.rs - Creates the daemon's connector proposal directory before forking, so the hiding always covers it
     - crates/ah-domain-types/src/agent_harbor_state.rs - `CONNECTOR_PROPOSALS_DIR_NAME` and `ensure_connector_proposals_dir`
     - crates/ah-cli/tests/connector_gateway_cli.rs - The `ah` binary end to end
-    - crates/ah-rest-server/tests/connector_proposals.rs - The REST handlers over a real ledger and a recording connector
-    - issues/2026-11-06-connector-proposals-are-not-in-the-durable-operation-effect-log.org - Decided (operator decision A), the second batch of M3
+    - crates/ah-rest-server/tests/connector_proposals.rs - The REST handlers over the real proposal store and a recording connector, restart recovery included
     - issues/2026-11-07-the-gw-operation-contract-scenario-overflows-the-default-test-thread-stack.org - Pre-existing stack overflow found while verifying M3 (not caused by it)
 
 ** M4: Built-In Finance & Billing Connectors (Stripe, QuickBooks, Xero, Mercury/Brex)

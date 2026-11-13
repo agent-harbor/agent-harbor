@@ -677,7 +677,7 @@ fn test_sandbox_hides_agent_harbor_state() {
 }
 
 /// Department SaaS Connectors M3 review: on a fresh state root (no daemon
-/// ever ran, no connector launch ever created the proposal ledger), a
+/// ever ran, no launch ever created the connector proposal directory), a
 /// workload that can write the root cannot plant the approver credential.
 /// The launch creates `connector-proposals/` owner-only before it forks
 /// (`ensure_connector_proposals_dir`), so the sandbox hides it like every
@@ -690,16 +690,16 @@ fn test_sandbox_hides_agent_harbor_state() {
 /// gives.
 #[test]
 #[serial_test::file_serial]
-fn test_sandbox_hides_agent_harbor_state_proposal_ledger_on_a_fresh_root() {
+fn test_sandbox_hides_agent_harbor_state_proposal_dir_on_a_fresh_root() {
     let base =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/sandbox-core-tests");
     std::fs::create_dir_all(&base).expect("fixture base");
     let home = tempfile::tempdir_in(&base).expect("fixture AH_HOME");
     let root = home.path().canonicalize().expect("canonical fixture");
-    let ledger = root.join("connector-proposals");
+    let proposal_dir = root.join("connector-proposals");
     assert!(
-        !ledger.exists(),
-        "a state root no ledger owner ever initialized"
+        !proposal_dir.exists(),
+        "a state root whose proposal directory nobody ever initialized"
     );
     // The fixture is the launch's daemon directory: the test harness names
     // its own daemon database (`AH_DAEMON_DB_PATH`), which wins over `AH_HOME`.
@@ -756,22 +756,22 @@ fn test_sandbox_hides_agent_harbor_state_proposal_ledger_on_a_fresh_root() {
         b"W\n"
     );
     assert!(
-        ledger.is_dir(),
-        "the launch created the ledger directory before it forked"
+        proposal_dir.is_dir(),
+        "the launch created the proposal directory before it forked"
     );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let mode = std::fs::metadata(&ledger).expect("stat").permissions().mode();
+        let mode = std::fs::metadata(&proposal_dir).expect("stat").permissions().mode();
         assert_eq!(
             mode & 0o777,
             0o700,
-            "owner-only, as the ledger's owner creates it"
+            "owner-only, as the directory's owner creates it"
         );
     }
     assert!(
-        !ledger.join("approver.token").exists(),
-        "the workload planted an approver credential in the real ledger"
+        !proposal_dir.join("approver.token").exists(),
+        "the workload planted an approver credential in the real proposal directory"
     );
 }
 

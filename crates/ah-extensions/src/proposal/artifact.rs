@@ -53,7 +53,7 @@ use super::{
     RoutingOutcome, is_safe_relative_path,
 };
 
-/// How much of a receiver's answer the artifact quotes; the ledger keeps all
+/// How much of a receiver's answer the artifact quotes; the proposal store keeps all
 /// of it.
 const MAX_RESPONSE_CHARS: usize = 16 * 1024;
 
@@ -142,7 +142,7 @@ pub fn write_new(record: &ProposalRecord) -> Result<(), ProposalError> {
     })
 }
 
-/// Best-effort removal of a just-created artifact (a ledger failure undoing
+/// Best-effort removal of a just-created artifact (a recording failure undoing
 /// the write).
 pub fn remove(record: &ProposalRecord) {
     if let Ok((dir, name)) = open_parent(record) {
@@ -251,7 +251,7 @@ fn truncate_chars(text: &str, limit: usize) -> String {
         return text.to_string();
     }
     let mut cut: String = text.chars().take(limit).collect();
-    cut.push_str("\n… (truncated; the full answer is in the proposal ledger)");
+    cut.push_str("\n… (truncated; the full answer is in the proposal record)");
     cut
 }
 

@@ -1689,7 +1689,7 @@ mod tests {
     //!   (Department SaaS Connectors M3) runs the real REST server
     //!   (`RestHarness`, real handlers over a real database), the Extension
     //!   store on disk (`$AH_HOME/extensions`), the workspace, the proposal
-    //!   ledger and artifact, the CLI command functions and the REST client
+    //!   store and artifact, the CLI command functions and the REST client
     //!   between them. Two things stand in. The connector's HTTP endpoint is a
     //!   local stub MCP server (`ah_extensions::test_support`) that records
     //!   every `tools/call` and honours `Idempotency-Key`, because "executed
@@ -3468,7 +3468,7 @@ mod tests {
     //
     // Real: the REST server (`RestHarness`, real handlers over a real
     // database), the Extension store on disk (`$AH_HOME/extensions`), the
-    // workspace, the proposal ledger and artifact, the CLI command functions and
+    // workspace, the proposal store and artifact, the CLI command functions and
     // the REST client between them. The test doubles, and why each is needed,
     // are in this module's header.
     // -----------------------------------------------------------------------
@@ -3518,9 +3518,10 @@ mod tests {
                 bind_addr: "127.0.0.1:0".parse().unwrap(),
                 ..AcpConfig::default()
             },
-            // The ledger directory `ah proposals` itself resolves (beside the daemon
-            // database), where it looks for the approver credential.
-            connector_proposals_dir: ah_rest_server::handlers::proposals::default_ledger_dir(),
+            // The connector proposal directory `ah proposals` itself resolves
+            // (beside the daemon database), where it looks for the approver
+            // credential.
+            connector_proposals_dir: ah_rest_server::handlers::proposals::default_proposal_dir(),
             ..ServerConfig::default()
         };
         server_config.operations.integration_actions.insert(

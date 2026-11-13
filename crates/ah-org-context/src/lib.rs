@@ -3149,7 +3149,7 @@ roles = ["r1"]
     // (`ah_extensions::capability::evaluate_connector_tool`, the one the stdio
     // interceptor takes before it declines to forward the call) and then
     // `ah_extensions::proposal::hold_write_gated_call`, over a real temporary
-    // workspace and ledger, the real `finance-and-legal` Workspace Template's
+    // workspace, the real `finance-and-legal` Workspace Template's
     // org sections and a real manifest schema. Nothing is a test double. That
     // the held call never reaches the connector is the interceptor's claim,
     // tested against a recording connector in `ah-cli`
@@ -3210,16 +3210,14 @@ founder = { monthly_usd = "unlimited" }
         use ah_extensions::ah_org_context::{OrgContext as ExtOrg, parse_lenient as ext_parse};
         use ah_extensions::capability::{ConnectorToolDecision, evaluate_connector_tool};
         use ah_extensions::proposal::{
-            HeldProposal, HoldContext, HoldRequest, NoticeRecipient, ProposalError, ProposalLedger,
-            ProposalStatus, RoutingOutcome, hold_write_gated_call, is_proposal_id,
+            HeldProposal, HoldContext, HoldRequest, NoticeRecipient, ProposalError, RoutingOutcome,
+            hold_write_gated_call, is_proposal_id,
         };
         use ah_extensions::test_support::{
             CMS_PUBLISHER_TOML, STRIPE_FINANCE_TOML, connector_policy,
         };
 
         let workspace = tempfile::tempdir().unwrap();
-        let ledger_dir = tempfile::tempdir().unwrap();
-        let ledger = ProposalLedger::create(ledger_dir.path().join("proposals")).unwrap();
         let stripe = connector_policy(STRIPE_FINANCE_TOML);
         let cms = connector_policy(CMS_PUBLISHER_TOML);
 
@@ -3260,7 +3258,6 @@ founder = { monthly_usd = "unlimited" }
                 },
                 &HoldContext {
                     org,
-                    ledger: &ledger,
                     now: chrono::Utc::now(),
                 },
             )
@@ -3405,11 +3402,22 @@ founder = { monthly_usd = "unlimited" }
             outcome.map(|held| held.record.id)
         );
 
-        // Every proposal is pending in the ledger and its artifact exists.
-        let recorded: Vec<_> = ledger.list().unwrap().into_iter().map(|r| r.unwrap()).collect();
-        assert_eq!(recorded.len(), 5);
-        assert!(recorded.iter().all(|r| r.status == ProposalStatus::Pending));
-        assert!(recorded.iter().all(|r| workspace.path().join(&r.artifact_path).is_file()));
+        // Exactly the five held proposals wrote an artifact; the refused call
+        // wrote none. (Recording them is the server's: the REST server's
+        // proposal store.)
+        fn artifacts(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    artifacts(&path, found);
+                } else if entry.file_name().to_string_lossy().starts_with("prop_") {
+                    found.push(path);
+                }
+            }
+        }
+        let mut written = Vec::new();
+        artifacts(workspace.path(), &mut written);
+        assert_eq!(written.len(), 5, "{written:?}");
     }
 }
 

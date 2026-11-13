@@ -105,7 +105,7 @@ async fn start_server(env: &Env) -> RestHarness {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             ..AcpConfig::default()
         },
-        // The default ledger directory under `$AH_HOME`, where `ah proposals`
+        // The default connector proposal directory under `$AH_HOME`, where `ah proposals`
         // looks for the approver credential.
         connector_proposals_dir: Some(env.home.join("connector-proposals")),
         ..ServerConfig::default()
@@ -137,7 +137,7 @@ fn pid_file(env: &Env) -> PathBuf {
 
 /// Advertise the in-process server as this home's daemon, the way a running
 /// daemon's PID file does: alive (this test process), its REST endpoint, and
-/// the database beside which its proposal ledger lives. `ah proposals` sends
+/// the database beside which its connector proposal directory lives. `ah proposals` sends
 /// the approver credential only to the server this file names.
 fn advertise_as_local_daemon(env: &Env, server: &str) {
     let url = url::Url::parse(server).unwrap();
@@ -308,7 +308,7 @@ async fn e2e_gateway_holds_write_calls_and_proposals_approve_runs_them_once() {
         .insert(&session)
         .await
         .expect("session row");
-    // The server created its ledger and approver credential when it started,
+    // The server created its proposal directory and approver credential when it started,
     // before any request: no request is what creates them.
     let token_file = env.home.join("connector-proposals").join("approver.token");
     assert!(token_file.is_file(), "the credential exists at startup");
@@ -417,7 +417,7 @@ async fn e2e_gateway_holds_write_calls_and_proposals_approve_runs_them_once() {
     );
 
     // An agent that reaches the daemon unauthenticated, but cannot read the
-    // sandbox-hidden ledger directory (modelled by a home without the owner's
+    // sandbox-hidden connector proposal directory (modelled by a home without the owner's
     // credential), cannot approve or reject: nothing runs.
     let stranger = tempfile::tempdir().unwrap();
     for verb in [

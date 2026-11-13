@@ -1750,7 +1750,7 @@ impl ProcessManager {
                 "cannot protect Agent Harbor's configuration from the sandbox: {e}"
             ))
         })?;
-        // Likewise the connector proposal ledger of the daemon this launch
+        // Likewise the connector proposal directory of the daemon this launch
         // belongs to: it must exist for `hide_agent_harbor_state` to cover
         // it, or a workload that can write the daemon's directory could
         // create it and plant the approver credential the daemon would then
@@ -1765,7 +1765,7 @@ impl ProcessManager {
             ah_domain_types::agent_harbor_state::ensure_connector_proposals_dir(daemon_dir)
                 .map_err(|e| {
                     Error::Execution(format!(
-                        "cannot hide the connector proposal ledger from the sandbox: {e}"
+                        "cannot hide the connector proposal directory from the sandbox: {e}"
                     ))
                 })?;
         }
@@ -3051,8 +3051,8 @@ impl ProcessManager {
                 // `launch` creates before forking, as the caller, so they are
                 // always present here: the daemon's step-up factor file
                 // (`AgentHarborProtectedConfig::ensure_exist`) and its
-                // connector proposal ledger directory
-                // (`ensure_connector_proposals_dir`; the ledger's owner then
+                // connector proposal directory
+                // (`ensure_connector_proposals_dir`; the directory's owner then
                 // writes the approver credential inside it, where this
                 // sandbox cannot see). Neither placeholder changes how its
                 // owner initializes it.

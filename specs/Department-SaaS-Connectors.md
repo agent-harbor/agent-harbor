@@ -703,15 +703,15 @@ session's workspace ("Which workspace" below) through a held directory handle (a
 manifest's `artifact_dir`, or a symlink an agent plants in the outbox, that leads
 outside it is refused, not followed).
 The write is atomic (a temporary file published with a hard link, so a reader
-sees no artifact or a whole one and a name is never overwritten), and a ledger
-failure removes it. `## Decision`, `## Escalation` and `## Execution receipt`
+sees no artifact or a whole one and a name is never overwritten), and a proposal
+the server cannot record in its proposal store removes it. `## Decision`, `## Escalation` and `## Execution receipt`
 sections are **appended** (a single write and an `fsync`) through **one** handle:
 opened without following a symlink and without blocking (a FIFO at the name is
 refused, never waited on), checked to be a regular file with a single link whose
 first line is this proposal's marker, and appended to on that same handle, so
 replacing the name between the check and the write changes nothing. An approval
 appends the decision and the receipt **after** the effect has run and its
-outcome is in the ledger, and an append that fails or takes longer than five
+outcome is in the proposal store, and an append that fails or takes longer than five
 seconds is logged: nothing done to the artifact can delay, fail or wrongly record an
 approved effect.
 
@@ -736,35 +736,84 @@ workspace, routed by that workspace's org, which is the session's own and which
 it cannot redirect elsewhere. _(Amended in M3; approved 2026-11-08 by operator,
 relayed by fm-mgr: decision B.)_
 
-**The ledger is what runs.** The workspace is writable by the requesting agent,
-so the artifact cannot be authoritative: an agent that edited its pending
-proposal's payload after the approver was notified would change what is approved.
-The server therefore records every proposal in its own **proposal ledger**
-(`connector-proposals/` beside its database, one JSON file per proposal, written
-atomically and changed only under a per-proposal lock) and an approval executes
-the call recorded there. Every write is followed by an `fsync` of the directory,
-so an execution claim is durable before the effect it claims is sent. The
-directory is in the set every sandbox hides
-(`ah_domain_types::agent_harbor_state`), and a sandbox can hide only what exists
-when it starts, so **only the ledger's owner creates it**, owner-only and with
-the approver credential inside, before any session can launch: the daemon when
-it starts (any server whose configuration names a ledger directory does the same
-when it is built), and **every launcher before it builds any sandbox, whether or
-not the launch has a connector** (`ah agent start`, which the daemon's tasks also
-run, and `ah sandbox run`, which sandbox jobs and execution sessions run); the
-launch is refused if it cannot. A sandbox that started before the ledger existed
-could otherwise create the directory and an approver credential of its own, and
-its owner cannot tell a credential it wrote from one another process of the same
-user wrote, so it would adopt it. As a backstop for sandboxes built elsewhere,
-the Linux sandbox itself creates the daemon's empty `connector-proposals/`
-(owner-only) before it forks, so the directory it hides always exists; the
-owner then writes the credential inside, where no running sandbox can see it.
-Request
-handling never creates the directory or the credential, so a requesting agent
-can never be the one that creates them; a request against a missing ledger fails
-closed. Opening the ledger refuses a directory that is a symbolic link, is owned
-by another user than the server's, or is accessible to other users.
-_(Amended in M3; approved 2026-11-08 by operator, relayed by fm-mgr.)_
+**The proposal store is what runs.** The workspace is writable by the
+requesting agent, so the artifact cannot be authoritative: an agent that edited
+its pending proposal's payload after the approver was notified would change what
+is approved. The server therefore records every proposal in its own database
+(`ah-local-db`, both backends; operator decision A of 2026-11-08), and an
+approval executes the call recorded there:
+
+- `connector_proposals` holds one row per proposal, keyed by its id (also the
+  effect's idempotency key) and scoped by `org_id` (the caller's organization;
+  the default tenant on a single-operator server): the whole proposal as a
+  versioned JSON document (the exact call, its routing, the decision, the
+  escalations and the execution state with its receipt), and beside it the
+  decision state, the effect state and the live claim's token as columns, with
+  a `revision` every write advances. The database refuses a claim token without
+  an `executing` effect and an `executing` effect without one.
+- `connector_proposal_effects` is the proposal's **effect log**: one row per
+  execution claim (its token, when it was taken, its lease) completed with the
+  claim's outcome (`executed`, `failed` or `ambiguous`, and the receipt or the
+  reason as JSON) when its executor records one.
+- Every change is a **compare-and-swap** on `revision`: a transition (a
+  decision, an escalation, a claim) is applied to the proposal as read and
+  written only if no other writer changed it since; otherwise it is applied
+  again to what that writer left. A transition that takes an execution claim
+  writes its effect-log row in the same transaction. An outcome is written
+  only while the row's live claim is still the executor's own
+  (`claim_token = ?` in the database as well as in the record); the outcome of
+  an executor whose claim was taken over changes nothing but its own
+  effect-log row, where it is kept marked `superseded`.
+- A proposal that cannot be recorded is not held: the artifact the hold wrote
+  is removed and the call is refused. The proposal is recorded before any
+  notification is published or the agent is answered.
+- A restarted server reads every proposal, claim and outcome back; nothing is
+  kept only in memory. A claim whose executor stopped stays `executing` until
+  its lease lapses, and approving again then recovers the effect by the rules
+  in "Execution" below.
+
+The database replaces the per-proposal JSON ledger files M3's first batch kept
+in `connector-proposals/`; that directory remains, holding only the approver
+credential ("Who may decide" below). It is in the set every sandbox hides
+(`ah_domain_types::agent_harbor_state`), and a sandbox can hide only what
+exists when it starts, so **only the directory's owner creates it**,
+owner-only and with the approver credential inside, before any session can
+launch: the daemon when it starts (any server whose configuration names the
+directory does the same when it is built), and **every launcher before it builds
+any sandbox, whether or not the launch has a connector** (`ah agent start`,
+which the daemon's tasks also run, and `ah sandbox run`, which sandbox jobs and
+execution sessions run); the launch is refused if it cannot. A sandbox that
+started before the directory existed could otherwise create it and an approver
+credential of its own, and its owner cannot tell a credential it wrote from one
+another process of the same user wrote, so it would adopt it. As a backstop for
+sandboxes built elsewhere, the Linux sandbox itself creates the daemon's empty
+`connector-proposals/` (owner-only) before it forks, so the directory it hides
+always exists; the owner then writes the credential inside, where no running
+sandbox can see it. Request handling never creates the directory or the
+credential, so a requesting agent can never be the one that creates them; a
+request against a missing directory fails closed (holding a proposal is
+refused, as is a decision). Opening the directory refuses one that is a
+symbolic link, is owned by another user than the server's, or is accessible to
+other users. _(Amended in M3; approved 2026-11-08 by operator, relayed by
+fm-mgr. The proposal store replaced the ledger files in M3's second batch:
+approved 2026-11-08 by operator, relayed by fm-mgr, decision A.)_
+
+**Hosted row-level security.** Proposals are a single-operator feature (below,
+"Scope"), so no hosted serving path reads or writes either table. Both are
+class U in [Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#classes),
+the class of every other single-operator table: `ah-migrate` converges each to
+the forced tenant floor on `org_id` (row-level security enabled and forced, the
+signed-organization `ah_tenant_isolation` policy and the gated
+`ah_maintenance_read` policy) with no request, worker or delivery-worker
+authority at all, and the real-hosted boot posture check refuses a server whose
+catalog has drifted from that. A hosted accessor would get "permission
+denied", not another organization's rows, until it is designed, signed and
+granted; and beneath the missing grant the floor itself keeps organizations
+apart (`hosted_connector_proposals_are_unserved_and_tenant_floored`). The
+single-operator store does not run in a signed tenant transaction: it scopes
+every statement to its organization with `org_id = ?`.
+_(Specified in M3; approved 2026-11-08 by operator, relayed by fm-mgr:
+decision A.)_
 
 **Amounts.** With an `amount_field` (`$.amount_usd`) the field must be a JSON
 **number** between 0 and 10^12 in the arguments: a missing field, `null`, a
@@ -807,16 +856,16 @@ unauthenticated caller on the single-user default tenant **that presents the
 local approver credential**. Unauthenticated alone is not the owner, because the
 requesting agent reaches the same API unauthenticated and the write gate exists
 to stop it performing the effect itself. The credential is `approver.token` in
-the proposal ledger directory (owner-only, 244 random bits, never overwritten),
-created with the ledger by its owner before any session can launch (see "The
-ledger is what runs"), never by a request: the check only reads it, and with no
+the connector proposal directory (owner-only, 244 random bits, never
+overwritten), created with the directory by its owner before any session can
+launch (see "The proposal store is what runs"), never by a request: the check only reads it, and with no
 credential on disk nothing an unauthenticated caller sends matches. It is sent
 as the `X-AH-Proposal-Approver` header and compared in constant time.
-`ah proposals approve|reject` reads it (never creates it) from the ledger
-directory beside the database of this machine's running daemon, as the daemon's
+`ah proposals approve|reject` reads it (never creates it) from the connector
+proposal directory beside the database of this machine's running daemon, as the daemon's
 PID file advertises it, and sends it **only to that daemon**, never to another
 server; aimed at this daemon with no credential readable, the command fails and
-says so. The ledger directory is hidden from every sandbox, so a sandboxed agent
+says so. The directory is hidden from every sandbox, so a sandboxed agent
 can neither read the credential nor, through `ah`, present it. A decision from
 an unauthenticated caller without it is `403` and changes nothing; a signed-in
 principal is checked against the org chain as above and needs no credential. A
@@ -830,9 +879,9 @@ _(Amended in M3; approved 2026-11-08 by operator, relayed by fm-mgr.)_
 section) and a `DraftApproval` notice goes to the next chain level whose envelope
 covers the amount. Repeated attempts by one person record once.
 
-**Execution.** Approval is one locked transition in the ledger that both records
-the decision and **claims the effect**, so of two concurrent approvals exactly one
-wins and the other finds the proposal decided. The held call is then performed by
+**Execution.** Approval is one compare-and-swap transition in the proposal store
+that both records the decision and **claims the effect**, so of two concurrent
+approvals exactly one wins and the other finds the proposal decided. The held call is then performed by
 the server's shared operation executor's integration-effect path
 (`crates/ah-rest-server/src/operation_effects.rs`, `Graph-Workflows.md` GW2): the
 operator registers an integration action under the **tool's name**
@@ -873,16 +922,17 @@ timeout for each of up to three sends, a reconciliation lookup after each and
 one before the first, plus a minute) and never under two minutes. Only the
 executor holding the current claim token can record the outcome: an executor
 that outlived its lease, whose claim a later approval took over, cannot
-overwrite what the newer claim records (its approval answers `409` and its
-outcome is logged). _(Amended in M3; approved 2026-11-08 by operator, relayed by fm-mgr.)_
+overwrite what the newer claim records (its approval answers `409`, and its
+outcome is logged and kept, superseded, in its own effect-log row). _(Amended in M3; approved 2026-11-08 by operator, relayed by fm-mgr.)_
 
 **Scope.** Proposals are a single-operator feature (a multi-tenant server answers
 `404`): the integration action is the operator's own, with the operator's
 credentials. The executor path is the integration-effect function, not a task
 `integration` operation: a direct launch (`ah claude --with stripe-finance`) has
-no task to hold an operation, and a proposal's durable record is the ledger. The
-effect's durable record in `task_operations` (the GW2 operation log) is therefore
-not written for a proposal.
+no task to hold an operation. A proposal's durable record, and its effect's, is
+therefore the proposal store (`connector_proposals` and its effect log
+`connector_proposal_effects`), not `task_operations` (the GW2 operation log of
+task operations). _(Amended in M3: decision A.)_
 
 ## Catalog of Built-In Department SaaS Connectors
 
@@ -1036,8 +1086,9 @@ packaged connectors are later milestones):
 - Destination lock: [`crates/ah-credential-broker/src/destination.rs`](../crates/ah-credential-broker/src/destination.rs); placeholder substitution and refresh: [`crates/ah-credential-broker/src/relay.rs`](../crates/ah-credential-broker/src/relay.rs)
 - Shield registry and tokenizer: [`crates/ah-active-proxy/src/shield/`](../crates/ah-active-proxy/src/shield/)
 - Tool-tier decision: [`crates/ah-extensions/src/capability.rs`](../crates/ah-extensions/src/capability.rs) (`evaluate_connector_tool`)
-- Proposals (artifact, ledger, routing, authority, state machine): [`crates/ah-extensions/src/proposal/`](../crates/ah-extensions/src/proposal/); escalation levels: [`crates/ah-org-context/src/lib.rs`](../crates/ah-org-context/src/lib.rs) (`OrgContext::escalation_levels`)
-- Gateway endpoint, ledger reads and approve/reject with execution: [`crates/ah-rest-server/src/handlers/proposals.rs`](../crates/ah-rest-server/src/handlers/proposals.rs); the shared effect executor: [`crates/ah-rest-server/src/operation_effects.rs`](../crates/ah-rest-server/src/operation_effects.rs)
+- Proposals (artifact, approver credential directory, routing, authority, state machine): [`crates/ah-extensions/src/proposal/`](../crates/ah-extensions/src/proposal/); escalation levels: [`crates/ah-org-context/src/lib.rs`](../crates/ah-org-context/src/lib.rs) (`OrgContext::escalation_levels`)
+- The proposal store (both database backends): the tables and their compare-and-swap writes in [`crates/ah-local-db/src/connector_proposals.rs`](../crates/ah-local-db/src/connector_proposals.rs) and migration `20261112000200_connector_proposals`, the state machine over them in [`crates/ah-rest-server/src/proposal_store.rs`](../crates/ah-rest-server/src/proposal_store.rs); the hosted floor in `UNSERVED_TENANT_TABLES` ([`crates/ah-migrate/src/lib.rs`](../crates/ah-migrate/src/lib.rs)) and its boot check ([`crates/ah-rest-server/src/dependencies.rs`](../crates/ah-rest-server/src/dependencies.rs))
+- Gateway endpoint, proposal reads and approve/reject with execution: [`crates/ah-rest-server/src/handlers/proposals.rs`](../crates/ah-rest-server/src/handlers/proposals.rs); the shared effect executor: [`crates/ah-rest-server/src/operation_effects.rs`](../crates/ah-rest-server/src/operation_effects.rs)
 - The stdio interceptor and `ah proposals`: [`crates/ah-cli/src/extras/gateway.rs`](../crates/ah-cli/src/extras/gateway.rs), [`crates/ah-cli/src/proposals_cmd.rs`](../crates/ah-cli/src/proposals_cmd.rs); launch wiring: [`crates/ah-extensions/src/gateway_launch.rs`](../crates/ah-extensions/src/gateway_launch.rs)
 
 ## Key Integration Tests
@@ -1049,3 +1100,6 @@ packaged connectors are later milestones):
 - [`lib.rs`](../crates/ah-org-context/src/lib.rs) `test_write_gated_tool_creates_proposal_artifact_and_routes_to_escalation_chain`: a held refund and a CMS post write their artifacts under `departments/<dept>/outbox/`, check the role spend envelope, escalate past an envelope to the next chain level and notify the chain, with the connector never called
 - [`workspace_cmd.rs`](../crates/ah-cli/src/workspace_cmd.rs) `test_approving_proposal_executes_effect_once_with_idempotency_receipt`: `ah proposals approve` executes the held call once under the proposal id, appends the receipt, and refuses a replay
 - [`connector_gateway_cli.rs`](../crates/ah-cli/tests/connector_gateway_cli.rs) `e2e_gateway_holds_write_calls_and_proposals_approve_runs_them_once`: the same through the `ah` binary, with the stdio gateway in front of a stand-in MCP server
+- [`connector_proposal_store.rs`](../crates/ah-rest-server/tests/connector_proposal_store.rs) `proposal_store_on_sqlite`, `proposal_store_on_postgres`: on both database backends, concurrent approvals claim an effect once, concurrent take-overs of a lapsed claim claim it once, a superseded executor's outcome is refused and kept in the effect log, and proposals and claims are read back after the database is reopened (with the storage-level [`connector_proposals.rs`](../crates/ah-local-db/tests/connector_proposals.rs) beneath it)
+- [`connector_proposals.rs`](../crates/ah-rest-server/tests/connector_proposals.rs) `a_claim_left_by_a_stopped_server_is_recovered_from_the_database_after_a_restart`: a server restarted over the database recovers a stopped server's claims, never re-sending an effect to a non-idempotent receiver
+- [`hosted_rls_boot.rs`](../crates/ah-rest-server/tests/hosted_rls_boot.rs) `hosted_connector_proposals_are_unserved_and_tenant_floored`: on hosted PostgreSQL the request login reaches neither table, the tenant floor keeps one organization's proposals from another's, and the boot refuses a drifted posture

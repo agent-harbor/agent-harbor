@@ -15,7 +15,7 @@ journal entry, a CMS post, a DocuSign envelope) is never run by the agent that
 calls it. The [Connector Tool Gateway](#ah-extensions-connector-gateway) holds
 each call as a **proposal**: a Markdown artifact in the workspace
 (`departments/<dept>/outbox/…/prop_<ULID>.md`) and a record in the server's
-proposal ledger, routed to the approvers of its category
+database (its proposal store), routed to the approvers of its category
 (`spend.approve`, `publication.approve` or `legal.approve`) and announced with a
 `DraftApproval` notification. These commands list, show, approve and reject
 proposals.
@@ -87,7 +87,7 @@ DESCRIPTION
   already approved, executed or rejected is refused, and nothing is sent again.
 
   An unauthenticated owner is recognised by the local approver credential
-  (`approver.token` in the proposal ledger directory beside the database of
+  (`approver.token` in the connector proposal directory beside the database of
   this machine's running daemon, as its PID file advertises it). The daemon
   creates it when it starts; the command only reads it, and sends it only to
   that daemon, never to another server (`--server` naming another server sends

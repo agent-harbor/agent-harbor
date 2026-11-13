@@ -2264,22 +2264,22 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   unauthenticated caller on the single-user default tenant is the local owner and
   holds every grant ([Organizational-Context.md](../Organizational-Context.md))
   **only when it sends the local approver credential** in the
-  `X-AH-Proposal-Approver` header (the `approver.token` file of the proposal
-  ledger directory, which every sandbox hides); without it the decision is `403`
-  and nothing changes, so a sandboxed agent that reaches the API unauthenticated
-  cannot approve or reject its own proposal. The server only reads the
-  credential: it is created with the ledger by its owner before any session
-  can launch (the daemon at startup), never by a request, and a request against
-  a ledger that does not exist fails without creating it.
+  `X-AH-Proposal-Approver` header (the `approver.token` file of the connector
+  proposal directory, which every sandbox hides); without it the decision is
+  `403` and nothing changes, so a sandboxed agent that reaches the API
+  unauthenticated cannot approve or reject its own proposal. The server only
+  reads the credential: it is created with the directory by its owner before any
+  session can launch (the daemon at startup), never by a request, and a request
+  against a directory that does not exist fails without creating it.
 - **Over the envelope is escalation, not approval.** Approving above the caller's
   envelope is `403` and is recorded on the proposal (`escalations[]`); the next
   chain level whose envelope covers the amount is sent a `DraftApproval`
   notification. A proposal is routed past levels that cannot cover its amount
   from the start, so the first notification already goes to a level that can
   approve.
-- **Executed once.** Approval claims the effect and the decision in one locked
-  transition, then sends the held call to the integration action registered under
-  the tool's name (`[operations.integration-actions."stripe.refunds.create"]`) as
+- **Executed once.** Approval claims the effect and the decision in one
+  compare-and-swap transition in the server's proposal store, then sends the
+  held call to the integration action registered under the tool's name (`[operations.integration-actions."stripe.refunds.create"]`) as
   an MCP `tools/call` JSON-RPC request, with the proposal id as its
   idempotency key. An approval whose tool has no registered action is `422` and
   claims nothing. A second approval, or a rejection, of a decided proposal is
@@ -2291,14 +2291,18 @@ rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
   in front of the connector may have forwarded the call. Each claim of the
   effect has a random token and a lease of at least the executor's worst-case
   send time; an approval whose claim lapsed and was taken over cannot record its
-  outcome over the newer claim's, and answers `409`.
+  outcome over the newer claim's, and answers `409`. Every claim and its outcome
+  is kept in the proposal's effect log.
 - **The artifact.** `departments/<dept>/outbox/…/prop_<ULID>.md` is the
   human-readable view. The decision and the execution receipt are appended to
-  it after the effect has run and its outcome is in the ledger, through one
-  handle that refuses a symlink, a FIFO and a multiply linked file; an append
-  that fails or stalls is logged and never delays or changes the effect. What runs is the call recorded in the server's own proposal ledger
-  (`connector-proposals/`, hidden from sandboxes), never the workspace file, which
-  the requesting agent can edit.
+  it after the effect has run and its outcome is in the proposal store, through
+  one handle that refuses a symlink, a FIFO and a multiply linked file; an append
+  that fails or stalls is logged and never delays or changes the effect. What
+  runs is the call recorded in the server's own database (the proposal store:
+  `connector_proposals` and its effect log `connector_proposal_effects`, on
+  SQLite and PostgreSQL alike), never the workspace file, which the requesting
+  agent can edit. A proposal the server cannot record is not held (`500`), and
+  its artifact is removed.
 
 #### Send Prompt to Existing Session
 

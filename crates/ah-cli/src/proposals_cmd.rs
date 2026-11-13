@@ -6,7 +6,7 @@
 //! (`specs/Department-SaaS-Connectors.md`, milestone M3).
 //!
 //! Every command goes through the server's `/api/v1/proposals` endpoints; none
-//! reads the ledger or the artifacts itself, so a proposal is listed, decided
+//! reads the proposal store or the artifacts itself, so a proposal is listed, decided
 //! and executed by the one component that owns it. `approve` is the only command
 //! that causes an external effect, and it does so on the server, once, under the
 //! proposal id as the idempotency key; a replay is refused there.
@@ -91,7 +91,7 @@ pub struct RejectArgs {
 }
 
 /// This machine's running daemon, as its PID file advertises it: its REST base
-/// URL and its proposal ledger directory (beside the database the daemon
+/// URL and its connector proposal directory (beside the database the daemon
 /// opened). `None` when no live daemon advertises a REST endpoint.
 fn local_daemon() -> Option<(Url, PathBuf)> {
     let pid_file_path = crate::daemon::resolve_active_pid_file_path();
@@ -102,12 +102,12 @@ fn local_daemon() -> Option<(Url, PathBuf)> {
     let rest = pid_file.rest.as_ref()?;
     let base = crate::daemon::local_rest_base_url_from_pid_endpoint(&pid_file_path, rest).ok()?;
     let url = Url::parse(&base).ok()?;
-    let ledger = pid_file
+    let proposal_dir = pid_file
         .database
         .as_deref()
-        .map(ah_rest_server::handlers::proposals::ledger_dir_beside)
-        .or_else(ah_rest_server::handlers::proposals::default_ledger_dir)?;
-    Some((url, ledger))
+        .map(ah_rest_server::handlers::proposals::proposal_dir_beside)
+        .or_else(ah_rest_server::handlers::proposals::default_proposal_dir)?;
+    Some((url, proposal_dir))
 }
 
 /// Whether two base URLs name the same server (scheme, host and port).
@@ -118,7 +118,7 @@ fn same_server(a: &Url, b: &Url) -> bool {
 }
 
 /// The local approver credential to present to `target`, read from the
-/// proposal ledger directory of this machine's daemon, **only when `target`
+/// connector proposal directory of this machine's daemon, **only when `target`
 /// is that daemon**: the credential is the owner's secret for their own
 /// daemon and is never sent to another server. It is only read, never created
 /// (the daemon creates it at startup, before any session can launch), and the
@@ -129,21 +129,23 @@ fn same_server(a: &Url, b: &Url) -> bool {
 /// unless the caller authenticates explicitly (`--api-key`/`--bearer-token`),
 /// in which case the server checks that principal instead.
 fn approver_token_for(target: &RestTarget, rest: &RestTargetArgs) -> Result<Option<String>> {
-    let Some((daemon_url, ledger)) = local_daemon() else {
+    let Some((daemon_url, proposal_dir)) = local_daemon() else {
         return Ok(None);
     };
     if !same_server(target.base_url(), &daemon_url) {
         return Ok(None);
     }
     let explicit_auth = rest.api_key.is_some() || rest.bearer_token.is_some();
-    match ah_rest_server::handlers::proposals::read_approver_token(&ledger) {
+    match ah_rest_server::handlers::proposals::read_approver_token(&proposal_dir) {
         Ok(Some(token)) => Ok(Some(token)),
         Ok(None) | Err(_) if explicit_auth => Ok(None),
         Ok(None) => bail!(
             "the local approver credential ({}) does not exist. The daemon creates it when it \
-             starts, so restart the daemon. Run from inside a sandbox, the ledger \
-             directory is hidden and a proposal cannot be decided without signing in",
-            ledger.join(ah_rest_server::handlers::proposals::APPROVER_TOKEN_FILE).display()
+             starts, so restart the daemon. Run from inside a sandbox, the connector \
+             proposal directory is hidden and a proposal cannot be decided without signing in",
+            proposal_dir
+                .join(ah_rest_server::handlers::proposals::APPROVER_TOKEN_FILE)
+                .display()
         ),
         Err(err) => bail!("the local approver credential cannot be read: {err}"),
     }

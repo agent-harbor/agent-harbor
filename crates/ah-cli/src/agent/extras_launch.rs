@@ -652,26 +652,27 @@ fn materialize_and_apply_for_session(
             &ah,
             session_id,
         )?;
-        // The proposal ledger and its approver credential must exist before
-        // the sandbox this launch builds: a sandbox hides only the state paths
-        // that exist when it starts, and the daemon (which also creates them at
-        // startup) may not have run yet. Fail closed: without them, a ledger
-        // created later by the agent's own first proposal would be visible to
-        // it, credential included.
-        let ledger =
-            ah_rest_server::handlers::proposals::default_ledger_dir().ok_or_else(|| {
+        // The connector proposal directory and its approver credential must
+        // exist before the sandbox this launch builds: a sandbox hides only the
+        // state paths that exist when it starts, and the daemon (which also
+        // creates them at startup) may not have run yet. Fail closed: without
+        // them, a directory created later by the agent's own first proposal
+        // would be visible to it, credential included.
+        let directory =
+            ah_rest_server::handlers::proposals::default_proposal_dir().ok_or_else(|| {
                 anyhow::anyhow!(
-                    "refusing to launch connector Extensions: the connector proposal ledger's \
-                 directory cannot be resolved"
+                    "refusing to launch connector Extensions: the connector proposal directory \
+                     cannot be resolved"
                 )
             })?;
-        ah_rest_server::handlers::proposals::initialize_ledger(&ledger).with_context(|| {
-            format!(
-                "refusing to launch connector Extensions: the connector proposal ledger {} could \
-                 not be initialized",
-                ledger.display()
-            )
-        })?;
+        ah_rest_server::handlers::proposals::initialize_approver_credential(&directory)
+            .with_context(|| {
+                format!(
+                    "refusing to launch connector Extensions: the connector proposal directory \
+                     {} could not be initialized",
+                    directory.display()
+                )
+            })?;
     }
 
     let artifacts = extras_translate::materialize(&outcome, root)

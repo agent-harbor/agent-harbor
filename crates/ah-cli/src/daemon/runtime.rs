@@ -1406,23 +1406,25 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // in the set every sandbox hides
         // (`ah_domain_types::agent_harbor_state`).
         let step_up_factors_path = daemon_db_path.with_file_name("step-up-factors.json");
-        // The connector proposal ledger (Department SaaS Connectors M3) is the
-        // same kind of state: the record of what an approval executes, so it
-        // sits beside the database in the set every sandbox hides.
+        // The connector proposal directory (Department SaaS Connectors M3) is
+        // the same kind of state: it holds the approver credential that lets
+        // the owner's own tools decide a proposal, so it sits beside the
+        // database in the set every sandbox hides. (The proposals themselves
+        // are in the database.)
         let connector_proposals_dir = daemon_db_path.with_file_name("connector-proposals");
         // Created here, owner-only and with its approver credential, before
         // the daemon can launch or serve any session: a sandbox hides only the
-        // state paths that exist when it starts, so a ledger a request created
-        // later would be visible to the agent that made the request
-        // (`ah_extensions::proposal::ledger`). Building the server repeats this
-        // idempotently; a failure leaves proposals failing closed.
-        if let Err(err) =
-            ah_rest_server::handlers::proposals::initialize_ledger(&connector_proposals_dir)
-        {
+        // state paths that exist when it starts, so a directory a request
+        // created later would be visible to the agent that made the request
+        // (`ah_extensions::proposal::credential`). Building the server repeats
+        // this idempotently; a failure leaves proposals failing closed.
+        if let Err(err) = ah_rest_server::handlers::proposals::initialize_approver_credential(
+            &connector_proposals_dir,
+        ) {
             warn!(
                 path = %connector_proposals_dir.display(),
                 %err,
-                "failed to initialize the connector proposal ledger"
+                "failed to initialize the connector proposal directory"
             );
         }
         let webui_password_path =

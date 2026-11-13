@@ -9,8 +9,10 @@
 //! What is real: the handlers, the server state over a real (in-memory)
 //! database, the Extension store on disk (`$AH_HOME/extensions`), the
 //! workspace and its org configuration (`.agents/config.toml`, resolved by the
-//! production org resolver), the proposal ledger and artifacts on a real
-//! filesystem, and the shared operation executor's HTTP effect path.
+//! production org resolver), the proposal store in that database, the
+//! connector proposal directory with its approver credential and the
+//! artifacts on a real filesystem, and the shared operation executor's HTTP
+//! effect path.
 //!
 //! What is a test double, and why:
 //!
@@ -42,7 +44,7 @@ use ah_rest_server::dependencies::DefaultServerDependencies;
 use ah_rest_server::error::ServerError;
 use ah_rest_server::handlers::proposals::{
     APPROVER_HEADER, ProposalListQuery, approve_proposal, create_proposal, get_proposal,
-    initialize_ledger, list_proposals, read_approver_token, reject_proposal,
+    initialize_approver_credential, list_proposals, read_approver_token, reject_proposal,
 };
 use ah_rest_server::middleware::tenant::RequestPrincipal;
 use ah_rest_server::operation_registry::{
@@ -166,7 +168,7 @@ struct Fixture {
     _home: tempfile::TempDir,
     _guard: HomeGuard,
     workspace: tempfile::TempDir,
-    ledger: tempfile::TempDir,
+    state_dir: tempfile::TempDir,
     stub: StubMcpServer,
     router: Arc<RecordingRouter>,
 }
@@ -189,7 +191,8 @@ fn action_for(url: &str, idempotent: bool) -> RegisteredIntegrationAction {
 }
 
 /// A home with the connector Extensions installed, a workspace (with an org
-/// when `org` is given), a ledger directory and a stub connector.
+/// when `org` is given), a state directory for the connector proposal
+/// directory, and a stub connector.
 fn fixture(org: Option<&str>) -> Fixture {
     let home = tempfile::tempdir().unwrap();
     for (name, manifest) in [
@@ -213,16 +216,28 @@ fn fixture(org: Option<&str>) -> Fixture {
         _home: home,
         _guard: HomeGuard(previous),
         workspace,
-        ledger: tempfile::tempdir().unwrap(),
+        state_dir: tempfile::tempdir().unwrap(),
         stub: StubMcpServer::start(),
         router: Arc::new(RecordingRouter::default()),
     }
 }
 
 async fn state(fx: &Fixture, actions: &[(&str, RegisteredIntegrationAction)]) -> AppState {
+    let state = server_over(fx, actions, ":memory:").await;
+    register_session(&state, SESSION, "running", Some(fx.workspace.path())).await;
+    state
+}
+
+/// A server over the database at `database_path` (`:memory:`, or a SQLite
+/// file another server may have used before: a restart).
+async fn server_over(
+    fx: &Fixture,
+    actions: &[(&str, RegisteredIntegrationAction)],
+    database_path: &str,
+) -> AppState {
     let mut config = ServerConfig {
-        database_path: ":memory:".to_string(),
-        connector_proposals_dir: Some(fx.ledger.path().join("proposals")),
+        database_path: database_path.to_string(),
+        connector_proposals_dir: Some(fx.state_dir.path().join("proposals")),
         ..Default::default()
     };
     for (tool, action) in actions {
@@ -237,7 +252,22 @@ async fn state(fx: &Fixture, actions: &[(&str, RegisteredIntegrationAction)]) ->
         .into_state();
     let router: Arc<dyn NotificationRouter> = fx.router.clone();
     state.suggestion_notifier = Some(router);
-    register_session(&state, SESSION, "running", Some(fx.workspace.path())).await;
+    state
+}
+
+/// A server over the fixture's on-disk database (created by the first call,
+/// which also registers [`SESSION`]): what a reconfigured or restarted server
+/// sees, the same proposals included.
+async fn file_backed_state(
+    fx: &Fixture,
+    actions: &[(&str, RegisteredIntegrationAction)],
+) -> AppState {
+    let database = fx.state_dir.path().join("server.sqlite");
+    let fresh = !database.exists();
+    let state = server_over(fx, actions, database.to_str().expect("a UTF-8 path")).await;
+    if fresh {
+        register_session(&state, SESSION, "running", Some(fx.workspace.path())).await;
+    }
     state
 }
 
@@ -308,11 +338,12 @@ async fn create(state: &AppState, request: CreateProposalRequest) -> Result<Prop
 }
 
 /// The headers of the owner's own tools: what `ah proposals` sends, the approver
-/// credential from the ledger directory (which a sandboxed agent cannot read).
+/// credential from the connector proposal directory (which a sandboxed agent
+/// cannot read).
 fn owner_headers(state: &AppState) -> HeaderMap {
-    let dir = state.config.connector_proposals_dir.clone().expect("a ledger dir");
+    let dir = state.config.connector_proposals_dir.clone().expect("a proposal dir");
     let token = read_approver_token(&dir)
-        .expect("a readable ledger")
+        .expect("a readable proposal directory")
         .expect("the server created the approver credential at startup");
     let mut headers = HeaderMap::new();
     headers.insert(APPROVER_HEADER, token.parse().unwrap());
@@ -360,7 +391,14 @@ async fn reject(
 }
 
 async fn show(state: &AppState, id: &str) -> Proposal {
-    get_proposal(State(state.clone()), Path(id.to_string())).await.expect("get").0
+    get_proposal(
+        Extension(tenant()),
+        State(state.clone()),
+        Path(id.to_string()),
+    )
+    .await
+    .expect("get")
+    .0
 }
 
 fn artifact_text(fx: &Fixture, proposal: &Proposal) -> String {
@@ -466,8 +504,8 @@ async fn an_approved_proposal_runs_the_held_call_once_and_a_replay_is_refused() 
 /// The requesting agent reaches the API unauthenticated, exactly like the
 /// owner's own tools, so being unauthenticated must not make a caller the
 /// owner: deciding as the local owner needs the approver credential from the
-/// sandbox-hidden ledger directory. Without it (none, a wrong one, one for
-/// another ledger) neither approve nor reject works, nothing runs, and the
+/// sandbox-hidden connector proposal directory. Without it (none, a wrong one,
+/// one for another directory) neither approve nor reject works, nothing runs, and the
 /// proposal stays pending; with it the decision goes through.
 #[tokio::test]
 #[serial_test::serial(env)]
@@ -486,10 +524,10 @@ async fn an_unauthenticated_caller_without_the_approver_credential_cannot_decide
         headers.insert(APPROVER_HEADER, "not-the-credential".parse().unwrap());
         headers
     };
-    let other_ledger = tempfile::tempdir().unwrap();
+    let other_state = tempfile::tempdir().unwrap();
     let foreign = {
-        let dir = other_ledger.path().join("proposals");
-        initialize_ledger(&dir).unwrap();
+        let dir = other_state.path().join("proposals");
+        initialize_approver_credential(&dir).unwrap();
         let token = read_approver_token(&dir).unwrap().unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(APPROVER_HEADER, token.parse().unwrap());
@@ -528,12 +566,12 @@ async fn an_unauthenticated_caller_without_the_approver_credential_cannot_decide
     assert_eq!(show(&state, &held.id).await.status, ProposalStatus::Pending);
     assert!(fx.stub.calls().is_empty(), "nothing ran");
 
-    // The credential is the ledger's own, owner-only on disk.
-    let ledger_dir = state.config.connector_proposals_dir.clone().unwrap();
+    // The credential is the directory's own, owner-only on disk.
+    let proposal_dir = state.config.connector_proposals_dir.clone().unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(ledger_dir.join("approver.token"))
+        let mode = std::fs::metadata(proposal_dir.join("approver.token"))
             .unwrap()
             .permissions()
             .mode();
@@ -749,7 +787,7 @@ async fn a_rejected_proposal_never_runs() {
     assert!(fx.stub.calls().is_empty());
 }
 
-/// The ledger, not the workspace artifact, decides what runs: an agent that
+/// The proposal store, not the workspace artifact, decides what runs: an agent that
 /// rewrites its pending proposal's payload after the fact changes nothing.
 #[tokio::test]
 #[serial_test::serial(env)]
@@ -789,7 +827,7 @@ async fn editing_the_artifact_does_not_change_what_an_approval_runs() {
 #[serial_test::serial(env)]
 async fn an_approval_with_nothing_registered_to_run_it_is_refused_unclaimed() {
     let fx = fixture(None);
-    let unregistered = state(&fx, &[]).await;
+    let unregistered = file_backed_state(&fx, &[]).await;
     let held = create(&unregistered, refund_request(json!({ "amount_usd": 10 })))
         .await
         .unwrap();
@@ -806,7 +844,7 @@ async fn an_approval_with_nothing_registered_to_run_it_is_refused_unclaimed() {
     );
 
     // The operator registers the action; the same proposal then runs, once.
-    let registered = state(&fx, &refund_action(&fx, false)).await;
+    let registered = file_backed_state(&fx, &refund_action(&fx, false)).await;
     let done = approve(&registered, owner(), &held.id, None).await.expect("approved");
     assert_eq!(done.execution.state, "executed");
     assert_eq!(fx.stub.effect_count(), 1);
@@ -854,7 +892,7 @@ async fn a_send_that_never_connected_is_retried_by_approving_again() {
         "stripe.refunds.create",
         action_for(&format!("http://127.0.0.1:{port}/mcp"), false),
     )];
-    let broken = state(&fx, &down).await;
+    let broken = file_backed_state(&fx, &down).await;
     let held = create(&broken, refund_request(json!({ "amount_usd": 10 }))).await.unwrap();
     let first = approve(&broken, owner(), &held.id, None).await.expect("decision recorded");
     assert_eq!(first.execution.state, "failed");
@@ -865,7 +903,7 @@ async fn a_send_that_never_connected_is_retried_by_approving_again() {
     );
     assert!(fx.stub.calls().is_empty());
 
-    let healthy = state(&fx, &refund_action(&fx, false)).await;
+    let healthy = file_backed_state(&fx, &refund_action(&fx, false)).await;
     let again = approve(&healthy, owner(), &held.id, None).await.expect("retried");
     assert_eq!(again.execution.state, "executed");
     assert_eq!(again.execution.receipt.as_ref().unwrap().attempts, 2);
@@ -994,10 +1032,14 @@ async fn the_gateway_endpoint_refuses_what_is_not_write_gated_and_validates_its_
     ));
     // Nothing was written or recorded by any of them.
     assert!(!ws.join("departments").exists());
-    let listed = list_proposals(State(state.clone()), Query(ProposalListQuery::default()))
-        .await
-        .unwrap()
-        .0;
+    let listed = list_proposals(
+        Extension(tenant()),
+        State(state.clone()),
+        Query(ProposalListQuery::default()),
+    )
+    .await
+    .unwrap()
+    .0;
     assert!(listed.proposals.is_empty());
     assert!(fx.stub.calls().is_empty());
 }
@@ -1030,7 +1072,7 @@ async fn proposals_list_filter_validate_and_are_refused_when_multi_tenant() {
             department: department.map(str::to_string),
             status: status.map(str::to_string),
         };
-        async move { list_proposals(State(state), Query(query)).await }
+        async move { list_proposals(Extension(tenant()), State(state), Query(query)).await }
     };
     let ids = |response: Result<Json<ah_rest_api_contract::ProposalListResponse>, ServerError>| -> Vec<String> {
         response.expect("list").0.proposals.into_iter().map(|p| p.id).collect()
@@ -1058,11 +1100,17 @@ async fn proposals_list_filter_validate_and_are_refused_when_multi_tenant() {
         Err(ServerError::BadRequest(_))
     ));
     assert!(matches!(
-        get_proposal(State(state.clone()), Path("../../etc/passwd".to_string())).await,
+        get_proposal(
+            Extension(tenant()),
+            State(state.clone()),
+            Path("../../etc/passwd".to_string())
+        )
+        .await,
         Err(ServerError::BadRequest(_))
     ));
     assert!(matches!(
         get_proposal(
+            Extension(tenant()),
             State(state.clone()),
             Path("prop_01JD3Z5Q8R9T0V1W2X3Y4Z5A6B".to_string())
         )
@@ -1073,7 +1121,12 @@ async fn proposals_list_filter_validate_and_are_refused_when_multi_tenant() {
     let mut multi = state.clone();
     multi.config.deployment_mode = ah_rest_server::config::DeploymentMode::MultiTenant;
     assert!(matches!(
-        list_proposals(State(multi.clone()), Query(ProposalListQuery::default())).await,
+        list_proposals(
+            Extension(tenant()),
+            State(multi.clone()),
+            Query(ProposalListQuery::default())
+        )
+        .await,
         Err(ServerError::NotFound(_))
     ));
     assert!(matches!(
@@ -1083,21 +1136,23 @@ async fn proposals_list_filter_validate_and_are_refused_when_multi_tenant() {
 }
 
 /// The first proposal on a fresh state directory gives an unauthenticated
-/// caller no credential. The ledger and its approver credential exist before
+/// caller no credential. The connector proposal directory and its approver
+/// credential exist before
 /// any request (the server created them when it was built); holding the first
 /// proposal and deciding it with a missing or bogus credential neither creates,
-/// replaces nor reveals one, and decides nothing. A ledger its owner never
+/// replaces nor reveals one, and decides nothing. A directory its owner never
 /// initialized is not created by a request either, so the requesting agent can
 /// never be the one that creates the credential (which a sandbox started
 /// before it existed would not hide).
 #[tokio::test]
 #[serial_test::serial(env)]
-async fn the_first_proposal_on_a_fresh_ledger_gives_an_unauthenticated_caller_no_credential() {
+async fn the_first_proposal_on_a_fresh_state_directory_gives_an_unauthenticated_caller_no_credential()
+ {
     let fx = fixture(None);
-    let ledger_dir = fx.ledger.path().join("proposals");
-    assert!(!ledger_dir.exists(), "a fresh state directory");
+    let proposal_dir = fx.state_dir.path().join("proposals");
+    assert!(!proposal_dir.exists(), "a fresh state directory");
     let state = state(&fx, &refund_action(&fx, false)).await;
-    let token_path = ledger_dir.join("approver.token");
+    let token_path = proposal_dir.join("approver.token");
     let token = std::fs::read_to_string(&token_path).expect("created when the server was built");
     assert_eq!(token.trim().len(), 64);
 
@@ -1147,8 +1202,8 @@ async fn the_first_proposal_on_a_fresh_ledger_gives_an_unauthenticated_caller_no
     assert_eq!(show(&state, &held.id).await.status, ProposalStatus::Pending);
     assert!(fx.stub.calls().is_empty(), "nothing ran");
 
-    // A ledger nobody initialized: requests fail closed and create nothing.
-    std::fs::remove_dir_all(&ledger_dir).unwrap();
+    // A directory nobody initialized: requests fail closed and create nothing.
+    std::fs::remove_dir_all(&proposal_dir).unwrap();
     let refused = create(&state, refund_request(json!({ "amount_usd": 5 }))).await;
     assert!(refused.is_err(), "{refused:?}");
     let decided = approve_proposal(
@@ -1161,7 +1216,7 @@ async fn the_first_proposal_on_a_fresh_ledger_gives_an_unauthenticated_caller_no
     )
     .await;
     assert!(decided.is_err(), "{decided:?}");
-    assert!(!ledger_dir.exists(), "no request created the ledger");
+    assert!(!proposal_dir.exists(), "no request created the directory");
     assert!(fx.stub.calls().is_empty());
 }
 
@@ -1169,7 +1224,7 @@ async fn the_first_proposal_on_a_fresh_ledger_gives_an_unauthenticated_caller_no
 /// FIFO (an append that opened or read it blocking would hang the approval)
 /// and with a symlink to a file elsewhere that carries the proposal's marker.
 /// Either way the approval returns, the effect runs once and is recorded in
-/// the ledger, and nothing is written through the replacement.
+/// the proposal store, and nothing is written through the replacement.
 #[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial(env)]
@@ -1384,10 +1439,186 @@ async fn a_proposal_is_bound_to_a_known_live_session_and_its_recorded_workspace(
     ));
 
     // Only the first proposal was recorded.
-    let listed = list_proposals(State(state.clone()), Query(ProposalListQuery::default()))
-        .await
-        .unwrap()
-        .0;
+    let listed = list_proposals(
+        Extension(tenant()),
+        State(state.clone()),
+        Query(ProposalListQuery::default()),
+    )
+    .await
+    .unwrap()
+    .0;
     assert_eq!(listed.proposals.len(), 1);
     assert!(fx.stub.calls().is_empty());
+}
+
+/// A proposal the server cannot record is not held: the caller gets an error,
+/// and the artifact the hold wrote is removed, so the workspace shows no
+/// proposal that does not exist. (The table is dropped to make the database
+/// refuse the record.)
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_proposal_that_cannot_be_recorded_leaves_no_artifact() {
+    let fx = fixture(None);
+    let state = state(&fx, &refund_action(&fx, false)).await;
+    sqlx::raw_sql("DROP TABLE connector_proposal_effects; DROP TABLE connector_proposals")
+        .execute(state.db.pool())
+        .await
+        .expect("drop the proposal tables");
+    let refused = create(&state, refund_request(json!({ "amount_usd": 5 }))).await;
+    assert!(
+        matches!(refused, Err(ServerError::Internal(_))),
+        "{refused:?}"
+    );
+    // The hold wrote into the outbox (the directory stays), and its artifact
+    // is gone.
+    let outbox = fx.workspace.path().join("departments/finance/outbox/refunds");
+    assert!(outbox.is_dir(), "the hold wrote its artifact here");
+    let leftovers: Vec<_> = std::fs::read_dir(&outbox)
+        .expect("the outbox")
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    assert!(fx.router.all().is_empty(), "nobody was told about it");
+    assert!(fx.stub.calls().is_empty());
+}
+
+/// Restart and recovery from the database. A server approved two proposals
+/// and stopped after their claims were recorded but before it recorded any
+/// outcome (an hour ago, so the claims' leases have lapsed). A server started
+/// over the same database reads the claims back, and approving again recovers
+/// each effect only as the registration allows: a non-idempotent receiver
+/// with no lookup is never sent the call again (the earlier claim may have
+/// reached it), so that effect is recorded `ambiguous`, and the stopped
+/// executor's late outcome is refused and kept, superseded, in the effect log;
+/// a receiver registered as idempotent is sent the call once, under the
+/// proposal id.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn a_claim_left_by_a_stopped_server_is_recovered_from_the_database_after_a_restart() {
+    use ah_extensions::proposal::{
+        Approver, DecisionError, EXECUTION_CLAIM_LEASE_SECONDS, ExecutionClaimError,
+        ExecutionReceipt, ExecutionState, Verdict,
+    };
+    use ah_rest_server::proposal_store::ProposalStore;
+
+    let fx = fixture(None);
+    let database = fx.state_dir.path().join("server.sqlite");
+    let database = database.to_str().expect("a UTF-8 path").to_string();
+    let first = server_over(&fx, &refund_action(&fx, false), &database).await;
+    register_session(&first, SESSION, "running", Some(fx.workspace.path())).await;
+    let an_hour_ago = chrono::Utc::now() - chrono::Duration::hours(1);
+    let mut stopped = Vec::new();
+    for amount in [40, 60] {
+        let held = create(&first, refund_request(json!({ "amount_usd": amount }))).await.unwrap();
+        let claim = ProposalStore::new(&first.db, ah_local_db::DEFAULT_TENANT_ID)
+            .update(&held.id, |record| {
+                record.decide(
+                    &Approver {
+                        subject: "owner".to_string(),
+                        person: None,
+                    },
+                    Verdict::Approve,
+                    None,
+                    an_hour_ago,
+                    EXECUTION_CLAIM_LEASE_SECONDS,
+                )?;
+                Ok::<_, DecisionError>(record.execution_claim().expect("claimed").to_string())
+            })
+            .await
+            .expect("store")
+            .expect("decided");
+        stopped.push((held.id, claim));
+    }
+    drop(first);
+    let [(unsafe_id, unsafe_claim), (idempotent_id, _)] = <[_; 2]>::try_from(stopped).unwrap();
+
+    // Restarted with the receiver registered as not idempotent.
+    let restarted = server_over(&fx, &refund_action(&fx, false), &database).await;
+    for id in [&unsafe_id, &idempotent_id] {
+        let shown = show(&restarted, id).await;
+        assert_eq!(shown.status, ProposalStatus::Approved);
+        assert_eq!(
+            shown.execution.state, "executing",
+            "the claim was read back"
+        );
+    }
+    let resumed = approve(&restarted, owner(), &unsafe_id, None).await.expect("resumed");
+    assert_eq!(resumed.execution.state, "ambiguous");
+    assert!(
+        fx.stub.calls().is_empty(),
+        "an effect that may have been sent is not sent blindly again"
+    );
+
+    // The stopped executor's outcome arrives late.
+    let store = ProposalStore::new(&restarted.db, ah_local_db::DEFAULT_TENANT_ID);
+    let late = store
+        .record_execution(
+            &unsafe_id,
+            &unsafe_claim,
+            ExecutionState::Executed {
+                receipt: ExecutionReceipt {
+                    outcome: "effect_performed".to_string(),
+                    idempotency_key: unsafe_id.clone(),
+                    status: Some(200),
+                    response: json!({ "late": true }),
+                    at: "2026-11-12T10:00:00Z".to_string(),
+                    attempts: 1,
+                },
+            },
+        )
+        .await
+        .expect("store");
+    assert!(
+        matches!(late, Err(ExecutionClaimError::StaleClaim(_))),
+        "{late:?}"
+    );
+    assert_eq!(
+        show(&restarted, &unsafe_id).await.execution.state,
+        "ambiguous"
+    );
+    let effects = store.effects(&unsafe_id).await.expect("effects");
+    assert_eq!(effects.len(), 2, "{effects:#?}");
+    assert_eq!(effects[0].claim_token, unsafe_claim);
+    assert!(
+        effects[0].superseded,
+        "the stopped executor's outcome is kept apart"
+    );
+    assert_eq!(
+        effects[0].outcome.as_ref().map(|outcome| outcome.outcome.as_str()),
+        Some("executed")
+    );
+    assert_eq!(
+        effects[1].outcome.as_ref().map(|outcome| outcome.outcome.as_str()),
+        Some("ambiguous")
+    );
+    assert!(!effects[1].superseded);
+
+    // Restarted with the receiver registered as idempotent.
+    let idempotent = server_over(&fx, &refund_action(&fx, true), &database).await;
+    let done = approve(&idempotent, owner(), &idempotent_id, None).await.expect("sent");
+    assert_eq!(done.execution.state, "executed");
+    let calls = fx.stub.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(
+        calls[0].idempotency_key.as_deref(),
+        Some(idempotent_id.as_str())
+    );
+    let effects = ProposalStore::new(&idempotent.db, ah_local_db::DEFAULT_TENANT_ID)
+        .effects(&idempotent_id)
+        .await
+        .expect("effects");
+    assert_eq!(
+        effects.len(),
+        2,
+        "the stopped claim and the one that sent: {effects:#?}"
+    );
+    assert_eq!(
+        effects[0].outcome, None,
+        "the stopped executor never answered"
+    );
+    assert_eq!(
+        effects[1].outcome.as_ref().map(|outcome| outcome.outcome.as_str()),
+        Some("executed")
+    );
 }

@@ -7,8 +7,6 @@
 //! exercised end to end by the REST server's and the CLI's tests against a
 //! local stub MCP server; here nothing is ever sent anywhere.
 
-use std::sync::Arc;
-
 use ah_org_context::{OrgContext, parse_lenient};
 use serde_json::json;
 
@@ -100,18 +98,11 @@ fn approver(person: &str) -> Approver {
 
 struct Fixture {
     workspace: tempfile::TempDir,
-    _ledger_dir: tempfile::TempDir,
-    ledger: ProposalLedger,
 }
 
 fn fixture() -> Fixture {
-    let workspace = tempfile::tempdir().unwrap();
-    let ledger_dir = tempfile::tempdir().unwrap();
-    let ledger = ProposalLedger::create(ledger_dir.path().join("proposals")).unwrap();
     Fixture {
-        workspace,
-        _ledger_dir: ledger_dir,
-        ledger,
+        workspace: tempfile::tempdir().unwrap(),
     }
 }
 
@@ -133,11 +124,7 @@ fn hold(
             supporting_documents: vec!["departments/finance/inbox/stripe/ch_123.json".to_string()],
             workspace_root: fx.workspace.path(),
         },
-        &HoldContext {
-            org,
-            ledger: &fx.ledger,
-            now: now(),
-        },
+        &HoldContext { org, now: now() },
     )
 }
 
@@ -436,8 +423,12 @@ fn a_write_gated_call_writes_the_artifact_records_the_proposal_and_notifies_the_
     // Rendering is deterministic for a record.
     assert_eq!(artifact::render(record), text);
 
-    // Recorded durably, and the ledger copy is the authority.
-    assert_eq!(&fx.ledger.get(&record.id).unwrap(), record);
+    // The record survives the JSON round trip the proposal store keeps it in.
+    let stored = serde_json::to_string(record).unwrap();
+    assert_eq!(
+        &serde_json::from_str::<ProposalRecord>(&stored).unwrap(),
+        record
+    );
 
     // Notified: the finance lead's account, a DraftApproval-shaped notice.
     assert_eq!(held.notices.len(), 1);
@@ -522,7 +513,6 @@ fn a_call_the_policy_does_not_gate_is_not_held() {
         !fx.workspace.path().join("departments").exists(),
         "nothing was written"
     );
-    assert!(fx.ledger.list().unwrap().is_empty());
 }
 
 #[test]
@@ -569,7 +559,6 @@ fn a_missing_or_malformed_amount_fails_closed_and_leaves_nothing() {
     .expect_err("too large");
     assert!(matches!(err, ProposalError::InvalidArguments(_)), "{err}");
     assert!(!fx.workspace.path().join("departments").exists());
-    assert!(fx.ledger.list().unwrap().is_empty());
 }
 
 #[test]
@@ -614,7 +603,6 @@ fn the_artifact_cannot_be_steered_outside_the_workspace() {
             0,
             "nothing was written outside"
         );
-        assert!(fx.ledger.list().unwrap().is_empty());
     }
     // A policy whose artifact_dir is unsafe (a manifest that skipped validation).
     let mut policy = connector_policy(STRIPE_FINANCE_TOML);
@@ -632,7 +620,6 @@ fn the_artifact_cannot_be_steered_outside_the_workspace() {
             },
             &HoldContext {
                 org: &org(),
-                ledger: &fx.ledger,
                 now: now(),
             },
         )
@@ -656,7 +643,6 @@ fn the_artifact_cannot_be_steered_outside_the_workspace() {
         },
         &HoldContext {
             org: &org(),
-            ledger: &fx.ledger,
             now: now(),
         },
     )
@@ -664,23 +650,29 @@ fn the_artifact_cannot_be_steered_outside_the_workspace() {
     assert!(matches!(err, ProposalError::UnsafePath(_)), "{err}");
 }
 
+/// A held proposal the caller could not record is abandoned: its artifact is
+/// removed, so nothing is left half-written (the REST server does this when
+/// the proposal store refuses the record).
 #[test]
-fn a_ledger_failure_leaves_no_artifact_behind() {
+fn an_abandoned_proposal_leaves_no_artifact_behind() {
     let fx = fixture();
-    // Make the ledger directory unwritable by removing it.
-    std::fs::remove_dir_all(fx.ledger.dir()).unwrap();
-    let err = hold(
+    let held = hold(
         &fx,
         &org(),
         CMS_PUBLISHER_TOML,
         "cms.publish_post",
         json!({}),
     )
-    .expect_err("ledger gone");
-    assert!(matches!(err, ProposalError::Ledger(_)), "{err}");
+    .expect("held");
+    let artifact = fx.workspace.path().join(&held.record.artifact_path);
+    assert!(artifact.is_file(), "the hold wrote the artifact");
+    held.abandon();
+    assert!(!artifact.exists());
     let outbox = fx.workspace.path().join("departments/marketing/outbox/posts");
     let leftovers: Vec<_> = std::fs::read_dir(&outbox).map(|d| d.collect()).unwrap_or_default();
     assert!(leftovers.is_empty(), "{leftovers:?}");
+    // Abandoning twice is harmless.
+    held.abandon();
 }
 
 /// The lease every test claim asks for: the shortest one.
@@ -710,38 +702,30 @@ fn a_decision_is_once_and_approval_claims_the_effect_once() {
     .unwrap();
     let id = held.record.id.clone();
 
-    // Two approvals race on the ledger: exactly one decides.
-    let ledger = Arc::new(fx.ledger.clone());
-    let winners: Vec<_> = (0..8)
+    // The first decision wins; every later one finds the proposal decided.
+    // (The proposal store applies each transition as a compare-and-swap, so
+    // concurrent approvals reduce to this sequence: the REST server's
+    // `connector_proposal_store` tests race them on both database backends.)
+    let mut record = held.record.clone();
+    let outcomes: Vec<_> = (0..8)
         .map(|n| {
-            let ledger = Arc::clone(&ledger);
-            let id = id.clone();
-            std::thread::spawn(move || {
-                ledger
-                    .update(&id, |record| {
-                        record.decide(
-                            &approver("ana"),
-                            Verdict::Approve,
-                            Some(&format!("n{n}")),
-                            now(),
-                            LEASE,
-                        )
-                    })
-                    .unwrap()
-                    .is_ok()
-            })
+            record
+                .decide(
+                    &approver("ana"),
+                    Verdict::Approve,
+                    Some(&format!("n{n}")),
+                    now(),
+                    LEASE,
+                )
+                .is_ok()
         })
-        .collect::<Vec<_>>()
-        .into_iter()
-        .map(|handle| handle.join().unwrap())
         .collect();
     assert_eq!(
-        winners.iter().filter(|won| **won).count(),
-        1,
-        "exactly one approval wins: {winners:?}"
+        outcomes,
+        [true, false, false, false, false, false, false, false],
+        "exactly one approval wins"
     );
 
-    let record = fx.ledger.get(&id).unwrap();
     assert_eq!(record.status, ProposalStatus::Approved);
     assert!(matches!(
         record.execution,
@@ -869,7 +853,9 @@ fn a_decision_is_once_and_approval_claims_the_effect_once() {
 
 /// An executor that outlives its claim's lease loses the claim to the next
 /// approval, and its late result (even a success) cannot overwrite what the
-/// newer claim recorded: the ledger keeps the newer claim's `executed`.
+/// newer claim recorded: the record keeps the newer claim's `executed`. (The
+/// proposal store additionally makes the claim token a condition of the
+/// database write: `ah_local_db`'s `connector_proposals` tests.)
 #[test]
 fn a_stale_executors_late_result_cannot_overwrite_a_newer_claim() {
     let fx = fixture();
@@ -882,57 +868,47 @@ fn a_stale_executors_late_result_cannot_overwrite_a_newer_claim() {
     )
     .unwrap();
     let id = held.record.id.clone();
+    let mut record = held.record.clone();
 
     // Executor A approves and claims, with a lease longer than the minimum.
     let lease = LEASE * 3;
-    let claim_a = fx
-        .ledger
-        .update(&id, |record| {
-            record.decide(&approver("ana"), Verdict::Approve, None, now(), lease)?;
-            Ok::<_, DecisionError>(record.execution_claim().unwrap().to_string())
-        })
-        .unwrap()
-        .unwrap();
+    record.decide(&approver("ana"), Verdict::Approve, None, now(), lease).unwrap();
+    let claim_a = record.execution_claim().unwrap().to_string();
     assert!(matches!(
-        fx.ledger.get(&id).unwrap().execution,
+        record.execution,
         ExecutionState::Executing { lease_seconds, .. } if lease_seconds == lease
     ));
 
     // Before A's own lease runs out, a retry cannot take the claim over even
     // though the minimum lease has passed.
     let within = now() + chrono::Duration::seconds(LEASE + 1);
-    let refused = fx.ledger.update(&id, |record| record.begin_execution(within, LEASE)).unwrap();
-    assert_eq!(refused, Err(ExecutionClaimError::InProgress(id.clone())));
+    let mut retry = record.clone();
+    assert_eq!(
+        retry.begin_execution(within, LEASE),
+        Err(ExecutionClaimError::InProgress(id.clone()))
+    );
+    assert_eq!(retry, record, "a refused claim changes nothing");
 
     // After it, executor B takes the claim over and records the effect.
     let lapsed = now() + chrono::Duration::seconds(lease + 1);
-    let claim_b = fx
-        .ledger
-        .update(&id, |record| {
-            record.begin_execution(lapsed, LEASE)?;
-            Ok::<_, ExecutionClaimError>(record.execution_claim().unwrap().to_string())
-        })
-        .unwrap()
-        .unwrap();
+    record.begin_execution(lapsed, LEASE).unwrap();
+    let claim_b = record.execution_claim().unwrap().to_string();
     assert_ne!(claim_a, claim_b);
     let b_receipt = ExecutionReceipt {
         attempts: 2,
         ..performed(&id)
     };
-    fx.ledger
-        .update(&id, |record| {
-            record.record_execution(
-                &claim_b,
-                ExecutionState::Executed {
-                    receipt: b_receipt.clone(),
-                },
-            )
-        })
-        .unwrap()
+    record
+        .record_execution(
+            &claim_b,
+            ExecutionState::Executed {
+                receipt: b_receipt.clone(),
+            },
+        )
         .unwrap();
 
     // A's late answer arrives: refused, nothing written.
-    let before = fx.ledger.get(&id).unwrap();
+    let before = record.clone();
     for late in [
         ExecutionState::Failed {
             receipt: ExecutionReceipt {
@@ -945,17 +921,14 @@ fn a_stale_executors_late_result_cannot_overwrite_a_newer_claim() {
             receipt: performed(&id),
         },
     ] {
-        let outcome = fx
-            .ledger
-            .update(&id, |record| {
-                record.record_execution(&claim_a, late.clone())
-            })
-            .unwrap();
-        assert_eq!(outcome, Err(ExecutionClaimError::StaleClaim(id.clone())));
+        assert_eq!(
+            record.record_execution(&claim_a, late),
+            Err(ExecutionClaimError::StaleClaim(id.clone()))
+        );
     }
-    let after = fx.ledger.get(&id).unwrap();
-    assert_eq!(after, before, "the newer claim's record stands");
-    assert_eq!(after.receipt(), Some(&b_receipt));
+    assert_eq!(record, before, "the newer claim's record stands");
+    assert_eq!(record.receipt(), Some(&b_receipt));
+    assert_eq!(record.execution.as_str(), "executed");
 
     // Nor can anyone record against a proposal that is not claimed at all.
     let mut fresh = held.record;
@@ -1099,27 +1072,28 @@ fn an_append_neither_blocks_on_a_fifo_nor_writes_through_a_hard_link() {
     assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), original);
 }
 
-/// The ledger is created by its owner and only opened by everyone else: an
-/// open never creates it, and it refuses a ledger that is a symlink or that
-/// other users can reach. The approver credential exists only once the owner
-/// initialized the ledger, is owner-only, and is never replaced.
+/// The connector proposal directory is created by its owner and only opened
+/// by everyone else: an open never creates it, and it refuses a directory that
+/// is a symlink or that other users can reach. The approver credential exists
+/// only once the owner initialized the directory, is owner-only, and is never
+/// replaced.
 #[cfg(unix)]
 #[test]
-fn only_the_owner_creates_the_ledger_and_its_approver_credential() {
+fn only_the_owner_creates_the_proposal_directory_and_its_approver_credential() {
     use std::os::unix::fs::PermissionsExt;
 
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("connector-proposals");
 
-    // Opening a ledger nobody initialized creates nothing.
+    // Opening a directory nobody initialized creates nothing.
     assert!(matches!(
-        ProposalLedger::open(&dir),
-        Err(LedgerError::NotInitialized(_))
+        ApproverCredentialDir::open(&dir),
+        Err(CredentialDirError::NotInitialized(_))
     ));
     assert!(!dir.exists());
 
     // Creating it makes the directory owner-only, without a credential.
-    let created = ProposalLedger::create(&dir).unwrap();
+    let created = ApproverCredentialDir::create(&dir).unwrap();
     assert_eq!(
         std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
         0o700
@@ -1127,35 +1101,35 @@ fn only_the_owner_creates_the_ledger_and_its_approver_credential() {
     assert_eq!(created.approver_token().unwrap(), None);
 
     // Initializing adds the credential once, owner-only; again keeps it.
-    let token = ProposalLedger::initialize(&dir)
+    let token = ApproverCredentialDir::initialize(&dir)
         .unwrap()
         .approver_token()
         .unwrap()
         .expect("a credential");
     assert_eq!(token.len(), 64);
-    let token_path = dir.join(ledger::APPROVER_TOKEN_FILE);
+    let token_path = dir.join(credential::APPROVER_TOKEN_FILE);
     assert_eq!(
         std::fs::metadata(&token_path).unwrap().permissions().mode() & 0o777,
         0o600
     );
     assert_eq!(
-        ProposalLedger::initialize(&dir).unwrap().approver_token().unwrap(),
+        ApproverCredentialDir::initialize(&dir).unwrap().approver_token().unwrap(),
         Some(token.clone())
     );
     assert_eq!(
-        ProposalLedger::open(&dir).unwrap().approver_token().unwrap(),
+        ApproverCredentialDir::open(&dir).unwrap().approver_token().unwrap(),
         Some(token)
     );
 
-    // A ledger other users can reach is refused (and narrowed by its owner's
+    // A directory other users can reach is refused (and narrowed by its owner's
     // `create`).
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(matches!(
-        ProposalLedger::open(&dir),
-        Err(LedgerError::Unsafe { .. })
+        ApproverCredentialDir::open(&dir),
+        Err(CredentialDirError::Unsafe { .. })
     ));
-    ProposalLedger::create(&dir).unwrap();
-    ProposalLedger::open(&dir).unwrap();
+    ApproverCredentialDir::create(&dir).unwrap();
+    ApproverCredentialDir::open(&dir).unwrap();
 
     // A symlink in its place is refused, by open and by create.
     let real = root.path().join("planted");
@@ -1163,65 +1137,14 @@ fn only_the_owner_creates_the_ledger_and_its_approver_credential() {
     std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
     let link = root.path().join("linked-proposals");
     std::os::unix::fs::symlink(&real, &link).unwrap();
-    for outcome in [ProposalLedger::open(&link), ProposalLedger::create(&link)] {
+    for outcome in [
+        ApproverCredentialDir::open(&link),
+        ApproverCredentialDir::create(&link),
+    ] {
         assert!(
-            matches!(outcome, Err(LedgerError::Unsafe { .. })),
+            matches!(outcome, Err(CredentialDirError::Unsafe { .. })),
             "{outcome:?}"
         );
     }
-    assert!(!real.join(ledger::APPROVER_TOKEN_FILE).exists());
-}
-
-#[test]
-fn the_ledger_refuses_bad_ids_duplicates_and_tampered_entries() {
-    let fx = fixture();
-    let held = hold(
-        &fx,
-        &org(),
-        CMS_PUBLISHER_TOML,
-        "cms.publish_post",
-        json!({}),
-    )
-    .unwrap();
-    assert!(matches!(
-        fx.ledger.get("../x"),
-        Err(LedgerError::InvalidId(_))
-    ));
-    assert!(matches!(
-        fx.ledger.get("prop_01JD3Z5Q8R9T0V1W2X3Y4Z5A6B"),
-        Err(LedgerError::NotFound(_))
-    ));
-    assert!(matches!(
-        fx.ledger.insert(&held.record),
-        Err(LedgerError::Exists(_))
-    ));
-    assert!(matches!(
-        fx.ledger.update("prop_01JD3Z5Q8R9T0V1W2X3Y4Z5A6B", |_| Ok::<(), ()>(())),
-        Err(LedgerError::NotFound(_))
-    ));
-    // An entry whose content names a different id is corrupt, not served.
-    let other = new_proposal_id(now());
-    std::fs::copy(
-        fx.ledger.dir().join(format!("{}.json", held.record.id)),
-        fx.ledger.dir().join(format!("{other}.json")),
-    )
-    .unwrap();
-    assert!(matches!(
-        fx.ledger.get(&other),
-        Err(LedgerError::Corrupt { .. })
-    ));
-    let listed = fx.ledger.list().unwrap();
-    assert_eq!(listed.len(), 2);
-    assert!(
-        listed.iter().any(Result::is_err),
-        "a corrupt entry is reported, not skipped"
-    );
-    // A failing change writes nothing.
-    let before = fx.ledger.get(&held.record.id).unwrap();
-    let outcome: Result<Result<(), &str>, _> = fx.ledger.update(&held.record.id, |record| {
-        record.summary = "changed".into();
-        Err("refused")
-    });
-    assert_eq!(outcome.unwrap(), Err("refused"));
-    assert_eq!(fx.ledger.get(&held.record.id).unwrap(), before);
+    assert!(!real.join(credential::APPROVER_TOKEN_FILE).exists());
 }

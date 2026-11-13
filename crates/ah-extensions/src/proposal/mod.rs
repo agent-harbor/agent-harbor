@@ -18,9 +18,12 @@
 //!    ([`compute_routing`]);
 //! 4. writes the Markdown proposal artifact `<artifact_dir>/prop_<ULID>.md`
 //!    into the workspace ([`artifact`]);
-//! 5. records the proposal in the server-owned [`ProposalLedger`];
-//! 6. returns the `DraftApproval` notices for the approvers
-//!    ([`DraftApprovalNotice`]); publishing them is the caller's seam.
+//! 5. returns the record, for the caller to record in the server's proposal
+//!    store (the REST server's `ah_local_db::ConnectorProposalStore`), and the
+//!    `DraftApproval` notices for the approvers ([`DraftApprovalNotice`]);
+//!    publishing them is the caller's seam. A caller that cannot record the
+//!    proposal abandons it ([`HeldProposal::abandon`]), which removes the
+//!    artifact.
 //!
 //! Nothing here calls the external API. Approval executes the held call once,
 //! under the proposal id as its idempotency key; the library side of that is the
@@ -29,14 +32,16 @@
 //! and the append-only receipt ([`artifact::append_section`]); the effect itself
 //! is the REST server's shared operation executor.
 //!
-//! # Why the ledger, not the artifact, is authoritative
+//! # Why the proposal store, not the artifact, is authoritative
 //!
 //! The artifact is written into the **workspace**, which the requesting agent
 //! can write. It is the human-readable view (and receives the decision and the
-//! receipt), but what is executed is the call recorded in the ledger, which
-//! lives in the server's own state directory: an agent that edits its pending
+//! receipt), but what is executed is the call recorded in the server's
+//! database, which the agent cannot reach: an agent that edits its pending
 //! proposal's payload after the approver was notified changes nothing that will
-//! run.
+//! run. The database row is the [`ProposalRecord`] serialized as JSON; its
+//! state transitions are the methods below, and the store applies each one as
+//! a compare-and-swap, so concurrent decisions of one proposal serialize.
 //!
 //! # Authority
 //!
@@ -51,7 +56,7 @@
 //! consumption").
 
 pub mod artifact;
-pub mod ledger;
+pub mod credential;
 
 use std::path::{Path, PathBuf};
 
@@ -63,7 +68,7 @@ use serde_json::{Value, json};
 use crate::capability::{ConnectorToolDecision, ForbiddenReason, evaluate_connector_tool};
 use crate::schema::{ConnectorPolicy, WriteGatedToolRule};
 
-pub use ledger::{LedgerError, ProposalLedger};
+pub use credential::{ApproverCredentialDir, CredentialDirError};
 
 /// The schema tag of a [`ProposalRecord`].
 pub const PROPOSAL_SCHEMA: &str = "ah.connector-proposal.v1";
@@ -288,6 +293,21 @@ pub enum ExecutionState {
     },
 }
 
+impl ExecutionState {
+    /// The state's token: `not_started`, `executing`, `executed`, `failed` or
+    /// `ambiguous` (the wire's `execution.state` and the proposal store's
+    /// `execution_state` column).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotStarted => "not_started",
+            Self::Executing { .. } => "executing",
+            Self::Executed { .. } => "executed",
+            Self::Failed { .. } => "failed",
+            Self::Ambiguous { .. } => "ambiguous",
+        }
+    }
+}
+
 /// One level of a proposal's approval route, as computed when it was held.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutedLevel {
@@ -351,7 +371,8 @@ pub struct ApprovalRouting {
     pub outcome: RoutingOutcome,
 }
 
-/// A held write-gated tool call: what the ledger stores and the artifact shows.
+/// A held write-gated tool call: what the proposal store records (as JSON) and
+/// the artifact shows.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProposalRecord {
     /// [`PROPOSAL_SCHEMA`].
@@ -447,9 +468,6 @@ pub enum ProposalError {
     /// The artifact could not be written.
     #[error("could not write the proposal artifact: {0}")]
     Artifact(String),
-    /// The ledger refused the record.
-    #[error("{0}")]
-    Ledger(#[from] LedgerError),
 }
 
 /// Why a decision was refused.
@@ -1082,22 +1100,27 @@ pub struct HoldContext<'a> {
     /// The workspace's org context (a solo workspace resolves to the
     /// unrestricted one).
     pub org: &'a OrgContext,
-    /// The ledger the proposal is recorded in.
-    pub ledger: &'a ProposalLedger,
     /// The time to stamp.
     pub now: DateTime<Utc>,
 }
 
-/// A held proposal.
+/// A held proposal: its artifact is written, and the caller records it.
 #[derive(Clone, Debug)]
 pub struct HeldProposal {
-    /// The recorded proposal.
+    /// The proposal, for the caller to record.
     pub record: ProposalRecord,
     /// The `DraftApproval` notices to publish, one per approver recipient.
     pub notices: Vec<DraftApprovalNotice>,
 }
 
 impl HeldProposal {
+    /// Give the proposal up because it could not be recorded: remove the
+    /// artifact [`hold_write_gated_call`] wrote (best-effort), so nothing is
+    /// left half-written. The agent's call is then refused.
+    pub fn abandon(&self) {
+        artifact::remove(&self.record);
+    }
+
     /// The structured answer the agent receives in place of a tool result, so
     /// its session can finish cleanly without hanging:
     /// `{ "status": "proposal_queued", "proposal_id": …, "artifact_path": … }`.
@@ -1149,14 +1172,17 @@ pub(crate) fn is_safe_relative_path(path: &str) -> bool {
         })
 }
 
-/// Hold a write-gated tool call: write the proposal artifact, record the
-/// proposal, and return it with the notices to publish. The external API is
-/// never called.
+/// Hold a write-gated tool call: write the proposal artifact and return the
+/// proposal with the notices to publish. The external API is never called.
+///
+/// The caller records the returned [`HeldProposal::record`] in the proposal
+/// store before it publishes a notice or answers the agent, and abandons it
+/// ([`HeldProposal::abandon`]) when it cannot, so a proposal that was not
+/// recorded leaves no artifact behind.
 ///
 /// Fails closed: a tool the policy does not classify as write-gated, an
 /// `amount_field` that yields no valid amount, an unsafe `artifact_dir` or an
-/// unwritable artifact each refuse the call, and nothing is left half-written
-/// (a ledger failure removes the artifact).
+/// unwritable artifact each refuse the call, and nothing is written.
 pub fn hold_write_gated_call(
     request: HoldRequest<'_>,
     context: &HoldContext<'_>,
@@ -1254,12 +1280,9 @@ pub fn hold_write_gated_call(
         execution: ExecutionState::NotStarted,
     };
     // The artifact first: it is the human-visible half and the more likely to
-    // fail (permissions, a full disk). A ledger failure then removes it.
+    // fail (permissions, a full disk). The caller then records the proposal,
+    // and a recording failure removes the artifact (`HeldProposal::abandon`).
     artifact::write_new(&record)?;
-    if let Err(err) = context.ledger.insert(&record) {
-        artifact::remove(&record);
-        return Err(err.into());
-    }
 
     let notices = match record.routing.notify_level {
         Some(index) => notices_for_level(context.org, &record, &record.routing, index, false),

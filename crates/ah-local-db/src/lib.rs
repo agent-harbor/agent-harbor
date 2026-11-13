@@ -22,6 +22,7 @@ pub mod compaction_events;
 pub mod config_files;
 pub mod config_fragments;
 pub mod connection;
+pub mod connector_proposals;
 pub mod conversation_dispatches;
 pub mod crash_recovery;
 pub mod db_time;
@@ -312,6 +313,10 @@ pub use config_files::{ConfigFile, ConfigFilesStore, FileScope, NewConfigFile};
 /// fragments plus their pins) for injection into `config_core`.
 pub use config_fragments::{
     ConfigFragment, ConfigFragmentsStore, FragmentScope, NewConfigFragment, assemble_documents,
+};
+pub use connector_proposals::{
+    ConnectorProposalEffect, ConnectorProposalFilter, ConnectorProposalRow, ConnectorProposalStore,
+    EffectOutcome, NewEffectClaim, ProposalOutcomeWrite,
 };
 pub use conversation_dispatches::{
     APPROVALS as DISPATCH_APPROVALS, ConversationDispatches, NewDispatch, StoredDispatch,

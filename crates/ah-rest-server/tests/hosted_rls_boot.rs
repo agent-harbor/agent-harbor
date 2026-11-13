@@ -4425,6 +4425,312 @@ async fn hosted_server_refuses_drifted_share_grant_resolver() {
     );
 }
 
+/// Department SaaS connector proposals (operator decision A of 2026-11-08;
+/// `specs/Hosted-Tenant-Isolation.md`, class U): `connector_proposals` and its
+/// effect log `connector_proposal_effects` are single-operator tables that no
+/// hosted path serves, converged by ah-migrate to the forced tenant floor on
+/// `org_id` with no serving authority.
+///
+/// Proved here, with two organizations' proposals and claims seeded:
+///
+/// * the request login, signed for organization B or not signed at all,
+///   reaches neither table ("permission denied");
+/// * the tenant policy is a real floor, not only the missing grant: with a
+///   transient request grant inside a rolled-back transaction, a request
+///   signed for B sees and changes only B's proposal and claim, cannot write a
+///   row for A, and an unsigned request sees nothing;
+/// * the real hosted boot accepts the converged posture and refuses, naming
+///   the relation, a request SELECT on either table and RLS no longer forced
+///   on the effect log; the reverted catalog boots again.
+#[tokio::test]
+async fn hosted_connector_proposals_are_unserved_and_tenant_floored() {
+    use ah_local_db::{ConnectorProposalRow, ConnectorProposalStore, NewEffectClaim};
+
+    let mut log = FailureLog::new("connector-proposals-tenant-floor");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_proposals_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+
+    // One proposal per organization, each claimed (so each has an effect-log
+    // row), written as the database owner would.
+    let admin = admin_pool(&db_url).await;
+    let org_a = uuid::Uuid::new_v4().to_string();
+    let org_b = uuid::Uuid::new_v4().to_string();
+    let id_of = |org: &str| format!("prop-{org}");
+    for org in [&org_a, &org_b] {
+        let row = ConnectorProposalRow {
+            id: id_of(org),
+            org_id: org.clone(),
+            session_id: None,
+            extension: "stripe-finance".to_string(),
+            department: "finance".to_string(),
+            tool: "stripe.refunds.create".to_string(),
+            status: "pending".to_string(),
+            execution_state: "not_started".to_string(),
+            claim_token: None,
+            revision: 1,
+            document: "{}".to_string(),
+            created_at: "2026-11-12T10:00:00Z".to_string(),
+            updated_at: "2026-11-12T10:00:00Z".to_string(),
+        };
+        let store = ConnectorProposalStore::new(&admin, org);
+        assert!(store.insert(&row).await.expect("seed proposal"));
+        let claimed = ConnectorProposalRow {
+            status: "approved".to_string(),
+            execution_state: "executing".to_string(),
+            claim_token: Some(format!("claim-{org}")),
+            revision: 2,
+            ..row
+        };
+        let claim = NewEffectClaim {
+            claim_token: format!("claim-{org}"),
+            claimed_at: "2026-11-12T10:01:00Z".to_string(),
+            lease_seconds: 120,
+        };
+        assert!(store.compare_and_swap(&claimed, 1, Some(&claim)).await.expect("seed claim"));
+    }
+    let org_of = |labels: Vec<String>| -> Vec<&'static str> {
+        labels
+            .iter()
+            .map(|label| {
+                if label.ends_with(&org_a) {
+                    "org-a"
+                } else if label.ends_with(&org_b) {
+                    "org-b"
+                } else {
+                    "other"
+                }
+            })
+            .collect()
+    };
+    // (table, label column, insert of a row for organization A)
+    let tables = [
+        (
+            "connector_proposals",
+            "id",
+            format!(
+                "INSERT INTO public.connector_proposals (id, org_id, extension, department, \
+                   tool, status, execution_state, revision, document, created_at, updated_at) \
+                 VALUES ('prop-forged-{org_a}', '{org_a}', 'x', 'finance', 'x', 'pending', \
+                   'not_started', 1, '{{}}', '0', '0')"
+            ),
+        ),
+        (
+            "connector_proposal_effects",
+            "proposal_id",
+            format!(
+                "INSERT INTO public.connector_proposal_effects (proposal_id, claim_token, \
+                   org_id, claimed_at, lease_seconds) \
+                 VALUES ('{}', 'forged', '{org_a}', '0', 120)",
+                id_of(&org_a)
+            ),
+        ),
+    ];
+    let signer = test_support::org_context_signer_for_names(&names);
+    let probe = |error: &sqlx::Error| -> String {
+        let message = error.to_string();
+        if message.contains("permission denied") {
+            "permission-denied".to_string()
+        } else if message.contains("row-level security") {
+            "rls-denied".to_string()
+        } else {
+            format!("error:{message}")
+        }
+    };
+
+    // The request login itself: no authority, signed or not.
+    ensure_drivers();
+    let request = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect(&serving_url)
+        .await
+        .expect("request login");
+    let mut observed = Vec::new();
+    for (table, label, _) in &tables {
+        for signed in [true, false] {
+            let mut transaction = request.begin().await.expect("begin request probe");
+            if signed {
+                ah_platform_api::security::set_org_context(&mut transaction, &signer, &org_b)
+                    .await
+                    .expect("sign the request transaction for organization B");
+            }
+            let read = sqlx::query_scalar::<_, String>(&format!(
+                "SELECT {label} FROM public.{table} ORDER BY 1"
+            ))
+            .fetch_all(&mut *transaction)
+            .await;
+            transaction.rollback().await.expect("rollback");
+            observed.push(format!(
+                "{table} request {} select={}",
+                if signed { "signed-b" } else { "unsigned" },
+                match read {
+                    Ok(labels) => format!("ok:{:?}", org_of(labels)),
+                    Err(error) => probe(&error),
+                }
+            ));
+        }
+    }
+    request.close().await;
+
+    // The floor beneath the missing grant.
+    for (table, label, insert_for_a) in &tables {
+        let select = format!("SELECT {label} FROM public.{table} ORDER BY 1");
+        let update = format!("UPDATE public.{table} SET org_id = org_id");
+        let delete = format!("DELETE FROM public.{table}");
+        let mut outcomes = Vec::new();
+        for (name, signed, statement) in [
+            ("signed-b select", true, &select),
+            ("signed-b insert for org-a", true, insert_for_a),
+            ("signed-b update", true, &update),
+            ("signed-b delete", true, &delete),
+            ("unsigned select", false, &select),
+            ("unsigned insert for org-a", false, insert_for_a),
+        ] {
+            let mut transaction = admin.begin().await.expect("begin floor probe");
+            sqlx::raw_sql(&format!(
+                "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.{table} TO {request}; \
+                 SET LOCAL ROLE {request}",
+                request = names.request
+            ))
+            .execute(&mut *transaction)
+            .await
+            .expect("transient request grant");
+            if signed {
+                ah_platform_api::security::set_org_context(&mut transaction, &signer, &org_b)
+                    .await
+                    .expect("sign the probe for organization B");
+            }
+            let outcome = if name.ends_with("select") {
+                match sqlx::query_scalar::<_, String>(statement).fetch_all(&mut *transaction).await
+                {
+                    Ok(labels) => format!("ok:{:?}", org_of(labels)),
+                    Err(error) => probe(&error),
+                }
+            } else {
+                match sqlx::query(statement).execute(&mut *transaction).await {
+                    Ok(done) => format!("ok:{}", done.rows_affected()),
+                    Err(error) => probe(&error),
+                }
+            };
+            transaction.rollback().await.expect("rollback floor probe");
+            outcomes.push(format!("{name}={outcome}"));
+        }
+        observed.push(format!("{table} floor {}", outcomes.join(" ")));
+    }
+    let mut seeded = Vec::new();
+    for (table, _, _) in &tables {
+        let rows: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM public.{table}"))
+            .fetch_one(&admin)
+            .await
+            .expect("count");
+        seeded.push(format!("{table}={rows}"));
+    }
+    admin.close().await;
+    log.record(format!("observed={observed:#?} seeded_after={seeded:?}"));
+
+    // The real hosted boot: accepts the posture, refuses each drift.
+    let config = || hosted_config(&serving_url, &worker_url, &maintenance_url, &names);
+    let clean = Server::new(config()).await;
+    let clean_error = clean.as_ref().err().map(ToString::to_string);
+    drop(clean);
+    let drifts = [
+        (
+            "connector_proposals",
+            format!(
+                "GRANT SELECT ON TABLE public.connector_proposals TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE SELECT ON TABLE public.connector_proposals FROM {}",
+                names.request
+            ),
+        ),
+        (
+            "connector_proposal_effects",
+            format!(
+                "GRANT SELECT ON TABLE public.connector_proposal_effects TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE SELECT ON TABLE public.connector_proposal_effects FROM {}",
+                names.request
+            ),
+        ),
+        (
+            "connector_proposal_effects",
+            "ALTER TABLE public.connector_proposal_effects NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.connector_proposal_effects FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+    ];
+    let mut refusals = Vec::new();
+    for (table, drift, revert) in &drifts {
+        let admin = admin_pool(&db_url).await;
+        sqlx::raw_sql(drift)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("seed drift on {table}: {error}"));
+        let result = Server::new(config()).await;
+        let error = result.as_ref().err().map(ToString::to_string);
+        drop(result);
+        log.record(format!("drift={drift} boot_result={error:?}"));
+        sqlx::raw_sql(revert)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("revert drift on {table}: {error}"));
+        admin.close().await;
+        refusals.push((*table, drift.clone(), error));
+    }
+    let restored = Server::new(config()).await;
+    let restored_error = restored.as_ref().err().map(ToString::to_string);
+    drop(restored);
+    log.record(format!(
+        "clean_boot={clean_error:?} restored_boot={restored_error:?}"
+    ));
+    fixture.release().await;
+
+    let denied = "select=permission-denied";
+    assert_eq!(
+        observed,
+        vec![
+            format!("connector_proposals request signed-b {denied}"),
+            format!("connector_proposals request unsigned {denied}"),
+            format!("connector_proposal_effects request signed-b {denied}"),
+            format!("connector_proposal_effects request unsigned {denied}"),
+            "connector_proposals floor signed-b select=ok:[\"org-b\"] \
+             signed-b insert for org-a=rls-denied signed-b update=ok:1 signed-b delete=ok:1 \
+             unsigned select=ok:[] unsigned insert for org-a=rls-denied"
+                .to_string(),
+            "connector_proposal_effects floor signed-b select=ok:[\"org-b\"] \
+             signed-b insert for org-a=rls-denied signed-b update=ok:1 signed-b delete=ok:1 \
+             unsigned select=ok:[] unsigned insert for org-a=rls-denied"
+                .to_string(),
+        ],
+        "neither organization's proposals reach the request login, and the tenant floor \
+         keeps them apart beneath the missing grant"
+    );
+    assert_eq!(
+        seeded,
+        ["connector_proposals=2", "connector_proposal_effects=2"],
+        "every probe was rolled back"
+    );
+    assert_eq!(clean_error, None, "the converged posture must boot");
+    for (table, drift, error) in refusals {
+        let error = error
+            .unwrap_or_else(|| panic!("drift `{drift}` on `{table}` must refuse hosted startup"));
+        assert!(
+            error.contains(&format!("`{table}`")) && error.contains("refusing production startup"),
+            "refusal for `{drift}` must name the drifted relation `{table}`: {error}"
+        );
+    }
+    assert_eq!(restored_error, None, "the reverted catalog must boot");
+}
+
 // ============================================================================
 // Regression: an ABORTED fixture in THIS binary must not poison the cluster.
 // ============================================================================

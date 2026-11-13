@@ -232,7 +232,11 @@ const result = await sdk.waitOperation(operation);
   re-sent); for a proposal a `502`, `503` or `504` answer is also treated as a
   lost answer, because a gateway in front of the connector may have forwarded
   the call. A proposal is not a task `integration` operation, because a direct
-  launch has no task; its durable record is the proposal ledger.
+  launch has no task; its durable record, and its effect's, is the proposal
+  store (`connector_proposals` and the effect log `connector_proposal_effects`,
+  [Department-SaaS-Connectors.md](Department-SaaS-Connectors.md#approval-proposals)),
+  where each claim and each outcome is a compare-and-swap as `task_operations`
+  dispatch claims are.
 
 - A `wait` operation suspends on a deadline, a wait event, another
   operation of the task (which must already exist, so waits form no cycle), or
