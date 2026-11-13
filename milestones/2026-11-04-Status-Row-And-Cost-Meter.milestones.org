@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1, M2, M3 and M5 are reviewed and landed on agents. M2 still needs its deploy: the proxy host's llm-api-proxy and the hub's server go out together, and the proxy's service token is re-minted with scope llm-usage:write (and account-limits:write as before). M5 rides that deploy: its llm-api-proxy (the first-usage stamp in the remote record) and hub changes go out with M2's pair under the same token; either side alone only loses the spending rate's first-usage time. Operator decisions of 2026-11-11 are in the specs: M4 (context breakdown as an on-demand endpoint, files with line ranges, offline tokenizers) is planned and unblocked, and M11 (per-agent side-call catalogue) follows it. The operator-approved M5 follow-up (M5b: codex resume --last / opencode --continue) is reviewed and landed. M14 (measured status-row gutter, operator request 2026-11-12) is reviewed and landed. Next on nixos-ci-bare-003: M9, then M10; on nixos-ci-bare-004: M4, M11, M6, M7; m1 runs only M8. M10 (leader key, LRK-AREQ2) is unblocked by the operator's decisions of 2026-11-11; its implementer records them in the spec. Operator decisions of 2026-11-12 are in the specs (TPK-AREQ1..5 in TUI-PRD.md, ACCP-AREQ1..3 in Credentials-Management.md, ASTR-AREQ1 in Remote-LLM-Proxy-Account-Selection.md, WPAR-AREQ1..4 in WebUI-PRD.md, SVSB-AREQ7 and API.md): M13 (shared picker and account picker in the TUI) and M12a to M12d (WebUI parity) are for a third driver on home-pc in the order M12-spec, M13, M12; M7's Switch Account button is M7b, which waits for M7 and M13. M12a and M12b start as soon as M3 and M5, and M4, have landed. The Gemma tokenizer ships only after the operator or counsel settles its terms (LRC-AREQ4, tokenizer sources).
+  :next_steps: M1, M2, M3 and M5 are reviewed and landed on agents. M2 still needs its deploy: the proxy host's llm-api-proxy and the hub's server go out together, and the proxy's service token is re-minted with scope llm-usage:write (and account-limits:write as before). M5 rides that deploy: its llm-api-proxy (the first-usage stamp in the remote record) and hub changes go out with M2's pair under the same token; either side alone only loses the spending rate's first-usage time. Operator decisions of 2026-11-11 are in the specs: M4 (context breakdown as an on-demand endpoint, files with line ranges, offline tokenizers) is planned and unblocked, and M11 (per-agent side-call catalogue) follows it. The operator-approved M5 follow-up (M5b: codex resume --last / opencode --continue) is reviewed and landed. M14 (measured status-row gutter, operator request 2026-11-12) is reviewed and landed. On nixos-ci-bare-003, M9 (configurable template and contributed widgets) is reviewed and landed, and M10 is next; M9b (a widget's input command, its session and view, and ah config's check of a contributed name) is blocked on the decisions its issues name; on nixos-ci-bare-004: M4, M11, M6, M7; m1 runs only M8. M10 (leader key, LRK-AREQ2) is unblocked by the operator's decisions of 2026-11-11; its implementer records them in the spec. Operator decisions of 2026-11-12 are in the specs (TPK-AREQ1..5 in TUI-PRD.md, ACCP-AREQ1..3 in Credentials-Management.md, ASTR-AREQ1 in Remote-LLM-Proxy-Account-Selection.md, WPAR-AREQ1..4 in WebUI-PRD.md, SVSB-AREQ7 and API.md): M13 (shared picker and account picker in the TUI) and M12a to M12d (WebUI parity) are for a third driver on home-pc in the order M12-spec, M13, M12; M7's Switch Account button is M7b, which waits for M7 and M13. M12a and M12b start as soon as M3 and M5, and M4, have landed. The Gemma tokenizer ships only after the operator or counsel settles its terms (LRC-AREQ4, tokenizer sources).
   :last_updated: 2026-11-13
   :current_milestone: M4
   :executive_summary: Proposed: clean up the live recorder's status row (snapshot-aware changes segment, no scroll position, true and clickable N% ctx, no switch affordance, agent-matched gutter, a shift-free leader), feed per-request provider usage to the live view in every proxy mode, and add a session cost meter aggregated across resets, a subscription plan-cost oracle, a context breakdown, and an account runway with Switch Account, a shared TUI picker and account picker, and WebUI parity for the cost, context and runway features.
@@ -16,12 +16,12 @@
 
 ** Executor table
 
-   | Host              | Queue, in order              | Why                                                                              |
-   |-------------------+------------------------------+----------------------------------------------------------------------------------|
-   | nixos-ci-bare-003 | M1, M2, M3, M5, M14, M9, M10 | the status row, ledger and template work, in dependency order; M10 last          |
-   | nixos-ci-bare-004 | M4, M11, M6, M7              | breakdown, side-call catalogue, plan cost and runway; alongside M5               |
-   | m1                | M8                           | the macOS terminal check, once m1's main workspace can cut a campaign again      |
-   | home-pc           | M12-spec, M13, M12           | WebUI parity and the shared picker, run by a third driver (operator, 2026-11-12) |
+   | Host              | Queue, in order                   | Why                                                                              |
+   |-------------------+-----------------------------------+----------------------------------------------------------------------------------|
+   | nixos-ci-bare-003 | M1, M2, M3, M5, M14, M9, M10, M9b | the status row, ledger and template work, in dependency order; M9b is blocked    |
+   | nixos-ci-bare-004 | M4, M11, M6, M7                   | breakdown, side-call catalogue, plan cost and runway; alongside M5               |
+   | m1                | M8                                | the macOS terminal check, once m1's main workspace can cut a campaign again      |
+   | home-pc           | M12-spec, M13, M12                | WebUI parity and the shared picker, run by a third driver (operator, 2026-11-12) |
 
    Assigned 2026-11-05 by fleet load: xps-nixos, home-pc, arch, high-mem-server and
    nixos-ci-bare-001/002/004 were full, and m1's `repro branch` failed (its main
@@ -43,6 +43,8 @@
    2026-11-12: M10 (leader key, LRK-AREQ2) is unblocked by the operator's decisions of 2026-11-11 and queued on nixos-ci-bare-003 after M9, the last of that host's status-row work (it depends on M1, which landed there).
 
    2026-11-12: M14 (measured status-row gutter, operator request) added before M9.
+
+   2026-11-13: M9 is reviewed and landed. Its blocked parts are M9b, which nixos-ci-bare-003 takes after M10 once the decisions its issues name are made.
 
    Re-split 2026-11-09 after M2 landed: M4 depends only on M2, so a second queue on
    nixos-ci-bare-004 (idle by fleet load) runs it alongside M3; M6 and M7 follow once
@@ -526,26 +528,70 @@
 
 ** M9: Configurable template and contributed widgets (SVSB-AREQ8, SVSB-AREQ9)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1 M5
    :END:
 
 *** Deliverables
-    - [ ] tui.status-bar.template, the per-view template keys and drop-order (Session-Viewer-Status-Bar.md § Configuration), validated by ah config with origins; a rejected template falls back to the view's default and says so once.
-    - [ ] Every built-in segment is a named widget the row lays out from the template; the relay notice and the leader-mode row stay outside it.
-    - [ ] Plugin Framework slot location session-viewer.status-bar: the manifest's slot location field, slot/upsert, the 4-per-second update cap, sanitizing, unhealthy plugins taking no space, and each declared action (panel popup, input command, link); protocol 1.1 and the v1 baseline re-frozen (Plugin-Framework.md § V1 Contract Freeze).
+    - [X] tui.status-bar.template, the per-view template keys and drop-order (Session-Viewer-Status-Bar.md § Configuration), validated by ah config with origins; a rejected template falls back to the view's default and says so once. (=ah config= checks a contributed name's shape; whether an enabled Extension declares it is M9b.)
+    - [X] Every built-in segment is a named widget the row lays out from the template; the relay notice and the leader-mode row stay outside it.
+    - [X] Plugin Framework slot location session-viewer.status-bar: the manifest's slot location field, slot/upsert, the 4-per-second update cap, sanitizing, unhealthy plugins taking no space, and the panel popup and link actions; protocol 1.1 and the v1 baseline re-frozen (Plugin-Framework.md § V1 Contract Freeze). The input-command action and telling the plugin the viewed session and the view are M9b, which is blocked.
+
+    Notes for the reviewer:
+    - Configuration: =crates/ah-config-types/src/status_bar_template.rs= is the one template grammar; =config-core= reports its faults as layer faults (key, file, widget), so =ah config= prints them; =specs/config.schema.expected.json= is regenerated. The viewer reads the keys from the user file (=ah_tui::settings::status_bar_layout=). A rejected template gives the view's default and the notice =tui.status-bar.<key> rejected: <reason>= in the relay notice's place for 10 seconds, once per rejection.
+    - Layout: =StatusRow::from_template= places the widgets each view supplies; =narrowing_steps= replaces the fixed table, with steps 6 to 12 from the drop order when one is set. Runway and shared are names a template may use; no view supplies them yet. The default templates render the rows they rendered before (no golden changed).
+    - Protocol 1.1: =SlotUpsertParams=, =SlotContribution=, =SlotForm=, =SlotAction= and the schema's =SlotUpsertParams= branch and =contributes.slots=; goldens =slot_upsert=, =slot_upsert_hidden_link=, =hello_slots=; =PROTOCOL_MINOR= 1 in Rust and in the JavaScript host; baseline re-frozen (=BLESS_GOLDENS=1=); the recorded 1.0 schema (=fixtures/v1-baseline/plugin-protocol-1.0.schema.json=, pinned by the 1.0 baseline's SHA-256) shows 1.1 additive through the kit's own checker. The host (=serve.ts=) says =hello= per tenant and relays =slot/upsert= only for a slot the plugin's manifest declares; the server relays both and the host's up/down state on the TUI frame stream; the viewer's =StatusWidgetFeed= reads it in the switchable session and in the replay viewer.
+    - Blocked, and moved to M9b with their issues: the =command= action (a click does nothing), telling the plugin the viewed session and the view, and =ah config= checking that a =<plugin-id>.<widget-id>= belongs to an enabled Extension (the viewer does).
+    - Review (2026-11-13): the 1.1 schema typed =contributes.slots= and required each slot's =id= and =location=, which rejects a 1.0 plugin's =hello= (1.0 left =contributes= free-form) although the compatibility checker called it additive. =SlotContribution= now requires nothing, =protocol_1_1_is_an_additive_minor_of_1_0= checks 1.0-valid slot shapes against the 1.1 schema, and the baseline is re-frozen; the checker's blind spot is =issues/2026-11-13-the-plugin-protocol-compatibility-checker-misses-a-constraint-a-minor-adds-under-a-free-form-property.org=. A widget's text also drops the Unicode bidirectional formatting characters, and a unit test clicks the link and command actions.
+    - The leader key, its default and its caption are unchanged (M10).
+    - Gates (2026-11-13, implementation agent): =just lint-rust= clean; =prek run --files= on every changed file passes; =just test-rust-package= ah-plugin-protocol 82/82, ah-config-types 355/355, config-core 130/130, ah-tui 2562/2579 (the 17 failures are the base's), ah-rest-server 3433/3485 (its 48 distinct failures, the =hosted_boot_pg= and =hosted_rls_boot= suites, =acp_models=, =complete_rest_m19_sdk=, =devcontainer_image_task_launch_live=, =gw_script_action_wait= and =workspace_feed_credentials=, fail the same on the base 4bf2c0635); =js-libs/plugin-host= vitest 136/136.
 
 *** Verification
     - test_name: just test-rust-package ah-tui
+      file: crates/ah-tui/tests/status_row_template.rs
       description: Render tests for custom templates (order, spacer, omitted widgets, unknown name, duplicate name) and for a drop-order override at 80 and 120 columns.
-      status: pending
+      status: passing (2026-11-14, review agent: status_row_template 10/10, and each negative control below rerun and failing as stated; 2026-11-13, implementation agent: status_row_template 10/10; =just test-rust-package ah-tui= 2579 run, 2562 passed, 17 failed, every one of them in the base's failure list (=scratchpad/m14/base-fails.txt=); no golden changed, and =the_default_templates_render_the_rows_they_always_did= pins the default rows)
       vacuity_guard: Asserts the exact rendered rows, including which widget dropped first.
-      negative_control: A template naming an unknown widget renders the default template and reports the name.
+      negative_control: A template naming an unknown widget renders the default template and reports the name. Mutations, each restored with its sha256 checked: no notice on a rejection fails =an_unknown_widget_rejects_the_template_and_names_it= and =a_rejected_template_is_said_once=; a rejected template that renders its own widgets instead of the default fails the same two; ignoring the drop order fails =a_drop_order_override_at_80_and_120_columns=.
     - test_name: plugin conformance kit, slot/upsert golden packets plus an ah-tui test with a real plugin host process running a fixture plugin
+      file: crates/ah-plugin-protocol/tests/slot_upsert.rs, crates/ah-tui/tests/status_row_contributed_widgets.rs
       description: A fixture Extension's widget renders, updates, shortens, drops, and opens its panel from a click.
-      status: pending
+      status: passing (2026-11-14, review agent: =just test-rust-package ah-plugin-protocol= 82/82 after the schema fix, vitest 136/136; the host-down, cap (5 instead of 4) and no-sanitize mutations rerun and failing; restoring the slot contribution's required =id= and =location= fails =protocol_1_1_is_an_additive_minor_of_1_0=; 2026-11-13, implementation agent: =slot_upsert= 4/4 and =just test-rust-package ah-plugin-protocol= 82/82; status_row_contributed_widgets 2/2 against the real =serve.ts= host under =PluginHostSupervisor=, in the switchable session and in the replay viewer; =js-libs/plugin-host= vitest 136/136)
       vacuity_guard: The fixture's forms differ in width so shortening is observable.
-      negative_control: Killing the plugin process makes the widget take no space without disturbing the row.
+      negative_control: Killing the plugin process makes the widget take no space without disturbing the row (asserted equal to the row of the same template without the widget). Mutations, each restored with its sha256 checked: the supervisor not reporting the host down fails it (the widget never leaves the row); a cap of 6 fails the burst assertion; unsanitized forms fail the first render; a widget keeping only its first form fails the shortening assertion. The 1.1 schema is checked additive against the recorded 1.0 schema, and a required field added to it is flagged breaking.
+    - test_name: just test-rust-package config-core, ah-config-types
+      file: crates/config-core/tests/status_bar_template_layer.rs, crates/ah-config-types/src/status_bar_template.rs
+      description: Valid templates, per-view templates and a drop order load; a template naming an unknown widget, naming {spacer} twice or with text outside braces, a drop-order entry naming no widget, and a value of the wrong type are layer faults naming the key and the file (and the widget).
+      status: passing (2026-11-14, review agent: config-core 130/130, ah-config-types 355/355; 2026-11-13, implementation agent: =just test-rust-package= config-core 130/130 and ah-config-types 355/355; =just regen-config-schema= checked in)
+      vacuity_guard: The first test asserts the resolved values of a valid file; each rejected case asserts the fault's key, problem and path.
+      negative_control: The valid case loads with no layer error, so a loader that rejects every template fails it.
+
+** M9b: A contributed widget's input command, its session and view, and ah config's check of its name (SVSB-AREQ8, SVSB-AREQ9)
+   :PROPERTIES:
+   :status: blocked
+   :depends_on: M9
+   :END:
+
+   The parts of Session-Viewer-Status-Bar.md § Configuration and § Contributed widgets that M9 could not build, each waiting for a decision the specs do not make. Its issues say what is needed.
+
+*** Deliverables
+    - [ ] A widget's =command= action runs the plugin's input command. Blocked: =specs/Input-Commands.md= is proposed and nothing implements input commands (=issues/2026-11-13-a-status-row-widgets-command-action-has-no-input-command-to-run.org=).
+    - [ ] The plugin receives the viewed session's id and the view, and its content reaches that viewer. Blocked: no message carries them and the TUI frame stream is per tenant (=issues/2026-11-13-a-contributed-status-row-widget-is-not-told-the-viewed-session-or-the-view.org=).
+    - [ ] =ah config= reports a template naming a =<plugin-id>.<widget-id>= no enabled Extension declares. Blocked: it needs the enabled Extensions' plugin manifests, and whether =ah config= may depend on installed Extension payloads is not decided (=issues/2026-11-13-ah-config-cannot-tell-whether-a-template-names-a-widget-an-enabled-extension-contributes.org=).
+
+*** Verification
+    - test_name: just test-rust-package ah-tui
+      file: crates/ah-tui/tests/status_row_contributed_widgets.rs
+      description: Against the real plugin host with the fixture plugin, a click on a widget whose action is an input command runs it, and two viewers of different sessions each draw the content the plugin sent for their own session and view.
+      status: pending
+      vacuity_guard: The fixture's content names the session id and the view it was sent for, and the test asserts each viewer's exact row.
+      negative_control: A viewer of another session never shows the first session's content.
+    - test_name: just test-rust-package config-core
+      file: crates/config-core/tests/status_bar_template_layer.rs
+      description: A template naming a contributed widget no enabled Extension declares is a layer fault naming the key, the file and the widget; one an enabled Extension declares loads.
+      status: pending
+      vacuity_guard: Both cases use the same dotted name; only the Extension's enablement differs.
+      negative_control: Disabling the Extension turns the valid case into the fault.
 
 ** M10: Leader key (LRK-AREQ2)
    :PROPERTIES:

@@ -265,6 +265,10 @@ pub enum SessionViewerMouseAction {
     /// Click on the cost or the spending-rate segment: open the cost popup
     /// (SVSB-AREQ6, SVSB-AREQ10).
     OpenCostPopup,
+    /// Click on a contributed status row widget with an action (SVSB-AREQ9):
+    /// the index of its name among the template's contributed widgets
+    /// ([`crate::view::status_bar::StatusTemplate::contributed_names`]).
+    ContributedWidget(usize),
 }
 
 /// What the live recorder's native status row shows besides the session
@@ -557,6 +561,13 @@ pub struct SessionViewerViewModel {
     /// configured one ([`Self::status_row_gutter`]).
     status_row_gutter_setting: crate::view::status_bar::GutterSetting,
 
+    /// The status row's configured template and drop order
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ8).
+    status_template: crate::view::status_bar::StatusTemplateState,
+
+    /// The widgets Extensions contribute to the status row (SVSB-AREQ9).
+    contributed_widgets: crate::view_model::contributed_widgets::ContributedWidgets,
+
     /// The live recorder's status-row additions (leader caption, leader-mode
     /// followers, inbox segment); `None` elsewhere.
     pub live_status: Option<LiveStatusRow>,
@@ -759,6 +770,8 @@ impl SessionViewerViewModel {
             fs_snapshot_mode: FsSnapshotMode::default(),
             status_row_inset: crate::view::status_bar::DEFAULT_STATUS_ROW_INSET,
             status_row_gutter_setting: crate::view::status_bar::GutterSetting::Auto,
+            status_template: Default::default(),
+            contributed_widgets: Default::default(),
             live_status: None,
             relay_notice: None,
             moment_notice: None,
@@ -1887,6 +1900,46 @@ impl SessionViewerViewModel {
     /// gutter until one is measured.
     pub fn set_status_row_inset(&mut self, inset: u16) {
         self.status_row_inset = inset;
+    }
+
+    /// Apply the status row's configured layout (`tui.status-bar.template`,
+    /// the native views' templates, `drop-order`; SVSB-AREQ8).
+    /// The announcement of a rejected template survives setting the same
+    /// layout again.
+    pub fn set_status_bar_layout(&mut self, layout: crate::view::status_bar::StatusBarLayout) {
+        if self.status_template.layout() != &layout {
+            self.status_template = crate::view::status_bar::StatusTemplateState::new(layout);
+        }
+    }
+
+    /// The status row's template state.
+    pub fn status_template(&self) -> &crate::view::status_bar::StatusTemplateState {
+        &self.status_template
+    }
+
+    /// The view the native status row is laid out for: the live recorder's
+    /// while it carries the live status, else the post-record viewer's.
+    pub fn status_view(&self) -> crate::view::status_bar::StatusView {
+        if self.live_status.is_some() {
+            crate::view::status_bar::StatusView::NativeLive
+        } else {
+            crate::view::status_bar::StatusView::PostRecord
+        }
+    }
+
+    /// Set the contributed widgets the status row may show (SVSB-AREQ9).
+    pub fn set_contributed_widgets(
+        &mut self,
+        widgets: crate::view_model::contributed_widgets::ContributedWidgets,
+    ) {
+        self.contributed_widgets = widgets;
+    }
+
+    /// The contributed widgets the status row may show.
+    pub fn contributed_widgets(
+        &self,
+    ) -> &crate::view_model::contributed_widgets::ContributedWidgets {
+        &self.contributed_widgets
     }
 
     /// Apply `tui.status-bar.gutter` ([`Self::status_row_gutter`]).
