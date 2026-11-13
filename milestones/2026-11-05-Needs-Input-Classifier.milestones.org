@@ -305,7 +305,7 @@
     - Claude Code writes some records a second time (same =uuid=, no =toolUseResult=); the lab reads each once, as the recorder does.
     Decided (manager, 2026-11-13): bump the agent-harbor dev shell's claude-code from 2.1.300 to 2.1.312, the version the fleet runs, in its own commit with the lock and hash updates it needs, and confirm =nix develop= still builds.
     Next, in this order: that bump; the lab (branch =wip/ni-m5-lab=, b1ce6b640) green on 2.1.312, its ledger replay included; the Claude Code declaration's =sub_agent_report= switched to the task ledger (Live-Upgrades.md, crates/ah-agent-activity/src/declaration.rs) with its version probe; a revert check, a reviewer, and a push to =agents=.
-    The NI-M8 mechanism (each recording pinned to its own agent process; a contended lease joins for Claude Code and degrades without a session map) has been taken to the operator for confirmation (manager, 2026-11-13).
+    The NI-M8 mechanism (each recording pinned to its own agent process; a contended lease joins for Claude Code and degrades without a session map) was confirmed by the operator on 2026-11-13 (AHR-Event-Fusion.md rule 3).
 
 *** Verification
     - test_name: test_ni_m5_real_claude_background_agent_lab
@@ -510,11 +510,11 @@
     - spec: specs/AHR-Event-Fusion.md
       sections: Native Session Ownership Invariant, rule 3 (and rule 4's candidate set)
       summary: Each agent's store declares a session map (Claude Code's live-session registry; Codex's open rollout, Linux; none for the others). A launch-valid session is the child's, another's (never forwarded, never a second session) or unmapped. The first recording of a tuple takes its exclusive lease; a later one of an agent with a session map takes a companion lease beside it instead of losing native ingestion, and follows only its child's sessions; an unmapped session is followed only by a first recording no companion has joined since its launch. An agent without a map keeps the earlier behaviour.
-      approval: operator decision, 2026-11-12 (the mechanism is this session's reading of it, to be confirmed)
+      approval: operator decision, 2026-11-12; the mechanism confirmed by the operator, 2026-11-13 (the session map pins each recording to its agent process; a contended lease joins where the agent's store maps sessions to processes, Claude Code today, and reports unknown otherwise; the leases and the import ledger stay outside the AHR)
     - spec: specs/Session-Activity-States.md
       sections: Where the state is computed and how it travels (Live Upgrades; Every recording runs its own ledger)
       summary: Replaces NI-M4's rejected text. Every Claude Code recording runs its own ledger on its own transcript; which agents the session map covers; where no ledger follows the recording's own transcript, sub_agents and the classes only the ledger reports are unobservable; Claude Code's sub-agent hooks do not stand in for the ledger.
-      approval: operator decision, 2026-11-12 (wording to be confirmed)
+      approval: operator decision, 2026-11-12; confirmed by the operator, 2026-11-13
     - spec: specs/Local-State-Channels.md
       sections: State roots (the native-session leases)
       summary: Channels meet on one lease and see each other's companion leases.

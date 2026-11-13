@@ -850,7 +850,8 @@ waiting_on_operator`); a consumer keys on `state` and falls back to
   declaration covers). Its `sub_agents` class is observable through the
   ledger once the watcher follows the main transcript (T0).
 - **Every recording runs its own ledger, on its own transcript** (operator
-  decision, 2026-11-12). Concurrent recordings of one agent home and
+  decision, 2026-11-12; the mechanism confirmed by the operator on
+  2026-11-13, AHR-Event-Fusion.md rule 3). Concurrent recordings of one agent home and
   workspace (two host-home launches, the concurrent reviewers of
   `ah implement --loop rigid`) each follow the transcripts that the agent's
   session map names for their own agent process, and no other
