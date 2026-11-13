@@ -391,6 +391,10 @@ impl LiveHost {
             &self.page_id,
             &request,
             Instant::now() + timeout + EVAL_RESPONSE_GRACE,
+            // A durable instance's scripts arrive over the host's IPC, which
+            // does not carry the host's requests back to the client, so
+            // `ah.requestHumanAttention` fails at once (HANDOFF_UNAVAILABLE).
+            None,
         )
     }
 

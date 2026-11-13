@@ -34,6 +34,7 @@ pub mod breakage_reports_cmd;
 pub mod browser;
 pub(crate) mod browser_engine;
 pub mod browser_guest;
+pub mod browser_handoff;
 pub(crate) mod browser_host;
 pub(crate) mod browser_profile_lock;
 pub mod browser_profiles;

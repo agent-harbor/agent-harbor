@@ -77,6 +77,7 @@ import vm from 'node:vm';
 import { chromium, type Browser, type BrowserContext, type Frame, type Page } from 'playwright';
 import { type AutomationShell } from './browser-automation/automation-shell';
 import { chooseManagedSessionStore } from './browser-automation/managed-session-store';
+import { RemoteViewServer, type RemoteViewEvent } from './browser-automation/remote-view';
 import { AutomationStdioLink, armShutdownDeadline } from './automation-stdio';
 import {
   launchRealChromiumContext,
@@ -539,6 +540,12 @@ export interface SessionEvalScriptRequest {
     timeoutMs?: number;
     includeBody?: boolean;
     memoryCapBytes?: number;
+    /**
+     * Host-to-CLI requests the calling `ah` answers during this run
+     * (`requestHumanAttention`). A script's `ah.requestHumanAttention`
+     * fails at once with HANDOFF_UNAVAILABLE when the CLI did not list it.
+     */
+    hostRequests?: string[];
   };
 }
 
@@ -587,6 +594,11 @@ type BrowserErrorCode =
   | 'EVAL_ERROR'
   | 'PROFILE_NOT_READY'
   | 'SITE_MODE_REFUSED'
+  | 'HANDOFF_DECLINED'
+  | 'HANDOFF_TIMEOUT'
+  | 'HANDOFF_CANCELLED'
+  | 'HANDOFF_UNAVAILABLE'
+  | 'INVALID_ARGUMENT'
   | 'INTERNAL';
 
 /**
@@ -780,6 +792,12 @@ interface AutomationSession {
   launchedContext?: BrowserContext;
 }
 
+/** The handoffs a script run has open, closed when the run ends. */
+interface RunHandoffs {
+  views: Set<RemoteViewServer>;
+  requestIds: Set<string>;
+}
+
 interface BrowserAutomationInstance {
   id: string;
   profile: string;
@@ -893,6 +911,15 @@ export class AutomationRpcServer {
    * other method, `sessionEvalScript` in particular, sees them.
    */
   private readonly setupBrowsers: SetupBrowserSessions;
+  /**
+   * Requests this host made of the CLI (`requestHumanAttention`), by id,
+   * awaiting the CLI's JSON-RPC response on stdin.
+   */
+  private readonly hostRequests = new Map<
+    string,
+    { resolve: (result: unknown) => void; reject: (error: unknown) => void }
+  >();
+  private hostRequestSeq = 0;
 
   constructor(options: AutomationRpcServerOptions = {}) {
     this.stdio = options.stdio ?? new AutomationStdioLink();
@@ -999,6 +1026,11 @@ export class AutomationRpcServer {
     try {
       // Parse JSON
       const parsed: unknown = JSON.parse(trimmed);
+
+      // The CLI's answer to one of this host's own requests.
+      if (this.settleHostRequest(parsed)) {
+        return;
+      }
 
       // Validate JSON-RPC 2.0 structure
       if (!this.isValidRequest(parsed)) {
@@ -1109,6 +1141,55 @@ export class AutomationRpcServer {
       id,
     };
     this.sendResponse(response);
+  }
+
+  /**
+   * Send the CLI a JSON-RPC request and resolve with its result (or reject
+   * with an Error carrying the CLI's `data.code`). Used for the requests a
+   * running script makes of the CLI (`ah.requestHumanAttention`); the CLI
+   * answers on stdin, which {@link settleHostRequest} routes back here.
+   */
+  private sendHostRequest(id: string, method: string, params: unknown): Promise<unknown> {
+    return new Promise<unknown>((resolve, reject) => {
+      this.hostRequests.set(id, { resolve, reject });
+      this.stdio.writeLine(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
+    });
+  }
+
+  /** Reject every host request still waiting (the run or the link ended). */
+  private rejectHostRequests(ids: Iterable<string>, error: Error): void {
+    for (const id of ids) {
+      const pending = this.hostRequests.get(id);
+      if (pending !== undefined) {
+        this.hostRequests.delete(id);
+        pending.reject(error);
+      }
+    }
+  }
+
+  /**
+   * If `parsed` is a JSON-RPC response to one of {@link sendHostRequest}'s
+   * requests, settle it and return true.
+   */
+  private settleHostRequest(parsed: unknown): boolean {
+    if (typeof parsed !== 'object' || parsed === null) return false;
+    const obj = parsed as Record<string, unknown>;
+    if ('method' in obj || typeof obj.id !== 'string') return false;
+    const pending = this.hostRequests.get(obj.id);
+    if (pending === undefined) return false;
+    this.hostRequests.delete(obj.id);
+    if (obj.error !== undefined && obj.error !== null) {
+      const err = obj.error as { message?: unknown; data?: { code?: unknown; handoff?: unknown } };
+      const error = new Error(
+        typeof err.message === 'string' ? err.message : 'the CLI refused the request',
+      ) as Error & { code?: unknown; handoff?: unknown };
+      error.code = typeof err.data?.code === 'string' ? err.data.code : 'INTERNAL';
+      if (err.data?.handoff !== undefined) error.handoff = err.data.handoff;
+      pending.reject(error);
+    } else {
+      pending.resolve(obj.result);
+    }
+    return true;
   }
 
   /**
@@ -2472,6 +2553,7 @@ export class AutomationRpcServer {
     const timeoutMs = request.options?.timeoutMs ?? 60000;
     const memoryBaselineBytes = process.memoryUsage().rss;
     let scriptWatchdog: ReturnType<typeof setTimeout> | undefined;
+    const runHandoffs: RunHandoffs = { views: new Set(), requestIds: new Set() };
     const pushEvent = (event: Omit<BrowserRunEvent, 'ts_ms'>): void => {
       events.push({ ...event, ts_ms: Date.now() - startedAt });
     };
@@ -2508,8 +2590,15 @@ export class AutomationRpcServer {
         scriptDeadlineMs,
       );
       const runConsole = createRunConsole(pushEvent);
+      const ah = this.createAhGlobal(
+        instance,
+        request.options.hostRequests ?? [],
+        pushEvent,
+        runHandoffs,
+      );
       const context = vm.createContext({
         browser,
+        ah,
         console: runConsole,
         Buffer,
         TextEncoder,
@@ -2544,6 +2633,14 @@ export class AutomationRpcServer {
         error: mapped,
       };
     } finally {
+      // A handoff the script left behind (it timed out or threw while the
+      // person worked) ends with the run: its view closes, and its request
+      // to the CLI is rejected here (the CLI withdraws the inbox request).
+      for (const view of runHandoffs.views) view.stop();
+      this.rejectHostRequests(
+        runHandoffs.requestIds,
+        browserError('HANDOFF_CANCELLED', 'the script run ended'),
+      );
       // Refusals belong to the run that caused them.
       instance.unreportedSiteModeRefusals = [];
       if (scriptWatchdog !== undefined) {
@@ -2593,6 +2690,17 @@ export class AutomationRpcServer {
       MAX_SCRIPT_MEMORY_CAP_BYTES,
     );
 
+    if (
+      options.hostRequests !== undefined &&
+      (!Array.isArray(options.hostRequests) ||
+        !options.hostRequests.every(method => typeof method === 'string'))
+    ) {
+      throw new RpcError(
+        JsonRpcErrorCode.InvalidParams,
+        'options.hostRequests must be an array of strings',
+      );
+    }
+
     return {
       instance_id: instanceId,
       instanceId,
@@ -2602,6 +2710,7 @@ export class AutomationRpcServer {
         timeoutMs: (options.timeoutMs as number | undefined) ?? 60000,
         includeBody: (options.includeBody as boolean | undefined) ?? false,
         memoryCapBytes: (options.memoryCapBytes as number | undefined) ?? 256 * 1024 * 1024,
+        hostRequests: (options.hostRequests as string[] | undefined) ?? [],
       },
     };
   }
@@ -2752,6 +2861,129 @@ export class AutomationRpcServer {
       `,
       true,
     );
+  }
+
+  /**
+   * The `ah` global of a script run: `ah.requestHumanAttention(opts)` hands
+   * the live page to a person and resolves when they are done
+   * (`specs/Browser-Automation/README.md` § "`requestHumanAttention` (host
+   * bridge)"); `ah.reportHandoffOutcome(completed, detail?)` tells Agent
+   * Harbor whether the flow completed after the last handoff.
+   */
+  private createAhGlobal(
+    instance: BrowserAutomationInstance,
+    hostRequests: string[],
+    pushEvent: (event: Omit<BrowserRunEvent, 'ts_ms'>) => void,
+    runHandoffs: RunHandoffs,
+  ): Record<string, unknown> {
+    let lastHandoffId: string | undefined;
+    const requestHumanAttention = async (opts: unknown): Promise<unknown> => {
+      if (!hostRequests.includes('requestHumanAttention')) {
+        throw browserError(
+          'HANDOFF_UNAVAILABLE',
+          'ah.requestHumanAttention needs `ah browser run-script` from this Agent Harbor ' +
+            'version (the calling CLI does not answer handoff requests)',
+        );
+      }
+      if (typeof opts !== 'object' || opts === null || Array.isArray(opts)) {
+        throw browserError(
+          'INVALID_ARGUMENT',
+          'ah.requestHumanAttention(opts): opts must be an object',
+        );
+      }
+      const options = opts as Record<string, unknown>;
+      if (typeof options.title !== 'string' || options.title.trim() === '') {
+        throw browserError(
+          'INVALID_ARGUMENT',
+          'ah.requestHumanAttention(opts): opts.title is required',
+        );
+      }
+      const webContents = instance.window.webContents;
+      if (webContents.isDestroyed()) {
+        throw browserError('PROFILE_NOT_READY', 'the page is gone');
+      }
+      const handoffId = `hra-${randomUUID()}`;
+      const view = new RemoteViewServer({
+        webContents,
+        title: options.title,
+        onEvent: (event: RemoteViewEvent) => {
+          this.sendNotification('handoffEvent', { handoffId, event });
+        },
+      });
+      runHandoffs.views.add(view);
+      let visualHandoffUrl: string;
+      try {
+        visualHandoffUrl = await view.start();
+      } catch (error) {
+        view.stop();
+        runHandoffs.views.delete(view);
+        throw browserError(
+          'HANDOFF_UNAVAILABLE',
+          `could not start the remote view: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      lastHandoffId = handoffId;
+      pushEvent({ type: 'handoff_requested', text: `${String(options.kind)}: ${options.title}` });
+      this.hostRequestSeq += 1;
+      const requestId = `host-${this.hostRequestSeq}`;
+      runHandoffs.requestIds.add(requestId);
+      try {
+        // Only the spec's option names travel; the CLI validates them.
+        const allowed = [
+          'kind',
+          'title',
+          'body',
+          'body_format',
+          'expect_response',
+          'response_schema',
+          'urgency',
+          'expires_in_secs',
+        ];
+        const params: Record<string, unknown> = {};
+        for (const key of allowed) {
+          if (options[key] !== undefined) params[key] = options[key];
+        }
+        const result = (await this.sendHostRequest(requestId, 'requestHumanAttention', {
+          ...params,
+          handoffId,
+          visualHandoffUrl,
+          pageUrl: webContents.getURL(),
+        })) as { response?: unknown } | null;
+        pushEvent({ type: 'handoff_resumed', text: handoffId });
+        return options.expect_response === true ? (result?.response ?? null) : undefined;
+      } catch (error) {
+        const code = (error as { code?: unknown }).code;
+        throw browserError(
+          typeof code === 'string' && code.startsWith('HANDOFF_')
+            ? (code as BrowserErrorCode)
+            : code === 'INVALID_ARGUMENT'
+              ? 'INVALID_ARGUMENT'
+              : 'HANDOFF_UNAVAILABLE',
+          error instanceof Error ? error.message : String(error),
+        );
+      } finally {
+        runHandoffs.requestIds.delete(requestId);
+        view.stop();
+        runHandoffs.views.delete(view);
+      }
+    };
+    const reportHandoffOutcome = (completed: unknown, detail?: unknown): void => {
+      if (typeof completed !== 'boolean') {
+        throw browserError(
+          'INVALID_ARGUMENT',
+          'ah.reportHandoffOutcome(completed): completed must be a boolean',
+        );
+      }
+      if (lastHandoffId === undefined) {
+        throw browserError('INVALID_ARGUMENT', 'ah.reportHandoffOutcome: no handoff in this run');
+      }
+      this.sendNotification('handoffOutcome', {
+        handoffId: lastHandoffId,
+        completed,
+        detail: typeof detail === 'string' ? detail.slice(0, 500) : undefined,
+      });
+    };
+    return Object.freeze({ requestHumanAttention, reportHandoffOutcome });
   }
 
   private createBrowserGlobal(
@@ -4827,6 +5059,11 @@ function mapBrowserError(error: unknown): {
       code === 'SELECTOR_NOT_FOUND' ||
       code === 'EVAL_ERROR' ||
       code === 'PROFILE_NOT_READY' ||
+      code === 'HANDOFF_DECLINED' ||
+      code === 'HANDOFF_TIMEOUT' ||
+      code === 'HANDOFF_CANCELLED' ||
+      code === 'HANDOFF_UNAVAILABLE' ||
+      code === 'INVALID_ARGUMENT' ||
       code === 'INTERNAL'
     ) {
       return {

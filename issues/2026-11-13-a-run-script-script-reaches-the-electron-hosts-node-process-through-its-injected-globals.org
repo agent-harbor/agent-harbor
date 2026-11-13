@@ -1,0 +1,71 @@
+#+TITLE: A `run-script` script reaches the Electron host's Node.js process through its injected globals, so it can answer its own human handoff
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ 2874925a7
+  :area: electron-app/src/main/automation-rpc.ts (sessionEvalScript, vm.createContext), specs/Browser-Automation/Browser-Command.md
+  :END:
+
+* Observed
+
+  =sessionEvalScript= runs the agent's script with =node:vm= in a context that
+  holds host-realm objects (=Buffer=, =TextEncoder=, the =browser= and =ah=
+  globals, =console=). Every host function's =constructor= is the host realm's
+  =Function=, so a script gets the host =process= in one expression:
+
+  #+begin_example
+  $ node -e "const vm=require('vm');
+      const ctx=vm.createContext({Buffer, ah:Object.freeze({f:async()=>1})});
+      console.log(
+        vm.runInContext('typeof Buffer.constructor(\"return process\")().getBuiltinModule', ctx),
+        vm.runInContext('typeof ah.f.constructor(\"return process\")()', ctx))"
+  function object
+  #+end_example
+
+  With =process.getBuiltinModule('fs')= (or =child_process=) the script can do
+  anything the Electron host process can: read the local daemon's database,
+  read every profile, spawn processes.
+
+  Since AQ6 (=ah.requestHumanAttention=, BRW-AREQ2) this also means the
+  script can answer its own handoff: read the handoff request's
+  =payload.extras.visual_handoff_url= from the notification store and send
+  ={"type":"done"}= to the remote view, or record a response on the request,
+  and the handoff is then measured as if a person had finished it.
+
+* Expected
+
+  Browser-Command.md § "Sandboxing and safety": "The user script does *not*
+  get direct Node.js access; it cannot =require('fs')=, spawn processes, or
+  escape to the host. Side effects flow only through the =browser.*= methods."
+  BRW-AREQ2 measures the *person's* time; an answer the script itself gives
+  must not count as the person's.
+
+* Evidence
+
+  The command above (Node 22, as in the dev environment), and
+  =vm.createContext({ browser, ah, console: runConsole, Buffer, TextEncoder, ... })=
+  in =AutomationRpcServer.sessionEvalScript=. Node documents that =node:vm= is
+  not a security mechanism: https://nodejs.org/api/vm.html ("The node:vm
+  module is not a security mechanism. Do not use it to run untrusted code.").
+
+* Suggested direction
+
+  Run scripts in a real isolation boundary and pass only structured-cloneable
+  values across it: a separate V8 isolate (=isolated-vm=), or a sandboxed
+  utility process / renderer with =contextIsolation= and no Node integration,
+  with the =browser= and =ah= calls marshalled over a message channel. The
+  trade-off is per-call latency and a larger host. Until then the spec should
+  not claim the script cannot escape.
+
+  Separately from the script, an agent that runs as the same OS user with a
+  shell can also read the store and answer the request; telling the person's
+  answer from such an agent's needs an operator credential on the answer
+  (the daemon's authenticated =/respond=, a per-person secret the view
+  requires), which the local single-user daemon does not have today.
+
+* Related
+
+  - specs/Browser-Automation/Browser-Command.md § "Handing the page to a person"
+  - milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org AQ6

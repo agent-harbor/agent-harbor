@@ -989,7 +989,7 @@
    API.
 
 *** Deliverables
-    - [ ] =ah.requestHumanAttention(opts)= JS API in the Electron host — *deferred* until M2/M3 land the Electron host; the Rust bridge is the source-of-truth the JS port will wrap.
+    - [X] =ah.requestHumanAttention(opts)= JS API in the Electron host — landed 2026-11-13 by AQ6 of =milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org=: the =ah= global of =run-script= (=electron-app/src/main/automation-rpc.ts=), a CDP-screencast remote view (=electron-app/src/main/browser-automation/remote-view.ts=), a host-to-CLI =requestHumanAttention= JSON-RPC request answered by =crates/ah-cli/src/browser_handoff.rs=, which publishes through =request_human_attention_via_store= into the local daemon's notification store and waits there; the instance's idle reaper is paused through =Registry::pause_idle= (=ah-automation-sessions=).
     - [X] Host-side bridge: publishes Notification with =NotificationSource::Automation= and kind in {AutomationTwoFactor, AutomationCaptcha, AutomationLoginExpired, AutomationAttention} — landed in =ah_notification_routing::request_attention::request_human_attention=. =AttentionKind::{TwoFactor,Captcha,LoginExpired}= map 1:1; =Attention,AccountFlagged,TosPrompt= collapse onto =AutomationAttention= with the original discriminator preserved in =payload.extras.attention_kind=.
     - [X] CDP screencast URL embedded in the Notification's =payload.extras.visual_handoff_url= — populated from =RequestHumanAttentionOpts::visual_handoff_url=; omitted from extras when =None=.
     - [X] Session idle-TTL paused while awaiting response; resumes on resolve/reject — landed via the =SessionTtlGuard= trait + an RAII =TtlPauseGuard= that resumes on every exit path (Drop fires on success, timeout, and panic). Wiring against the =ah-automation-sessions= =Session::pause_idle_reaper()= / =Session::resume_idle_reaper()= API is deferred until AH-Browser M1 materialises the session crate; the bridge no-ops the TTL hook when the guard argument is =None= so M1 wiring is a one-line =impl SessionTtlGuard for Arc<Session>=.
@@ -1019,8 +1019,9 @@
       status: passing
 
     - test_name: e2e_login_handoff_via_cdp_screencast
-      description: Cookies cleared, script navigates to a login page, calls requestHumanAttention(kind=login_expired); harness opens the screencast URL, types creds, script resumes and observes logged-in state. *Deferred until the Electron host + CDP screencast infrastructure land in M2/M3*; the Rust bridge that the JS port will wrap is exercised by the unit + integration tests above.
-      status: pending
+      file: crates/ah-cli/tests/browser_handoff.rs
+      description: Cookies cleared, script navigates to a login page, calls requestHumanAttention(kind=login_expired); harness opens the screencast URL, types creds, script resumes and observes logged-in state. Drives the real =ah browser run-script= and Electron host against a loopback fixture login site; the person finds the request in the notification store, loads the control page, receives screencast frames and clicks/types through the view's WebSocket, then presses Done.
+      status: passing 2026-11-13; just test-rust-package-focused ah-cli -E 'binary(browser_handoff)': 3 passed, 0 failed
 
 ** M12: Durable instances, headed windows, and the sign-in handoff
    :PROPERTIES:

@@ -164,7 +164,15 @@ ah browser instance info     <ID|NAME> [--json]
 ah browser instance attach   <ID|NAME>
 ah browser instance shell    <ID|NAME>
 ah browser instance kill     <ID|NAME>... | --all
+
+ah browser handoffs list     [--site HOST] [--since TIME] [--limit N] [--json]
+ah browser handoffs export   [--format json|csv] [--site HOST] [--since TIME]
+                             [--limit N] [--output FILE]
 ```
+
+`handoffs` reads the measurements of past handoffs back (see
+[Handing the page to a person](#handing-the-page-to-a-person)); it drives no
+instance.
 
 Either `--profile` or `--instance` must resolve to a profile binding; `--service` is treated as a `--profile` shortcut for resolution. The CLI errors out before spawning Electron when neither is available.
 
@@ -403,6 +411,116 @@ Error semantics:
 
 - All `browser.*` methods reject with `Error` whose `code` field is one of `TIMEOUT`, `NAVIGATION_FAILED`, `SELECTOR_NOT_FOUND`, `EVAL_ERROR`, `PROFILE_NOT_READY`, `SITE_MODE_REFUSED`, `INTERNAL`. The original Playwright error message is preserved on `.cause`. `SITE_MODE_REFUSED` (see [Site modes](#site-modes)) also carries `.refusal`: `{ url, method, mode, site, host }`.
 - Page-level events that are useful for debugging — `console`, `pageerror`, `dialog`, `permissionrequest` — are tee'd into the run's manifest under `events[]` regardless of whether the script subscribes to them.
+
+### The injected `ah` global: handing the page to a person
+
+Beside `browser`, a `run-script` script gets an `ah` global with the
+host-bridge calls of
+[README § `requestHumanAttention` (host bridge)](README.md#requesthumanattention-host-bridge):
+
+```ts
+declare const ah: {
+  /**
+   * Hand the live page to a person (captcha, login wall, bot check, 2FA…)
+   * and wait until they are done. Resolves with their response payload when
+   * `opts.expect_response` is true, else with `undefined`.
+   */
+  requestHumanAttention(opts: RequestHumanAttentionOptions): Promise<ResponsePayload | undefined>;
+
+  /**
+   * Tell Agent Harbor whether the flow completed after the run's latest
+   * handoff (`completed`), with an optional short note.
+   */
+  reportHandoffOutcome(completed: boolean, detail?: string): void;
+};
+```
+
+`requestHumanAttention` rejects with an `Error` whose `code` is
+`HANDOFF_DECLINED` (the person declined), `HANDOFF_TIMEOUT`
+(`expires_in_secs` passed with nobody finishing), `HANDOFF_CANCELLED` (the
+request was withdrawn), `HANDOFF_UNAVAILABLE` (no inbox to raise it in, or
+the calling `ah` does not answer handoff requests) or `INVALID_ARGUMENT`.
+The script keeps its page through the wait, so after a resolve or a
+rejection it carries on with the same page. `--timeout` bounds the whole run,
+the person's turn included: give a script that may hand off a timeout long
+enough for a person.
+
+### Handing the page to a person
+
+How BRW-AREQ2 is met. When a script calls `ah.requestHumanAttention(opts)`:
+
+1. The Electron host starts the page's **remote view**: a control page on a
+   loopback port, behind a random 256-bit token, that streams the page through
+   CDP screencast and relays the person's clicks and typing back into it
+   ([README § User Intervention — Remote Display](README.md#user-intervention--remote-display)).
+2. The host asks the `ah browser` process (a JSON-RPC request over its stdio
+   link, `requestHumanAttention`) to raise the request. `ah browser`
+   publishes a notification through
+   [Notification Routing](../Notification-Routing.md) into the local daemon's
+   notification store (`AH_DAEMON_DB_PATH`, else the daemon's default
+   database): kind `AutomationCaptcha`, `AutomationTwoFactor`,
+   `AutomationLoginExpired` or `AutomationAttention`, addressed to the
+   `operator` role of the organization (`AH_TENANT_ID`, else the default),
+   with the view's URL in `payload.extras.visual_handoff_url`. It pauses the
+   instance's idle reaper ([Automation-Session-Lifecycle § Pausing the reaper](../Automation-Session-Lifecycle.md#pausing-the-reaper)).
+3. The person opens the request, drives the page in the view, and says they
+   are done (or decline) with the view's **Done** / **Decline** buttons, or by
+   answering the request (`POST /api/v1/notifications/{id}/respond`: a
+   `selection` of `decline` or a `boolean` `false` declines; any other
+   answer is done). Both end in the same recorded response.
+4. `ah browser` sees the response in the store, answers the host, the
+   view closes and the script's promise settles. If the run ends first
+   (timeout, error, killed), the request is withdrawn (`retracted`).
+
+**Measurements.** Each handoff's measurements live in the request itself,
+`payload.extras.handoff`, written when the request is raised and updated as
+the person takes over, finishes, and as the run ends:
+
+| Field                                                         | Meaning                                                                                                                                                                           |
+| ------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `site`, `page_url`                                            | Host of the page, and its origin and path (no query, fragment or credentials)                                                                                                     |
+| `kind`, `title`, `profile`, `instance_id`, `agent_session_id` | What was asked, of which profile and instance, from which agent session (`AH_SESSION_ID`)                                                                                         |
+| `challenge_raised_at`                                         | The script called `requestHumanAttention`                                                                                                                                         |
+| `taken_over_at`, `takeover_via`                               | The person first attached to or used the remote view (`remote_view`), or answered without opening it (`response`)                                                                 |
+| `finished_at`                                                 | The person's answer was recorded (or the handoff timed out or was withdrawn)                                                                                                      |
+| `outcome`                                                     | `pending`, `done`, `declined`, `timeout`, `cancelled`, `failed`                                                                                                                   |
+| `challenge_to_takeover_secs`, `person_secs`, `person_minutes` | Raised → taken over; taken over → finished                                                                                                                                        |
+| `completed`, `completion_source`, `completion_detail`         | Whether the flow completed after the handoff: as the script reported it (`ah.reportHandoffOutcome`, `script`), else from the run (`run`: done and the run ended without an error) |
+
+A handoff the person did not finish (`declined`, `timeout`, `cancelled`,
+`failed`) is never `completed` unless the script reports otherwise. The run's
+JSON envelope carries each record in `events[]` as `{ "type": "handoff", … }`.
+`ah browser handoffs list` prints them, newest first;
+`ah browser handoffs export --format json` writes
+`{ exported_at, sites: [{ site, handoffs, completed, mean_challenge_to_takeover_secs, person_minutes_total }], handoffs: [...] }`,
+and `--format csv` one RFC 4180 row per handoff.
+
+**Who can answer.** The remote view's server binds `127.0.0.1` only, accepts
+a request only when its `Host` header names that address and port (a page
+that rebinds its own name to loopback is refused), and serves only paths
+carrying the token; its WebSocket refuses a foreign `Origin`. The script is
+given neither the view's URL nor its token. The answer is still not
+authenticated as the person's: anything that can read the daemon's
+notification store or reach its `/respond` as the same OS user — an agent
+with a shell, or a script that escapes its `node:vm` context
+(`issues/2026-11-13-a-run-script-script-reaches-the-electron-hosts-node-process-through-its-injected-globals.org`)
+— can answer the request or press Done in the view, and the measurements
+then count it as the person's. The view's URL (with its token) is kept in the
+request's `payload.extras.visual_handoff_url`; it is dead once the handoff
+ends, as the server stops with it.
+
+**Not yet.** The view cannot be reached from another machine (it is
+loopback-only; the daemon's proxy does not carry it). The WebUI inbox card
+does not show the measurements (they are in the request's
+`payload.extras.handoff`, which no WebUI view renders). A handoff request
+is a Notification Routing notification, not a session inbox item, so `ah inbox
+list` does not show it; on the command line only `ah browser handoffs list`
+does.
+A script sent to a durable instance
+([The durable host and its page](#the-durable-host-and-its-page)) cannot hand
+off yet: the host's IPC does not carry the Electron host's requests back to
+the calling `ah`, so `ah.requestHumanAttention` rejects at once with
+`HANDOFF_UNAVAILABLE`. Handoffs work in per-command runs.
 
 ### Profile resolution semantics
 
