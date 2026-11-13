@@ -297,13 +297,12 @@ the premise of an in-flight worker session, the Manager can halt the task or rew
 the session to a clean checkpoint (`ah session rewind`) and inject the updated
 context rather than letting the worker continue on a dead branch.
 
-### FM-AREQ32: The proxy holds a Manager session's journal feed and forwards only its forks' real turns
-
-Operator requirement (2026-11-13), verbatim: "the novelty of this task is about the
-selective forwarding to the upstream provider while the proxy takes control of the
-journal processing session", and "there should be no difference between using a local
-instance of the LLM proxy and a remote one. The difference is only about where the
-connection goes to."
+\1 Refined the same day: "all the proxy has to do is launch a
+monitor following the journal changes and to react. This will result in the
+third-party agent processing the added journal entries and asking the proxy to
+act/think on them. The proxy then just have to stay put producing no action, so
+the resulting session contains only the journal and other notification events,
+ready to be forked at any time.\"
 
 Stated as an outcome: a running Manager baseline session is fed Manager Journal entries
 as turns that the LLM API proxy answers itself with fixed replies, so the baseline's
@@ -2102,13 +2101,15 @@ This is the operator's proposal. A **real agent instance stays running as the
 baseline**, and its LLM requests go through Agent Harbor's
 [LLM API Proxy](Active-Proxy.md).
 
-- **Feeding the journal.** When a journal entry arrives, the baseline is given
-  it as a turn, and **the proxy answers that turn itself** with a fixed
-  scripted reply, as a scenario file does. The request never reaches the
-  provider. The baseline's in-memory conversation is thus **crafted** to be
-  exactly the seed, then the journal entries with their fixed replies. No
-  model reasoning or tool use ever enters the baseline, and feeding costs no
-  tokens.
+- **Feeding the journal.** The proxy starts `ah agent monitor` on the journal
+  in the baseline session. A new entry reaches the agent as a monitor
+  notification, the agent asks the model to act on it, and **the proxy answers
+  that request itself with a fixed reply that takes no action**, without
+  calling the provider. The baseline's in-memory conversation is thus only the
+  journal, the notification events and fixed replies. No model reasoning or
+  tool use ever enters it, and feeding costs no tokens. An agent without a
+  stream tool for `ah agent monitor` is fed each entry as a prompt instead
+  ([Active Proxy → Journal-feed turns](Active-Proxy.md#journal-feed-turns-manager-option-e)).
 - **Forking.** For an event, the running baseline is asked to fork **in
   process**: ACP `session/fork`, the app-server's `thread/fork`, or agy's
   `ForkConversation`. The fork is copied from memory and skips the agent's

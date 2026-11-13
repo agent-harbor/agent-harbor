@@ -1186,14 +1186,28 @@ forwards, all carry that prefix. The stage is part of the proxy in every mode,
 local or remote, which differ only in where a forwarded request goes
 ([Unified-Capture-Path.md, UCP-AREQ1](Unified-Capture-Path.md#ucp-areq1-local-and-remote-mode-capture-an-agents-provider-traffic-the-same-way)).
 
-- **What is answered.** A request whose **last** user message begins with the
-  feed marker of a session the server has made a Manager baseline. Earlier feed
-  messages are in every later request, including every fork's, so the marker is
-  read from the last user message only, and a request whose last item is a tool
-  result or a fork's question is forwarded.
-- **The reply** is fixed bytes per wire format: plain assistant text, no tool
-  use, no thinking. It is recorded in the synthesized-turn ledger like the
-  monitor bootstrap, with `origin: agent_harbor_synthesized`.
+- **How entries arrive (operator design, 2026-11-13).** The proxy starts
+  `ah agent monitor` in the baseline session on the Manager Journal, as the
+  first-response monitor bootstrap starts it in any session
+  ([Agent-Notification-Channel.md](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)).
+  Each new journal entry reaches the agent as a monitor notification, and the
+  agent sends a request to act on it. No one prompts the baseline.
+- **What is answered.** Every request of the **baseline session** whose last
+  item is a monitor notification. The proxy tells the baseline from its forks
+  by session identity (Claude Code's `X-Claude-Code-Session-Id`), not by
+  content: a fork carries the baseline's notifications in its history, and
+  whatever a fork sends is forwarded.
+- **The reply takes no action.** It is fixed bytes per wire format: a minimal
+  assistant text, no tool use and no thinking. It is not empty, because some
+  agents reject an empty model response. It is recorded in the
+  synthesized-turn ledger like the monitor bootstrap, with
+  `origin: agent_harbor_synthesized`. The baseline's history is therefore the
+  journal, the notification events and these fixed replies.
+- **Agents.** This needs an agent that runs `ah agent monitor` as a stream
+  tool, which today is Claude Code (`Monitor`, 2.1.140–2.1.300). For an agent
+  without one, the server delivers each entry as a prompt carrying a feed
+  marker, read from the last user message only, and the proxy answers it in the
+  same way.
 - **Unlike the bootstrap, a feed turn is not folded out of later requests.**
   The fork's requests must reach the provider carrying the fed entries and
   their fixed replies, so the provider sees an assistant turn the model did not
