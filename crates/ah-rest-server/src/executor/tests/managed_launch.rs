@@ -1,5 +1,8 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
+// Most tests here are Linux-only (they read a launched process's identity from
+// /proc); the imports and helpers they share are unused on the other platforms.
+#![cfg_attr(not(target_os = "linux"), allow(unused_imports, dead_code))]
 
 //! Agent Session Supervision M1: the REST executor's first launch persists the
 //! redacted launch capsule through the ledger's write-ahead start fence before

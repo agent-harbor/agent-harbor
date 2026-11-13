@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 
 use ah_domain_types::AgentSoftware;
 use ah_recovery_capability::{Backend, registry};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use sha2::{Digest, Sha256};
 
 pub use ah_local_db::redact_launch_arguments;
@@ -97,6 +97,9 @@ pub fn local_process_identity(
     pid: u32,
     runner_manifest_id: &str,
 ) -> Result<ah_local_db::ExecutionIdentity> {
+    // Imported here: only this Linux-only function uses it, so a file-level
+    // import is unused (and denied) on macOS and Windows.
+    use anyhow::Context as _;
     let signed = i32::try_from(pid).context("process id does not fit a pid_t")?;
     let stat = ah_proc_contain::walk::read_stat(signed)
         .with_context(|| format!("cannot read the start time of launched process {pid}"))?;
