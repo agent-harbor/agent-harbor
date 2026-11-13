@@ -198,6 +198,19 @@ impl Fixture {
                 "RUST_LOG",
                 Some("ah_cli=debug,ah_tui=debug,ah_server=debug".into()),
             ),
+            // The cells below read what the agent drew in its pane, and a
+            // shim's diagnostics go to the standard error of the process it is
+            // loaded in -- the agent's, which is the pane. The suite turns
+            // every loaded interpose shim verbose so failures capture full
+            // traces (`scripts/run-test-suite.sh`: `STACKABLE_HOOKS_LOG=1`,
+            // `AGENTHARBORFS_INTERPOSE_LOG=1`, "only read at runtime by loaded
+            // shims"), and twenty lines of `[stackable-hooks] resolved write`
+            // scrolled `AREQ3-TOP-LEFT` off the top of the pane the assertion
+            // compares. Silenced for this fixture as
+            // `live_anti_halting_record.rs` silences it for its byte-for-byte
+            // command comparison.
+            ("STACKABLE_HOOKS_LOG", Some("0".into())),
+            ("AGENTHARBORFS_INTERPOSE_LOG", Some("0".into())),
             ("XDG_RUNTIME_DIR", set(&self.runtime)),
             // Workspaces the daemon prepares for this fixture's sessions (a
             // delivered prompt's resume workspace among them) stay in it.
