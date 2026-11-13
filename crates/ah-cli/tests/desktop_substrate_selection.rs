@@ -36,6 +36,7 @@
 #![cfg(unix)]
 #![allow(clippy::disallowed_methods)] // test diagnostics go to the console
 
+use ah_process_output::ReliableOutput;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -98,7 +99,7 @@ impl Env {
     }
 
     fn run(&mut self, label: &str, mut cmd: Command) -> Output {
-        let output = cmd.output().expect("spawn ah");
+        let output = cmd.reliable_output().expect("spawn ah");
         let _ = writeln!(
             self.log,
             "== {label}: {cmd:?}\nstatus={}\n-- stdout --\n{}\n-- stderr --\n{}",

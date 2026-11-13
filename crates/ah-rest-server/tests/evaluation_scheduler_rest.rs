@@ -41,6 +41,7 @@ use ah_rest_api_contract::{
 use ah_rest_server::cache_warmth::ManualWarmthClock;
 use ah_rest_server::config::ServerConfig;
 use ah_rest_server::evaluation_scheduler::{EvaluationHolds, ManagerEvaluationSetup};
+use ah_rest_server::inbox_claims::InboxClaims;
 use ah_rest_server::models::SessionStore as _;
 use ah_rest_server::test_harness::test_controller::{InjectedFrame, TestTaskController};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -140,11 +141,24 @@ impl Fixture {
         database: Option<Arc<ah_local_db::Database>>,
         now: Option<DateTime<Utc>>,
     ) -> Self {
+        Self::start_configured(manager, llm, database, now, InboxClaims::default()).await
+    }
+
+    /// [`Self::start_over`], with the server's claims `claims`
+    /// (`manager.claim-lifetime`).
+    async fn start_configured(
+        manager: Arc<dyn ah_manager_agent::decision::ManagerLlm>,
+        llm: Arc<ScriptedManagerLlm>,
+        database: Option<Arc<ah_local_db::Database>>,
+        now: Option<DateTime<Utc>>,
+        claims: InboxClaims,
+    ) -> Self {
         let setup = ManagerEvaluationSetup::new(manager);
         let holds = setup.holds.clone();
         let config = ServerConfig {
             bind_addr: "127.0.0.1:0".parse().expect("valid REST bind addr"),
             api_key: None,
+            inbox_claims: claims,
             ..ServerConfig::default()
         };
         config.manager_evaluation.install(setup);
@@ -1172,4 +1186,202 @@ async fn e2e_a_heartbeat_while_the_manager_decides_stops_the_delivery() {
         1,
         "decided once the operator looked away: {delivered:?}"
     );
+}
+
+/// The scheduler waits for the Manager's reply for exactly the claim
+/// lifetime, `manager.claim-lifetime`, measured on the server's clock like
+/// the claim itself. At expiry it cancels the evaluation and retries the
+/// item a minute later, as an evaluation that did not decide (operator
+/// decision, 2026-11-12). The Manager is a `GatedLlm` whose gate stays shut
+/// until the retry: a Manager that stalls.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_a_manager_that_does_not_reply_within_the_claim_lifetime_is_cancelled() {
+    let mut log = TestLog::new("claim-lifetime");
+    let decision = format!(r#"{{"action":"continue","message":"{CONTINUE}"}}"#);
+    let scripted =
+        Arc::new(ScriptedManagerLlm::new().with(ManagerSituation::HeartbeatDecision, decision));
+    let llm = Arc::new(GatedLlm {
+        inner: scripted.clone(),
+        asked: tokio::sync::Semaphore::new(0),
+        gate: tokio::sync::Semaphore::new(0),
+    });
+    let fixture = Fixture::start_configured(
+        llm.clone(),
+        scripted,
+        None,
+        None,
+        InboxClaims::with_lifetime(Duration::from_secs(5 * 60)),
+    )
+    .await;
+    let (session_id, item) = fixture.ended_turn().await;
+
+    fixture.at(ChronoDuration::minutes(54));
+    tokio::time::timeout(DUE, llm.asked.acquire())
+        .await
+        .expect("the Manager is asked at the acting point")
+        .expect("open")
+        .forget();
+    // Within the lifetime the scheduler still waits, holding its claim.
+    fixture.at(ChronoDuration::minutes(59) - ChronoDuration::seconds(1));
+    let (status, body) = fixture.claim(&item, "another-manager").await;
+    assert_eq!(status, 409, "the evaluation still holds its claim: {body}");
+
+    // At the lifetime the stalled evaluation is cancelled and delivers
+    // nothing. It did not decide, so it is retried a minute later, and not
+    // before.
+    fixture.at(ChronoDuration::minutes(59));
+    tokio::time::sleep(QUIET).await;
+    fixture.at(ChronoDuration::minutes(59) + ChronoDuration::seconds(30));
+    let early = tokio::time::timeout(QUIET, llm.asked.acquire()).await;
+    assert!(early.is_err(), "no retry before a minute has passed");
+    let delivered = fixture.delivered_within(&session_id, QUIET, &mut log).await;
+    assert!(
+        delivered.is_empty(),
+        "a cancelled evaluation delivers nothing: {delivered:?}"
+    );
+
+    // The retry asks again, and this time the Manager replies.
+    llm.gate.add_permits(1);
+    fixture.at(ChronoDuration::minutes(60) + ChronoDuration::seconds(1));
+    tokio::time::timeout(DUE, llm.asked.acquire())
+        .await
+        .expect("the Manager is asked again a minute later")
+        .expect("open")
+        .forget();
+    let delivered = fixture.delivered_within(&session_id, DUE, &mut log).await;
+    assert_eq!(delivered.len(), 1, "the retry delivers: {delivered:?}");
+}
+
+/// `GET /api/v1/manager/status` of a real server started with `config`.
+async fn manager_status(config: ServerConfig) -> serde_json::Value {
+    let harness = RestHarness::start_with_config(Arc::new(TestTaskController::new()), config).await;
+    reqwest::Client::new()
+        .get(format!("{}/api/v1/manager/status", harness.rest_url))
+        .send()
+        .await
+        .expect("GET /api/v1/manager/status")
+        .json()
+        .await
+        .expect("JSON")
+}
+
+fn config_resolving(
+    manager_agent: Result<
+        ah_core::agent_selection::ManagerAgentChoice,
+        ah_rest_server::evaluation_scheduler::ManagerAgentUnresolved,
+    >,
+) -> ServerConfig {
+    ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("valid REST bind addr"),
+        api_key: None,
+        manager_agent: Some(manager_agent),
+        ..ServerConfig::default()
+    }
+}
+
+/// With no Manager, the status says the scheduler does not run and why, as
+/// the server's configuration resolved `manager.agent`: no agent, one
+/// `--agent` does not accept or a configuration that cannot be read, an
+/// agent whose CLI is not installed, or an agent the server starts no
+/// session for.
+///
+/// @tag inbox-prioritization
+/// @spec specs/REST-Service/API.md#manager-status
+#[tokio::test]
+async fn e2e_manager_status_says_why_evaluation_does_not_run() {
+    use ah_core::agent_selection::{ManagerAgentChoice, NoManagerAgent, NoSessionAgent};
+    use ah_domain_types::AgentSoftware;
+    use ah_rest_server::evaluation_scheduler::ManagerAgentUnresolved;
+
+    let cases = [
+        (
+            Err(ManagerAgentUnresolved::NoAgent(
+                NoManagerAgent::NoDefaultAgent(NoSessionAgent::NotConfigured {
+                    available: Vec::new(),
+                }),
+            )),
+            "no_manager_agent",
+            None,
+            "`manager.agent` is not set",
+        ),
+        (
+            Err(ManagerAgentUnresolved::NoAgent(NoManagerAgent::Invalid(
+                NoSessionAgent::Unknown {
+                    value: "cladue".to_string(),
+                },
+            ))),
+            "manager_agent_invalid",
+            None,
+            "cladue",
+        ),
+        (
+            Err(ManagerAgentUnresolved::Unreadable(
+                "invalid [manager] agent in the user configuration layer".to_string(),
+            )),
+            "manager_agent_invalid",
+            None,
+            "invalid [manager] agent",
+        ),
+        (
+            Err(ManagerAgentUnresolved::NoAgent(
+                NoManagerAgent::NotInstalled {
+                    agent: AgentSoftware::Codex,
+                },
+            )),
+            "manager_agent_not_installed",
+            Some("codex"),
+            "not installed on this host",
+        ),
+        (
+            Ok(ManagerAgentChoice {
+                agent: AgentSoftware::Claude,
+                model: None,
+            }),
+            "manager_session_unavailable",
+            Some("claude"),
+            "does not start a Manager session",
+        ),
+    ];
+    for (resolved, code, agent, says) in cases {
+        let status = manager_status(config_resolving(resolved)).await;
+        let evaluation = &status["evaluation"];
+        assert_eq!(evaluation["running"], false, "{code}: {status}");
+        let reason = &evaluation["reason"];
+        assert_eq!(reason["code"], code, "{status}");
+        assert_eq!(reason["agent"].as_str(), agent, "{code}: {status}");
+        let message = reason["message"].as_str().expect("message");
+        assert!(message.contains(says), "{code}: {message}");
+        assert!(
+            message.ends_with("no item is evaluated"),
+            "{code}: {message}"
+        );
+    }
+}
+
+/// With a Manager installed the scheduler runs and the status gives no
+/// reason, whatever the configuration resolved: the twin of
+/// [`e2e_manager_status_says_why_evaluation_does_not_run`] with the Manager
+/// installed.
+///
+/// @tag inbox-prioritization
+/// @spec specs/REST-Service/API.md#manager-status
+#[tokio::test]
+async fn e2e_manager_status_reports_a_running_scheduler() {
+    use ah_core::agent_selection::NoManagerAgent;
+    use ah_domain_types::AgentSoftware;
+    use ah_rest_server::evaluation_scheduler::ManagerAgentUnresolved;
+
+    let config = config_resolving(Err(ManagerAgentUnresolved::NoAgent(
+        NoManagerAgent::NotInstalled {
+            agent: AgentSoftware::Codex,
+        },
+    )));
+    let llm = Arc::new(ScriptedManagerLlm::new());
+    config.manager_evaluation.install(ManagerEvaluationSetup::new(llm));
+    let status = manager_status(config).await;
+    assert_eq!(status["evaluation"]["running"], true, "{status}");
+    assert!(status["evaluation"].get("reason").is_none(), "{status}");
 }

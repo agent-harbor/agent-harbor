@@ -64,6 +64,7 @@
 //! assert!(results.has_passes());
 //! ```
 
+use ah_process_output::ReliableOutput;
 use anyhow::{Context, Result};
 // Only used by the Linux-only `sandbox_reachable_host_ipv4` route probe below;
 // gate the import so macOS/Windows builds don't flag it as unused.
@@ -1213,14 +1214,14 @@ async fn run_matrix_cell(
             if let Err(e) = std::process::Command::new("git")
                 .args(["add", ".seed_file"])
                 .current_dir(source_dir.path())
-                .output()
+                .reliable_output()
             {
                 warn!("Failed to add seed file to git: {}", e);
             }
             if let Err(e) = std::process::Command::new("git")
                 .args(["commit", "-m", "Add seed file"])
                 .current_dir(source_dir.path())
-                .output()
+                .reliable_output()
             {
                 warn!("Failed to commit seed file: {}", e);
             }
@@ -1269,7 +1270,7 @@ async fn run_matrix_cell(
                     let output = std::process::Command::new("git")
                         .args(["worktree", "add", worktree_path.to_str().unwrap(), "HEAD"])
                         .current_dir(source_dir.path())
-                        .output();
+                        .reliable_output();
 
                     match output {
                         Ok(out) if out.status.success() => {
@@ -1315,7 +1316,7 @@ async fn run_matrix_cell(
                     let output = std::process::Command::new("git")
                         .args(["worktree", "add", worktree_path.to_str().unwrap(), "HEAD"])
                         .current_dir(source_dir.path())
-                        .output();
+                        .reliable_output();
 
                     match output {
                         Ok(out) if out.status.success() => {
@@ -1614,7 +1615,7 @@ async fn run_matrix_cell(
                     worktree_to_remove.to_str().unwrap_or(""),
                 ])
                 .current_dir(source_dir.path())
-                .output();
+                .reliable_output();
 
             match git_result {
                 Ok(output) if output.status.success() => {
@@ -1666,7 +1667,7 @@ async fn run_matrix_cell(
             let prune_result = std::process::Command::new("git")
                 .args(["worktree", "prune", "-v"])
                 .current_dir(source_dir.path())
-                .output();
+                .reliable_output();
 
             match prune_result {
                 Ok(output) if output.status.success() => {
@@ -1851,7 +1852,7 @@ fn get_head_commit_hash(path: &Path) -> Result<String> {
     let output = Command::new("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(path)
-        .output()
+        .reliable_output()
         .context("Failed to run git rev-parse HEAD")?;
 
     if !output.status.success() {

@@ -22,6 +22,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 #[path = "common/failure_log.rs"]
 mod failure_log;
 
@@ -75,7 +76,7 @@ impl IsolatedUser {
             .env("AH_LOG_LEVEL", "error")
             .env("GIT_CONFIG_GLOBAL", self.home.join(".gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1");
-        let output = cmd.output().expect("run ah");
+        let output = cmd.reliable_output().expect("run ah");
         log.output(
             &format!("ah {} (in {})", args.join(" "), cwd.display()),
             &output,

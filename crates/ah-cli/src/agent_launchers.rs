@@ -3969,6 +3969,8 @@ define_agent_launcher!(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use ah_process_output::ReliableOutput;
 
     use std::path::{Path, PathBuf};
 
@@ -5202,7 +5204,7 @@ mod tests {
     fn process_is_live(pid: libc::pid_t) -> bool {
         let output = std::process::Command::new("ps")
             .args(["-o", "stat=", "-p", &pid.to_string()])
-            .output()
+            .reliable_output()
             .expect("ps should run");
         if !output.status.success() {
             return false;

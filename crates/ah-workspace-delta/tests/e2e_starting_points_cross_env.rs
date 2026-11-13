@@ -33,6 +33,7 @@
 
 #![allow(clippy::disallowed_methods)]
 
+use ah_process_output::ReliableOutput;
 use std::io::Write;
 use std::path::Path;
 use std::process::Stdio;
@@ -109,7 +110,7 @@ fn git_cmd(repo_path: &Path, args: &[&str]) -> String {
         .current_dir(repo_path)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .reliable_output()
         .expect("failed to execute git command");
 
     assert!(
@@ -155,7 +156,7 @@ fn clone_repo(source_path: &Path) -> (tempfile::TempDir, std::path::PathBuf) {
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .reliable_output()
         .expect("failed to clone repo");
 
     assert!(
@@ -800,7 +801,7 @@ async fn e2e_starting_points_cross_env_workflow() {
             .stderr(Stdio::piped())
             // Timeout: 60 seconds should be plenty for pulling Alpine
             // (if cached) and running `apk add git && git apply`.
-            .output();
+            .reliable_output();
 
         match container_apply_result {
             Err(e) => {
@@ -917,7 +918,7 @@ async fn e2e_starting_points_cross_env_workflow() {
                         ])
                         .stdout(Stdio::piped())
                         .stderr(Stdio::piped())
-                        .output();
+                        .reliable_output();
 
                     match container_build_result {
                         Err(e) => {

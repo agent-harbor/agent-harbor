@@ -94,6 +94,7 @@ mod tests {
 
     use super::*;
     use ah_fs_snapshots::{FsSnapshotProvider, GitProvider, WorkingCopyMode};
+    use ah_process_output::ReliableOutput;
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -126,7 +127,7 @@ mod tests {
         let listed = Command::new("git")
             .args(["worktree", "list", "--porcelain"])
             .current_dir(repo)
-            .output()
+            .reliable_output()
             .expect("git worktree list");
         String::from_utf8_lossy(&listed.stdout)
             .lines()

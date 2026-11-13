@@ -20,6 +20,7 @@
 //! and its path is printed only when an assertion fails.
 
 use ah_local_db::Database;
+use ah_process_output::ReliableOutput;
 use ah_rest_api_contract::{CreateTaskRequest, SessionEvent, SessionStatus};
 use ah_rest_server::ahr_events::{
     AhrEventWriterRegistry, events_ahr_path, reconstruct_session_events,
@@ -94,7 +95,7 @@ fn git(log: &mut TestLog, repo: &Path, args: &[&str], date: Option<&str>) -> Str
     if let Some(date) = date {
         command.env("GIT_AUTHOR_DATE", date).env("GIT_COMMITTER_DATE", date);
     }
-    let output = command.output().expect("run git");
+    let output = command.reliable_output().expect("run git");
     log.line(format!(
         "$ git {}\n{}{}",
         args.join(" "),

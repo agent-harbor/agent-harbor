@@ -23,6 +23,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -153,7 +154,7 @@ fn an_interactive_detached_launch_runs_its_agent_without_a_terminal() {
     }
     daemon.configure(&mut command);
 
-    let output = command.output().expect("run ah claude --detach");
+    let output = command.reliable_output().expect("run ah claude --detach");
     assert!(
         output.status.success(),
         "the launcher itself failed; status={:?}\nstdout:\n{}\nstderr:\n{}",

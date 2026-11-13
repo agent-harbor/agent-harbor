@@ -23,6 +23,7 @@
 //! NOT be skipped in environments where user namespaces are available - if they fail,
 //! it indicates a real bug in the sandbox implementation.
 
+use ah_process_output::ReliableOutput;
 use ci_skip_tracker::skip_in_ci;
 
 use crate::NamespaceConfig;
@@ -2553,7 +2554,7 @@ except OSError:
 fn non_loopback_host_ipv4() -> Option<std::net::Ipv4Addr> {
     let out = std::process::Command::new("ip")
         .args(["-4", "-o", "addr", "show"])
-        .output()
+        .reliable_output()
         .ok()?;
     let addresses: Vec<(String, std::net::Ipv4Addr)> = String::from_utf8_lossy(&out.stdout)
         .lines()

@@ -257,5 +257,5 @@ mod test_log;
 #[cfg(unix)]
 pub mod walk;
 // Termination signals a launcher passes on to the command it waits for.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod forward_signals;

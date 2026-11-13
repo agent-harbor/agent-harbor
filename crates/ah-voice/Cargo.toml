@@ -8,6 +8,7 @@ edition = "2021"
 license = "AGPL-3.0-only"
 
 [dependencies]
+ah-process-output = { workspace = true }
 async-trait = { workspace = true }
 blake3 = { workspace = true }
 cpal = "0.17"

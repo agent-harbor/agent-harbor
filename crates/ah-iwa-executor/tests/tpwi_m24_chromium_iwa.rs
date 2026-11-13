@@ -38,6 +38,7 @@
 //! refused a corrupted one", because the first is satisfied by a path that
 //! accepts anything.
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -325,7 +326,7 @@ fn chromium_install_attempt_is_recorded_with_its_evidence() {
             .args(&flags)
             .env("HOME", scratch.path())
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
-            .output();
+            .reliable_output();
         match output {
             Ok(output) => {
                 let stdout = String::from_utf8_lossy(&output.stdout).to_string();

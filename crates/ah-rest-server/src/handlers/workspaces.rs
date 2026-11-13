@@ -17,6 +17,7 @@
 //! | `DELETE /api/v1/workspaces/{id}`            | `AdministerWorkspaces` on the team      |
 //! | `GET /api/v1/workspaces/{id}/configuration` | membership of the owning team           |
 //! | `GET /api/v1/workspaces/{id}/org-chart`     | membership of the owning team           |
+//! | `POST /api/v1/workspaces/{id}/template`     | `AdministerWorkspaces` on the team      |
 //!
 //! Each workspace belongs to exactly one team: the caller's active team
 //! ([`TeamContext`], re-verified against live membership by the tenant
@@ -710,6 +711,119 @@ pub async fn get_workspace_org_chart(
     Ok(Json(chart))
 }
 
+/// Apply a Workspace Template to a workspace this server hosts, or preview the
+/// application (`specs/Workspace-Templates.md` §"Server-Side Template Apply").
+///
+/// The server-side `ah workspace init --template [--dry-run]`: it writes
+/// `.agents/workspace.toml`, the template's directories and starter READMEs in
+/// the checkout the server hosts for the workspace, through the same planner and
+/// merge as the CLI ([`ah_workspace_template::plan_and_apply`]). The caller needs
+/// `AdministerWorkspaces` on the workspace's team (an organization owner or
+/// operator, which is the single local user, for an organization-level
+/// workspace); a dry run needs the same, because the plan shows the file's
+/// current values. The request names no path (see
+/// [`super::workspace_template_apply`], "Path trust").
+///
+/// `404` when the workspace is not the caller's team's (another team's is not
+/// revealed), `409` when this server does not host the workspace's checkout, and
+/// `422` when the planner refuses the request (unknown template, bad override,
+/// pinned key, symlinked managed path, invalid merged organization), in which
+/// case nothing was written.
+#[utoipa::path(
+    post,
+    path = "/api/v1/workspaces/{id}/template",
+    params(("id" = String, Path, description = "The workspace identity, `ws_<ULID>`")),
+    request_body = ah_rest_api_contract::org::ApplyWorkspaceTemplateRequest,
+    responses(
+        (status = 200, description = "The plan and, unless a dry run, what was applied", body = ah_rest_api_contract::org::ApplyWorkspaceTemplateResponse),
+        (status = 400, description = "A malformed identity or override key"),
+        (status = 403, description = "The caller may not administer the team's workspaces"),
+        (status = 404, description = "No such workspace in the caller's team"),
+        (status = 409, description = "This server does not host the workspace's checkout"),
+        (status = 422, description = "The planner refused the template, an override or the workspace state; nothing was written")
+    ),
+    tag = "workspaces"
+)]
+pub async fn apply_workspace_template(
+    Extension(team_ctx): Extension<TeamContext>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
+    State(state): State<AppState>,
+    Path(workspace_id): Path<String>,
+    Json(request): Json<ah_rest_api_contract::org::ApplyWorkspaceTemplateRequest>,
+) -> ServerResult<Json<ah_rest_api_contract::org::ApplyWorkspaceTemplateResponse>> {
+    use super::workspace_template_apply::{apply_hosted_template, hosted_workspace_root};
+
+    validate_uid(&workspace_id)?;
+    if request.template.trim().is_empty() {
+        return Err(ServerError::BadRequest(
+            "template must name a workspace template".into(),
+        ));
+    }
+    let mut tx = state.db.begin_tenant_tx(team_ctx.org_id().as_str()).await?;
+    let caller = CatalogCaller::resolve(tx.as_mut(), &team_ctx, &principal).await?;
+    caller.require(
+        TeamPermission::AdministerWorkspaces,
+        "applying a template to a workspace",
+    )?;
+    // Fail closed on the tenant before anything about the host is consulted: a
+    // workspace of another team (or organization) is not found.
+    let workspace = WorkspaceCatalog::get(tx.as_mut(), &caller.org_id, &workspace_id)
+        .await?
+        .filter(|workspace| caller.owns(workspace))
+        .ok_or_else(|| ServerError::NotFound(format!("workspace {workspace_id} not found")))?;
+    tx.commit().await.map_err(|error| ServerError::Database(error.into()))?;
+
+    let root = hosted_workspace_root(&state.config, &workspace.uid)?;
+
+    // The pins of the layers above the workspace file: a key an administrator
+    // enforced is refused, as `ah config set` refuses it.
+    let selectors = crate::config::DbLayerSelectors {
+        org_id: &caller.org_id,
+        team_key: workspace.team_id.as_deref(),
+        workspace_key: Some(&workspace.uid),
+        repo_key: None,
+    };
+    let resolved = crate::config::resolve_database_configuration(&state.db, &selectors)
+        .await
+        .map_err(|error| {
+            ServerError::Internal(format!(
+                "failed to resolve the workspace's configuration: {error}"
+            ))
+        })?;
+    let pins = resolved.provenance;
+
+    let template_name = request.template.clone();
+    let dry_run = request.dry_run;
+    // Discovering the built-ins reads the ah-lib chain, and the apply writes the
+    // disk: blocking work.
+    let response = tokio::task::spawn_blocking(move || {
+        let store = ah_extensions::builtin::InstalledWithBuiltins::with_default_ah_lib(
+            crate::ah_extras::store::extras_store_roots(),
+        );
+        apply_hosted_template(&root, &request, &pins, &store)
+    })
+    .await
+    .map_err(|error| ServerError::Internal(format!("applying the template failed: {error}")))??;
+
+    tracing::info!(
+        target: "ah_audit",
+        event = "workspace_template_applied",
+        org_id = %caller.org_id,
+        team_id = ?caller.team,
+        user_id = %caller.principal,
+        workspace = %workspace.uid,
+        template = %template_name,
+        dry_run,
+        configuration_changed = response
+            .applied
+            .as_ref()
+            .and_then(|applied| applied.get("configuration_changed"))
+            .and_then(serde_json::Value::as_bool),
+        "workspace template applied"
+    );
+    Ok(Json(response))
+}
+
 /// The workspace `uid` names, when it is a workspace of the caller's scope
 /// (its active team, or the organization level without one); `400` for an
 /// identity that does not parse and `404` otherwise — another team's workspace
@@ -880,6 +994,37 @@ mod tests {
     use super::*;
     use ah_core::WorkingCopyMode;
     use ah_core::task_manager::StartingPoint;
+
+    fn caller_with_role(role: Option<&str>) -> CatalogCaller {
+        CatalogCaller {
+            org_id: "org".into(),
+            team: role.map(|_| "team".to_string()),
+            principal: "user".into(),
+            team_role: role.map(str::to_string),
+        }
+    }
+
+    /// Applying a template needs `AdministerWorkspaces`: a team administrator,
+    /// or the organization owner/operator (`team_role == None`) such as the
+    /// local single user; a member, a viewer and an unknown role are refused.
+    #[test]
+    fn applying_a_template_needs_workspace_administration() {
+        let action = "applying a template to a workspace";
+        for allowed in [Some("team_admin"), None] {
+            caller_with_role(allowed)
+                .require(TeamPermission::AdministerWorkspaces, action)
+                .unwrap_or_else(|error| panic!("{allowed:?} must be allowed: {error:?}"));
+        }
+        for refused in ["member", "viewer", "intern", ""] {
+            let error = caller_with_role(Some(refused))
+                .require(TeamPermission::AdministerWorkspaces, action)
+                .expect_err("refused");
+            assert!(
+                matches!(error, ServerError::Forbidden(_)),
+                "{refused}: {error:?}"
+            );
+        }
+    }
 
     fn enroll_request(
         kind: &str,

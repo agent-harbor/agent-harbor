@@ -7,6 +7,7 @@
 
 #![allow(dead_code)]
 
+use ah_process_output::ReliableOutput;
 use std::path::Path;
 use std::process::Stdio;
 
@@ -117,7 +118,7 @@ pub async fn sandbox_available_under(names: &HostNames, ah_bin: &Path) -> Result
 pub fn non_loopback_host_ipv4() -> Option<std::net::Ipv4Addr> {
     let out = std::process::Command::new("ip")
         .args(["-4", "-o", "addr", "show"])
-        .output()
+        .reliable_output()
         .ok()?;
     let addresses: Vec<(String, std::net::Ipv4Addr)> = String::from_utf8_lossy(&out.stdout)
         .lines()

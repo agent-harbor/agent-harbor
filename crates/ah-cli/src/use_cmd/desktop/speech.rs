@@ -310,9 +310,10 @@ pub(crate) fn voiceover_teardown_argv() -> [&'static str; 3] {
 /// `sw_vers -productVersion` for this host.
 #[cfg(target_os = "macos")]
 fn macos_product_version() -> Option<String> {
+    use ah_process_output::ReliableOutput;
     let out = std::process::Command::new("/usr/bin/sw_vers")
         .arg("-productVersion")
-        .output()
+        .reliable_output()
         .ok()?;
     if !out.status.success() {
         return None;

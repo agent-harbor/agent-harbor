@@ -34,6 +34,7 @@
 
 #[cfg(target_os = "linux")]
 mod m13 {
+    use ah_process_output::ReliableOutput;
     use ah_remote_exec::{OperatingSystem, RemoteHost, SshConfig};
     use ah_remote_session::{RemoteSession, RemoteSessionConfig, ServerMode};
     use std::path::{Path, PathBuf};
@@ -166,7 +167,7 @@ timeline:
             cmd.env(k, v);
         }
 
-        let output = cmd.output().expect("run ah agent record");
+        let output = cmd.reliable_output().expect("run ah agent record");
         assert!(
             output.status.success(),
             "ah agent record failed\nstatus: {:?}\nstdout:\n{}\nstderr:\n{}",

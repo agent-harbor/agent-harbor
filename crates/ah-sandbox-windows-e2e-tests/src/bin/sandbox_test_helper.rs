@@ -445,10 +445,11 @@ fn cmd_openprocess(pid: u32) -> Result<(), String> {
 /// Output is the child's own `CONNECT:...` line, prefixed with `CHILD:` so a
 /// test cannot mistake the parent's result for the child's.
 fn cmd_spawn_connect(ip: &str, port: &str) -> Result<(), String> {
+    use ah_process_output::ReliableOutput;
     let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
     let output = std::process::Command::new(exe)
         .args(["connect", ip, port])
-        .output()
+        .reliable_output()
         .map_err(|e| format!("failed to spawn child: {e}"))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);

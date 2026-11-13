@@ -23,6 +23,7 @@ ah-credentials = { workspace = true }
 # hardening (read-only, trusted_schema off, cell_size_check, defensive,
 # quick_check).
 ah-foreign-sqlite = { workspace = true }
+ah-process-output = { workspace = true }
 # `alloc` enables `decrypt_padded_vec_mut` (default features already provide
 # `block-padding`; the method is gated on both). See chromium::decrypt_v10_value.
 cbc = { version = "0.1", features = ["alloc"] }

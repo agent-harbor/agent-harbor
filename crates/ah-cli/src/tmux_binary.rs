@@ -8,6 +8,7 @@
 //! TUI startup fails before dashboard rendering. We probe PATH candidates with an isolated
 //! socket and prefer the first healthy candidate for this process.
 
+use ah_process_output::ReliableOutput;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -132,18 +133,18 @@ fn tmux_binary_supports_isolated_socket(tmux_bin: &Path) -> bool {
         command.arg("-c").arg(cwd);
     }
 
-    let result = command.output();
+    let result = command.reliable_output();
 
     // Best-effort cleanup of probe server/socket.
     let _ = Command::new(tmux_bin)
         .args(["-L", socket_name.as_str(), "kill-server"])
-        .output();
+        .reliable_output();
 
     result.is_ok_and(|output| output.status.success())
 }
 
 fn default_socket_reports_server_exit(tmux_bin: &Path) -> bool {
-    let output = match Command::new(tmux_bin).arg("list-sessions").output() {
+    let output = match Command::new(tmux_bin).arg("list-sessions").reliable_output() {
         Ok(output) => output,
         Err(_) => return true,
     };

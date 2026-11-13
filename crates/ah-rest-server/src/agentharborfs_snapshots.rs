@@ -13,6 +13,7 @@ use agentharborfs_core::{
     BranchId, FsConfig, FsCore, FsError, MaterializationMode, SnapshotId,
     config::{BackstoreMode, OverlayConfig},
 };
+use ah_process_output::ReliableOutput;
 use ah_recorder::{
     AhrSnapshotPayload, AhrSnapshotPayloadReader, SnapshotBlobPayload, SnapshotPayloadWriter,
 };
@@ -3510,9 +3511,10 @@ fn agentharborfs_import_mounts_available_platform() -> bool {
 
 #[cfg(all(target_os = "macos", agentharborfs_fuse))]
 fn macos_command_output_contains_macfuse(program: &str, args: &[&str]) -> bool {
+    use ah_process_output::ReliableOutput;
     Command::new(program)
         .args(args)
-        .output()
+        .reliable_output()
         .map(|output| {
             macos_loaded_extensions_include_macfuse(&String::from_utf8_lossy(&output.stdout))
         })
@@ -4537,7 +4539,7 @@ fn git_diff(from_dir: &Path, to_dir: &Path, stat: bool) -> ServerResult<String> 
     command.arg(from_name).arg(to_name);
 
     let output = command
-        .output()
+        .reliable_output()
         .map_err(|err| ServerError::Internal(format!("failed to execute git diff: {}", err)))?;
 
     if output.status.success() || output.status.code() == Some(1) {
@@ -4601,7 +4603,7 @@ fn git_name_status(from_dir: &Path, to_dir: &Path) -> ServerResult<Vec<NameStatu
         .arg("-z")
         .arg(from_name)
         .arg(to_name)
-        .output()
+        .reliable_output()
         .map_err(|err| ServerError::Internal(format!("failed to execute git diff: {}", err)))?;
 
     if !(output.status.success() || output.status.code() == Some(1)) {
@@ -4622,7 +4624,7 @@ fn git_numstat(from_dir: &Path, to_dir: &Path) -> ServerResult<Vec<SnapshotDiffF
         .arg("-z")
         .arg(from_name)
         .arg(to_name)
-        .output()
+        .reliable_output()
         .map_err(|err| ServerError::Internal(format!("failed to execute git diff: {}", err)))?;
 
     if !(output.status.success() || output.status.code() == Some(1)) {

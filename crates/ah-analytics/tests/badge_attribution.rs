@@ -34,6 +34,7 @@ use ah_badge_attribution::{
     PullRequestAttribution, RangeBaseline, RepoFingerprints, finalize_repository, git,
     pull_request_event,
 };
+use ah_process_output::ReliableOutput;
 use ah_rest_api_contract::{
     BadgeForgeKind, BadgePullRequestState, DeepResearchProvider, SessionEvent,
     durable_session_event,
@@ -67,7 +68,7 @@ fn git_at(log: &Path, repo: &Path, at: i64, args: &[&str]) -> String {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_AUTHOR_DATE", &date)
         .env("GIT_COMMITTER_DATE", &date)
-        .output()
+        .reliable_output()
         .expect("run git");
     let mut transcript = std::fs::read_to_string(log).unwrap_or_default();
     transcript.push_str(&format!(

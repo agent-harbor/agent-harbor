@@ -8,6 +8,7 @@
 //! tests in `host_fs_provider.rs`, these perform real VCS operations
 //! (checkout, clean, snapshot, branch) through the `GitProvider`.
 
+use ah_process_output::ReliableOutput;
 use std::path::Path;
 use std::process::Command;
 
@@ -57,7 +58,7 @@ fn create_test_repo() -> (TempDir, String) {
     let output = Command::new("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(repo)
-        .output()
+        .reliable_output()
         .expect("git rev-parse");
     let commit = String::from_utf8(output.stdout).unwrap().trim().to_string();
 
@@ -71,7 +72,7 @@ fn run_git(dir: &Path, args: &[&str]) {
         .current_dir(dir)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .output()
+        .reliable_output()
         .expect("git command failed to execute");
     assert!(
         output.status.success(),
@@ -162,7 +163,7 @@ fn query_snapshot_ref(shadow_repo: &Path, snapshot_ref: &str) -> std::process::O
             &commit_ref,
         ])
         .current_dir(shadow_repo)
-        .output()
+        .reliable_output()
         .expect("query exact Git snapshot ref")
 }
 
@@ -454,7 +455,7 @@ async fn test_host_fs_provider_persistence_failure_reclaims_exact_git_snapshot_r
             "refs/agent-harbor/snapshots/",
         ])
         .current_dir(&shadow_repo)
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| panic!("list retained refs: {error}; log={}", log.display()));
     append_test_log(
         &log,
@@ -744,7 +745,7 @@ async fn test_host_fs_provider_incremental_clean_build_reuses_previous_build_git
     let output = Command::new("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(repo_dir.path())
-        .output()
+        .reliable_output()
         .expect("git rev-parse");
     assert!(output.status.success(), "git rev-parse HEAD failed");
     let commit_b = String::from_utf8(output.stdout).unwrap().trim().to_string();

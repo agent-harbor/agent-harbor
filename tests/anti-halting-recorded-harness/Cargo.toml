@@ -20,6 +20,7 @@ ah-command-relay = { workspace = true }
 ah-command-trace-proto = { workspace = true }
 ah-local-db = { workspace = true }
 ah-notification-routing = { workspace = true }
+ah-process-output = { workspace = true }
 ah-test-paths = { workspace = true }
 ah-test-process-tree = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

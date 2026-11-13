@@ -3,6 +3,7 @@
 
 #![allow(dead_code)]
 
+use ah_process_output::ReliableOutput;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -2583,7 +2584,7 @@ fn git(workspace: &Path, args: &[&str]) -> Result<()> {
     let output = StdCommand::new("git")
         .args(args)
         .current_dir(workspace)
-        .output()
+        .reliable_output()
         .with_context(|| format!("running git {args:?} in {}", workspace.display()))?;
     if !output.status.success() {
         bail!(

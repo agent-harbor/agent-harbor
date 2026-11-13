@@ -38,6 +38,8 @@
 //! stale, the test starts a local `ah-fs-snapshots-daemon` and keeps it alive
 //! until the isolation assertion finishes.
 
+use ah_process_output::ReliableOutput;
+use ah_process_output::ReliableWaitWithOutput;
 use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -513,7 +515,7 @@ fn run_sandbox(
 ) -> (i32, String, String) {
     let interpose_runtime = test_interpose_runtime_dir();
     let output = sandbox_command(ah, cwd, provider, bash_cmd, socket_path, &interpose_runtime)
-        .output()
+        .reliable_output()
         .expect("ah sandbox spawn");
     (
         output.status.code().unwrap_or(-1),
@@ -658,7 +660,7 @@ fn linux_agentharborfs_interpose_statx_falls_back_without_configured_socket() {
         .env_remove("AGENTHARBORFS_INTERPOSE_EXE")
         .env_remove("AGENTHARBORFS_INTERPOSE_FAIL_FAST")
         .env_remove("AGENTHARBORFS_INTERPOSE_REMOTE")
-        .output()
+        .reliable_output()
         .expect("run stat with unconfigured interpose shim");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -793,7 +795,7 @@ fn linux_sandbox_agentharborfs_interpose_reaps_daemon_when_command_fails() {
         workspace.path(),
         daemon.socket_path(),
     );
-    let output = child.wait_with_output().expect("wait for failing ah sandbox command");
+    let output = child.reliable_wait_with_output().expect("wait for failing ah sandbox command");
     let rc = output.status.code().unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -1270,7 +1272,7 @@ int main(int argc, char **argv) {
             "agentharborfs-realpath-probe",
         ])
         .current_dir(ws_path)
-        .output()
+        .reliable_output()
         .expect("compile realpath probe");
     let compile_stdout = String::from_utf8_lossy(&compile.stdout);
     let compile_stderr = String::from_utf8_lossy(&compile.stderr);
@@ -1419,7 +1421,7 @@ fn build_static_writer(dir: &Path) -> Option<PathBuf> {
         .args(["-static", "-nostdlib", "-fno-pie", "-no-pie", "-O0", "-o"])
         .arg(&bin)
         .arg(&src)
-        .output()
+        .reliable_output()
         .ok()?;
     out.status.success().then_some(bin)
 }

@@ -3,6 +3,7 @@
 
 //! Shared prerequisite helpers for unified E2E tests.
 
+use ah_process_output::ReliableOutput;
 use anyhow::{Context, Result, bail, ensure};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -61,7 +62,7 @@ pub fn ensure_workspace_binary(package: &str, binary: &str, env_var: &str) -> Re
     let output = Command::new(cargo)
         .args(["build", "-p", package, "--bin", binary])
         .current_dir(&root)
-        .output()
+        .reliable_output()
         .with_context(|| format!("failed to run cargo build for {binary}"))?;
 
     if !output.status.success() {
@@ -107,7 +108,7 @@ pub fn ensure_local_workspace_binary(
     let output = Command::new(cargo)
         .args(["build", "-p", package, "--bin", binary])
         .current_dir(&root)
-        .output()
+        .reliable_output()
         .with_context(|| format!("failed to run cargo build for {binary}"))?;
 
     if !output.status.success() {
@@ -218,7 +219,7 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<std::process::Output> {
     let output = Command::new("git")
         .args(args)
         .current_dir(dir)
-        .output()
+        .reliable_output()
         .with_context(|| format!("failed to run git {:?} in {}", args, dir.display()))?;
 
     if !output.status.success() {

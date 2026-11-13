@@ -17,6 +17,7 @@
 //! records `POST /api/v1/tasks`. No LLM provider is involved (campaign test
 //! policy, M14): the stub answers with a canned `CreateTaskResponse`.
 
+use ah_process_output::ReliableOutput;
 use std::{
     path::{Path, PathBuf},
     process::Command,
@@ -115,7 +116,7 @@ fn git(repo: &Path, args: &[&str]) -> Result<()> {
     let output = Command::new("git")
         .args(args)
         .current_dir(repo)
-        .output()
+        .reliable_output()
         .with_context(|| format!("failed to run git {args:?}"))?;
     anyhow::ensure!(
         output.status.success(),
@@ -178,7 +179,7 @@ impl Fixture {
         for (k, v) in extra_env {
             command.env(k, v);
         }
-        let output = command.output().context("failed to run ah")?;
+        let output = command.reliable_output().context("failed to run ah")?;
         Ok(Run {
             success: output.status.success(),
             stdout: String::from_utf8_lossy(&output.stdout).to_string(),

@@ -1,6 +1,8 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#[cfg(target_os = "linux")]
+use ah_process_output::ReliableOutput;
 #[cfg(unix)]
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
@@ -66,7 +68,7 @@ impl TmpfsMount {
         let output = std::process::Command::new("mount")
             .args(["-t", "tmpfs", "-o", &size_opt, "tmpfs"])
             .arg(path)
-            .output()
+            .reliable_output()
             .map_err(|e| FuseError::runtime(format!("failed to run mount for tmpfs: {e}")))?;
 
         if !output.status.success() {
@@ -183,7 +185,12 @@ pub struct AgentHarborFsFuseManager {
 }
 
 struct FuseState {
-    mount: Option<Arc<ManagedFuseMount>>,
+    /// Live hosts keyed by their mount point (the request's `mount_point`
+    /// bytes). One host serves one overlay lower-layer (one workspace), so a
+    /// per-user daemon runs several at once — one per workspace a session
+    /// branches. Keying by mount point lets concurrent on-demand overlays of
+    /// *different* workspaces coexist instead of colliding on a single mount.
+    mounts: std::collections::HashMap<Vec<u8>, Arc<ManagedFuseMount>>,
 }
 
 impl AgentHarborFsFuseManager {
@@ -199,7 +206,9 @@ impl AgentHarborFsFuseManager {
             "Creating new AgentHarborFsFuseManager"
         );
         let manager = Self {
-            state: Mutex::new(FuseState { mount: None }),
+            state: Mutex::new(FuseState {
+                mounts: std::collections::HashMap::new(),
+            }),
             log_level,
         };
         debug!(
@@ -230,8 +239,11 @@ impl AgentHarborFsFuseManager {
             "State lock acquired"
         );
 
-        if let Some(existing) = guard.mount.as_ref() {
-            debug!(operation = "fuse_mount_check_existing", existing_mount_point = %existing.mount_point_string(), "Checking against existing mount");
+        // Only a host already registered at THIS mount point is relevant: a
+        // host at a different mount point serves a different workspace and must
+        // not block this one (the single-mount collision this keying fixes).
+        if let Some(existing) = guard.mounts.get(&request.mount_point) {
+            debug!(operation = "fuse_mount_check_existing", existing_mount_point = %existing.mount_point_string(), "Checking against existing mount at this mount point");
             if existing.is_shutting_down() {
                 return Err(FuseError::runtime(
                     "previous FUSE transport cleanup is still in progress",
@@ -242,6 +254,8 @@ impl AgentHarborFsFuseManager {
                 return Ok(existing.snapshot().await);
             }
 
+            // Same mount point, different config (a different lower layer at the
+            // same path). That is a genuine conflict for this point.
             let existing_mp = existing.mount_point_string();
             debug!(operation = "fuse_mount_conflict", existing_mount_point = %existing_mp, requested_mount_point = ?String::from_utf8_lossy(&request.mount_point), "Mount conflict detected");
             return Err(FuseError::AlreadyMounted(existing_mp));
@@ -313,7 +327,7 @@ impl AgentHarborFsFuseManager {
         );
         debug!(operation = "fuse_mount_process_started", mount_point = ?String::from_utf8_lossy(&request.mount_point), "Managed FUSE mount process started successfully");
 
-        guard.mount = Some(mount.clone());
+        guard.mounts.insert(request.mount_point.clone(), mount.clone());
         drop(guard);
         debug!(operation = "fuse_mount_state_updated", mount_point = ?String::from_utf8_lossy(&request.mount_point), "Mount state updated in manager");
 
@@ -331,9 +345,12 @@ impl AgentHarborFsFuseManager {
                 let cleanup_result = mount.shutdown().await;
                 let mut guard = self.state.lock().await;
                 if cleanup_result.is_ok()
-                    && guard.mount.as_ref().is_some_and(|current| Arc::ptr_eq(current, &mount))
+                    && guard
+                        .mounts
+                        .get(&request.mount_point)
+                        .is_some_and(|current| Arc::ptr_eq(current, &mount))
                 {
-                    guard.mount = None;
+                    guard.mounts.remove(&request.mount_point);
                 }
                 debug!(operation = "fuse_mount_state_cleared", mount_point = ?String::from_utf8_lossy(&request.mount_point), "Failed mount cleared from manager state");
                 match cleanup_result {
@@ -346,23 +363,51 @@ impl AgentHarborFsFuseManager {
         }
     }
 
-    pub async fn unmount(&self) -> Result<(), FuseError> {
+    /// Tear down the host at `mount_point`, or every host when `mount_point` is
+    /// empty (daemon shutdown and legacy callers that name no mount).
+    pub async fn unmount(&self, mount_point: &[u8]) -> Result<(), FuseError> {
         // Keep the state lock until teardown is confirmed. On error the same
         // managed mount remains registered, preventing a second child from
         // starting and making subsequent unmount attempts return the cached
         // failure instead of silently succeeding.
         let mut guard = self.state.lock().await;
-        if let Some(handle) = guard.mount.clone() {
-            handle.shutdown().await?;
-            guard.mount = None;
+        if mount_point.is_empty() {
+            let keyed: Vec<(Vec<u8>, Arc<ManagedFuseMount>)> =
+                guard.mounts.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            for (key, handle) in keyed {
+                handle.shutdown().await?;
+                guard.mounts.remove(&key);
+            }
+            return Ok(());
         }
-
+        if let Some(handle) = guard.mounts.get(mount_point).cloned() {
+            handle.shutdown().await?;
+            guard.mounts.remove(mount_point);
+        }
         Ok(())
     }
 
-    pub async fn status(&self) -> AgentHarborFsFuseStatusData {
+    /// Whether any mount host is registered: starting, serving or retiring.
+    ///
+    /// The idle-exit predicate (specs/Daemon-Hot-Upgrades.md, "Privileged
+    /// Snapshot Daemon Replacement") treats any registered host as live work,
+    /// because exiting the daemon would orphan the mounts it supervises.
+    pub async fn has_live_mount(&self) -> bool {
+        !self.state.lock().await.mounts.is_empty()
+    }
+
+    /// Status of the host at `mount_point`. An empty `mount_point` (legacy
+    /// callers, `ah health`) reports a representative live host if any exists,
+    /// else `Unmounted`.
+    pub async fn status(&self, mount_point: &[u8]) -> AgentHarborFsFuseStatusData {
         let guard = self.state.lock().await;
-        if let Some(mount) = guard.mount.as_ref() {
+        let chosen = if mount_point.is_empty() {
+            guard.mounts.values().next().cloned()
+        } else {
+            guard.mounts.get(mount_point).cloned()
+        };
+        if let Some(mount) = chosen {
+            drop(guard);
             mount.snapshot().await
         } else {
             let runtime_root = runtime_dir_from_env();
@@ -1864,8 +1909,8 @@ while true; do sleep 1; done
         );
         assert!(status.pid > 0);
 
-        manager.unmount().await.expect("unmounted");
-        let status = manager.status().await;
+        manager.unmount(b"").await.expect("unmounted");
+        let status = manager.status(b"").await;
         assert_eq!(
             AgentHarborFsFuseState::from_code(status.state),
             AgentHarborFsFuseState::Unmounted
@@ -1981,8 +2026,8 @@ while true; do sleep 1; done
 
         let manager = AgentHarborFsFuseManager::new();
         let mount_result = manager.mount(sample_request(&mount_point)).await;
-        let status = manager.status().await;
-        let followup_unmount = manager.unmount().await;
+        let status = manager.status(b"").await;
+        let followup_unmount = manager.unmount(b"").await;
         let diagnostics = format!(
             "mount_result={mount_result:?}\nstatus={status:?}\n\
              followup_unmount={followup_unmount:?}\n"

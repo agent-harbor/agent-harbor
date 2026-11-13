@@ -161,11 +161,12 @@ mod windows_tests {
 
     /// Run the test helper WITHOUT DLL injection.
     fn run_helper_plain(args: &[&str]) -> std::process::Output {
+        use ah_process_output::ReliableOutput;
         let helper_path = find_helper_path();
 
         let output = std::process::Command::new(&helper_path)
             .args(args)
-            .output()
+            .reliable_output()
             .expect("failed to launch helper");
         output
     }

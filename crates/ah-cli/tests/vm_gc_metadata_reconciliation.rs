@@ -5,6 +5,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -180,7 +181,7 @@ fn run_ah(
         .env("AH_FAKE_DOCKER_INVENTORY", inventory)
         .env("AH_FAKE_DOCKER_LOG", docker_log)
         .env("PATH", path)
-        .output()
+        .reliable_output()
         .expect("run ah command")
 }
 

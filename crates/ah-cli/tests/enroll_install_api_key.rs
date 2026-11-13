@@ -36,6 +36,7 @@
 
 #![allow(clippy::disallowed_methods)] // Tests print the log path on failure.
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -193,7 +194,7 @@ impl Host {
             .env_remove("AH_EXECUTOR_BOOTSTRAP_TOKEN")
             .env_remove("AH_API_KEY")
             .stdin(Stdio::null())
-            .output()
+            .reliable_output()
             .expect("run ah");
         log.record(format!(
             "status={:?}\nstdout={}\nstderr={}",

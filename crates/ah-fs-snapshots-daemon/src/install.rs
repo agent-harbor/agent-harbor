@@ -50,6 +50,7 @@ const LOG_DIR: &str = "/Library/Logs/AgentHarbor";
 /// - 1: Verification failure (not running from app bundle)
 /// - 2: Installation failed
 pub fn install() -> Result<()> {
+    use ah_process_output::ReliableOutput;
     eprintln!("Installing Agent Harbor daemon as system service...");
 
     // Step 1: Verify we're running from the app bundle
@@ -154,7 +155,7 @@ pub fn install() -> Result<()> {
         .arg("bootstrap")
         .arg("system")
         .arg(&plist_dest)
-        .output()
+        .reliable_output()
         .context("Failed to run launchctl bootstrap")?;
 
     if !bootstrap_result.status.success() {
@@ -169,7 +170,7 @@ pub fn install() -> Result<()> {
             let load_result = Command::new("launchctl")
                 .arg("load")
                 .arg(&plist_dest)
-                .output()
+                .reliable_output()
                 .context("Failed to run launchctl load")?;
 
             if !load_result.status.success() {
@@ -218,6 +219,7 @@ pub fn install() -> Result<()> {
 /// - 0: Success
 /// - 2: Uninstallation failed
 pub fn uninstall() -> Result<()> {
+    use ah_process_output::ReliableOutput;
     eprintln!("Uninstalling Agent Harbor daemon...");
 
     let plist_dest = PathBuf::from(LAUNCHDAEMONS_DIR).join(DAEMON_PLIST_FILE);
@@ -234,7 +236,7 @@ pub fn uninstall() -> Result<()> {
         .arg("bootout")
         .arg("system")
         .arg(&plist_dest)
-        .output()
+        .reliable_output()
         .context("Failed to run launchctl bootout")?;
 
     if !bootout_result.status.success() {
@@ -249,7 +251,7 @@ pub fn uninstall() -> Result<()> {
             let unload_result = Command::new("launchctl")
                 .arg("unload")
                 .arg(&plist_dest)
-                .output()
+                .reliable_output()
                 .context("Failed to run launchctl unload")?;
 
             if !unload_result.status.success() {

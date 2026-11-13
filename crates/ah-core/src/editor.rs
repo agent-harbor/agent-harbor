@@ -16,6 +16,7 @@
 //! description; [`PromptKind`] and the `*_PREFIX` / `*_EXTENSION` constants below
 //! are the implementation of it.
 
+use ah_process_output::ReliableOutput;
 use std::env;
 use std::fs;
 use std::io::{self, Write};
@@ -165,7 +166,7 @@ pub fn discover_editor() -> &'static str {
 fn editor_available(editor: &str) -> bool {
     Command::new("command")
         .args(["-v", editor])
-        .output()
+        .reliable_output()
         .map(|output| output.status.success())
         .unwrap_or(false)
 }

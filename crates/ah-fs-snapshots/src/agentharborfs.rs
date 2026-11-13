@@ -209,7 +209,7 @@ fn provider_error(operation: &str, error: impl std::fmt::Display) -> Error {
 /// Harbor must not spawn it on demand (a non-root user cannot bind that
 /// root-owned path); it points the operator at the service instead of failing
 /// with an opaque supervisor-spawn error.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 fn macos_daemon_not_running_error(system_socket: &std::path::Path) -> Error {
     Error::provider(format!(
         "the AgentHarborFS daemon is not running: no socket at {}. On macOS the \
@@ -521,6 +521,55 @@ mod interpose_cleanup_token_tests {
         );
         assert_eq!(fuse_branch_from_cleanup_token("ah_1234_5678_1"), None);
     }
+
+    /// The on-demand mount point is keyed per workspace (so distinct workspaces
+    /// never collide on one mount) and stable for a given workspace (so repeated
+    /// branch-creates reuse its host); an explicit override is honoured verbatim.
+    #[cfg(target_os = "linux")]
+    #[serial_test::serial(agentharborfs_mount_env)]
+    #[test]
+    fn on_demand_mount_point_keys_by_workspace_and_honors_override() {
+        struct RestoreEnv(Option<std::ffi::OsString>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("AGENTHARBORFS_FUSE_MOUNT_POINT", v),
+                    None => std::env::remove_var("AGENTHARBORFS_FUSE_MOUNT_POINT"),
+                }
+            }
+        }
+        let _restore = RestoreEnv(std::env::var_os("AGENTHARBORFS_FUSE_MOUNT_POINT"));
+        std::env::remove_var("AGENTHARBORFS_FUSE_MOUNT_POINT");
+
+        let base = ah_domain_types::get_default_mount_point();
+        let w1 = Path::new("/home/u/project-one");
+        let w2 = Path::new("/home/u/project-two");
+
+        assert_ne!(
+            on_demand_mount_point(w1),
+            on_demand_mount_point(w2),
+            "distinct workspaces must get distinct mount points"
+        );
+        assert_eq!(
+            on_demand_mount_point(w1),
+            on_demand_mount_point(w1),
+            "a workspace's mount point must be stable"
+        );
+        assert_eq!(on_demand_mount_point(w1).parent(), base.parent());
+        assert_ne!(
+            on_demand_mount_point(w1),
+            base,
+            "a per-workspace mount must differ from the bare default"
+        );
+
+        let explicit = Path::new("/run/user/1000/custom-mount");
+        std::env::set_var("AGENTHARBORFS_FUSE_MOUNT_POINT", explicit);
+        assert_eq!(
+            on_demand_mount_point(w1),
+            explicit,
+            "an explicit override is honoured verbatim"
+        );
+    }
 }
 
 /// Best-effort in-sandbox interpose snapshot path.
@@ -808,6 +857,40 @@ fn ensure_process_winfsp_host(workspace_root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The on-demand FUSE mount point for `workspace_root`.
+///
+/// Derived per-workspace so the daemon can serve several on-demand overlays at
+/// once — one host per workspace — instead of colliding on the single default
+/// mount [`ah_domain_types::get_default_mount_point`] returns. Repeated
+/// branch-creates on the same workspace resolve to the same mount point (and
+/// reuse its host); different workspaces get different ones.
+///
+/// An explicit `AGENTHARBORFS_FUSE_MOUNT_POINT` override names one mount point
+/// for the caller's one workspace and is honored verbatim.
+#[cfg(target_os = "linux")]
+fn on_demand_mount_point(workspace_root: &Path) -> PathBuf {
+    if let Ok(explicit) = std::env::var("AGENTHARBORFS_FUSE_MOUNT_POINT") {
+        if !explicit.is_empty() {
+            return PathBuf::from(explicit);
+        }
+    }
+    let base = ah_domain_types::get_default_mount_point();
+    // Canonicalize so a symlinked or trailing-slash spelling of the same
+    // workspace resolves to the same mount point (and reuses its host),
+    // matching how `fuse_backstore_matches_workspace` compares roots.
+    let canonical =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let suffix = ah_domain_types::path_hash(&canonical);
+    let leaf = base
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "agentharborfs".to_string());
+    match base.parent() {
+        Some(parent) => parent.join(format!("{leaf}-{suffix}")),
+        None => PathBuf::from(format!("{leaf}-{suffix}")),
+    }
+}
+
 /// Ensure a user-mode AgentHarborFS FUSE host is serving the default mount
 /// point on demand, overlaying `workspace_root` as its lower layer, and
 /// return the mount root.
@@ -832,9 +915,11 @@ fn ensure_process_winfsp_host(workspace_root: &Path) -> anyhow::Result<()> {
 /// its own, matching the macOS production contract
 /// (`macos_daemon_not_running_error`).
 ///
-/// The daemon serves a single default mount, so the fast path reuses a host
-/// that already overlays this same workspace and otherwise (re)mounts for
-/// the requested one.
+/// Each workspace gets its own mount point ([`on_demand_mount_point`]), so the
+/// daemon runs one host per workspace concurrently: the fast path reuses the
+/// host already overlaying *this* workspace, and a branch-create on a different
+/// workspace mounts its own host instead of colliding on a single default
+/// mount.
 #[cfg(target_os = "linux")]
 fn ensure_fuse_host_for_workspace(workspace_root: &Path) -> Result<PathBuf> {
     use ah_fs_snapshots_daemon::client::{
@@ -843,7 +928,7 @@ fn ensure_fuse_host_for_workspace(workspace_root: &Path) -> Result<PathBuf> {
     };
     use ah_fs_snapshots_daemon::types::AgentHarborFsMaterializationMode;
 
-    let mount_point = ah_domain_types::get_default_mount_point();
+    let mount_point = on_demand_mount_point(workspace_root);
     let control_path = mount_point.join(".agentharborfs").join("control");
 
     let client = DaemonClient::new();
@@ -864,7 +949,9 @@ fn ensure_fuse_host_for_workspace(workspace_root: &Path) -> Result<PathBuf> {
     // branch-creates on the same repo must not remount and disturb live
     // sessions on the shared default mount.
     if control_path.exists() {
-        if let Ok(status) = client.status_agentharborfs_fuse() {
+        if let Ok(status) =
+            client.status_agentharborfs_fuse(mount_point.to_string_lossy().as_bytes())
+        {
             if AgentHarborFsFuseState::from_code(status.state) == AgentHarborFsFuseState::Running
                 && fuse_backstore_matches_workspace(&status.backstore, workspace_root)
             {

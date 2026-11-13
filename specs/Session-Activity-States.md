@@ -184,9 +184,11 @@ outcome would end the session and release its turn end's wait:
   the child's), not the row, and writes a `stopped` or `interrupted` from
   there instead of its outcome, even while the row still reads `running`
   because the daemon has not applied the recorder's status yet. From the
-  row itself it keeps only an operator's stop in progress or done:
-  `stopping`, `stopped` or `cancelled`, which no settlement overwrites,
-  whatever the recorder emitted. An `interrupted` the row holds without
+  row itself it keeps only an operator's stop in progress or done: a
+  `stopped` or `cancelled`, which no settlement overwrites, whatever the
+  recorder emitted, and a `stopping`, which it writes `stopped`
+  ([§ How an execution ends](#how-an-execution-ends-operator-decisions-2026-11-12),
+  decision 1). An `interrupted` the row holds without
   this execution's recorder having emitted it (a daemon's startup mark,
   possibly from before this execution) is not kept: the launch's outcome
   replaces it.
@@ -205,10 +207,18 @@ outcome would end the session and release its turn end's wait:
   `session_resumed`, a local fork its attempt marker, and activation
   appends `running`.
 - The recorder-disconnect marker appends nothing for a session whose row
-  holds an operator's `stopped` or `cancelled`: a status event later than
-  a terminal row's end decides the session view, so a marker would
-  relabel the stop. The marker's only status is `interrupted`, whether the
-  recorder's connection closed cleanly or failed with a read error.
+  holds an operator's `stopped` or `cancelled`, or the `stopping` of one
+  in progress: a status event later than a terminal row's end decides the
+  session view, so a marker would relabel the stop. The marker's only
+  status is `interrupted`, whether the recorder's connection closed
+  cleanly or failed with a read error.
+- The session view does not let a recorded `interrupted` later than the
+  end of a row that holds `stopped` or `cancelled` decide the session's
+  status. A daemon's stop of a launch it signals writes the row before the
+  recorder exits, and the recorder reads that `SIGTERM` as a lost
+  execution ([§ How an execution ends](#how-an-execution-ends-operator-decisions-2026-11-12),
+  decision 1), so its `interrupted` lands after the row's stop. A later
+  status of any other kind still decides, as before.
 
 Both are **dormant** statuses: the execution has ended and the session has
 not. Neither is an outcome. Both stay resumable as `stopped` always was
@@ -388,10 +398,11 @@ that publishes no state at all.
    `SIGTERM` sent to its process, so every `SIGTERM` it receives is read as
    a lost execution. A deliberate stop is still `stopped`, because it never
    depends on that signal alone:
-   - `ah session stop` and `POST /api/v1/sessions/{id}/stop` reach a
-     recorder as a stop over its task-manager connection
-     (`TaskManagerMessage::Signal`), which the recorder reads as a stop
-     request, whatever the signal number;
+   - `ah session stop` and `POST /api/v1/sessions/{id}/stop`, a cancel and
+     a rate-limit park (RAR5) reach a recorder as a stop over its
+     task-manager connection (`TaskManagerMessage::Signal`), sent before the
+     daemon retires or signals the session's process, which the recorder
+     reads as a stop request, whatever the signal number;
    - every other stop the daemon makes (a stop or cancel of a session whose
      launch it signals, `DetachedOwnerStop`) writes `stopping` to the
      session row before it signals anything. A row that reads `stopping` (or
@@ -526,6 +537,12 @@ session). Decisions 1 and 2 only make more executions end `interrupted`, so
 they need that hub and nothing newer. Decisions 3 to 6 add optional fields,
 an appended frame and a new reverse-stream request, each of which a peer one
 pin older ignores or answers as unknown without changing what it does today.
+A local daemon one pin older than the recorders and launches it serves (one
+that kept running across an upgrade) does not send the task-manager stop
+before it signals, and its session view lets the recorder's later
+`interrupted` decide over its `stopped` row: until that daemon restarts, a
+stop it makes can read `interrupted`. That reading is resumable, and a
+`stopped` session is resumable as well, so nothing is lost by it.
 
 ### Why "idle" is separate
 
@@ -826,13 +843,36 @@ waiting_on_operator`); a consumer keys on `state` and falls back to
   declaration's `sub_agent_report` becomes "the task ledger (transcript)"
   once a real-agent lab run has measured it (NI-M5; until then the version
   probe would rightly fail an unmeasured report), and its `sub_agents` class
-  is observable through the ledger once the watcher follows the main transcript (T0). Where the ledger does not run (no session
-  watcher, or another recording of the same agent home and workspace holds
-  the native session lease), the recorder builds no state feed: the class is
-  then fed by Claude Code's `SubagentStart` / `SubagentStop` hooks where the
-  recorder takes them (the passthrough recorder, LU-M5), and is otherwise
-  unobservable and blocks the checkpoint, as OD-19 (c) requires. Never is it
-  read as empty because the ledger's classes were assumed to be known.
+  is observable through the ledger once the watcher follows the main
+  transcript (T0).
+- **Every recording runs its own ledger, on its own transcript** (operator
+  decision, 2026-11-12). Concurrent recordings of one agent home and
+  workspace (two host-home launches, the concurrent reviewers of
+  `ah implement --loop rigid`) each follow the transcripts that the agent's
+  session map names for their own agent process, and no other
+  ([AHR-Event-Fusion.md § Native Session Ownership Invariant](AHR-Event-Fusion.md#native-session-ownership-invariant),
+  rule 3), so none is left without a ledger because another one recorded
+  first, and no transcript reaches two ledgers. Which agents that covers:
+  - **Claude Code**, whose live-session registry names each session's
+    process: every recording runs its ledger;
+  - **Codex** on Linux, whose process holds its rollout open: every
+    recording follows its own rollout (Codex has no ledger, and observes tool
+    executions only; § Other agents);
+  - **every other agent**, and Codex elsewhere: no session map. A second
+    concurrent recording of one home and workspace runs without native
+    ingestion, as before, and the classes its transcript would report are
+    unobservable.
+
+  Where the ledger follows no transcript of the recording's own agent (no
+  session watcher; or a transcript it cannot attribute to its agent, such as
+  an agent in a PID namespace this host cannot check while another recording
+  shares its home and workspace), `sub_agents` and every class only the
+  ledger reports are unobservable (T0) and block the checkpoint, as OD-19 (c)
+  requires, and are never read as empty. Claude Code's `SubagentStart` /
+  `SubagentStop` hooks do not stand in for the ledger: the amendment that
+  counted sub-agents through them where the ledger does not run was rejected
+  (operator decision, 2026-11-12), since it worked for one agent only and
+  left the recording that lost the lease without its ledger.
 
 ### Recording summaries are kept as recordings are written
 

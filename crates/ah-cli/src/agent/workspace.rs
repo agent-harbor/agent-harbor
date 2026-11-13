@@ -27,6 +27,7 @@ use ah_local_db::{
     Database, ResourceIntent, ResourceIntentStore, ResourceProvider as LedgerProvider,
     StartingPointFilter, StartingPointRecord, StartingPointStore, TenantContext,
 };
+use ah_process_output::ReliableOutput;
 use anyhow::Context;
 use clap::{Args, Subcommand};
 use std::fs;
@@ -1684,7 +1685,7 @@ fn resolve_head_commit(repo_path: &Path) -> anyhow::Result<String> {
     let output = Command::new("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(repo_path)
-        .output()
+        .reliable_output()
         .with_context(|| format!("Failed to resolve HEAD in {}", repo_path.display()))?;
     if !output.status.success() {
         anyhow::bail!(
@@ -2008,7 +2009,7 @@ impl SnapshotDaemonController for RealSnapshotDaemonController {
     fn start(&mut self, script: &Path) -> anyhow::Result<SnapshotDaemonStartOutput> {
         let output = Command::new(script)
             .arg("--skip-mount")
-            .output()
+            .reliable_output()
             .with_context(|| format!("failed to run {}", script.display()))?;
         Ok(SnapshotDaemonStartOutput {
             status: output.status.code(),
@@ -2336,7 +2337,7 @@ fn snapshot_daemon_start_script_from_repo_root(repo_path: &Path) -> Option<PathB
     let root = Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(repo_path)
-        .output()
+        .reliable_output()
         .ok()
         .filter(|output| output.status.success())
         .and_then(|output| {
@@ -2666,7 +2667,7 @@ pub fn ensure_task_branch(
     let git_check = Command::new("git")
         .args(["rev-parse", "--git-dir"])
         .current_dir(working_dir)
-        .output()
+        .reliable_output()
         .context("Failed to run git rev-parse")?;
 
     if !git_check.status.success() {
@@ -2678,7 +2679,7 @@ pub fn ensure_task_branch(
         let base_exists = Command::new("git")
             .args(["rev-parse", "--verify", &format!("refs/heads/{}", base)])
             .current_dir(working_dir)
-            .output()
+            .reliable_output()
             .context("Failed to check if base branch exists")?;
 
         if !base_exists.status.success() {
@@ -2690,7 +2691,7 @@ pub fn ensure_task_branch(
                     &format!("refs/remotes/origin/{}", base),
                 ])
                 .current_dir(working_dir)
-                .output()
+                .reliable_output()
                 .context("Failed to check if remote base branch exists")?;
 
             if !remote_base_exists.status.success() {
@@ -2708,7 +2709,7 @@ pub fn ensure_task_branch(
     let status_check = Command::new("git")
         .args(["status", "--porcelain"])
         .current_dir(working_dir)
-        .output()
+        .reliable_output()
         .context("Failed to check git status")?;
 
     // Filter out untracked files (lines starting with "??")
@@ -2730,7 +2731,7 @@ pub fn ensure_task_branch(
     let branch_exists = Command::new("git")
         .args(["rev-parse", "--verify", &format!("refs/heads/{}", task_id)])
         .current_dir(working_dir)
-        .output()
+        .reliable_output()
         .context("Failed to check if branch exists")?;
 
     if branch_exists.status.success() {
@@ -2739,7 +2740,7 @@ pub fn ensure_task_branch(
         let checkout = Command::new("git")
             .args(["checkout", task_id])
             .current_dir(working_dir)
-            .output()
+            .reliable_output()
             .context("Failed to checkout existing branch")?;
 
         if !checkout.status.success() {
@@ -2765,7 +2766,7 @@ pub fn ensure_task_branch(
         let create = Command::new("git")
             .args(&create_args)
             .current_dir(working_dir)
-            .output()
+            .reliable_output()
             .context("Failed to create new branch")?;
 
         if !create.status.success() {
@@ -2796,6 +2797,7 @@ mod tests {
     //! and §"Provider Selection (Auto)".
     use super::*;
     use crate::common_agent_flags::CommonAgentFlags;
+    use ah_process_output::ReliableOutput;
     use clap::{CommandFactory, Parser};
     // Only consumed by the unix-gated `FakeSnapshotDaemonController` below.
     #[cfg(unix)]
@@ -3310,7 +3312,7 @@ mod tests {
         let output = Command::new("git")
             .args(args)
             .current_dir(dir)
-            .output()
+            .reliable_output()
             .unwrap_or_else(|error| panic!("failed to run git {args:?}: {error}"));
         assert!(
             output.status.success(),

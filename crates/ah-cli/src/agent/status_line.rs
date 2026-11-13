@@ -311,6 +311,8 @@ fn status_line_shell(command: &str) -> tokio::process::Command {
 /// exits (whatever it left running). On Unix it runs in a process group of
 /// its own, so killing the shell does not leave its children behind; on
 /// Windows `kill_on_drop` stops the shell.
+// Only the unix group kill reads the pid; elsewhere this is a bare drop guard.
+#[cfg_attr(not(unix), allow(dead_code))]
 struct ChainProcesses(Option<u32>);
 
 impl Drop for ChainProcesses {

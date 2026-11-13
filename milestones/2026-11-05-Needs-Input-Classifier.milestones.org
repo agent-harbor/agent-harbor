@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: NI-M7 (the operator's session-ending decisions of 2026-11-12). The ledger-sourced misses of NI-M6's BEFORE sample (issues/2026-11-11-ledger-sourced-sessions-report-no-background-work-their-screens-show.org), then NI-M5 (real Claude Code lab), then NI-M6's AFTER half once pin 21 is deployed. NI-M2 follow-up: attribute the 75 late continuations and the 42 unattributed task notifications of § Evidence.
-  :last_updated: 2026-11-11
+  :next_steps: NI-M8 (every recording runs its own ledger; operator decision, 2026-11-12), then NI-M5 (real Claude Code lab). NI-M7 (the operator's session-ending decisions of 2026-11-12). The ledger-sourced misses of NI-M6's BEFORE sample (issues/2026-11-11-ledger-sourced-sessions-report-no-background-work-their-screens-show.org), then NI-M5 (real Claude Code lab), then NI-M6's AFTER half once pin 21 is deployed. NI-M2 follow-up: attribute the 75 late continuations and the 42 unattributed task notifications of § Evidence.
+  :last_updated: 2026-11-12
   :current_milestone: NI-M4
   :executive_summary: Planned: "needs input" becomes the operator-waiting state only; a session whose sub-agents, background commands or monitors still run is waiting on background work and stays out of the inbox, proven step by step by scenario files.
   :END:
@@ -230,7 +230,7 @@
     - spec: specs/Session-Activity-States.md
       sections: Where the state is computed and how it travels (Live Upgrades)
       summary: Where the ledger does not run (no session watcher, or another recording holds the native session lease), the recorder builds no state feed; =sub_agents= is then fed by Claude Code's sub-agent hooks where the recorder takes them (passthrough, LU-M5) and is otherwise unobservable, never read as empty. It said "observable only through the ledger; until the ledger runs, unobservable", which the passthrough recorder's hooks (LU-M5) already contradicted.
-      approval: pending
+      approval: rejected (operator, 2026-11-12: patching over the missing ledger is not wanted, nor a mechanism that works for one agent only; the root cause is fixed instead, NI-M8)
 
 *** Deliverables
     - [X] The runner's checkpoint reads the tracker the ledger feeds (=is_safe_checkpoint= over the same record as =session_state=), so a background sub-agent postpones an eager upgrade. NI-M3 had wired it where the session watcher runs: both recorders build one =ActivityTracker= with the ledger's observability, the state feed applies the ledger's signals to it, and the upgrade runner reads that same tracker (the passthrough driver's =activity= clone, the native loop's =runner.tick(&activity, ...)=). It did not hold where the watcher does not run because another recording holds the native session lease for the same agent home and workspace: the feed was still built, so the tracker took the ledger's classes as known and empty and the passthrough recorder dropped its =SubagentStart= hooks, and the runner fenced under a running sub-agent. The feed is now built only when the watcher runs (=SessionStateFeed::for_launch=, crates/ah-tui/src/record.rs); without it the sub-agent hooks feed the class (passthrough) or the class is unobservable (native), as Session-Activity-States.md § Where the state is computed and how it travels requires.
@@ -240,8 +240,8 @@
       description: An eager upgrade pending on a session whose background sub-agent runs does not act at the Stop, and acts at the Stop after the sub-agent's notification. In =crates/ah-cli/tests/runner_prepare_upgrade_lu_m6.rs=, with =test_ni_m4_checkpoint_waits_for_background_subagent_native= for the native recorder: the real =ah agent record= (headless passthrough and native) and =ah claude= launcher, a stand-in agent, Claude Code's transcript lines (=ClaudeTranscript=) written where the launcher's config directory puts them, and the turn boundaries sent as the =Stop= / =UserPromptSubmit= hooks send them. The sub-agent is known only from the transcript. With the ledger's signals cut off (=SessionStateFeed::transcript_signals= returning none) both cases fail at the first =Stop= (the runner fences).
       status: passed
     - test_name: test_ni_m4_without_the_ledger_a_subagent_still_blocks_the_checkpoint
-      description: A recording that loses the native session lease to another recording of the same agent and repository runs no ledger; a background sub-agent still blocks its checkpoint (through the =SubagentStart= hook in the passthrough recorder, as an unobservable class in the native one, =..._native=), and it publishes no ledger state. Red before the fix (the runner fenced at the =Stop=), green after.
-      status: passed
+      description: A recording that loses the native session lease to another recording of the same agent and repository runs no ledger; a background sub-agent still blocks its checkpoint (through the =SubagentStart= hook in the passthrough recorder, as an unobservable class in the native one, =..._native=), and it publishes no ledger state. Red before the fix (the runner fenced at the =Stop=), green after. Rewritten for NI-M8 (2026-11-12): no recording loses the lease any more; a companion recording whose agent never registers follows no transcript, its checkpoint must not fence under a running sub-agent (=sub_agents= unobservable in both recorders), and the =SubagentStart= hook does not stand in.
+      status: passed (2026-11-12, after rebasing NI-M8 onto ledger-miss's T0, 759ce1a27; without T0 the companion's feed read the ledger's classes as known and empty and the runner fenced, in both recorders)
 
 *** Hand-off (2026-11-11)
     State: NI-M4 completed (see § NI-M4). Where the session watcher runs, the checkpoint already read the ledger-fed tracker after NI-M3; NI-M4 adds =test_ni_m4_checkpoint_waits_for_background_subagent= (both recorders). The adversarial review found the case where it did not: a recording that loses the native session lease still built the state feed, so a running sub-agent did not block its checkpoint; fixed (the feed needs a running watcher) with =test_ni_m4_without_the_ledger_a_subagent_still_blocks_the_checkpoint=, red before and green after. Its first versions were red for a test reason, not a product one: the transcript was written outside the directory the session watcher watches, so the ledger saw nothing and the runner fenced at the first =Stop=; written where the agent's launcher puts Claude Code's config, both pass, and with the ledger cut off both fail again. The test fixture's recorder is now given =--repo=, as the launcher gives it. Not published on the wire by the passthrough recorder: =session.activity.checkpoint= (the native recorder publishes it between turns); not part of NI-M4.
@@ -441,9 +441,72 @@
    and pushed to =agents= on its own.
 
 *** Deliverables
-    - [ ] (1) A =SIGTERM= the recorder or a launch receives (a reboot or logout) is =interrupted=; a deliberate stop stays =stopped= (the task-manager stop, and a row the daemon marked =stopping= before it signalled).
+    - [X] (1) A =SIGTERM= the recorder or a launch receives (a reboot or logout) is =interrupted=; a deliberate stop stays =stopped= (the task-manager stop, and a row the daemon marked =stopping= before it signalled).
     - [ ] (2) A non-zero exit with no signal and no stop is =interrupted=, with its =failure_reason= kept.
     - [ ] (3) A parent's =session.finished= carries the real status (=stopped= / =interrupted=) and =resumable=.
     - [ ] (4) =PtyExit= gets an optional, versioned signal (an appended frame before =PtyExit=); a remote signal death reads as a local one.
     - [ ] (5) VS Code, Emacs and Neovim show =Stopped= and =Interrupted= as their own states, marked resumable; no JetBrains plugin exists.
     - [ ] (6) A hub delete deletes the origin daemon's copy: on the =410= while uploading, and through the reverse stream's =sessionDeleted= request after.
+    - (1) also: the daemon's stop (=stop_task=) and rate-limit park (=park_task=) now ask the session's recorder to stop over its task-manager connection before they retire its process, as =cancel_task= already did, so the spec's claim that =ah session stop= reaches a recorder that way holds (found by the adversarial review). Known residuals: a launch's own settlement still reads the row and then writes it (as before this change), so a stop landing between the two can be overwritten; the session view's rule that keeps an operator's =stopped= over a later recorded =interrupted= cannot see a resume in between when the row is stale.
+
+*** Verification
+    - test_name: test_ni_m7_1_*
+      file: crates/ah-tui/src/record/terminal_status.rs, crates/ah-cli/src/session_priority.rs, crates/ah-cli/src/detach.rs, crates/ah-cli/tests/daemon_recording.rs, crates/ah-cli/tests/stop_signal_git_worktree_cleanup.rs, crates/ah-local-db/src/models.rs, crates/ah-rest-server/src/executor/tests/mod.rs, crates/ah-rest-server/src/handlers/sessions.rs
+      description: A SIGTERM to the recorder (both backends) or to a launch (before spawn, while the agent runs, a re-run) ends the run interrupted; SIGINT and the sandbox's SIGQUIT stay stopped; an interrupted that reaches a stopping row is written stopped (store, daemon publication, CLI settlement), the disconnect marker skips a stopping row (test_ni_od5_the_disconnect_marker_keeps_an_operators_stop), the session view keeps an operator's stop over a later recorded interrupted, and the daemon's stop and park ask the recorder to stop first. The launch_wait, sandbox and branch_exec SIGTERM expectations are updated to match.
+      status: passing 2026-11-12 (just test-rust-single, 112 of 115 selected tests; the 3 failures were test_a_self_relaunching_agent_s_commands_are_monitored, which needs a /bin/zsh this host lacks, and two that pass on a rerun: the renamed branch_exec SIGTERM test and a sub_session_reporting test that failed under load)
+      falsifying_mutation: Knocking out the eight fixes (the recorder's and the launch's SIGTERM mapping, the store's stopping CASE, the daemon publication's mapping, the session-view rule, the CLI settlement's stopping arm, the disconnect marker's stopping, the recorder stop in stop_task / park_task) fails 15 of 17 (2026-11-12); the 2 that pass are the deliberate-stop guard, which passes either way, and the ZFS twin, which skips without a ZFS daemon.
+
+** NI-M8: Every recording runs its own ledger (operator decision, 2026-11-12)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: NI-M4
+   :END:
+
+   The operator rejected NI-M4's spec change (sub-agents counted through
+   Claude Code's hooks where the ledger does not run) and asked for the root
+   cause to be fixed: a recording ran without its ledger because the native
+   session lease is exclusive per agent home and workspace, so a second
+   concurrent recording of one agent in one repository (two host-home
+   launches, the concurrent reviewers of =ah implement --loop rigid=) lost
+   it and ran no session watcher. The lease kept one guarantee: discovery
+   attributes each new transcript to one recording, so no native session is
+   recorded and uploaded twice. It is now kept by asking the agent's own
+   store which process runs each session (its session map), so every
+   recording follows its own child's transcripts and no other's.
+
+*** Spec Changes
+    - spec: specs/AHR-Event-Fusion.md
+      sections: Native Session Ownership Invariant, rule 3 (and rule 4's candidate set)
+      summary: Each agent's store declares a session map (Claude Code's live-session registry; Codex's open rollout, Linux; none for the others). A launch-valid session is the child's, another's (never forwarded, never a second session) or unmapped. The first recording of a tuple takes its exclusive lease; a later one of an agent with a session map takes a companion lease beside it instead of losing native ingestion, and follows only its child's sessions; an unmapped session is followed only by a first recording no companion has joined since its launch. An agent without a map keeps the earlier behaviour.
+      approval: operator decision, 2026-11-12 (the mechanism is this session's reading of it, to be confirmed)
+    - spec: specs/Session-Activity-States.md
+      sections: Where the state is computed and how it travels (Live Upgrades; Every recording runs its own ledger)
+      summary: Replaces NI-M4's rejected text. Every Claude Code recording runs its own ledger on its own transcript; which agents the session map covers; where no ledger follows the recording's own transcript, sub_agents and the classes only the ledger reports are unobservable; Claude Code's sub-agent hooks do not stand in for the ledger.
+      approval: operator decision, 2026-11-12 (wording to be confirmed)
+    - spec: specs/Local-State-Channels.md
+      sections: State roots (the native-session leases)
+      summary: Channels meet on one lease and see each other's companion leases.
+      approval: follows from the AHR-Event-Fusion.md change
+
+*** Deliverables
+    - [X] The session map per agent and the attribution in discovery (=crates/ah-agents/src/session_watchers/session_attribution.rs=, =recorder_ingest.rs=); companion leases; a recording that has a companion follows no unmapped session.
+    - [X] A Claude Code recording without a ledger reads =sub_agents= as unobservable; the passthrough recorder's sub-agent hooks no longer make it observable (=activity_observability=, crates/ah-tui).
+    - [X] A recording whose watcher follows no transcript of its own reads the ledger's classes as unobservable (ledger-miss's T0, 759ce1a27, which NI-M8 is rebased onto).
+    - [X] Review fixes: each session belongs to the nearest recording (lease files name their agent; a recording run inside another's agent keeps its sessions); a session a launch continues by its arguments (=codex resume --last=) is followed only as rule 3 allows; only unheld companion leases quiet for a minute are removed; agents without a session map list no companion leases; off Unix a process other than the agent is unmapped; the open-rollout map reads only the agent's descendants' descriptors.
+
+*** Verification
+    - test_name: test_ni_m8_concurrent_recordings_each_count_their_own_sub_agents
+      description: Two concurrent recordings of Claude Code in one repository (one Claude config directory), each with its own stand-in agent that registers as Claude Code does, each publish session.activity.state with their own sub-agent count, and each native session is listed once, under its own recording, in the ledger the import skips. Passthrough and native recorders (=..._native=), in crates/ah-cli/tests/runner_prepare_upgrade_lu_m6.rs.
+      status: passing (2026-11-12; red before the fix: the second recording lost the lease and published no state)
+    - test_name: test_ni_m8_concurrent_watchers_follow_only_their_childs_session
+      description: In crates/ah-agents, two concurrent watchers of one Claude Code store and workspace forward only the session their child's registry entry names; a Codex twin (Linux, =test_ni_m8_concurrent_codex_watchers_follow_only_their_childs_rollout=) attributes by the open rollout. =claude_clear_follows_only_the_recorded_agents_registration= now expects a foreign process's new session to be ignored without ending native ingestion.
+      status: passing (2026-11-12; all red with the fix disabled)
+    - test_name: test_ni_m8_an_unmapped_session_is_followed_only_alone
+      description: A first recording follows an unmapped session while alone, and not once a companion has joined; a companion never does; an agent without a session map (Gemini) still gets one recording per tuple.
+      status: passing (2026-11-12; red with the fix disabled)
+    - test_name: test_ni_m8_a_recording_inside_another_recordings_agent_keeps_its_sessions
+      description: A recording whose agent runs inside another recording's agent forwards its own agent's session, and the outer recording does not forward it (review finding).
+      status: passing (2026-11-12; red with the nesting check disabled)
+    - test_name: test_ni_m8_a_companion_continues_only_its_own_agents_session
+      description: A companion whose launch continues the most recent Codex session (=codex resume --last=) does not follow a rollout another recording's agent runs, and follows one its own agent runs (review finding).
+      status: passing (2026-11-12; red with the rule 3 check on continued sessions disabled)

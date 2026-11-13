@@ -2471,11 +2471,16 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
     // The agent draws on the terminal this process shares with it: while it
     // runs, nothing of this process's goes to stderr (its log is a file; the
     // refused-tunnel summary below waits for the agent's exit as before).
+    // The supervisor this process runs under is not the agent's: it reads
+    // the name, the agent does not inherit it (see
+    // `ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV`).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    child.env_remove(ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV);
     let stderr_reservation = inherit_child_stdio.then(ah_logging::reserve_stderr);
     // The relay's caller waits for it in the agent's place, as for the local
     // launch, so a stop addressed to the relay must reach the agent, and the
-    // agent must not outlive it. On Linux the agent runs as this process's
-    // stand-in (`ah_proc_contain::forward_signals`): `SIGHUP`, `SIGINT` and
+    // agent must not outlive it. On Linux and macOS the agent runs as this
+    // process's stand-in (`ah_proc_contain::forward_signals`): `SIGHUP`, `SIGINT` and
     // `SIGTERM` are passed on, the agent dies with this process, the exit
     // code is the agent's, and the reservation ends into the log file only
     // when this process exits because of a stop
@@ -2483,7 +2488,7 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
     // of its own that lives until the agent exits: the parent-death signal
     // belongs to the thread that forked the agent. The clean-up below then
     // runs after a stop too.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let exit_code: std::io::Result<i32> = {
         let mut agent = child.into_std();
         match tokio::task::spawn_blocking(move || {
@@ -2495,10 +2500,9 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
             Err(join_error) => Err(std::io::Error::other(join_error)),
         }
     };
-    // Elsewhere a stop is not passed on and ends this process at once (issue
-    // 2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent),
-    // after the notices kept from the terminal are written to the log file.
-    #[cfg(not(target_os = "linux"))]
+    // Elsewhere a stop is not passed on and ends this process at once, after
+    // the notices kept from the terminal are written to the log file.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let exit_code: std::io::Result<i32> = {
         #[cfg(unix)]
         let kept_notices_on_stop = crate::terminal_reservation::KeptNoticesOnStop::while_reserved(

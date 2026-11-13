@@ -34,6 +34,7 @@
 #![allow(clippy::disallowed_methods)] // Tests print diagnostics.
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
@@ -158,7 +159,7 @@ esac
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output()
+            .reliable_output()
             .expect("run ah")
     }
 

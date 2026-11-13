@@ -24,6 +24,7 @@
 //! cannot change what a test builds, and `protocol.file.allow=always` lets
 //! submodules clone from the local remotes.
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tempfile::TempDir;
@@ -276,7 +277,7 @@ impl WorkspaceFixture {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null())
-            .output()?;
+            .reliable_output()?;
         if !output.status.success() {
             return Err(format!(
                 "git -C {} {} failed: {}",

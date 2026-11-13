@@ -5,6 +5,7 @@
 //! Git pointers never enlarge this boundary; snapshot relocation keeps metadata
 //! in the same view as its worktree.
 
+use ah_process_output::ReliableOutput;
 use anyhow::{Context, Result, bail};
 use std::{
     fs,
@@ -42,7 +43,7 @@ fn git(cwd: &Path, args: &[&str]) -> Result<String> {
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_OBJECT_DIRECTORY")
         .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-        .output()
+        .reliable_output()
         .context("run Git repository discovery")?;
     if !output.status.success() {
         bail!(
@@ -312,7 +313,7 @@ impl RepositoryIsolation {
                 .arg(&config)
                 .arg("--get")
                 .arg("core.worktree")
-                .output()?;
+                .reliable_output()?;
             if output.status.success() {
                 let value = String::from_utf8(output.stdout)?;
                 let target = PathBuf::from(value.trim_end_matches(['\r', '\n']));
@@ -441,6 +442,7 @@ fn relative(from: &Path, to: &Path) -> Result<PathBuf> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
     use std::io::Write;
 
     #[test]
@@ -501,7 +503,7 @@ mod tests {
             .args(["-a", "--reflink=auto"])
             .arg(source.join("."))
             .arg(&clone)
-            .output()
+            .reliable_output()
             .unwrap();
         assert!(
             copied.status.success(),

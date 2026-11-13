@@ -25,6 +25,7 @@ use crate::{
     PROTOCOL_VERSION, Request, Response, ResponseBody, auth, capabilities, console, image,
     lifecycle as lc, locality, provision, restore, snapshot, version, watch,
 };
+use ah_process_output::ReliableWaitWithOutput;
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -421,7 +422,9 @@ fn invoke_once(adapter_binary: &Path, payload: &str, timeout: Duration) -> Resul
             Err(e) => return Err(format!("try_wait: {e}")),
         }
     }
-    let out = child.wait_with_output().map_err(|e| format!("wait_with_output: {e}"))?;
+    let out = child
+        .reliable_wait_with_output()
+        .map_err(|e| format!("wait_with_output: {e}"))?;
     String::from_utf8(out.stdout).map_err(|e| format!("non-utf8 stdout: {e}"))
 }
 

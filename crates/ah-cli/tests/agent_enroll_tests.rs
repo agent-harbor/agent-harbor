@@ -9,6 +9,7 @@
 //! - Parity with `ah-followerd` behavior given the same arguments
 
 use ah_cli::{AgentCommands, Commands, agent::enroll::EnrollArgs};
+use ah_process_output::ReliableOutput;
 use std::path::PathBuf;
 use std::process::Command;
 use tempfile::tempdir;
@@ -598,7 +599,7 @@ fn legacy_ah_executor_enroll_forwards_with_warning() {
         ])
         .env("XDG_STATE_HOME", xdg_state.path())
         .env("XDG_RUNTIME_DIR", xdg_runtime.path())
-        .output()
+        .reliable_output()
         .expect("ah executor enroll must run");
 
     let stderr = String::from_utf8_lossy(&output.stderr);

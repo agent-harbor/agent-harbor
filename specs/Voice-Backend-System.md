@@ -27,8 +27,10 @@ The design separates three concerns:
    Gemini, Grok, DeepSeek, Kimi, and similar services.
 
 Browser automation must operate through an authenticated browser profile owned by
-the user. It must not scrape credentials, bypass CAPTCHAs, defeat bot defenses,
-or ignore provider rate limits or terms.
+the user. It must not scrape credentials, ignore provider rate limits or terms,
+or solve CAPTCHAs on its own; how far browser automation may go against bot
+defenses, and when a CAPTCHA may go to a solver service, is decided once in
+[Browser-Command.md BRW-AREQ3](Browser-Automation/Browser-Command.md#brw-areq3-look-like-one-consistent-person-captchas-go-to-a-granted-solver-or-to-the-person-each-site-has-a-mode-statusapproved).
 
 ## Goals
 
@@ -49,7 +51,9 @@ or ignore provider rate limits or terms.
 - No credential extraction from provider sites.
 - No hidden provider-internal API replay unless the provider documents it as
   supported for the user's plan.
-- No CAPTCHA solving, anti-bot bypass, or unattended bulk traffic generation.
+- No CAPTCHA solving or bot-defence handling of the voice backend's own (the
+  browser automation layer's BRW-AREQ3 applies), and no unattended bulk
+  traffic generation.
 - No requirement that every provider expose all three layers. Some providers are
   ASR-only, TTS-only, text-chat-only, or full voice-dialogue-only.
 

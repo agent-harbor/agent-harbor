@@ -41,6 +41,7 @@
 #![cfg(unix)]
 #![allow(clippy::disallowed_methods)] // Tests print diagnostics.
 
+use ah_process_output::ReliableOutput;
 #[path = "common/fake_codex_auth.rs"]
 mod fake_codex_auth;
 #[path = "common/mock_vault_relay.rs"]
@@ -167,7 +168,7 @@ impl Host {
         for (name, value) in env {
             command.env(name, value);
         }
-        let output = command.output().expect("spawn ah");
+        let output = command.reliable_output().expect("spawn ah");
         let result = (
             output.status.success(),
             String::from_utf8_lossy(&output.stdout).to_string(),
@@ -4023,7 +4024,7 @@ async fn the_unattended_sync_unlocks_with_a_passphrase_encrypted_by_systemd_cred
         let output = std::process::Command::new("systemd-creds")
             .args(args)
             .stdin(std::process::Stdio::null())
-            .output()
+            .reliable_output()
             .map_err(|error| format!("systemd-creds cannot be run: {error}"))?;
         log.line(format!("systemd-creds {args:?}: {}", output.status));
         if output.status.success() {

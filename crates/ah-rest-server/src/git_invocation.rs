@@ -37,6 +37,7 @@
 //! git's own ownership check (`safe.directory`) is left in force: a repository
 //! the invoking identity does not own is refused, never waved through.
 
+use ah_process_output::ReliableOutput;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -188,7 +189,7 @@ impl GitInvocation {
                     r"^(filter|diff)\.",
                 ],
             )
-            .output()
+            .reliable_output()
             .ok()
             .filter(|output| output.status.success())
             .map(|output| output.stdout)
@@ -273,7 +274,9 @@ impl GitInvocation {
         }
         let holder = tempfile::Builder::new().prefix("ah-git-index-").tempdir()?;
         let private = holder.path().join("index");
-        let output = self.std_command(repo, &["rev-parse", "--git-path", "index"]).output()?;
+        let output = self
+            .std_command(repo, &["rev-parse", "--git-path", "index"])
+            .reliable_output()?;
         if output.status.success() {
             let index = String::from_utf8_lossy(&output.stdout).trim().to_string();
             let index = repo.join(index);

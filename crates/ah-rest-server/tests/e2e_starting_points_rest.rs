@@ -25,6 +25,7 @@
 //! by a real temporary Git repository. The only mock is the simulated build
 //! command (e.g. `echo built > build-output.txt`).
 
+use ah_process_output::ReliableOutput;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -91,7 +92,7 @@ fn run_git(dir: &Path, args: &[&str]) {
         .current_dir(dir)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .output()
+        .reliable_output()
         .expect("git command failed to execute");
     assert!(
         output.status.success(),
@@ -137,7 +138,7 @@ fn create_test_repo() -> (TempDir, String) {
     let output = Command::new("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(repo)
-        .output()
+        .reliable_output()
         .expect("git rev-parse");
     let commit = String::from_utf8(output.stdout).unwrap().trim().to_string();
 

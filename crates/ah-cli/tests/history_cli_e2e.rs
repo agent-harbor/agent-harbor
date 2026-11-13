@@ -20,6 +20,8 @@
 //! `ah_local_db::chat_history_keys`). Every account, token and transcript is
 //! an invented fixture.
 
+use ah_process_output::ReliableOutput;
+use ah_process_output::ReliableWaitWithOutput;
 use std::io::Write as _;
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
@@ -261,7 +263,7 @@ fn ah(home: &std::path::Path, token: Option<&str>, url: Option<&str>, args: &[&s
 }
 
 fn run(command: &mut Command) -> Output {
-    command.output().expect("run ah")
+    command.reliable_output().expect("run ah")
 }
 
 fn ok_stdout(output: &Output, what: &str) -> String {
@@ -490,7 +492,7 @@ fn mcp_session(home: &std::path::Path, token: &str, url: &str, requests: &[Value
         }
     }
     drop(child.stdin.take());
-    let output = child.wait_with_output().expect("mcp output");
+    let output = child.reliable_wait_with_output().expect("mcp output");
     assert!(
         output.status.success(),
         "{}",

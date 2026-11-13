@@ -1297,6 +1297,7 @@ fn resolve_default_cache_dir() -> anyhow::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
     use std::any::Any;
     use std::fs::File;
     use std::io::Write;
@@ -2169,7 +2170,7 @@ finalize_user = "root"
 
     fn m68_git(log: &mut File, root: &Path, args: &[&str]) -> anyhow::Result<String> {
         writeln!(log, "cwd={} git {:?}", root.display(), args)?;
-        let output = Command::new("git").arg("-C").arg(root).args(args).output()?;
+        let output = Command::new("git").arg("-C").arg(root).args(args).reliable_output()?;
         writeln!(log, "status={}", output.status)?;
         writeln!(log, "stdout:\n{}", String::from_utf8_lossy(&output.stdout))?;
         writeln!(log, "stderr:\n{}", String::from_utf8_lossy(&output.stderr))?;

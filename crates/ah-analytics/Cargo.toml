@@ -48,6 +48,7 @@ ah-config-types = { workspace = true }
 # a migrated SQLite database. `ah-local-db` does not depend on this crate.
 ah-local-db = { workspace = true }
 ah-otel = { workspace = true, features = ["test-support"] }
+ah-process-output = { workspace = true }
 llm-api-proxy = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

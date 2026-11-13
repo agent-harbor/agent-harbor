@@ -296,6 +296,105 @@ async fn cost_budget_exhausted_pauses_agent() {
 }
 
 // =====================================================================
+// 4b. llm_turn_spend_shares_the_spend_ledger_and_trips_the_cost_budget
+// =====================================================================
+
+/// One turn of the agent, `cost` microdollars, settled now.
+fn agent_turn(session: &str, request: &str, cost: u64) -> ah_local_db::DelegatedAgentTurn {
+    ah_local_db::DelegatedAgentTurn {
+        session_id: session.into(),
+        request_id: request.into(),
+        provider: "anthropic".into(),
+        model: "claude-opus-5-5".into(),
+        credential_account: None,
+        usage: ah_domain_types::spend::SpendTurnUsage {
+            uncached_input: 1_000,
+            output: 500,
+            ..Default::default()
+        },
+        cost_microdollars: Some(cost),
+        recorded_at_ms: Utc::now().timestamp_millis(),
+    }
+}
+
+/// Spend-Circuit-Breakers M2: a delegated agent's LLM turns are recorded in
+/// the fleet-wide spend ledger (the same `spend_ledger_entries` and
+/// `spend_window_rollups` coding sessions write), and the monthly cost budget
+/// reads them from there: a replay is counted once, cents are rounded up, the
+/// pre-ledger cents ledger still counts, and reaching the budget pauses the
+/// agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn llm_turn_spend_shares_the_spend_ledger_and_trips_the_cost_budget() {
+    let (db, _dir) = fresh_db().await;
+    // Budget $1.00 -> 100 cents.
+    let agent = seed_agent(db.pool(), TENANT_A, 100, 100, 100, 100, 1.0).await;
+    let store = Arc::new(StoreBackedQuotaStore::new(Arc::new(db.pool().clone())));
+    let gate = QuotaGate::new(store.clone());
+    let now = Utc::now();
+    let period = ah_delegated_agent_session::month_bucket_key(now);
+
+    // 60.0001 cents: counted as 61, rounded up.
+    let first = agent_turn("sess-q", "req-1", 600_001);
+    let d = gate.record_llm_turn(&agent, &agent.org_id, &first, now).await.unwrap();
+    assert!(d.is_allowed(), "61 of 100 cents is under budget: {d:?}");
+    assert_eq!(
+        store.read_cost_total_cents(&agent.org_id, &agent.id, &period).await.unwrap(),
+        61
+    );
+    // The turn is in the shared ledger, under the agent's campaign.
+    let ledger = ah_local_db::SpendLedgerStore::new(db.pool());
+    let entries = ledger.session_entries(&agent.org_id, "sess-q").await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries[0].turn.scopes.campaign_id.as_deref(),
+        Some(ah_local_db::delegated_agent_spend_campaign(&agent.id).as_str())
+    );
+    assert_eq!(
+        entries[0].turn.scopes.role,
+        ah_local_db::DELEGATED_AGENT_SPEND_ROLE
+    );
+    assert_eq!(entries[0].turn.cost_microdollars, Some(600_001));
+
+    // A replay of the same request adds nothing.
+    let d = gate.record_llm_turn(&agent, &agent.org_id, &first, now).await.unwrap();
+    assert!(d.is_allowed(), "{d:?}");
+    assert_eq!(
+        store.read_cost_total_cents(&agent.org_id, &agent.id, &period).await.unwrap(),
+        61
+    );
+
+    // The pre-ledger cents ledger adds to the same total.
+    store.add_cost_cents(&agent.org_id, &agent.id, &period, 9, now).await.unwrap();
+    assert_eq!(
+        store.read_cost_total_cents(&agent.org_id, &agent.id, &period).await.unwrap(),
+        70
+    );
+
+    // 30 more cents reach the budget exactly: the agent is paused.
+    let second = agent_turn("sess-q", "req-2", 300_000);
+    let d = gate.record_llm_turn(&agent, &agent.org_id, &second, now).await.unwrap();
+    match d {
+        QuotaDecision::Reject {
+            reason:
+                QuotaRejectReason::MonthlyCostBudgetExhausted {
+                    limit_cents,
+                    current_cents,
+                },
+        } => assert_eq!((limit_cents, current_cents), (100, 100)),
+        other => panic!("expected MonthlyCostBudgetExhausted, got {other:?}"),
+    }
+    let post = DelegatedAgentsStore::new(db.pool())
+        .get_agent(&agent.id, &agent.org_id)
+        .await
+        .unwrap()
+        .expect("row");
+    assert!(post.paused_due_to_cost_budget);
+    // The next inbound is refused on the ledger total.
+    let d = gate.check_inbound(&agent, &agent.org_id, now).await.unwrap();
+    assert!(!d.is_allowed(), "{d:?}");
+}
+
+// =====================================================================
 // 5. cost_budget_check_fails_closed_on_storage_error
 // =====================================================================
 

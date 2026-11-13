@@ -72,6 +72,7 @@
 //! the session bus is absent from its environment, so the loader finds no
 //! Secret Service. All transcripts, keys and credentials are synthetic.
 
+use ah_process_output::ReliableOutput;
 #[path = "common/failure_log.rs"]
 mod failure_log;
 #[path = "common/private_daemon.rs"]
@@ -2012,7 +2013,7 @@ impl CliEnv {
         args: &[&str],
         mut command: Command,
     ) -> Output {
-        let output = tokio::task::spawn_blocking(move || command.output())
+        let output = tokio::task::spawn_blocking(move || command.reliable_output())
             .await
             .expect("join")
             .expect("run ah");

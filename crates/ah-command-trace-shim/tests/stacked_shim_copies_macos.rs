@@ -455,6 +455,7 @@ const OLDER_COPY_MARKER: &str = "older-copy-dispatched-posix_spawn";
 /// Compile [`OLDER_COPY_SOURCE`] into `dir` as a library with the file and
 /// install name of `shim`, and return its path.
 fn build_older_copy(dir: &Path, shim: &Path) -> PathBuf {
+    use ah_process_output::ReliableOutput;
     let name = shim.file_name().expect("the shim's file name");
     let library = dir.join(name);
     let source = dir.join("older_copy.c");
@@ -465,7 +466,7 @@ fn build_older_copy(dir: &Path, shim: &Path) -> PathBuf {
         .arg("-o")
         .arg(&library)
         .arg(&source)
-        .output()
+        .reliable_output()
         .expect("run cc");
     assert!(
         compile.status.success(),
