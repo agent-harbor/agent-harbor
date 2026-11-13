@@ -3844,6 +3844,7 @@ dependencies = [
  "ah-account-limits",
  "ah-account-limits-hub",
  "ah-acp-bridge",
+ "ah-activation-store",
  "ah-agent-activity",
  "ah-agents",
  "ah-ampa-manifest",
@@ -3909,6 +3910,7 @@ dependencies = [
  "ah-scheduled-tasks-runtime",
  "ah-screen-archive",
  "ah-semantic-index",
+ "ah-session-supervision",
  "ah-snapshot-service",
  "ah-starting-point",
  "ah-subscriptions",
@@ -4349,12 +4351,16 @@ name = "ah-session-supervision"
 version = "0.6.17"
 dependencies = [
  "ah-activation-store",
+ "ah-background-proc",
  "ah-domain-types",
  "ah-local-db",
+ "ah-proc-contain",
  "ah-process-output",
  "ah-recovery-capability",
  "anyhow",
  "async-trait",
+ "chrono",
+ "gethostname 0.5.0",
  "orgize",
  "proc-macro2",
  "regex",
@@ -4365,6 +4371,7 @@ dependencies = [
  "syn 2.0.117",
  "tempfile",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
