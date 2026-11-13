@@ -2882,31 +2882,7 @@ impl GenericLocalTaskManager {
                             .lock()
                             .ok()
                             .is_some_and(|guard| guard.contains(&session_id));
-                        let (status, level, message) = if stop_requested {
-                            (
-                                TaskState::Cancelled,
-                                LogLevel::Info,
-                                "Task cancelled".to_string(),
-                            )
-                        } else if code == 0 {
-                            (
-                                TaskState::Completed,
-                                LogLevel::Info,
-                                "Process completed successfully".to_string(),
-                            )
-                        } else if code == u32::MAX {
-                            (
-                                TaskState::Failed,
-                                LogLevel::Error,
-                                "Process exited with unknown status".to_string(),
-                            )
-                        } else {
-                            (
-                                TaskState::Failed,
-                                LogLevel::Error,
-                                format!("Process exited with status {}", code),
-                            )
-                        };
+                        let (status, level, message) = agent_exit_task_state(code, stop_requested);
                         // Log to tracing so death events appear in the structured log
                         // file, not just the TUI mpsc channel.
                         match status {
@@ -2963,31 +2939,7 @@ impl GenericLocalTaskManager {
                             .lock()
                             .ok()
                             .is_some_and(|guard| guard.contains(&session_id));
-                        let (status, level, message) = if stop_requested {
-                            (
-                                TaskState::Cancelled,
-                                LogLevel::Info,
-                                "Task cancelled".to_string(),
-                            )
-                        } else if code == 0 {
-                            (
-                                TaskState::Completed,
-                                LogLevel::Info,
-                                "Process completed successfully".to_string(),
-                            )
-                        } else if code == u32::MAX {
-                            (
-                                TaskState::Failed,
-                                LogLevel::Error,
-                                "Process exited with unknown status".to_string(),
-                            )
-                        } else {
-                            (
-                                TaskState::Failed,
-                                LogLevel::Error,
-                                format!("Process exited with status {}", code),
-                            )
-                        };
+                        let (status, level, message) = agent_exit_task_state(code, stop_requested);
                         // Log to tracing so death events appear in the structured log
                         // file, not just the TUI mpsc channel.
                         match status {
@@ -3936,6 +3888,46 @@ impl TaskManager for GenericLocalTaskManager {
 
     fn description(&self) -> &str {
         "Local Task Manager - executes tasks directly on this machine"
+    }
+}
+
+/// The task state, log level and log line for an agent's exit its recorder
+/// reported (`TaskManagerMessage::ExitStatus` or `PtyExit`), before or
+/// without the recorder's own terminal status.
+///
+/// A stop the task manager requested is `Cancelled`, and exit `0` is
+/// `Completed`. Any other code is a crash (`specs/Session-Activity-States.md`
+/// § How an execution ends, decision 2): the session's execution was lost,
+/// `interrupted`, which a task reads as `Stopped`, exactly as it reads the
+/// recorder's own `interrupted` (`From<SessionStatus> for TaskState`), so the
+/// card does not show a failure the recorder's status then contradicts. An
+/// exit whose status the recorder never saw (`u32::MAX`) has no code to read
+/// and stays `Failed`. The log line keeps the code either way.
+fn agent_exit_task_state(code: u32, stop_requested: bool) -> (TaskState, LogLevel, String) {
+    if stop_requested {
+        (
+            TaskState::Cancelled,
+            LogLevel::Info,
+            "Task cancelled".to_string(),
+        )
+    } else if code == 0 {
+        (
+            TaskState::Completed,
+            LogLevel::Info,
+            "Process completed successfully".to_string(),
+        )
+    } else if code == u32::MAX {
+        (
+            TaskState::Failed,
+            LogLevel::Error,
+            "Process exited with unknown status".to_string(),
+        )
+    } else {
+        (
+            TaskState::Stopped,
+            LogLevel::Error,
+            format!("Process exited with status {code}"),
+        )
     }
 }
 
@@ -6306,14 +6298,23 @@ esac
         assert!(!still_tracked, "stop_requested_sessions should be cleared");
     }
 
-    /// Regression test: when a recorder sends ExitStatus with a non-zero code,
-    /// the task manager must emit TaskState::Failed AND log via tracing so the
-    /// death event appears in the structured log file (not just the TUI channel).
-    /// See: 3 agents died silently on 2026-02-10 with zero tracing evidence.
+    /// NI-M7 (2): when a recorder sends `ExitStatus` with a non-zero code and
+    /// no stop was requested, the agent crashed: the session's execution is
+    /// lost (`interrupted`), which a task card reads as `Stopped`, as it reads
+    /// the recorder's own `interrupted` — not `Failed`. The task manager still
+    /// logs the exit with its code, at error level and via tracing, so the
+    /// death appears in the structured log file (the 2026-02-10 regression:
+    /// 3 agents died silently with zero tracing evidence). An exit `0` stays
+    /// `Completed`, and an exit whose status the recorder never saw
+    /// (`u32::MAX`) stays `Failed`.
+    ///
+    /// @tag session-lifecycle
+    /// @tag unit
+    /// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
     #[tokio::test]
     #[serial_test::parallel(env)]
-    async fn nonzero_exit_status_marks_session_failed() {
-        let mut log = TestLog::new("nonzero_exit_status_marks_session_failed");
+    async fn test_ni_m7_2_a_non_zero_exit_status_reads_as_a_lost_execution() {
+        let mut log = TestLog::new("test_ni_m7_2_a_non_zero_exit_status_reads_as_a_lost_execution");
 
         let (server, mut client) = tokio::io::duplex(4096);
 
@@ -6375,8 +6376,8 @@ esac
 
         assert_eq!(
             final_state,
-            Some(ah_domain_types::TaskState::Failed),
-            "non-zero exit must produce Failed state"
+            Some(ah_domain_types::TaskState::Stopped),
+            "a non-zero exit no stop explains is a lost execution, not a failure"
         );
         assert!(
             log_message.as_deref().unwrap_or("").contains("101"),
@@ -6385,6 +6386,20 @@ esac
         );
 
         handler.await.expect("handler join");
+
+        // The same rule for `PtyExit`, which shares it.
+        assert_eq!(
+            super::agent_exit_task_state(0, false).0,
+            TaskState::Completed
+        );
+        assert_eq!(
+            super::agent_exit_task_state(u32::MAX, false).0,
+            TaskState::Failed
+        );
+        assert_eq!(
+            super::agent_exit_task_state(1, true).0,
+            TaskState::Cancelled
+        );
     }
 
     /// Regression test: when a recorder disconnects WITHOUT sending ExitStatus

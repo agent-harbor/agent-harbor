@@ -1046,7 +1046,12 @@ Legend:
   before sending ExitStatus had the same gap.
   Fix: Added `tracing::error!` / `tracing::info!` calls to all three death paths.
   Upgraded socket read error from `debug!` to `warn!` so socket drops are visible.
-  Test: `nonzero_exit_status_marks_session_failed`,
+  Test: `test_ni_m7_2_a_non_zero_exit_status_reads_as_a_lost_execution` (formerly
+  `nonzero_exit_status_marks_session_failed`; since the operator decision of
+  2026-11-12, a non-zero exit no stop explains is a crash, a lost execution, which
+  the card reads as `Stopped` rather than `Failed`:
+  [Session-Activity-States.md § How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12),
+  decision 2; the death is still logged at error level),
   `recorder_disconnect_without_exit_marks_failed` in `local_task_manager.rs`.
   Focus: local_task_manager.rs death logging, structured tracing observability.
 

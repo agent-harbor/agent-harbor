@@ -619,9 +619,11 @@ enum AgentEnd {
     SigTerm,
 }
 
-/// A foreground direct launch (`ah claude`, no `--detach`) whose agent ends
-/// with a failure, measured through `ah session show` and `--json` show and
-/// list: the session settles `failed`, and its `failure_reason` says why
+/// A foreground direct launch (`ah claude`, no `--detach`) whose agent exits
+/// non-zero, measured through `ah session show` and `--json` show and list:
+/// nobody stopped it, so it crashed and the session settles `interrupted`,
+/// not `failed` (`specs/Session-Activity-States.md` § How an execution ends,
+/// decision 2), and its `failure_reason` says why
 /// (`specs/REST-Service/API.md` § "List Sessions", `failure_reason`). Before
 /// the fix the only trace was the `[exit] status=N` log line
 /// (`issues/2026-10-31-ah-session-show-gives-no-reason-for-a-session-whose-agent-exited-non-zero.org`).
@@ -739,7 +741,7 @@ async fn foreground_exit_reason_case(name: &str, end: AgentEnd, expected_reason:
         log_output(&log, "show --json", &output);
         let show: serde_json::Value =
             serde_json::from_slice(&output.stdout).unwrap_or(serde_json::Value::Null);
-        if (show["status"] == "failed" && show["failure_reason"].is_string())
+        if (show["status"] == "interrupted" && show["failure_reason"].is_string())
             || tokio::time::Instant::now() >= deadline
         {
             break show;
@@ -748,11 +750,16 @@ async fn foreground_exit_reason_case(name: &str, end: AgentEnd, expected_reason:
     };
     let logs = command(&["session", "logs", &id]).output().await.unwrap();
     log_output(&log, "logs", &logs);
-    assert_eq!(show["status"], "failed", "{show}; log={}", log.display());
+    assert_eq!(
+        show["status"],
+        "interrupted",
+        "{show}; log={}",
+        log.display()
+    );
     assert_eq!(
         show["failure_reason"].as_str(),
         Some(expected_reason),
-        "`ah session show --json` must carry why the session failed; log={}",
+        "`ah session show --json` must carry why the agent exited; log={}",
         log.display()
     );
     let text = command(&["session", "show", &id]).output().await.unwrap();
@@ -776,14 +783,14 @@ async fn foreground_exit_reason_case(name: &str, end: AgentEnd, expected_reason:
     assert_eq!(
         listed["failure_reason"].as_str(),
         Some(expected_reason),
-        "`ah session list --json` must carry why the session failed; log={}",
+        "`ah session list --json` must carry why the agent exited; log={}",
         log.display()
     );
 }
 
 /// An agent that exits with status 1 (an unknown flag, in the issue).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_foreground_launch_whose_agent_exits_non_zero_says_why_it_failed() {
+async fn a_foreground_launch_whose_agent_exits_non_zero_says_why() {
     foreground_exit_reason_case(
         "foreground-exit-status",
         AgentEnd::Status(1),
@@ -792,7 +799,8 @@ async fn a_foreground_launch_whose_agent_exits_non_zero_says_why_it_failed() {
     .await;
 }
 
-/// An agent ended by `SIGTERM`: the status names the signal.
+/// An agent whose shell is ended by `SIGTERM` it sent itself: nobody stopped
+/// it, so it is `interrupted` too, and the reason names the signal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_foreground_launch_whose_agent_is_killed_says_which_signal() {
     foreground_exit_reason_case(

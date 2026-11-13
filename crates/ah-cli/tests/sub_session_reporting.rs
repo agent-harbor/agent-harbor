@@ -757,12 +757,25 @@ fn background_job_annotation(sandbox: bool, no_record: bool) {
     }
 }
 
-/// A session that dies at a provider usage limit says so in its
-/// `session.finished` summary — the limit and its reset time, not only "failed
-/// after 1h32m" — and in its report.
+/// A session whose agent exits non-zero at a provider usage limit names the
+/// limit and its reset time in its report. The recorder sees only the exit
+/// code, which nobody's stop explains, so the execution ends `interrupted`
+/// (`specs/Session-Activity-States.md` § How an execution ends, decision 2),
+/// and its `session.finished` reports the run as a dormant one, `cancelled`
+/// (§ A stop or a lost execution does not end a session), which names no
+/// failure cause.
+///
+/// Until decision 3 gives `session.finished` the sub-session's real status
+/// (`interrupted`, resumable) and its cause, that event names neither the
+/// limit nor its reset time; the report does, and is asserted here. Decision
+/// 3 restores the event's cause and reset-time assertion (the two land
+/// together; NI-M7 residuals in
+/// `milestones/2026-11-05-Needs-Input-Classifier.milestones.org`). The cause
+/// in `session.finished` for a run that did fail is
+/// `settlement::a_usage_limit_failure_names_its_cause_in_session_finished`.
 #[test]
 #[serial_test::parallel(env)]
-fn a_usage_limit_failure_names_its_cause_in_session_finished() {
+fn a_usage_limit_exit_names_its_cause_in_its_report() {
     let harness = Harness::new("usage-limit-cause");
     harness.fake_agent(
         "codex",
@@ -770,12 +783,18 @@ fn a_usage_limit_failure_names_its_cause_in_session_finished() {
     );
     let id = harness.launch("codex", &["--non-interactive"], Some("parent-session-1"));
     let stored = harness.settled(&id);
-    assert_eq!(stored["outcome"], "failed", "{stored}");
+    assert_eq!(stored["outcome"], "cancelled", "{stored}");
     let expected = format!("usage limit reached: {CODEX_USAGE_LIMIT}");
     assert_eq!(
         stored["failure"].as_str(),
         Some(expected.as_str()),
         "{stored}"
+    );
+    assert!(
+        stored["failure"]
+            .as_str()
+            .is_some_and(|failure| failure.contains("try again at Oct 18th, 2026 6:58 AM")),
+        "the report names the cause and its reset time: {stored}"
     );
     harness.finish_parent();
     let events = harness.run(&["agent", "monitor", "--session", "parent-session-1"]);
@@ -784,8 +803,8 @@ fn a_usage_limit_failure_names_its_cause_in_session_finished() {
         .find(|line| line.contains("session.finished"))
         .unwrap_or_else(|| panic!("no session.finished: {events}"));
     assert!(
-        finished.contains("try again at Oct 18th, 2026 6:58 AM"),
-        "session.finished names the cause and its reset time: {finished}"
+        finished.contains("cancelled"),
+        "session.finished reports the interrupted run as dormant: {finished}"
     );
 }
 

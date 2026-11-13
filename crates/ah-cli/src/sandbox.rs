@@ -9292,7 +9292,7 @@ mod tests {
     /// — the relaunched copy dying by a signal of its own lost its execution
     /// and is `interrupted` (NI-OD5), as the recorder reads the same death,
     /// and so does a `SIGTERM` this launch was sent (a reboot or a logout,
-    /// NI-M7 (1)).
+    /// NI-M7 (1)) and a non-zero exit nobody stopped (a crash, NI-M7 (2)).
     ///
     /// @tag inbox-prioritization
     /// @tag unit
@@ -9311,12 +9311,13 @@ mod tests {
                 None,
                 AdoptedRunEnd::Succeeded,
             ),
+            // NI-M7 (2): a non-zero exit no stop explains is a crash.
             (
                 RelaunchEnded::Exited(3),
                 None,
                 Some(3),
                 None,
-                AdoptedRunEnd::Failed,
+                AdoptedRunEnd::Interrupted,
             ),
             (
                 RelaunchEnded::Signalled(libc::SIGKILL),

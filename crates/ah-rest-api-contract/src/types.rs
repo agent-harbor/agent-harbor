@@ -3299,7 +3299,10 @@ pub struct SessionActivity {
     /// Last three public events, oldest first, for initial activity rendering.
     #[serde(default)]
     pub recent_events: Vec<serde_json::Value>,
-    /// Provider or execution error for a failed session.
+    /// Provider or execution error for a `failed` session, or the first error
+    /// an `interrupted` session's execution recorded, such as
+    /// `agent exited with status N` for an agent that crashed (exited with a
+    /// non-zero code nobody's stop explains). Absent for every other status.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
     /// The `outcome:` the session's own report states — `done`, `partial`,
