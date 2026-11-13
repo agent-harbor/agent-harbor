@@ -432,7 +432,7 @@ pub use session_obligations::{
     RecoveryAttempt, RecoveryClaim, RecoveryClaimAuthority, RecoveryStatusUpdate,
     RedactedLaunchCapsule, RuntimePayloadClassification, SessionObligation,
     SessionObligationLifecycleOperation, SessionObligationLifecycleProbe, SessionObligationStore,
-    StartEffects, StartPhase, StoredContinuationOperation,
+    StartEffects, StartPhase, StoredContinuationOperation, redact_launch_arguments,
 };
 /// Who spawned a session, in the one encoding the ledger stores it in — shared
 /// by `ah review`'s registrar and the REST server's durable session store so
