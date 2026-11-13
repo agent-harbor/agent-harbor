@@ -854,8 +854,8 @@ impl ManagerItemEvaluator {
         // clock the claim is measured on, so the two cannot disagree. At
         // expiry the evaluation is cancelled and retried as one that did not
         // decide. Dropping the Manager's future ends it: an LLM request ends,
-        // and a Manager session's fork is discarded
-        // (`crate::manager_session::SessionForkManagerLlm`).
+        // and a spawned Manager session is ended
+        // (`crate::manager_session::SessionSpawnManagerLlm`).
         let clock = self.state.cache_warmth.clock();
         let claim_expiry = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
             i64::try_from(claim_expires_at_ms).unwrap_or(i64::MAX),
@@ -1491,15 +1491,10 @@ async fn sync(
         // The Manager cannot log in for the operator. A wait refines in
         // place, so an item already tracked as an ended turn that turned out
         // to be a login request keeps its id: its timer is dropped here.
-        //
-        // Nor are the Manager's own sessions' waits evaluated (§ The
-        // Manager's own waits): their questions go to the operator, an
-        // evaluation fork's ended turn is not an item at all, and whether
-        // the canonical session's ended turns are evaluated is not decided.
         if matches!(
             item.kind,
             InboxItemKind::LoginRequest | InboxItemKind::AsyncFeedback
-        ) || item.manager_role.is_some()
+        ) || managers_own_wait(&item)
         {
             let was_tracked = tracked.remove(&item.id).is_some();
             if resumed.remove(&item.id).is_some() || was_tracked {
@@ -1519,6 +1514,16 @@ async fn sync(
             }
         }
     }
+}
+
+/// Whether `item` is a wait of the Manager's own sessions that the scheduler
+/// leaves to the operator (`specs/Manager-Agent.md` § The Manager's own
+/// waits): any question, permission prompt or login of theirs. A Manager
+/// session's ended turn is evaluated like any other's (operator ruling,
+/// 2026-11-12); while an evaluation reads it as its session's reply, the
+/// session holds it claimed.
+fn managers_own_wait(item: &WaitingItem) -> bool {
+    item.manager_role.is_some() && item.kind != InboxItemKind::EndedTurn
 }
 
 // ---------------------------------------------------------------------------
