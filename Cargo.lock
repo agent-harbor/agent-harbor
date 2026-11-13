@@ -1151,6 +1151,7 @@ dependencies = [
  "i-slint-backend-testing",
  "image",
  "libc",
+ "md-5",
  "notify-rust",
  "objc",
  "objc2 0.6.4",

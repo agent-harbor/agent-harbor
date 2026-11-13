@@ -138,6 +138,46 @@
   after the GUI quits). The image's own type-2 runtime at a real login is
   NEEDS-HOST (home-pc's =/lib64/ld-linux-x86-64.so.2= is NixOS's stub loader).
 
+* 2026-11-12: review follow-up (BPP-M2i)
+
+  An independent review of BPP-M2i found that the fix did not hold for an
+  image the runtime extracts, and several smaller defects. The operator
+  (Zahary Karadjov) approved implementation amendments (2) to (9) of
+  2026-11-08 as amended by that review, and approved the
+  follow-up amendments, in principle on 2026-11-12 and in their final text
+  on 2026-11-13 (BPP-M2i
+  Spec Changes):
+
+  - The original bug came back in one form: both AppImage runtimes accept
+    =--appimage-extract-and-run= as an argument and then set only
+    =APPIMAGE=, =APPDIR= and =ARGV0=. The GUI required
+    =APPIMAGE_EXTRACT_AND_RUN= as well, so a GUI started with the argument
+    registered =<extraction>/resources/cli/ah-background= again. The
+    extended smoke shows it on the image built on 2026-11-08 (sha256
+    5003d3c4...): its unit's =ExecStart== is
+    =.../tmp/appimage_extracted_<md5>/resources/cli/ah-background=. The GUI
+    now recognises =appimage_extracted_*= by name and passes
+    =--extract-base <dir>= to =install=.
+  - Extract-and-run: =NO_CLEANUP=1= so a start that finds Tier 1 running does
+    not remove the shared directory; a private extraction base under
+    =${XDG_CACHE_HOME:-~/.cache}/agent-harbor/appimage-extract= (mode 0700)
+    so a GUI quitting cannot remove Tier 1's files and no other user can
+    plant files under the predictable =/tmp= name; =install= prunes unused
+    extractions of other images.
+  - =APPIMAGE_SILENT_INSTALL=1= in the unit: =AppRun= runs under =set -e=,
+    so a declined (or undisplayable) licence dialog exits 1 and the unit
+    retried it up to five times.
+  - =ConditionFileIsExecutable== instead of =ConditionPathExists==.
+  - While the login unit runs, the GUI starts no Tier 1 of its own (it no
+    longer leaks its runtime's keepalive descriptor and =AppRun='s
+    variables into Tier 1) and reads the unit's state for Background
+    Process Problems.
+  - =Environment== no longer doubles =$=, which systemd does not expand
+    there.
+
+  The real runtime remains NEEDS-HOST (BPP-M2i Outstanding Tasks: an Incus
+  Ubuntu container).
+
 * Related
 
   - milestones/2026-11-02-Background-Process-Packaging.milestones.org, BPP-M2

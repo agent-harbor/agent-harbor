@@ -240,18 +240,20 @@ pub struct AutostartSpec {
     /// only a crash is restarted — the parity of the unit's
     /// `Restart=on-failure`.
     pub keep_alive_after_failure: bool,
-    /// A path that must exist for the supervisor to start the registration at
-    /// all (`ConditionPathExists=`, systemd.unit(5)). Linux only.
+    /// A path that must be an executable regular file for the supervisor to
+    /// start the registration at all (`ConditionFileIsExecutable=`,
+    /// systemd.unit(5)). Linux only.
     ///
     /// A packaged AppImage registers the image itself, whose file the user may
-    /// move or delete; with this condition systemd skips the unit at login
-    /// with one journal line instead of failing it five times
+    /// move, delete or replace; with this condition systemd skips the unit at
+    /// login with one journal line instead of failing it five times with
+    /// `203/EXEC`, also when the file at that path has lost its execute bit
     /// (specs/Agent-Harbor-GUI.md § "Background Process Login Start From an
-    /// AppImage", rule 4). launchd and the Windows Run key have no
+    /// AppImage", rules 1 and 4). launchd and the Windows Run key have no
     /// equivalent, so their renderers refuse a spec that sets it rather than
     /// drop it. Absolute; part of the artifact, so a different one is stale.
-    /// <https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#ConditionPathExists=>
-    pub condition_path_exists: Option<PathBuf>,
+    /// <https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#ConditionFileIsExecutable=>
+    pub condition_file_is_executable: Option<PathBuf>,
 }
 
 impl AutostartSpec {
@@ -264,22 +266,22 @@ impl AutostartSpec {
             success_exit_statuses: Vec::new(),
             start_now: true,
             keep_alive_after_failure: false,
-            condition_path_exists: None,
+            condition_file_is_executable: None,
         }
     }
 
-    /// See [`AutostartSpec::condition_path_exists`].
+    /// See [`AutostartSpec::condition_file_is_executable`].
     #[must_use]
-    pub fn with_condition_path_exists(mut self, path: impl Into<PathBuf>) -> Self {
-        self.condition_path_exists = Some(path.into());
+    pub fn with_condition_file_is_executable(mut self, path: impl Into<PathBuf>) -> Self {
+        self.condition_file_is_executable = Some(path.into());
         self
     }
 
     /// Refuse a spec whose condition a non-systemd renderer cannot express.
     fn ensure_no_condition(&self, mechanism: &str) -> anyhow::Result<()> {
-        match &self.condition_path_exists {
+        match &self.condition_file_is_executable {
             Some(path) => Err(anyhow!(
-                "{mechanism} cannot express ConditionPathExists={}",
+                "{mechanism} cannot express ConditionFileIsExecutable={}",
                 path.display()
             )),
             None => Ok(()),
@@ -1023,9 +1025,12 @@ pub enum AutostartError {
 
 /// Render a `systemd --user` service following systemd.service(5).
 pub fn render_linux_systemd_unit(spec: &AutostartSpec) -> anyhow::Result<String> {
-    let condition = match &spec.condition_path_exists {
+    let condition = match &spec.condition_file_is_executable {
         None => String::new(),
-        Some(path) => format!("ConditionPathExists={}\n", systemd_condition_path(path)?),
+        Some(path) => format!(
+            "ConditionFileIsExecutable={}\n",
+            systemd_condition_path(path)?
+        ),
     };
     let exec = spec
         .argv()?
@@ -1162,10 +1167,12 @@ pub fn parse_linux_unit_argv(unit: &str) -> Option<Vec<String>> {
     Some(systemd_split_exec(line))
 }
 
-/// The `ConditionPathExists=` an existing systemd user unit carries, if any.
-pub fn parse_linux_unit_condition_path_exists(unit: &str) -> Option<PathBuf> {
+/// The `ConditionFileIsExecutable=` an existing systemd user unit carries, if
+/// any. A unit with the first implementation's `ConditionPathExists=` has
+/// none, so it reads as stale and is rewritten.
+pub fn parse_linux_unit_condition_file_is_executable(unit: &str) -> Option<PathBuf> {
     unit.lines()
-        .find_map(|line| line.trim().strip_prefix("ConditionPathExists="))
+        .find_map(|line| line.trim().strip_prefix("ConditionFileIsExecutable="))
         .map(|value| PathBuf::from(value.replace("%%", "%")))
 }
 
@@ -1514,7 +1521,8 @@ impl<'r> AutostartEngine<'r> {
         status.stale = status.managed_by.is_none()
             && (!registration_matches(desired, &argv, &environment)
                 || parse_linux_unit_success_exit_statuses(&unit) != desired.success_exit_statuses
-                || parse_linux_unit_condition_path_exists(&unit) != desired.condition_path_exists);
+                || parse_linux_unit_condition_file_is_executable(&unit)
+                    != desired.condition_file_is_executable);
 
         // The `default.target.wants` symlink is what `systemctl --user enable`
         // creates and what systemd consults at login, so its presence is the
@@ -2338,7 +2346,7 @@ fn systemd_quote_exec_arg(arg: &str) -> anyhow::Result<String> {
     Ok(quoted)
 }
 
-/// A `ConditionPathExists=` value. systemd takes the rest of the line as the
+/// A `ConditionFileIsExecutable=` value. systemd takes the rest of the line as the
 /// path, unquoted, and expands `%` specifiers in it, so `%` is doubled; a path
 /// must be absolute and a newline cannot be written at all.
 ///
@@ -2351,7 +2359,7 @@ fn systemd_quote_exec_arg(arg: &str) -> anyhow::Result<String> {
 fn systemd_condition_path(path: &Path) -> anyhow::Result<String> {
     let value = path.to_str().ok_or_else(|| {
         anyhow!(
-            "ConditionPathExists path is not valid UTF-8: {}",
+            "ConditionFileIsExecutable path is not valid UTF-8: {}",
             path.display()
         )
     })?;
@@ -2362,7 +2370,7 @@ fn systemd_condition_path(path: &Path) -> anyhow::Result<String> {
         || not_normalized
     {
         return Err(anyhow!(
-            "invalid path for systemd ConditionPathExists: {value:?}"
+            "invalid path for systemd ConditionFileIsExecutable: {value:?}"
         ));
     }
     // A leading `!` or `|` would change the condition's meaning; an absolute
@@ -2419,6 +2427,13 @@ fn systemd_split_exec(line: &str) -> Vec<String> {
 }
 
 /// Escape one half of a systemd `Environment="K=V"` assignment.
+///
+/// systemd.exec(5) `Environment=`: the value is quoted with C-style escapes,
+/// `%` specifiers are expanded, and "variable expansion is not performed
+/// inside the strings and the `$` character has no special meaning". So `"`
+/// and `\` are escaped and `%` is doubled, and `$` is written as it is
+/// (unlike in `ExecStart=`, which does expand `$VAR`).
+/// <https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#Environment=>
 fn systemd_escape_env(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for ch in value.chars() {
@@ -2426,7 +2441,6 @@ fn systemd_escape_env(value: &str) -> String {
             '"' => escaped.push_str("\\\""),
             '\\' => escaped.push_str("\\\\"),
             '%' => escaped.push_str("%%"),
-            '$' => escaped.push_str("$$"),
             _ => escaped.push(ch),
         }
     }
@@ -2451,10 +2465,9 @@ fn systemd_unescape_env(value: &str) -> String {
                 chars.next();
                 out.push('%');
             }
-            '$' if chars.peek() == Some(&'$') => {
-                chars.next();
-                out.push('$');
-            }
+            // `$$` stays `$$`: that is what systemd passes on, so a unit
+            // written by the earlier escaping, which doubled `$`, reads back
+            // as different from the desired value and is rewritten.
             c => out.push(c),
         }
     }

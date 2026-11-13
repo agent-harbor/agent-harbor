@@ -11,14 +11,15 @@
  * The AppImage cases (specs/Agent-Harbor-GUI.md § "Background Process Login
  * Start From an AppImage", rules 1 to 3) pass the AppImage runtime's
  * environment (`APPIMAGE`, `APPDIR`) explicitly instead of setting it on this
- * process; the layout and the image are real files. `execFile` stays a
- * recorder because the real call would rewrite the user's login
- * registration.
+ * process; the layout, the image and the extraction base are real files.
+ * `execFile` stays a recorder because the real call would rewrite the user's
+ * login registration; it answers `install` the way the real one does
+ * (`running: yes` or `running: no` on stdout, rule 3), or with an error.
  */
 
 import { test, expect } from '@playwright/test';
 import { build } from 'esbuild';
-import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from 'fs/promises';
+import { chmod, mkdir, mkdtemp, rm, stat, symlink, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { pathToFileURL } from 'url';
@@ -111,9 +112,16 @@ export { getAhBinaryPath } from ${JSON.stringify(join(process.cwd(), 'src/main/a
 
 const quietLogger = { log: () => {}, warn: () => {}, error: () => {} };
 
-function recorders() {
+/**
+ * `install`'s answer: its stdout (rule 3's `running:` line), an error, or
+ * `'deferred'` to hold the callback until `answer()` is called.
+ */
+type InstallAnswer = { stdout: string } | { error: Error } | 'deferred';
+
+function recorders(installAnswer: InstallAnswer = { stdout: 'running: no\n' }) {
   const spawned: Call[] = [];
   const executed: Call[] = [];
+  let pending: (() => void) | null = null;
   const spawnImpl = (file: string, args: string[], options: { env: Call['env'] }) => {
     spawned.push({ file, args, env: options.env, options });
     return { on: () => {}, unref: () => {} };
@@ -125,9 +133,21 @@ function recorders() {
     callback: (error: Error | null, stdout: string, stderr: string) => void,
   ) => {
     executed.push({ file, args, env: options.env });
-    callback(null, 'ah-background install: unchanged', '');
+    const reply = (answer: Exclude<InstallAnswer, 'deferred'>) =>
+      'error' in answer ? callback(answer.error, '', 'failed') : callback(null, answer.stdout, '');
+    if (installAnswer === 'deferred') {
+      pending = () => reply({ stdout: 'running: no\n' });
+    } else {
+      reply(installAnswer);
+    }
   };
-  return { spawned, executed, spawnImpl, execFileImpl };
+  /** Deliver a deferred `install` answer (`running: no`). */
+  const answer = () => {
+    const deliver = pending;
+    pending = null;
+    deliver?.();
+  };
+  return { spawned, executed, spawnImpl, execFileImpl, answer };
 }
 
 test('starts ah-background detached and points it at the bundled ah', async () => {
@@ -351,36 +371,154 @@ test('an AppImage on its runtime mount registers and spawns $APPIMAGE --backgrou
       expect(spawned[0].options).toMatchObject({ detached: true });
       // AppImageLauncher must not ask about an image the user already runs (A13).
       expect(spawned[0].env.APPIMAGELAUNCHER_DISABLE).toBe('1');
+      // Nor AppRun's licence check: this start already passed it (A15).
+      expect(spawned[0].env.APPIMAGE_SILENT_INSTALL).toBe('1');
+      // Rule 6 is for extracted images only.
+      expect(spawned[0].env.APPIMAGE_EXTRACT_AND_RUN).toBeUndefined();
+      expect(spawned[0].env.NO_CLEANUP).toBeUndefined();
+      expect(spawned[0].env.TMPDIR).toBeUndefined();
+      expect(spawned[0].env.AH_BACKGROUND_OUTER_TMPDIR).toBeUndefined();
       expect(spawned[0].env.AH_BACKGROUND_APP_BIN).toBe(image);
     },
     { platform: 'linux', packaged: true },
   );
 });
 
-test('an AppImage extracted by APPIMAGE_EXTRACT_AND_RUN also registers the image', async () => {
+// Rule 1 and rule 6. The runtime's --appimage-extract-and-run argument sets
+// no APPIMAGE_EXTRACT_AND_RUN (fact A10), so the directory's name decides,
+// and the GUI tells install and its own spawn explicitly.
+test('an extracted AppImage registers and spawns the image with the private extraction base', async () => {
   await withModule(
     async (module, dir) => {
-      const appDir = join(dir, 'tmp', 'appimage_extracted_0123456789abcdef0123456789abcdef');
-      const { image, launcher, layout } = await appImageFixture(dir, appDir);
-      const { spawned, executed, spawnImpl, execFileImpl } = recorders();
+      for (const [label, extra] of [
+        ['--appimage-extract-and-run (no variable)', {}],
+        ['APPIMAGE_EXTRACT_AND_RUN=1', { APPIMAGE_EXTRACT_AND_RUN: '1' }],
+      ] as const) {
+        const caseDir = join(dir, label.replace(/[^a-z]/gi, '-'));
+        const appDir = join(caseDir, 'tmp', 'appimage_extracted_0123456789abcdef0123456789abcdef');
+        const { image, launcher, layout } = await appImageFixture(caseDir, appDir);
+        const cache = join(caseDir, 'home', '.cache');
+        const base = join(cache, 'agent-harbor', 'appimage-extract');
+        const { spawned, executed, spawnImpl, execFileImpl } = recorders();
 
+        module.ensureBackgroundProcessRunning({
+          ahBinary: join(layout.resourcesPath, 'cli', 'ah'),
+          appBinary: image,
+          registerAutostart: true,
+          layout,
+          environment: {
+            APPIMAGE: image,
+            APPDIR: appDir,
+            HOME: join(caseDir, 'home'),
+            TMPDIR: join(caseDir, 'tmp'),
+            ...extra,
+          },
+          spawnImpl,
+          execFileImpl,
+          logger: quietLogger,
+        });
+
+        expect(executed, label).toEqual([
+          expect.objectContaining({
+            file: launcher,
+            args: ['install', '--appimage', image, '--extract-base', base],
+          }),
+        ]);
+        expect(spawned, label).toHaveLength(1);
+        expect(spawned[0].file, label).toBe(image);
+        expect(spawned[0].args, label).toEqual(['--background-process']);
+        expect(spawned[0].env, label).toMatchObject({
+          APPIMAGELAUNCHER_DISABLE: '1',
+          APPIMAGE_SILENT_INSTALL: '1',
+          APPIMAGE_EXTRACT_AND_RUN: '1',
+          NO_CLEANUP: '1',
+          TMPDIR: base,
+          AH_BACKGROUND_OUTER_TMPDIR: join(caseDir, 'tmp'),
+        });
+        // The GUI makes the base before it spawns, private to the user.
+        expect((await stat(base)).mode & 0o777, label).toBe(0o700);
+      }
+
+      // XDG_CACHE_HOME wins over HOME, and an unset TMPDIR is passed as empty.
+      const appDir = join(dir, 'xdg', 'appimage_extracted_ffffffffffffffffffffffffffffffff');
+      const { image, layout } = await appImageFixture(join(dir, 'xdg'), appDir);
+      const { spawned, executed, spawnImpl, execFileImpl } = recorders();
+      const xdgCache = join(dir, 'xdg', 'xdg-cache');
       module.ensureBackgroundProcessRunning({
         ahBinary: join(layout.resourcesPath, 'cli', 'ah'),
         registerAutostart: true,
         layout,
-        environment: { APPIMAGE: image, APPDIR: appDir, APPIMAGE_EXTRACT_AND_RUN: '1' },
+        environment: {
+          APPIMAGE: image,
+          APPDIR: appDir,
+          HOME: join(dir, 'xdg', 'home'),
+          XDG_CACHE_HOME: xdgCache,
+        },
         spawnImpl,
         execFileImpl,
         logger: quietLogger,
       });
+      const base = join(xdgCache, 'agent-harbor', 'appimage-extract');
+      expect(executed[0].args).toEqual(['install', '--appimage', image, '--extract-base', base]);
+      expect(spawned[0].env.TMPDIR).toBe(base);
+      expect(spawned[0].env.AH_BACKGROUND_OUTER_TMPDIR).toBe('');
 
-      expect(executed).toEqual([
-        expect.objectContaining({ file: launcher, args: ['install', '--appimage', image] }),
-      ]);
-      // install reads APPIMAGE_EXTRACT_AND_RUN from the environment it is given.
-      expect(executed[0].env.APPIMAGE_EXTRACT_AND_RUN).toBe('1');
-      expect(spawned[0].file).toBe(image);
-      expect(spawned[0].args).toEqual(['--background-process']);
+      // A relative XDG_CACHE_HOME is invalid and ignored (XDG Base Directory
+      // specification), so the base stays under $HOME/.cache.
+      const home = join(dir, 'relative', 'home');
+      expect(module.appImageExtractBase({ XDG_CACHE_HOME: 'relative/cache', HOME: home })).toBe(
+        join(home, '.cache', 'agent-harbor', 'appimage-extract'),
+      );
+    },
+    { platform: 'linux', packaged: true },
+  );
+});
+
+// Rule 3: while the unit runs, the GUI starts nothing itself, so Tier 1 never
+// inherits the GUI runtime's keepalive descriptor or AppRun's variables.
+test('an AppImage spawns Tier 1 only when install does not report the unit running', async () => {
+  await withModule(
+    async (module, dir) => {
+      const appDir = join(dir, '.mount_AgentHa3xK9pQ');
+      const { image, launcher, layout } = await appImageFixture(dir, appDir);
+      const launch = (answer: InstallAnswer) => {
+        const recorded = recorders(answer);
+        module.ensureBackgroundProcessRunning({
+          ahBinary: join(layout.resourcesPath, 'cli', 'ah'),
+          registerAutostart: true,
+          layout,
+          environment: { APPIMAGE: image, APPDIR: appDir },
+          spawnImpl: recorded.spawnImpl,
+          execFileImpl: recorded.execFileImpl,
+          logger: quietLogger,
+        });
+        return recorded;
+      };
+
+      const running = launch({ stdout: 'ah-background install: unchanged\nrunning: yes\n' });
+      expect(running.executed[0].args).toEqual(['install', '--appimage', image]);
+      expect(running.spawned).toEqual([]);
+
+      // Not before install has answered: the unit may be starting.
+      const deferred = launch('deferred');
+      expect(deferred.spawned).toEqual([]);
+      deferred.answer();
+      expect(deferred.spawned.map(call => call.file)).toEqual([image]);
+
+      for (const answer of [
+        { stdout: 'running: no\n' },
+        { stdout: 'running: yes-ish\n' },
+        { error: new Error('install failed') },
+      ] satisfies InstallAnswer[]) {
+        const fallback = launch(answer);
+        expect(
+          fallback.spawned.map(call => call.file),
+          JSON.stringify(answer),
+        ).toEqual([image]);
+        expect(fallback.spawned[0].args).toEqual(['--background-process']);
+      }
+      // The launcher in the mount is never spawned.
+      expect(launcher).not.toBe(image);
     },
     { platform: 'linux', packaged: true },
   );
@@ -426,8 +564,8 @@ test('a .deb or .rpm, an unpackaged run and a mount-named APPDIR without APPIMAG
         ['.deb (no APPIMAGE)', { APPDIR: appDir }, layout],
         ['unpackaged', { APPIMAGE: image, APPDIR: appDir }, { ...layout, isPackaged: false }],
         [
-          'extracted without APPIMAGE_EXTRACT_AND_RUN',
-          { APPIMAGE: image, APPDIR: join(dir, 'appimage_extracted_00') },
+          '--appimage-extract output (squashfs-root)',
+          { APPIMAGE: image, APPDIR: join(dir, 'squashfs-root') },
           layout,
         ],
       ] as const) {
