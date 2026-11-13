@@ -28,7 +28,7 @@ Migration from `ah enroll` (removed):
 | Formerly (`ah enroll`)                                                                  | Now                                                                                                                                                |
 | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `ah enroll install --bootstrap-token[-file]` (unattended, `ah executors mint-token`)    | `ah login --bootstrap-token[-file] <TOKEN>`                                                                                                        |
-| `ah enroll install --api-key-file` (mints its own token; the NixOS `apiKeyFile` option) | `ah login --api-key-file <PATH>` in the unattended form (alone, it stays the OSS sign-in)                                                          |
+| `ah enroll install --api-key-file` (mints its own token; the NixOS `apiKeyFile` option) | removed: a headless host that holds a long-lived API key enrolls through the per-user daemon (Self-Hosted-Fleet.md §3.2)                           |
 | `ah enroll install --remote-server <URL>`                                               | `ah login --server <NAME\|URL>`                                                                                                                    |
 | `--identity-provider spiffe\|files\|vault\|exec` and its socket and certificate options | the same options on `ah login`                                                                                                                     |
 | `--fleet-url`                                                                           | `ah login --fleet-url`                                                                                                                             |
@@ -64,7 +64,7 @@ The authentication command group connects a machine to a central Agent Harbor co
 ah login [--server <NAME|URL>] [--device-name <NAME>] [--unlock <auto|password|os-keychain|tpm|passkey>]
          [--no-sync] [--browser | --device-code] [--api-key-file <PATH>] [--passphrase-file <PATH>] [--json]
 
-ah login --bootstrap-token <TOKEN> | --bootstrap-token-file <PATH> | --api-key-file <PATH>
+ah login --bootstrap-token <TOKEN> | --bootstrap-token-file <PATH>
          | --identity-provider <spiffe|files|vault|exec> [...]
          [--server <NAME|URL>] [--fleet-url <URL>] [--unless-enrolled]
          [--enrollment <NAME>] [--default]
@@ -100,7 +100,6 @@ OPTIONS (signing in)
   --browser                    Force browser-based Authorization Code + PKCE flow
   --device-code                Force OAuth2 device authorization code flow
   --api-key-file <PATH>        Log in to an OSS single-user server by exchanging the API key in this file
-                               (in the unattended form: mint the bootstrap token with it instead)
   --passphrase-file <PATH>     Read vault unlock passphrase from file
   --json                       Emit machine-readable JSON session metadata
 
@@ -110,8 +109,6 @@ OPTIONS (unattended enrollment)
                                executor setup UI); else AH_EXECUTOR_BOOTSTRAP_TOKEN
   --bootstrap-token-file <PATH>
                                Read the bootstrap token from this file (not with --bootstrap-token)
-  --api-key-file <PATH>        Mint the bootstrap token with the API key in this file
-                               (not with --bootstrap-token[-file])
   --fleet-url <URL>            The QUIC gateway dialed with the redeemed SVID
   --unless-enrolled            Leave an enrollment of this name that already holds an SVID untouched
   --enrollment <NAME>          Name of the operator enrollment (default: the hub's host)
@@ -208,10 +205,10 @@ The **unattended form** writes an operator enrollment for the hub
 in: it reads and writes no session, runs no browser or device grant, and
 needs no terminal. Any of `--bootstrap-token`, `--bootstrap-token-file`, the
 `--identity-*` options, `--fleet-url`, `--unless-enrolled`, `--enrollment` or
-`--default` selects it. It refuses the sign-in options (`--browser`,
-`--device-code`, `--no-sync`, `--passphrase-file`, `--device-name`,
-`--unlock`, `--json`), and `--enrollment` or `--default` without a way to
-obtain the identity (a token option, `--api-key-file`, or one of the other
+`--default` selects it. It refuses the sign-in options (`--api-key-file`,
+`--browser`, `--device-code`, `--no-sync`, `--passphrase-file`,
+`--device-name`, `--unlock`, `--json`), and `--enrollment` or `--default`
+without a way to obtain the identity (a token option or one of the other
 selecting options) is an error rather than a sign-in.
 
 The options of the unattended form (formerly `ah enroll install`) mean:
@@ -236,33 +233,20 @@ The options of the unattended form (formerly `ah enroll install`) mean:
   SVID (the `fleet_url` the mint returns; for hosted Agent Harbor,
   `https://exec.agent-harbor.com:443`). It is distinct from `--server`.
 - `--unless-enrolled` leaves an enrollment of that name that already holds an
-  SVID untouched, without reading (or minting) the token. Declarative setups
+  SVID untouched, without reading the token. Declarative setups
   run the same command at every boot with it: the first run enrolls, later
   runs keep the live identity instead of replacing it with a spent token. The
   NixOS enrollment-daemon module's `enrollments` option does exactly this
   (Self-Hosted-Fleet.md §3.2).
-- A token, inline, from a file or minted with `--api-key-file`, requires the
-  `spiffe` identity provider (the default). The other providers (`files`,
-  `vault`, `exec`) bring an identity of their own and take no token.
+- A token, inline or from a file, requires the `spiffe` identity provider
+  (the default). The other providers (`files`, `vault`, `exec`) bring an
+  identity of their own and take no token.
 
-`--api-key-file <PATH>` is the one option the two forms share, and the form
-decides what it means. On its own (`ah login --server <URL> --api-key-file
-<PATH>`) it does not select the unattended form: it is the OSS sign-in of
-[§ OSS single-user servers](#oss-single-user-servers-api-key-login),
-unchanged. In the unattended form it is the credential the bootstrap token is
-minted with (Self-Hosted-Fleet.md §3.2), so a headless host can hold a
-long-lived, revocable key rather than a token that expires within 15 minutes:
-the key (surrounding whitespace trimmed) is sent to the hub only as
-`Authorization: ApiKey <key>` in `POST {server}/api/v1/executors/bootstrap-token`,
-as `ah executors mint-token` does, to mint a token for this host's hostname,
-and that token is staged and redeemed as a `--bootstrap-token-file` one would
-be. The mint happens after the `--unless-enrolled` check, so an enrolled host
-makes no mint request; it waits at most 60 s, and a refused or unanswered mint
-fails the command and writes nothing. The minted fleet URL is recorded when
-`--fleet-url` is absent. Neither the key nor the minted token is printed or
-logged. `--api-key-file` with `--bootstrap-token` or `--bootstrap-token-file`
-is refused. A promotion that keeps the automatic enrollment's SVID (below)
-mints nothing.
+`--api-key-file <PATH>` is only the OSS sign-in of
+[§ OSS single-user servers](#oss-single-user-servers-api-key-login); the
+unattended form refuses it. A headless host that holds a long-lived API key
+enrolls through the per-user daemon (Self-Hosted-Fleet.md §3.2), not through
+an operator enrollment.
 
 The unattended form is idempotent, keyed by the enrollment name: running it
 again with different options rewrites that enrollment, and the

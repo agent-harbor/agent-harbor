@@ -131,17 +131,7 @@ pub struct LoginArgs {
     /// file for a session (Self-Hosted-Fleet §3.1). Use with `--server <URL>`
     /// when no `[servers.<name>]` catalog entry exists yet; the CLI then offers
     /// to add one. Ignored when the resolved server already carries an API key.
-    ///
-    /// In the unattended form (with `--unless-enrolled`, `--fleet-url`,
-    /// `--enrollment`, an identity option, …) the key instead mints a
-    /// bootstrap token for this host at `--server` and installs an operator
-    /// enrollment with it (Self-Hosted-Fleet §3.2). Not combinable with
-    /// `--bootstrap-token[-file]`.
-    #[arg(
-        long = "api-key-file",
-        value_name = "PATH",
-        conflicts_with_all = ["bootstrap_token", "bootstrap_token_file"]
-    )]
+    #[arg(long = "api-key-file", value_name = "PATH")]
     pub api_key_file: Option<PathBuf>,
 
     /// Emit machine-readable JSON instead of human text.

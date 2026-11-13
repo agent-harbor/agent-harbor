@@ -7,7 +7,7 @@
 
 import * as React from 'react';
 import InstallCommand from '../ui/InstallCommand';
-import { docsUrl, releasesUrl } from '../../lib/constants';
+import { docsUrl, linuxPortableUrl, macosDmgUrl } from '../../lib/constants';
 
 interface ShowcaseSlide {
   id: string;
@@ -97,18 +97,24 @@ export default function Hero() {
 
       <div className="flex w-full flex-col items-center gap-5 mb-14">
         <InstallCommand />
-        {/* Platform wording tracks what actually ships: the shell installer
-            detects Linux and macOS, while the release page carries the Windows
-            installer and the distro packages. */}
+        {/* Platform wording tracks what actually ships (PKG-AREQ4): the shell
+            installer detects Linux and macOS, macOS builds are Apple Silicon
+            only, and every link below is readable without an account. */}
         <div className="flex flex-wrap items-center justify-center gap-x-8 gap-y-3">
           <span className="font-label text-xs uppercase tracking-widest text-on-surface-variant">
-            Linux and macOS
+            Linux x86_64 and macOS (Apple Silicon only)
           </span>
           <a
-            href={releasesUrl}
+            href={macosDmgUrl}
             className="font-label text-sm font-bold text-primary hover:underline"
           >
-            Windows installer and distro packages →
+            Download for macOS (Apple Silicon) →
+          </a>
+          <a
+            href={linuxPortableUrl}
+            className="font-label text-sm font-bold text-primary hover:underline"
+          >
+            Download for Linux (x86_64) →
           </a>
           <a
             href={docsUrl}

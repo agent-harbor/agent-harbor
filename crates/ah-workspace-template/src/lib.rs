@@ -42,8 +42,9 @@
 //! `workspace_template.enabled_practices` / `.connectors`, so re-running the
 //! command once the Extension exists enables it.
 
+mod confined;
+
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use ah_core::workspace::{self, WorkspaceConfig};
@@ -693,13 +694,13 @@ pub fn plan_workspace_template(
     }
     check_managed_paths(&root)?;
     let config_path = root.join(WORKSPACE_FILE_PATH);
-    let base_text = match std::fs::read_to_string(&config_path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => {
-            return Err(error).with_context(|| format!("cannot read {}", config_path.display()));
-        }
-    };
+    // Read through a directory handle, so a symlink swapped in after the check
+    // above cannot make the plan echo a file from outside the workspace.
+    let base_text = match confined::open_root(&root)? {
+        Some(handle) => confined::read_to_string(&handle, WORKSPACE_FILE_PATH)?,
+        None => None,
+    }
+    .unwrap_or_default();
     let base_table: toml::Table = if base_text.trim().is_empty() {
         toml::Table::new()
     } else {
@@ -1481,24 +1482,30 @@ pub struct ApplyReport {
 /// The workspace file is written first, so a refusal (a pin, an invalid merged
 /// layer, a concurrent conflict) changes nothing; `.ah-workspace` is written
 /// last.
+///
+/// Every write is descriptor-relative (`specs/Workspace-Templates.md` "Write
+/// confinement"): the workspace root is opened once and each managed path is
+/// resolved from that handle by [`confined`], which refuses a symlink leaving
+/// the workspace at the moment it opens the path. The path checks that run first
+/// are only there to refuse a whole plan before its first write and to give the
+/// reviewed error text; they are not what keeps a write inside the workspace,
+/// so a symlink swapped in after them cannot redirect it.
 pub fn apply_plan(plan: &WorkspaceTemplatePlan, pins: &Provenance) -> Result<ApplyReport> {
     let mut report = ApplyReport::default();
-    // Validate everything before the first write.
+    // Validate everything before the first write (planning may have been a
+    // while ago: a `--dry-run` reviewed, then run).
     check_managed_paths(&plan.root)?;
-    std::fs::create_dir_all(&plan.root)
-        .with_context(|| format!("cannot create {}", plan.root.display()))?;
-
-    // Symlink checks are repeated at write time: planning may have been a while
-    // ago (a `--dry-run` reviewed, then run).
     for directory in &plan.directories {
         check_directory_path(&plan.root, &directory.path)?;
     }
+    std::fs::create_dir_all(&plan.root)
+        .with_context(|| format!("cannot create {}", plan.root.display()))?;
+    let root = confined::open_root(&plan.root)?
+        .with_context(|| format!("{} does not exist", plan.root.display()))?;
 
-    let config_path = &plan.configuration.path;
-    if let Some(parent) = config_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("cannot create {}", parent.display()))?;
-    }
+    #[cfg(test)]
+    confined::test_hooks::fire_before_writes();
+
     let patch = |base: &str| -> Result<String> {
         for assignment in &plan.assignments {
             let key = match assignment {
@@ -1509,46 +1516,31 @@ pub fn apply_plan(plan: &WorkspaceTemplatePlan, pins: &Provenance) -> Result<App
             pins.refuse_pinned_write("apply a workspace template to", &key, Scope::WorkspaceFile)
                 .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
         }
-        render_workspace_file(base, config_path, &plan.assignments)
+        render_workspace_file(base, &plan.configuration.path, &plan.assignments)
     };
-    let cas = config_core::writer::commit_patch_cas(
-        config_path,
-        &patch,
-        &config_core::writer::CasOptions::default(),
-    )?;
-    report.configuration_changed = cas.method != config_core::writer::CommitMethod::Unchanged;
+    confined::ensure_dir(&root, ".agents")?;
+    report.configuration_changed =
+        confined::merge_file(&root, WORKSPACE_FILE_PATH, &patch)? == confined::Merged::Written;
 
     for directory in &plan.directories {
-        let path = plan.root.join(&directory.path);
-        if !path.is_dir() {
-            std::fs::create_dir_all(&path)
-                .with_context(|| format!("cannot create {}", path.display()))?;
+        let (dir, created) = confined::ensure_dir(&root, &directory.path)?;
+        if created {
             report.directories_created.push(directory.path.clone());
         }
         if let Some(text) = &directory.readme_text {
-            let readme = path.join("README.md");
             let mut body = text.clone();
             if !body.ends_with('\n') {
                 body.push('\n');
             }
             // `create_new` fails if the file exists, so a README that appeared
             // since planning is kept as it is.
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&readme) {
-                Ok(mut file) => {
-                    file.write_all(body.as_bytes())
-                        .with_context(|| format!("cannot write {}", readme.display()))?;
-                    report.readmes_created.push(format!("{}/README.md", directory.path));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("cannot create {}", readme.display()));
-                }
+            if confined::create_new(&dir, "README.md", body.as_bytes())? {
+                report.readmes_created.push(format!("{}/README.md", directory.path));
             }
         }
     }
 
-    report.marker_written = write_marker(&plan.root, &plan.marker)?;
+    report.marker_written = write_marker_in(&root, &plan.marker)?;
     Ok(report)
 }
 
@@ -1610,19 +1602,29 @@ impl CredentialProbe for UnavailableCredentialProbe {
 /// marker that appeared since planning is not ours to replace, so an existing
 /// one is never overwritten, whatever the plan said.
 pub fn write_marker(root: &Path, plan: &MarkerPlan) -> Result<bool> {
-    let MarkerPlan::Create { name } = plan else {
-        return Ok(false);
-    };
-    if root.join(workspace::WORKSPACE_MARKER).symlink_metadata().is_ok() {
+    if matches!(plan, MarkerPlan::Keep { .. }) {
         return Ok(false);
     }
     std::fs::create_dir_all(root).with_context(|| format!("cannot create {}", root.display()))?;
+    let handle =
+        confined::open_root(root)?.with_context(|| format!("{} does not exist", root.display()))?;
+    write_marker_in(&handle, plan)
+}
+
+/// [`write_marker`] through an already-open workspace root handle. The marker
+/// is created `O_EXCL`, which never follows a symlink at the final component,
+/// so a link planted at `.ah-workspace` is "already exists", not a write
+/// through it.
+fn write_marker_in(root: &cap_std::fs::Dir, plan: &MarkerPlan) -> Result<bool> {
+    let MarkerPlan::Create { name } = plan else {
+        return Ok(false);
+    };
     let config = WorkspaceConfig {
         name: name.clone(),
         ..WorkspaceConfig::default()
     };
-    workspace::write_workspace_config(root, &config)?;
-    Ok(true)
+    let text = workspace::render_workspace_config(&config)?;
+    confined::create_new(root, workspace::WORKSPACE_MARKER, text.as_bytes())
 }
 
 // ---------------------------------------------------------------------------
@@ -1946,6 +1948,14 @@ mod tests {
     //! `crates/ah-rest-server/tests/workspace_template_apply.rs`; these run the
     //! real planner over a real temporary directory with the real built-in
     //! templates, with no mocks.
+    //!
+    //! The race tests at the end use one test-only injection seam
+    //! (`confined::test_hooks`), justified because the window between a path
+    //! check and a write cannot be hit reliably by timing: the hook plays the
+    //! attacker (it swaps a managed path for a symlink to a directory outside
+    //! the workspace) at the exact instants a check-then-write implementation
+    //! is vulnerable, and the assertions are on the real filesystem (nothing
+    //! was written outside the root). Everything else is the real code.
 
     use super::*;
 
@@ -2051,6 +2061,187 @@ mod tests {
         .unwrap();
         let error = read_marker_identity(&root).expect_err("refused");
         assert!(format!("{error:#}").contains("symlink"), "{error:#}");
+    }
+
+    /// A workspace root, an "outside" directory next to it holding one sentinel
+    /// file, and a plan for `solo-full-company` made while everything is still
+    /// clean.
+    #[cfg(unix)]
+    struct Race {
+        _cell: tempfile::TempDir,
+        root: PathBuf,
+        outside: PathBuf,
+        plan: WorkspaceTemplatePlan,
+    }
+
+    #[cfg(unix)]
+    fn race_setup() -> Race {
+        let cell = tempfile::tempdir().unwrap();
+        let root = cell.path().join("root");
+        let outside = cell.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("sentinel"), "untouched").unwrap();
+        let store = store();
+        let pins = Provenance::default();
+        let context = PlanContext {
+            store: &store,
+            credentials: &UnavailableCredentialProbe,
+            pins: &pins,
+        };
+        let plan = plan_workspace_template(&context, &root, &request("solo-full-company")).unwrap();
+        assert!(
+            !plan.directories.is_empty(),
+            "the template creates directories"
+        );
+        Race {
+            _cell: cell,
+            root,
+            outside,
+            plan,
+        }
+    }
+
+    #[cfg(unix)]
+    fn assert_outside_untouched(race: &Race) {
+        assert_eq!(
+            tree(&race.outside),
+            ["sentinel"],
+            "nothing may be written outside the workspace"
+        );
+        assert_eq!(
+            std::fs::read_to_string(race.outside.join("sentinel")).unwrap(),
+            "untouched"
+        );
+    }
+
+    /// `.agents` is swapped for a symlink to an outside directory after every
+    /// check passed and before the first write: the write is refused, nothing
+    /// lands outside, and the error names no host path.
+    #[cfg(unix)]
+    #[test]
+    fn swapping_agents_for_a_symlink_after_the_checks_writes_nothing_outside() {
+        let race = race_setup();
+        let (root, outside) = (race.root.clone(), race.outside.clone());
+        let error = confined::test_hooks::with_before_writes(
+            move || std::os::unix::fs::symlink(&outside, root.join(".agents")).unwrap(),
+            || apply_plan(&race.plan, &Provenance::default()),
+        )
+        .expect_err("the swapped link is refused");
+        let text = format!("{error:#}");
+        assert!(text.contains("leaves the workspace"), "{text}");
+        assert!(
+            !text.contains(race.root.to_str().unwrap()),
+            "no host path: {text}"
+        );
+        assert_outside_untouched(&race);
+    }
+
+    /// The same swap for a template directory that already existed when the
+    /// checks ran (so it is a directory when checked and a link when used).
+    #[cfg(unix)]
+    #[test]
+    fn swapping_a_template_directory_for_a_symlink_after_the_checks_writes_nothing_outside() {
+        let race = race_setup();
+        let first = race.plan.directories[0].path.clone();
+        std::fs::create_dir_all(race.root.join(&first)).unwrap();
+        let (root, outside) = (race.root.clone(), race.outside.clone());
+        let error = confined::test_hooks::with_before_writes(
+            move || {
+                let dir = root.join(&first);
+                std::fs::remove_dir_all(&dir).unwrap();
+                std::os::unix::fs::symlink(&outside, &dir).unwrap();
+            },
+            || apply_plan(&race.plan, &Provenance::default()),
+        )
+        .expect_err("the swapped link is refused");
+        assert!(
+            format!("{error:#}").contains("leaves the workspace"),
+            "{error:#}"
+        );
+        assert_outside_untouched(&race);
+    }
+
+    /// A `.ah-workspace` link planted after the checks is "already exists" to
+    /// the `O_EXCL` marker write, never a write through the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_marker_symlink_planted_after_the_checks_is_not_written_through() {
+        let race = race_setup();
+        let (root, outside) = (race.root.clone(), race.outside.clone());
+        let report = confined::test_hooks::with_before_writes(
+            move || {
+                std::os::unix::fs::symlink(
+                    outside.join("planted"),
+                    root.join(workspace::WORKSPACE_MARKER),
+                )
+                .unwrap()
+            },
+            || apply_plan(&race.plan, &Provenance::default()),
+        )
+        .expect("the rest of the plan applies");
+        assert!(!report.marker_written);
+        assert_outside_untouched(&race);
+    }
+
+    /// `.agents` is swapped for a symlink after the apply already holds its
+    /// directory handle (between staging the merged file and publishing it):
+    /// the publish goes to the directory that was opened, not to what the name
+    /// now points at.
+    #[cfg(unix)]
+    #[test]
+    fn swapping_agents_while_the_file_is_staged_publishes_into_the_held_directory() {
+        let race = race_setup();
+        let (root, outside) = (race.root.clone(), race.outside.clone());
+        let swap_root = root.clone();
+        let report = confined::test_hooks::with_before_publish(
+            move || {
+                std::fs::rename(swap_root.join(".agents"), swap_root.join(".agents-moved"))
+                    .unwrap();
+                std::os::unix::fs::symlink(&outside, swap_root.join(".agents")).unwrap();
+            },
+            || apply_plan(&race.plan, &Provenance::default()),
+        )
+        .expect("applies into the directory it opened");
+        assert!(report.configuration_changed);
+        assert_outside_untouched(&race);
+        assert!(
+            root.join(".agents-moved/workspace.toml").is_file(),
+            "the file landed in the directory that was open, now renamed"
+        );
+    }
+
+    /// An edit made to the workspace file between the read and the publish is
+    /// merged, not overwritten (the behaviour the path-based writer had).
+    #[test]
+    fn an_edit_made_while_the_file_is_staged_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store();
+        let pins = Provenance::default();
+        let context = PlanContext {
+            store: &store,
+            credentials: &UnavailableCredentialProbe,
+            pins: &pins,
+        };
+        let plan =
+            plan_workspace_template(&context, dir.path(), &request("solo-full-company")).unwrap();
+        let file = dir.path().join(".agents/workspace.toml");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "# mine\n").unwrap();
+        let edited = file.clone();
+        confined::test_hooks::with_before_publish(
+            move || std::fs::write(&edited, "# mine\n# edited in an editor\n").unwrap(),
+            || apply_plan(&plan, &pins),
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("# edited in an editor"), "{text}");
+        assert!(text.contains("solo-full-company"), "{text}");
+        assert!(
+            tree(dir.path()).iter().all(|entry| !entry.contains(".tmp-")),
+            "no temporary file is left behind: {:?}",
+            tree(dir.path())
+        );
     }
 
     #[test]
