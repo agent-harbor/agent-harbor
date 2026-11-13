@@ -840,11 +840,15 @@ waiting_on_operator`); a consumer keys on `state` and falls back to
   `state` (coordinated with the hub-session-identity work), so a
   hub that has not replayed the session's events still classifies it.
 - **Live Upgrades.** The checkpoint reads the same tracker. The Claude Code
-  declaration's `sub_agent_report` becomes "the task ledger (transcript)"
-  once a real-agent lab run has measured it (NI-M5; until then the version
-  probe would rightly fail an unmeasured report), and its `sub_agents` class
-  is observable through the ledger once the watcher follows the main
-  transcript (T0).
+  declaration's `sub_agent_report` is the task ledger (transcript): NI-M5
+  measured it against real Claude Code 2.1.312 on 2026-11-13 (the lab
+  `ni_m5_real_claude_lab`: a background sub-agent, a background command and
+  a Monitor, whose transcript lines have the shapes the scenarios' stand-in
+  writes and replay through the ledger to one task of each class while they
+  run and none once they have notified), and the version probe exercises it
+  with a sub-agent check of its own (Live-Upgrades.md § Versions no
+  declaration covers). Its `sub_agents` class is observable through the
+  ledger once the watcher follows the main transcript (T0).
 - **Every recording runs its own ledger, on its own transcript** (operator
   decision, 2026-11-12). Concurrent recordings of one agent home and
   workspace (two host-home launches, the concurrent reviewers of

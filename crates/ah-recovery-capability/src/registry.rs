@@ -718,6 +718,9 @@ fn build_entries() -> Vec<RecoveryCapability> {
 fn claude_native() -> RecoveryCapability {
     let software = AgentSoftware::Claude;
     let mut entry = base(software, Backend::NativeCli, IdentityKind::LocalSession);
+    // r2 (2026-11-13, NI-M5): the live-upgrade declaration's sub-agent report
+    // is the task ledger, no longer the PreToolUse / SubagentStop hooks.
+    entry.revision = 2;
     entry.key.versions = VersionRange::tested("2.1.312", "2.1.312");
     entry.identity = DurableIdentity {
         kind: IdentityKind::LocalSession,
@@ -781,8 +784,8 @@ fn claude_native() -> RecoveryCapability {
         ),
         turn_end_report: declared("the Stop hook → Session awaiting input (verified, lab)"),
         sub_agent_report: declared(
-            "Agent tool: PreToolUse (matcher Agent) at the call, SubagentStop at the end \
-             (verified, 2.1.312)",
+            "the task ledger: an async_launched toolUseResult starts the sub-agent, its \
+             <task-notification> with a <status> ends it (measured, 2.1.312, NI-M5)",
         ),
         background_store: declared(
             "background shells and Monitor watchers are processes in the session tree and do \
