@@ -610,6 +610,19 @@ High‑level flow (current implementation with chroot + Seatbelt)
 
 8. On exit, the daemon sends the exit status via the session socket and cleans up the chroot environment in the background.
 
+The daemon's reply to the launch request (step 2) is its acceptance: it comes
+as soon as the workload is spawned, and the exit status arrives only in step 8
+([Privileged-Daemon.md § Sandbox launch flow](Privileged-Daemon.md#sandbox-launch-flow-macos)).
+The CLI bounds the wait for that reply (5 seconds) and for the daemon to
+attach to the session socket (10 seconds), and nothing after it: the workload
+runs as long as it runs, and its status is the launch's result (success for
+`0`, otherwise an error naming the status). A command never runs twice. The CLI falls back to its local launcher only when the
+daemon provably started nothing — the socket could not be reached, or the
+daemon answered with a refusal. A request that went out and got no
+well-formed reply in time, or a daemon that accepted and then left the session
+without an exit status, fails the launch instead, because the daemon may be
+running the workload.
+
 High‑level flow (future with FSKit + ES)
 
 1. CLI parses config and determines localhost strategy.
