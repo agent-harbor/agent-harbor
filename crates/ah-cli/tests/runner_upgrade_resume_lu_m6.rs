@@ -115,6 +115,8 @@ D='{dir}'
 echo "$$" >> "$D/agent.pids"
 {{ echo START; for a in "$@"; do echo "arg:$a"; done; }} >> "$D/agent.log"
 echo "exe:$0" >> "$D/agent.log"
+echo "pwd:$PWD" >> "$D/agent.log"
+echo "config:${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}" >> "$D/agent.log"
 printf '%s' "$AH_RECORDER_IPC_SOCKET" > "$D/ipc.txt"
 resumed=0; prev=""; id=""
 for a in "$@"; do [ "$prev" = "--resume" ] && {{ resumed=1; id="$a"; }}; prev="$a"; done
@@ -1936,4 +1938,227 @@ async fn a_rollback_that_fails_ends_the_headless_session_interrupted() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rollback_that_fails_ends_the_native_session_interrupted() {
     a_rollback_that_fails_ends_the_session_interrupted(false, "rollback-fails-native").await;
+}
+
+/// The `session.activity.state` payloads the daemon saw, in order.
+fn published_states(fixture: &Fixture) -> Vec<serde_json::Value> {
+    fixture
+        .daemon
+        .observations
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|line| line.strip_prefix(&format!("{}:", ah_agent_activity::STATE_EVENT)))
+        .filter_map(|payload| serde_json::from_str(payload).ok())
+        .collect()
+}
+
+/// Whether a published state reads the ledger's classes as known
+/// (`specs/Session-Activity-States.md` T0): `sub_agents` is not among the
+/// classes it names unobservable.
+fn ledger_classes_known(state: &serde_json::Value) -> bool {
+    state["unobservable"]
+        .as_array()
+        .is_some_and(|classes| !classes.iter().any(|class| class == "sub_agents"))
+}
+
+/// Claude Code's side of a session the stand-in agent runs, written as Claude
+/// Code writes it: the live-session registry entry of the agent's process
+/// (`<config dir>/sessions/<pid>.json`, rewritten by a resumed process) and
+/// the session's transcript in the project directory of the agent's working
+/// directory (the repository: the launch works in place), with the lines
+/// `ClaudeTranscript` renders, each carrying the session id, the working
+/// directory, a `uuid` chain and its own time. The recorder's session
+/// watcher attributes the transcript to the agent through the registry and
+/// feeds the lines to the runner's task ledger.
+struct ClaudeSide {
+    config: PathBuf,
+    transcript: PathBuf,
+    session_id: String,
+    cwd: String,
+    parent: Option<String>,
+}
+
+impl ClaudeSide {
+    /// The session `session_id` of the agent, in the config directory and
+    /// working directory the agent itself reported (`config:` and `pwd:` in
+    /// its log), as Claude Code would use them.
+    fn new(fixture: &Fixture, session_id: &str) -> Self {
+        let log = fixture.agent_log();
+        let reported = |key: &str| {
+            log.lines()
+                .find_map(|line| line.strip_prefix(key))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| panic!("the agent reports its {key} in its log"))
+        };
+        let config = reported("config:");
+        let cwd = reported("pwd:");
+        let project = config
+            .join("projects")
+            .join(ah_agents::claude_code::session_store::claude_project_dir_for_cwd(&cwd));
+        std::fs::create_dir_all(&project).unwrap();
+        Self {
+            config,
+            transcript: project.join(format!("{session_id}.jsonl")),
+            session_id: session_id.to_string(),
+            cwd: cwd.display().to_string(),
+            parent: None,
+        }
+    }
+
+    /// Registers the stand-in agent's latest process as running the session.
+    fn register_latest_agent(&self, fixture: &Fixture) {
+        let pids = std::fs::read_to_string(fixture.agent_dir.join("agent.pids")).unwrap();
+        let pid = pids.lines().last().expect("the agent wrote its pid").trim();
+        let sessions = self.config.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(
+            sessions.join(format!("{pid}.json")),
+            format!(r#"{{"pid":{pid},"sessionId":"{}"}}"#, self.session_id),
+        )
+        .unwrap();
+    }
+
+    fn append(&mut self, entry: ah_scenario_format::session_state::TranscriptEntry) {
+        use std::io::Write as _;
+        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.transcript)
+            .unwrap();
+        for mut line in ah_scenario_format::session_state::ClaudeTranscript::default()
+            .lines(&entry, None, now_ms)
+        {
+            let uuid = uuid::Uuid::new_v4().to_string();
+            line["sessionId"] = self.session_id.clone().into();
+            line["cwd"] = self.cwd.clone().into();
+            line["uuid"] = uuid.clone().into();
+            line["parentUuid"] = self.parent.replace(uuid).into();
+            writeln!(file, "{line}").unwrap();
+        }
+    }
+}
+
+/// Decision 2 (operator, 2026-11-13): after a live-upgrade runner
+/// replacement, the new runner's task ledger knows its classes, as the old
+/// runner's did, instead of reading them unobservable until it follows the
+/// transcript again (`specs/Session-Activity-States.md` T0). The old runner
+/// follows the agent's transcript (it appeared after the launch), so its
+/// published state reads the classes as known; the resumed agent continues
+/// that same transcript, which predates the new runner's launch.
+async fn a_resumed_runner_knows_its_ledgers_classes(passthrough: bool, name: &str) {
+    let Started {
+        mut fixture,
+        _running,
+        native,
+        old_pid,
+    } = start_session(passthrough, name).await;
+    let hooks = Hooks::of(&fixture);
+    use ah_scenario_format::session_state::TranscriptEntry;
+
+    // The agent registers its session and writes its first prompt, after the
+    // launch: the old runner's watcher takes the transcript as its agent's
+    // and follows it, so its state reads the classes as known once a turn
+    // has ended.
+    let mut claude = ClaudeSide::new(&fixture, &native);
+    claude.register_latest_agent(&fixture);
+    claude.append(TranscriptEntry::UserPrompt {
+        origin: "human".into(),
+    });
+    hooks.turn_ended().await;
+    let deadline = Instant::now() + PATIENCE;
+    while !published_states(&fixture).iter().any(ledger_classes_known) {
+        if Instant::now() >= deadline {
+            let log =
+                std::fs::read_to_string(fixture.world.path().join("ah.log")).unwrap_or_default();
+            let watcher: Vec<&str> = log
+                .lines()
+                .filter(|line| {
+                    [
+                        "native",
+                        "watcher",
+                        "transcript",
+                        "lease",
+                        "attribut",
+                        "ledger",
+                    ]
+                    .iter()
+                    .any(|needle| line.contains(needle))
+                })
+                .collect();
+            panic!(
+                "the old runner's ledger never knew its classes; states: {:?}; transcript {}; \
+                 registry {:?}; agent log:\n{}\nwatcher log:\n{}",
+                published_states(&fixture),
+                claude.transcript.display(),
+                std::fs::read_dir(claude.config.join("sessions"))
+                    .map(|dir| dir.flatten().map(|e| e.path()).collect::<Vec<_>>()),
+                fixture.agent_log(),
+                watcher.join("\n")
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    fixture
+        .daemon
+        .to_runner
+        .send(TaskManagerMessage::PrepareUpgrade(
+            ah_core::task_manager_wire::PrepareUpgradePayload::new(
+                "/new/claude",
+                &launcher_of_a_build(fixture.world.path()),
+            ),
+        ))
+        .unwrap();
+    // The checkpoint is taken at a turn's end after the request, as in
+    // `stops_and_resumes`.
+    hooks.turn_ended().await;
+    wait_for("the runner to fence", PATIENCE, || {
+        fixture.daemon.prepared().contains(&UPGRADE_PREPARED_FENCED)
+    });
+    wait_for("the new runner to confirm the resume", PATIENCE, || {
+        manifest_json(&fixture.manifest(Some(2))).is_some_and(|m| m["state"] == "resumed")
+    });
+    wait_for("the old runner to exit", PATIENCE, || {
+        process_ended(old_pid)
+    });
+    let before = published_states(&fixture).len();
+
+    // The resumed agent registers the session it continues and writes its
+    // transcript again, as Claude Code does on its next record, and its turn
+    // ends.
+    claude.register_latest_agent(&fixture);
+    claude.append(TranscriptEntry::UserPrompt {
+        origin: "human".into(),
+    });
+    let path = std::fs::read_to_string(fixture.agent_dir.join("ipc.txt")).unwrap();
+    ah_recorder::ipc::IpcClient::new(PathBuf::from(path))
+        .notify_activity(true)
+        .await
+        .expect("report the turn end to the new runner");
+
+    // The new runner publishes a state, and within the time the old runner
+    // took to know its classes, one that knows them.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if published_states(&fixture)[before..].iter().any(ledger_classes_known) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let after = published_states(&fixture)[before..].to_vec();
+    fixture.log.note(&format!("the new runner's states: {after:?}"));
+    let _ = &mut fixture;
+    panic!("the new runner's ledger never knew its classes: {after:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_resumed_headless_runner_knows_its_ledgers_classes() {
+    a_resumed_runner_knows_its_ledgers_classes(true, "ledger-after-resume-passthrough").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_resumed_native_runner_knows_its_ledgers_classes() {
+    a_resumed_runner_knows_its_ledgers_classes(false, "ledger-after-resume-native").await;
 }
