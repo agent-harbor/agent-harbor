@@ -281,6 +281,8 @@ pub(crate) fn descends_from(pid: u32, ancestor: u32) -> bool {
 /// `ancestor` and every process it started that this user may inspect, from
 /// one pass over `/proc` (Linux; elsewhere `ancestor` alone).
 fn descendants_of(ancestor: u32) -> HashSet<u32> {
+    // Only the Linux walk adds to it.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut found = HashSet::from([ancestor]);
     #[cfg(target_os = "linux")]
     {
