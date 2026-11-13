@@ -31,6 +31,8 @@
 //! executed, single-threaded process, as it did in `bwrap`. See
 //! [`setup_helper`] for the details.
 
+use ah_process_output::ReliableOutput;
+use ah_process_output::ReliableWaitWithOutput;
 use nix::fcntl::OFlag;
 use nix::mount::{MsFlags, mount};
 use nix::sched::{CloneFlags, unshare};
@@ -2232,7 +2234,7 @@ impl ProcessManager {
                 .arg(parent_uid.to_string())
                 .arg(parent_uid.to_string())
                 .arg("1")
-                .output();
+                .reliable_output();
 
             let newgidmap_result = StdCommand::new("newgidmap")
                 .arg(child_pid.to_string())
@@ -2242,7 +2244,7 @@ impl ProcessManager {
                 .arg(parent_gid.to_string())
                 .arg(parent_gid.to_string())
                 .arg("1")
-                .output();
+                .reliable_output();
 
             match (newuidmap_result, newgidmap_result) {
                 (Ok(uid_out), Ok(gid_out))
@@ -3661,7 +3663,7 @@ impl ProcessManager {
         unsafe {
             ip_cmd.pre_exec(raise_net_admin_ambient);
         }
-        let output = ip_cmd.output().map_err(|e| {
+        let output = ip_cmd.reliable_output().map_err(|e| {
             Error::Execution(format!(
                 "Failed to bring up loopback interface: cannot run 'ip link set lo up': {}",
                 e
@@ -3728,7 +3730,7 @@ impl ProcessManager {
             .map_err(|e| Error::Execution(format!("Failed to write nft ruleset: {e}")))?;
 
         let output = child
-            .wait_with_output()
+            .reliable_wait_with_output()
             .map_err(|e| Error::Execution(format!("Failed to wait for nft: {e}")))?;
 
         if !output.status.success() {
@@ -3851,7 +3853,7 @@ impl ProcessManager {
             .write_all(ruleset.as_bytes())
             .map_err(|e| Error::Execution(format!("Failed to write nft ruleset: {e}")))?;
         let output = child
-            .wait_with_output()
+            .reliable_wait_with_output()
             .map_err(|e| Error::Execution(format!("Failed to wait for nft: {e}")))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);

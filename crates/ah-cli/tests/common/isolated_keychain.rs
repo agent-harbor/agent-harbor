@@ -85,10 +85,11 @@ mod macos {
     }
 
     fn run(home: &Path, args: &[&str]) {
+        use ah_process_output::ReliableOutput;
         let output = Command::new(SECURITY)
             .args(args)
             .env("HOME", home)
-            .output()
+            .reliable_output()
             .unwrap_or_else(|error| panic!("run {SECURITY} {}: {error}", args[0]));
         assert!(
             output.status.success(),

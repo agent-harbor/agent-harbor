@@ -7,6 +7,7 @@
 //! process environment setup.  OS-level editor retarget is retired as a
 //! supported workflow; BranchFS and real branch paths handle editor focus.
 
+use ah_process_output::ReliableWaitWithOutput;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -696,11 +697,11 @@ fn run_emacs_package_install_command(
         .with_context(|| format!("waiting for {} package install", plan.emacs_binary))?
     {
         Some(_) => child
-            .wait_with_output()
+            .reliable_wait_with_output()
             .with_context(|| format!("collecting {} package install output", plan.emacs_binary)),
         None => {
             kill_package_install_process_group(&mut child);
-            let output = child.wait_with_output().with_context(|| {
+            let output = child.reliable_wait_with_output().with_context(|| {
                 format!(
                     "collecting timed-out {} package install output",
                     plan.emacs_binary

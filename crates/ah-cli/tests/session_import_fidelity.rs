@@ -46,6 +46,7 @@
 //! Each test writes its details to its own log under
 //! `target/test-logs/session_import_fidelity/`, printed only on failure.
 
+use ah_process_output::ReliableOutput;
 #[path = "common/agy_fixture.rs"]
 mod agy_fixture;
 #[path = "common/failure_log.rs"]
@@ -2076,7 +2077,7 @@ fn cli_import_reports_provenance() {
         .arg(&parent)
         .arg("--output")
         .arg(&output)
-        .output()
+        .reliable_output()
         .expect("run ah session import");
     log.output("ah --json session import", &run);
     assert!(run.status.success(), "ah session import failed");

@@ -38,6 +38,7 @@
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+use ah_process_output::ReliableOutput;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
@@ -199,7 +200,7 @@ impl Scratch {
         let listed = Command::new("git")
             .args(["worktree", "list", "--porcelain"])
             .current_dir(self.repo())
-            .output()
+            .reliable_output()
             .expect("git worktree list");
         String::from_utf8_lossy(&listed.stdout)
             .lines()
@@ -246,7 +247,7 @@ fn user_scope_unavailable() -> Option<String> {
     let probe = Command::new("systemd-run")
         .args(["--user", "--scope", "--quiet", "--collect", "--", "true"])
         .stdin(Stdio::null())
-        .output();
+        .reliable_output();
     match probe {
         Ok(output) if output.status.success() => None,
         Ok(output) => Some(format!(

@@ -30,3 +30,6 @@ ah-command-trace-proto = { workspace = true }
 # macOS-only: build.rs compiles the EndpointSecurity C shim (csrc/es_shim.c) and
 # links libEndpointSecurity. On other hosts the C compile is skipped.
 cc = "1.0"
+
+[dev-dependencies]
+ah-process-output = { workspace = true }

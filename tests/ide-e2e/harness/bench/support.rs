@@ -3,6 +3,7 @@
 
 #![allow(dead_code)]
 
+use ah_process_output::ReliableOutput;
 use std::env;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -462,7 +463,7 @@ fn git_sha() -> Option<String> {
     let output = std::process::Command::new("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(repo_root().ok()?)
-        .output()
+        .reliable_output()
         .ok()?;
     if !output.status.success() {
         return None;

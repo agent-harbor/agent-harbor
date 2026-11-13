@@ -434,6 +434,9 @@ fn file_mode<'a>(
 /// One stage-0 entry of the user's index with the stat data Git recorded for
 /// it, as `git ls-files --stage --debug` prints it. The index stores every
 /// stat field truncated to 32 bits: https://git-scm.com/docs/index-format
+// The stat fields are compared only on unix (`index_matches`); elsewhere just
+// the object id is.
+#[cfg_attr(not(unix), allow(dead_code))]
 struct IndexEntry {
     oid: String,
     ctime: (u32, u32),
@@ -2379,6 +2382,7 @@ mod tests {
     // Real Git and filesystem boundaries; no agent or Git adapter is mocked.
     use super::*;
     use ah_local_db::session_git_state::Store;
+    use ah_process_output::ReliableOutput;
     use std::io::Write;
 
     struct Fixture {
@@ -2423,7 +2427,7 @@ mod tests {
             let initialized = command(&path)
                 .env_remove("GIT_WORK_TREE")
                 .args(["init", "-q"])
-                .output()
+                .reliable_output()
                 .unwrap();
             fs::write(&self.log, format!("git init: {initialized:?}\n")).unwrap();
             assert!(initialized.status.success(), "{}", self.log.display());
@@ -3608,7 +3612,7 @@ mod tests {
         assert!(
             !command(&repo)
                 .args(["cat-file", "-e", full_oid.trim()])
-                .output()
+                .reliable_output()
                 .unwrap()
                 .status
                 .success(),
@@ -3699,7 +3703,7 @@ mod tests {
                 .env("AH_SESSION_GIT_TEST_ACTION", action)
                 .env("AH_SESSION_GIT_TEST_WORKSPACE", f.directory.path())
                 .env("AH_SESSION_GIT_TEST_SESSION", &f.session)
-                .output()
+                .reliable_output()
                 .unwrap();
             fs::OpenOptions::new()
                 .append(true)
@@ -3874,6 +3878,8 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         f.start().await;
         f.finish().await;
+        // Only the unix-only fingerprint assertion below reads it.
+        #[cfg_attr(not(unix), allow(unused_variables))]
         let pinned = text(
             &repo,
             &["for-each-ref", "--format=%(refname)", "refs/ah/session-git"],

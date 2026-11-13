@@ -49,6 +49,7 @@
 //!
 //! Every token here is a fake test value.
 
+use ah_process_output::ReliableOutput;
 #[path = "support/rotating_provider.rs"]
 mod rotating_provider;
 #[path = "support/shim_host.rs"]
@@ -125,7 +126,7 @@ fn gated_real_opencode() -> Option<(PathBuf, String)> {
     let version = std::process::Command::new(&binary)
         .arg("--version")
         .stdin(Stdio::null())
-        .output()
+        .reliable_output()
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
         .unwrap_or_default();
     let parts: Vec<u64> = version.split('.').filter_map(|part| part.trim().parse().ok()).collect();

@@ -21,6 +21,8 @@ use ah_fs_snapshots::{
 };
 #[cfg(target_os = "macos")]
 use ah_fs_snapshots_daemon::client::{DaemonClient, MacosLaunchRequest};
+#[cfg(target_os = "linux")]
+use ah_process_output::ReliableOutput;
 #[cfg(target_os = "macos")]
 use ah_sandbox_macos::SbplBuilder;
 use anyhow::{Context, Result};
@@ -893,7 +895,7 @@ fn wait_for_delegated_scope_collection(systemctl: &Path, scope: &str) -> Result<
 fn delegated_scope_is_collected(systemctl: &Path, scope: &str) -> Result<bool> {
     let output = std::process::Command::new(systemctl)
         .args(["--user", "show", "--property=LoadState", "--value", scope])
-        .output()
+        .reliable_output()
         .with_context(|| format!("failed to inspect delegated scope {scope}"))?;
     if !output.status.success() {
         return Err(anyhow::anyhow!(
@@ -911,7 +913,7 @@ fn delegated_scope_is_collected(systemctl: &Path, scope: &str) -> Result<bool> {
 fn delegated_scope_is_active(systemctl: &Path, scope: &str) -> Result<bool> {
     let output = std::process::Command::new(systemctl)
         .args(["--user", "show", "--property=ActiveState", "--value", scope])
-        .output()
+        .reliable_output()
         .with_context(|| format!("failed to inspect delegated scope {scope}"))?;
     if !output.status.success() {
         return Err(anyhow::anyhow!(
@@ -8885,9 +8887,11 @@ mod tests {
     /// its launch registered, by the rule every re-run site shares
     /// (`crate::agent::launch_wait::RerunOutcome`): the relaunched command's
     /// code or signal is the wait status the launch ends by, and only a stop
-    /// this launch was sent (and terminated the scope with) is a stop — the
-    /// relaunched copy dying by a signal of its own lost its execution and is
-    /// `interrupted` (NI-OD5), as the recorder reads the same death.
+    /// signal this launch was sent (and terminated the scope with) is a stop
+    /// — the relaunched copy dying by a signal of its own lost its execution
+    /// and is `interrupted` (NI-OD5), as the recorder reads the same death,
+    /// and so does a `SIGTERM` this launch was sent (a reboot or a logout,
+    /// NI-M7 (1)).
     ///
     /// @tag inbox-prioritization
     /// @tag unit
@@ -8920,11 +8924,20 @@ mod tests {
                 None,
                 AdoptedRunEnd::Interrupted,
             ),
+            // NI-M7 (1): a `SIGTERM` (a reboot, a logout) is a lost
+            // execution; the sandbox's `SIGQUIT` and a `SIGINT` are stops.
             (
                 RelaunchEnded::Stopped(libc::SIGTERM),
                 Some(libc::SIGTERM),
                 None,
                 Some(libc::SIGTERM),
+                AdoptedRunEnd::Interrupted,
+            ),
+            (
+                RelaunchEnded::Stopped(libc::SIGQUIT),
+                Some(libc::SIGQUIT),
+                None,
+                Some(libc::SIGQUIT),
                 AdoptedRunEnd::Stopped,
             ),
         ] {
@@ -10173,6 +10186,7 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn test_sandbox_workspace_agentharborfs() {
+        use ah_process_output::ReliableOutput;
         // Test the new --fs-provider and --agentharborfs-socket flags
         // This test exercises the end-to-end sandbox command with AgentHarborFS provider
         use std::process::Command;
@@ -10213,7 +10227,9 @@ mod tests {
             "agentharborfs test",
         ]);
 
-        let output = cmd.output().expect("Failed to run ah sandbox with agentharborfs command");
+        let output = cmd
+            .reliable_output()
+            .expect("Failed to run ah sandbox with agentharborfs command");
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -10264,8 +10280,9 @@ mod tests {
             "disable test",
         ]);
 
-        let output_disable =
-            cmd_disable.output().expect("Failed to run ah sandbox with disable command");
+        let output_disable = cmd_disable
+            .reliable_output()
+            .expect("Failed to run ah sandbox with disable command");
         let stdout_disable = String::from_utf8_lossy(&output_disable.stdout);
         let stderr_disable = String::from_utf8_lossy(&output_disable.stderr);
 

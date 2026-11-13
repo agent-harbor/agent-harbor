@@ -8235,6 +8235,7 @@ fn parse_unified_diff_files(diff: &str) -> Vec<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
     use ah_rest_api_contract::SessionToolStatus;
 
     fn harness_credentials(entries: &[(&str, &str)]) -> Vec<AgentCredentialEnv> {
@@ -11502,8 +11503,12 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial_test::parallel(env)]
+    #[serial_test::serial(env)]
     async fn execute_agent_nonzero_exit_returns_captured_pty_tail() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        // A session given no working directory gets a scratch workspace under
+        // the user's Agent Harbor data directory: this test's own.
+        let _profile = crate::test_env::TestUserProfile::enter();
         let log_path = create_test_log("execute-agent-nonzero-pty-tail");
         let script_dir = tempfile::tempdir().expect("temp dir should be created");
         let script = script_dir.path().join("failing-agent.sh");
@@ -11566,11 +11571,12 @@ mod tests {
         std::os::unix::fs::symlink(&daemon, &link).expect("link");
         #[cfg(windows)]
         {
+            use ah_process_output::ReliableOutput;
             let made = std::process::Command::new("cmd")
                 .args(["/C", "mklink", "/J"])
                 .arg(&link)
                 .arg(&daemon)
-                .output()
+                .reliable_output()
                 .expect("run mklink");
             assert!(made.status.success(), "mklink /J failed");
         }
@@ -12858,7 +12864,7 @@ diff --git a/y b/y
         // git, but dev sandboxes may not.
         if std::process::Command::new("git")
             .arg("--version")
-            .output()
+            .reliable_output()
             .map(|out| !out.status.success())
             .unwrap_or(true)
         {
@@ -12877,7 +12883,7 @@ diff --git a/y b/y
                 .arg("-C")
                 .arg(&cwd)
                 .args(args)
-                .output()
+                .reliable_output()
                 .expect("run git");
             assert!(
                 out.status.success(),
@@ -12959,7 +12965,7 @@ diff --git a/y b/y
             .arg("-C")
             .arg(&cwd)
             .args(["status", "--porcelain", "--", new_rel])
-            .output()
+            .reliable_output()
             .expect("git status");
         assert!(
             status.status.success(),
@@ -13233,7 +13239,7 @@ diff --git a/y b/y
                 .arg("-C")
                 .arg(&cwd)
                 .args(args)
-                .output()
+                .reliable_output()
                 .expect("run git");
             assert!(
                 out.status.success(),
@@ -13468,7 +13474,7 @@ diff --git a/y b/y
     fn make_repo() -> Option<(tempfile::TempDir, std::path::PathBuf)> {
         if std::process::Command::new("git")
             .arg("--version")
-            .output()
+            .reliable_output()
             .map(|out| !out.status.success())
             .unwrap_or(true)
         {
@@ -13481,7 +13487,7 @@ diff --git a/y b/y
                 .arg("-C")
                 .arg(&cwd)
                 .args(args)
-                .output()
+                .reliable_output()
                 .expect("run git");
             assert!(
                 out.status.success(),
@@ -13529,7 +13535,7 @@ diff --git a/y b/y
             .arg("-C")
             .arg(&cwd)
             .args(["branch", "feature-a"])
-            .output()
+            .reliable_output()
             .expect("branch");
         let payload = services.list_branches(None).await.expect("list ok");
         let names: Vec<&str> = payload.branches.iter().map(|b| b.id.as_str()).collect();
@@ -13688,7 +13694,7 @@ diff --git a/y b/y
             .arg("-C")
             .arg(&cwd)
             .args(["add", "other.txt"])
-            .output()
+            .reliable_output()
             .expect("git add");
         let payload = services.get_session_diff_path(session_id, "README.md").await.expect("diff");
         assert!(
@@ -13737,7 +13743,7 @@ diff --git a/y b/y
             .arg("-C")
             .arg(&cwd)
             .args(["status", "--porcelain", "--", new_rel])
-            .output()
+            .reliable_output()
             .expect("git status");
         assert!(
             status.status.success(),
@@ -14357,8 +14363,12 @@ diff --git a/y b/y
     /// isn't running, but the no-daemon contract is what `execute_agent`
     /// relies on.
     #[test]
-    #[serial_test::parallel(env)]
+    #[serial_test::serial(env)]
     fn sc31_prepare_agentharborfs_session_falls_back_when_daemon_absent() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        // The provider takes the AgentHarborFS spawn lock beside the per-user
+        // mount point (`%LOCALAPPDATA%\AgentHarbor`): this test's own.
+        let _profile = crate::test_env::TestUserProfile::enter();
         let tmp = tempfile::tempdir().expect("tempdir");
         // Force a clean env: nothing in env should make the provider
         // accidentally see a daemon. On a host where the developer

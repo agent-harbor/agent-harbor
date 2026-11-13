@@ -3907,6 +3907,18 @@ impl TaskExecutor {
         Ok(true)
     }
 
+    /// Ask `session_id`'s recorder, if one is connected, to stop its agent
+    /// (`TaskManagerMessage::Signal(SIGTERM)`), which it reads as a stop
+    /// request whatever the number. Best effort: a recorder whose connection
+    /// has just closed is retired by its process group's signal instead, and
+    /// the row's `stopping` keeps the stop then.
+    #[cfg(unix)]
+    async fn send_stop_to_recorder(&self, session_id: &str) {
+        if let Err(error) = self.send_runtime_signal(session_id, libc::SIGTERM as u32).await {
+            warn!(%session_id, %error, "could not ask the session's recorder to stop");
+        }
+    }
+
     async fn transition_session_status(
         &self,
         session_id: &str,
@@ -3942,6 +3954,11 @@ impl TaskExecutor {
         }
         let daemon_owned = self.running_tasks.read().await.contains_key(session_id);
         if daemon_owned {
+            // As in `stop_task`: a park is deliberate, so the recorder is told
+            // over its task-manager connection before its process is retired,
+            // and does not read the retirement as a lost execution.
+            #[cfg(unix)]
+            self.send_stop_to_recorder(session_id).await;
             retire_registered_agent_process(session_id, &self.running_tasks).await?;
             self.cleanup_session_socket(session_id).await;
         }
@@ -8238,6 +8255,17 @@ impl TaskExecutor {
         self.launch_fences
             .withdraw(session_id, crate::launch_fence::Withdrawal::Stopped)
             .await;
+        // The session's recorder learns of the stop over its task-manager
+        // connection before anything signals its process: it reads that as a
+        // stop request (`stopped`), while a `SIGTERM` to its process reads as
+        // a reboot's or a logout's (`interrupted`;
+        // `specs/Session-Activity-States.md` § How an execution ends,
+        // decision 1). A launch with no recorder is kept `stopped` by the
+        // `stopping` written above.
+        #[cfg(unix)]
+        if !terminal {
+            self.send_stop_to_recorder(session_id).await;
+        }
 
         let daemon_owned = self.running_tasks.read().await.contains_key(session_id);
         retire_registered_agent_process(session_id, &self.running_tasks).await?;

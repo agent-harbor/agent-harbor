@@ -1467,6 +1467,8 @@ impl Drop for PtyRunningAgent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use ah_process_output::ReliableOutput;
     use std::time::Duration;
     use tokio::io::DuplexStream;
 
@@ -1646,7 +1648,7 @@ mod tests {
             .arg("-c")
             .arg(format!("printf '%s' \"${var}\""))
             .env(var, shim)
-            .output()
+            .reliable_output()
             .expect("run /bin/sh preload probe");
         assert!(
             output.status.success(),

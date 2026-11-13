@@ -1,6 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use ah_process_output::ReliableOutput;
 use std::process::{Command, Output};
 use tempfile::TempDir;
 use tracing::warn;
@@ -15,7 +16,7 @@ fn ah_cmd(home: &TempDir, test_name: &str) -> Command {
 }
 
 fn run_ah(home: &TempDir, test_name: &str, args: &[&str]) -> Output {
-    let output = ah_cmd(home, test_name).args(args).output().expect("run ah command");
+    let output = ah_cmd(home, test_name).args(args).reliable_output().expect("run ah command");
     let log_path = home.path().join("logs").join(format!("{test_name}.command.log"));
     let log_content = format!(
         "args: {:?}\nstatus: {}\n\nstdout:\n{}\n\nstderr:\n{}\n",
@@ -100,7 +101,7 @@ fn run_ah_in(home: &TempDir, test_name: &str, cwd: &std::path::Path, args: &[&st
         .env("ProgramData", &program_data)
         .current_dir(cwd)
         .args(args)
-        .output()
+        .reliable_output()
         .expect("run ah command");
     let log_path = home.path().join("logs").join(format!("{test_name}.command.log"));
     let log_content = format!(
@@ -313,7 +314,7 @@ impl Transcript {
             .env_remove("AH_REMOTE_SERVER")
             .current_dir(cwd)
             .args(args)
-            .output()
+            .reliable_output()
             .expect("run ah");
         self.note(format!(
             "$ (cd {}) ah {:?}\nstatus: {}\nstdout:\n{}\nstderr:\n{}",

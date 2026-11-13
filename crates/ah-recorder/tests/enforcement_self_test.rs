@@ -824,6 +824,7 @@ mod macos {
     ///    only chance the veto ever gets.
     #[test]
     fn the_agents_own_find_is_claude_codes_bfs_and_the_veto_classifies_it() {
+        use ah_process_output::ReliableOutput;
         let shim = locate_command_trace_shim().expect("the built command-trace shim");
         let (function, claude_binary, snapshot) = claude_code_find_function();
         let session = VetoShell::establish("s5-bfs");
@@ -831,7 +832,7 @@ mod macos {
         // Evidence for the catalogue: which binary, which `find`.
         let version = Command::new(&claude_binary)
             .arg("--version")
-            .output()
+            .reliable_output()
             .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
             .unwrap_or_default();
         assert!(

@@ -52,6 +52,7 @@
 //! on a Postgres gate, and a test that skips under those conditions is worse than
 //! no test — it reads green having measured nothing.
 
+use ah_process_output::ReliableOutput;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -72,7 +73,11 @@ fn workspace_root() -> PathBuf {
 /// only faithful way to see argv boundaries — and one of them is *expected* to
 /// fail, so the status is returned rather than asserted.
 fn run(script: &str) -> (bool, Vec<String>, String) {
-    let out = Command::new("bash").arg("-c").arg(script).output().expect("bash is available");
+    let out = Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .reliable_output()
+        .expect("bash is available");
     (
         out.status.success(),
         String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect(),

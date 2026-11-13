@@ -26,6 +26,7 @@
 #![cfg(unix)]
 #![allow(dead_code)]
 
+use ah_process_output::ReliableOutput;
 pub mod stuck_commands;
 
 use std::fs::File;
@@ -480,7 +481,7 @@ pub fn write_takeover_config(dir: &Path, evidence: &Path) -> PathBuf {
 pub fn process_gone(pid: u32) -> bool {
     let state = Command::new("/bin/ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
-        .output()
+        .reliable_output()
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
         .unwrap_or_default();
     state.is_empty() || state.starts_with('Z')

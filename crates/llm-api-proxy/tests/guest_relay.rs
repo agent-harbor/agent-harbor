@@ -33,6 +33,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 #[path = "support/remote_proxy.rs"]
 mod support;
 
@@ -130,7 +131,7 @@ async fn probe(work: &Path, setup: &ProxySetup, https_proxy: &str, log: &mut Tes
         .env("NODE_EXTRA_CA_CERTS", setup.state_dir.join("ca.pem"))
         .env("ANTHROPIC_API_KEY", PLACEHOLDER)
         .stdin(Stdio::null());
-    let output = tokio::task::spawn_blocking(move || command.output());
+    let output = tokio::task::spawn_blocking(move || command.reliable_output());
     let output = timeout(PROBE_DEADLINE, output)
         .await
         .unwrap_or_else(|_| log.fail("the probe did not finish"))

@@ -18,6 +18,7 @@
 
 #![allow(clippy::disallowed_methods)] // Tests print diagnostics.
 
+use ah_process_output::ReliableOutput;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -404,7 +405,7 @@ fn test_enroll_status_reports_both_owners_rows() {
         ])
         .env("XDG_STATE_HOME", xdg_state.path())
         .env("XDG_RUNTIME_DIR", xdg_runtime.path())
-        .output()
+        .reliable_output()
         .expect("run ah login status");
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -439,7 +440,7 @@ fn test_enroll_status_reports_both_owners_rows() {
         ])
         .env("XDG_STATE_HOME", xdg_state.path())
         .env("XDG_RUNTIME_DIR", xdg_runtime.path())
-        .output()
+        .reliable_output()
         .expect("run ah login status <name>");
     let filtered_stdout = String::from_utf8_lossy(&filtered.stdout).into_owned();
     eprintln!("---- ah login status fleet.example.com ----\n{filtered_stdout}\n----");

@@ -2974,6 +2974,7 @@ impl VmOrchestrator for MockOrchestrator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
     use std::any::Any;
     use std::fs::File;
     use std::io::Write;
@@ -3046,7 +3047,7 @@ mod tests {
             &root.join("scripts/dev-vm/stages/agent-harbor-project-common.sh"),
             "# fixture dependency helper\n",
         );
-        let init = Command::new("git").arg("init").arg(root).output()?;
+        let init = Command::new("git").arg("init").arg(root).reliable_output()?;
         writeln!(
             log,
             "git init status={} stderr={}",
@@ -3068,7 +3069,7 @@ mod tests {
                 "source.txt",
                 "scripts/dev-vm/stages/agent-harbor-project-common.sh",
             ])
-            .output()?;
+            .reliable_output()?;
         anyhow::ensure!(add.status.success(), "stage dependency-first fixture files");
         let commit = Command::new("git")
             .arg("-C")
@@ -3082,7 +3083,7 @@ mod tests {
                 "-m",
                 "dependency fixture",
             ])
-            .output()?;
+            .reliable_output()?;
         writeln!(
             log,
             "git commit status={} stderr={}",
@@ -4453,7 +4454,7 @@ tags = ["latest"]
         );
         let parent_pgid_output = Command::new("ps")
             .args(["-o", "pgid=", "-p", &std::process::id().to_string()])
-            .output()
+            .reliable_output()
             .expect("query parent process group");
         assert!(
             parent_pgid_output.status.success(),
@@ -4998,13 +4999,13 @@ tags = ["latest"]
         std::process::Command::new("git")
             .arg("init")
             .arg(root)
-            .output()
+            .reliable_output()
             .expect("git init");
         std::process::Command::new("git")
             .arg("-C")
             .arg(root)
             .args(["add", "first.sh"])
-            .output()
+            .reliable_output()
             .expect("git add");
         std::process::Command::new("git")
             .arg("-C")
@@ -5019,7 +5020,7 @@ tags = ["latest"]
                 "-m",
                 "fixture",
             ])
-            .output()
+            .reliable_output()
             .expect("git commit");
 
         let mock = Arc::new(MockOrchestrator::new());
@@ -5340,13 +5341,13 @@ tags = ["latest"]
         std::process::Command::new("git")
             .arg("init")
             .arg(root)
-            .output()
+            .reliable_output()
             .expect("git init");
         std::process::Command::new("git")
             .arg("-C")
             .arg(root)
             .args(["add", "stage.sh", "tracked.txt"])
-            .output()
+            .reliable_output()
             .expect("git add");
         std::process::Command::new("git")
             .arg("-C")
@@ -5361,7 +5362,7 @@ tags = ["latest"]
                 "-m",
                 "fixture",
             ])
-            .output()
+            .reliable_output()
             .expect("git commit");
 
         let mock = Arc::new(MockOrchestrator::new());

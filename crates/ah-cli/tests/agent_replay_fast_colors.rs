@@ -6,6 +6,7 @@
 //! without any escape (`specs/ah-agent-record.md`, `replay`, `--fast` and
 //! `--no-colors`).
 
+use ah_process_output::ReliableOutput;
 use std::path::Path;
 use std::process::Command;
 
@@ -56,7 +57,7 @@ fn replay_fast_command(home: &Path, recording: &Path, extra: &[&str]) -> Command
 /// return its stdout.
 fn replay_fast(home: &Path, recording: &Path, extra: &[&str]) -> String {
     let output = replay_fast_command(home, recording, extra)
-        .output()
+        .reliable_output()
         .expect("run ah agent replay");
     assert!(
         output.status.success(),
@@ -155,7 +156,7 @@ fn replay_fast_into_a_closed_pipe_ends_silently_by_sigpipe() {
             .stdin(Stdio::null())
             .stdout(Stdio::from(writer))
             .stderr(Stdio::piped())
-            .output()
+            .reliable_output()
             .expect("run ah agent replay");
         assert_eq!(
             output.status.signal(),

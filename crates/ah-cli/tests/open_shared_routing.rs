@@ -18,6 +18,7 @@
 //!
 //! @tag session-sharing session-join cli
 
+use ah_process_output::ReliableOutput;
 use std::net::TcpListener;
 use std::process::Command;
 
@@ -34,7 +35,7 @@ fn run_open(uri: &str) -> (bool, String) {
         .env_remove("AH_REMOTE_SERVER")
         .env_remove("AH_REST_BASE_URL")
         .env_remove("NVIM_LISTEN_ADDRESS")
-        .output()
+        .reliable_output()
         .expect("run ah open vim");
     (
         output.status.success(),

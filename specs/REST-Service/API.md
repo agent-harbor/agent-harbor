@@ -4333,26 +4333,35 @@ Response `200 OK`:
     "reason": {
       "code": "manager_agent_not_installed",
       "agent": "codex",
-      "message": "manager.agent names codex, whose CLI is not installed on this host; no item is evaluated"
+      "message": "`manager.agent` names codex, whose CLI is not installed on this host; no item is evaluated"
     }
   }
 }
 ```
 
-☐ `evaluation` (not built yet) says whether the evaluation scheduler runs
+`evaluation` says whether the evaluation scheduler runs
 ([Manager-Agent.md → The evaluation scheduler](../Manager-Agent.md#the-evaluation-scheduler)).
 When it does not, `reason` says why, the same reason the server logs
 (operator decision, 2026-11-12): the operator sees it in the status, not
 only in the log. `reason` is absent while `running` is `true`. `code` is one
 of:
 
-- `no_manager_agent`: neither `manager.agent` nor `manager.model` is set and
-  no `default-agents` entry is installed;
-- ☐ Proposed: `manager_agent_invalid`: `manager.agent` is not a spelling
-  `--agent` accepts (the server already resolves this case separately; the
-  operator's decision does not name it);
+- `no_manager_agent`: `manager.agent` is not set and no `default-agents`
+  entry is installed;
+- `manager_agent_invalid`: `manager.agent` is not a spelling `--agent`
+  accepts (operator decision, 2026-11-12, approving this code). ☐ Proposed,
+  for the operator: also when the `[manager]` configuration cannot be read (a
+  layer does not load, or sets `manager.agent` or `manager.model` to a value
+  of the wrong type);
 - `manager_agent_not_installed`: `manager.agent` names an agent whose CLI is
-  not installed on this host (`agent` names it).
+  not installed on this host (`agent` names it);
+- ☐ Proposed, for the operator: `manager_session_unavailable`: the agent resolves (`agent` names it), but
+  the server starts no Manager session for it, or the server was started
+  without a Manager configuration (the standalone server). Until the
+  Manager session is wired
+  ([Manager-Agent.md → The evaluation scheduler](../Manager-Agent.md#the-evaluation-scheduler),
+  "What it decides with"), this is what a server whose `manager.agent`
+  resolves reports.
 
 `message` is the human-readable text the log carries.
 
@@ -5740,6 +5749,7 @@ The workspace catalog ([Workspace Repositories → Identity](../Workspace-Reposi
 - `DELETE /api/v1/workspaces/{id}` → `200` with the deleted `Workspace` as it was. Removes the catalog row; needs `AdministerWorkspaces` (`403` otherwise); another team's workspace is `404`. Every task and session that referenced the workspace keeps its row and names the workspace by identity (`workspace_uid`; a session's integer `workspace_id` reference is released). Once the deletion has committed, the server emits a **workspace-deleted event** (`WorkspaceEvent::Deleted { org_id, team_id, workspace_id }`) to its in-process subscribers, so server state keyed by the workspace (EP5's owned schedules) is retired. The event is best-effort — a subscriber that lags, or another replica, misses it — so such state is also reconciled against the catalog periodically. The integer id is never issued again.
 - `GET /api/v1/workspaces/{id}/configuration` → `WorkspaceConfiguration { workspace, fragments: [{ fragmentName, document, enforced }] }`: a workspace of the caller's team and its DB workspace configuration layer, keyed by its identity. `ah` merges the fragments at the DB workspace scope when this server is the one the invoking user named, and records the `workspace` entry as this machine's enrollment record ([Workspaces → Where enrollment state lives](../Workspaces.md#where-enrollment-state-lives)). Any team member; another team's workspace is `404`.
 - `GET /api/v1/workspaces/{id}/org-chart` → `WorkspaceOrgChartResponse { workspaceId, orgName?, templateName?, templateTitle?, autonomyMode, questionAutomation, roles, people, escalationChains, oracles, heartbeats, circuitBreaker, liveSources }`: the workspace's organizational topology, persistent agents, recurring heartbeats and spend circuit-breaker, a deterministic projection of its resolved database configuration (org, team and workspace layers) joined with the scheduler's state for the declared schedules ([Workspace Templates → REST API Contract](../Workspace-Templates.md#rest-api-contract-get-apiv1workspacesidorg-chart)). Any team member; another team's workspace is `404`; a resolved configuration that does not validate (a dangling role, an unknown mode, a schedule without a `cron`) is `422`. A workspace with no live state still answers its structure and declared cadences; `liveSources` says which of `scheduledTasks`, `oracleSessions` and `spendLedger` were consulted, and the matching `live` and spend fields are omitted, never zero-filled, when one was not.
+- `POST /api/v1/workspaces/{id}/template` (`ApplyWorkspaceTemplateRequest { template, overrides?, connectors?, dryRun? }`) → `ApplyWorkspaceTemplateResponse { dryRun, plan, applied }`: the server-side `ah workspace init --template [--set k=v]… [--with c]… [--dry-run]` for a checkout the server hosts, writing `.agents/workspace.toml`, the template's directories and starter READMEs through the CLI's own planner and merge, and idempotent; `dryRun: true` returns the plan and writes nothing. `plan` and `applied` are the documents `ah workspace init --json` prints (snake_case keys), with `plan.root` `.` and `plan.configuration.path` `.agents/workspace.toml` so no host path leaves the server. The request names no path: the workspace is `{id}` and the server resolves its checkout itself, only when it hosts one whose `.ah-workspace` identity is `{id}` (a single-user server's `workspace_root`). Needs `AdministerWorkspaces` on the workspace's team (an organization owner or operator, the local owner, with no team); `403` otherwise, `400` for a malformed identity, a blank `template` or an override key that is empty or contains `=`, `404` for a workspace that is not the caller's team's (another team's or organization's is never revealed), `409` when the server does not host the workspace's checkout (always, in a multi-tenant deployment), `422` when the planner refuses the request (unknown template, refused override or connector, pinned key, a symlinked `.agents` / `.agents/workspace.toml` / `.ah-workspace` / template directory, an invalid merged organization), in which case nothing was written. It does not create `.ah-workspace`, enroll the workspace or read a vault. Full rules: [Workspace Templates → Server-Side Template Apply](../Workspace-Templates.md#server-side-template-apply).
 - `POST /api/v1/workspaces/prepare` → Prepare a writable workspace on this REST server's executor side. The request/response bodies reuse `ah_core::workspace_prep` (`repoPath`, `startingPoint`, `workingCopyMode`, optional `fsSnapshots`, optional `taskId`) and return a prepared workspace with a remote host handle.
 - `POST /api/v1/workspaces/cleanup` → Clean up a workspace prepared by the REST endpoint using its cleanup token and execution path.
 

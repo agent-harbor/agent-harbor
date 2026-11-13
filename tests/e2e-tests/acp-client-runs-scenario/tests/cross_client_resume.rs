@@ -38,6 +38,7 @@ use ah_core::{
     ObservedEventTimeline, SessionMetadata, ToolResult as AhToolResult,
 };
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
+use ah_process_output::ReliableOutput;
 use ah_rest_api_contract::{
     AcpLaunchCommand, AgentChoice, CreateTaskRequest, OutputConfig, RepoConfig, RepoMode,
     RuntimeConfig, RuntimeType, SessionEvent as ApiSessionEvent, SessionStatus, SessionToolStatus,
@@ -92,7 +93,7 @@ fn init_git_repo(dir: &Path) -> Result<()> {
     std::process::Command::new("git")
         .args(["init", "--initial-branch=main"])
         .current_dir(dir)
-        .output()
+        .reliable_output()
         .context("git init failed")?;
     std::process::Command::new("git")
         .args([
@@ -106,7 +107,7 @@ fn init_git_repo(dir: &Path) -> Result<()> {
             "init",
         ])
         .current_dir(dir)
-        .output()
+        .reliable_output()
         .context("git commit failed")?;
     Ok(())
 }

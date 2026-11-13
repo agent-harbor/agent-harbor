@@ -37,6 +37,7 @@
 
 #![allow(clippy::disallowed_methods)] // orchestration logs progress; the CLI prints reports
 
+use ah_process_output::ReliableOutput;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -637,7 +638,7 @@ impl CommandRunner for SystemCommandRunner {
         let (program, args) = argv.split_first().ok_or_else(|| {
             ProvisionError::invalid_config("command argv must have at least a program")
         })?;
-        let output = std::process::Command::new(program).args(args).output()?;
+        let output = std::process::Command::new(program).args(args).reliable_output()?;
         Ok(CommandOutput {
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),

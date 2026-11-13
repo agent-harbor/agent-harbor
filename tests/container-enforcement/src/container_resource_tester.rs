@@ -18,6 +18,7 @@
 //! The previous `dd if=/dev/zero of=/dev/null` approach was incorrect because `dd`
 //! streams data through a small buffer without accumulating memory.
 
+use ah_process_output::ReliableOutput;
 use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
@@ -64,7 +65,7 @@ fn can_enforce_cgroup_limits() -> bool {
 fn is_podman_installed() -> bool {
     Command::new("podman")
         .arg("--version")
-        .output()
+        .reliable_output()
         .map(|o| o.status.success())
         .unwrap_or(false)
 }
@@ -116,7 +117,7 @@ fn main() -> anyhow::Result<()> {
             // cgroup memory limit.
             "head -c 50000000 /dev/zero > /dev/shm/oom_test",
         ])
-        .output();
+        .reliable_output();
 
     match memory_test {
         Ok(result) => {
@@ -157,7 +158,7 @@ fn main() -> anyhow::Result<()> {
             "-c",
             "for i in $(seq 1 10); do (sleep 1 &) done; wait",
         ])
-        .output();
+        .reliable_output();
 
     match pid_test {
         Ok(result) => {
@@ -202,7 +203,7 @@ fn main() -> anyhow::Result<()> {
             // makes it noticeably slow.
             "i=0; while [ $i -lt 1000000 ]; do i=$((i+1)); done",
         ])
-        .output();
+        .reliable_output();
 
     let elapsed = start.elapsed();
 

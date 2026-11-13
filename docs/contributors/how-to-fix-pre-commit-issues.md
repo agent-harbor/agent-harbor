@@ -280,19 +280,14 @@ read as rule 2 below reads an incoming change.
   edits by then); a push of another branch goes on to the rules below. A
   `clippy.toml` counts for every member at or below its directory, and a
   path under a symlink's target also counts under the symlink's name.
-- **Only non-Rust files a crate compiles: those crates.** When the push adds,
-  changes or deletes no path the old `files` pattern matched (`.rs`,
-  `Cargo.toml`, `Cargo.lock`, `.cargo/config*`, `clippy.toml`,
-  `rust-toolchain*`, `scripts/rustc-workspace-wrapper.sh`,
-  `scripts/hooks/clippy-scope.py`), only files a crate compiles (a build
+- **Files a crate compiles: the whole workspace.** A push that reaches a
+  crate, through a Rust path or through a file a crate compiles (a build
   script's input such as `specs/config.schema.expected.json`, an
-  `include_str!` fixture, any file inside a member's directory), the hook
-  lints the crates that read them plus their reverse dependencies. A
-  submodule bump, or a selection that covers every member, lints the whole
-  workspace. This run checks part of the tree, so it is recorded as a pass
-  only when the remote tip's tree is itself a recorded pass. It runs only
-  after the rules below found no reusable pass, and like them only when the
-  working tree is the pushed tree.
+  `include_str!` fixture, any file inside a member's directory), goes on to
+  the rules below, which lint the whole workspace for a new tree. The hook
+  names the crates it reaches,
+  `the push reaches <N> package(s): <names> -> whole workspace`. It does not
+  lint those alone, for the reason under rule 2 below.
 - **The hook itself: the whole workspace.** `.pre-commit-config.yaml` (the
   entry, its arguments, features and excluded crates) and the scripts the
   entry runs (`scripts/hooks/clippy-push-gate.py`,
@@ -308,8 +303,8 @@ read as rule 2 below reads an incoming change.
 - **Anything else** goes on to the rules below, and a new tree lints the
   whole workspace.
 
-The `files` pattern the hook used to have skipped every push of the second
-kind, and also a push that only deleted a source, because prek passes a hook
+The `files` pattern the hook used to have skipped every push that changed only
+non-Rust files a crate compiles, and also a push that only deleted a source, because prek passes a hook
 no deleted path.
 
 Reading what the push changes needs `cargo metadata`. When that fails, the
@@ -439,6 +434,28 @@ is a deliberate opt-in instead, set the marker
 already does) and the notice stops. One key alone, other values, or a global
 opt-in get no notice.
 
+### Pre-push: a push the remote already moved past fails before the lint
+
+git runs the pre-push hooks before it sends anything, also when the remote
+branch moved since the last fetch, and rejects such a push only after them,
+so the whole-workspace lint used to run to completion for a push that was
+already lost (issue #688). The first pre-push hook, `remote-tip-current`,
+lists the branch on the remote (`git ls-remote`) and fails the push in
+seconds when its tip is not the commit git read when the push started
+(prek's `PRE_COMMIT_FROM_REF`), saying
+`<remote> <ref> is at <commit>, ... so the remote will reject this push`
+and how to fetch and rebase; its `fail_fast` skips the hooks after it, the
+lint included. A fast-forward, a new branch, and a forced push over a tip this
+clone has (one you pushed and then amended) go through. A forced push over a
+tip this clone never fetched is refused like a lost one; to overwrite that
+tip on purpose, skip the hook by name:
+`SKIP=remote-tip-current git push --force ...`. A tip prek's own check
+fetched from the workspace's `repro-pool` promisor remote counts as not
+fetched (git looked before that check, and rejects the push). When the
+remote cannot be read, the hook lets the push go on. prek runs the hooks for
+the first ref of a push only, so in a push of several refs the others are
+not checked.
+
 ### Pre-push: a retry reuses the pass it lost the race with
 
 On a busy branch another session often lands a push while the 30-minute
@@ -449,7 +466,8 @@ every passing pre-push lint and decides what the retry lints:
 1. **Same tree, same inputs: nothing.** When the pushed tree already passed
    with the same lint inputs, the hook prints
    `tree ... already passed with these lint inputs` and lints nothing.
-2. **Clean merge of a passed commit with the remote tip: what came in.** When
+2. **Clean merge of a passed commit with the remote tip: nothing, unless what
+   came in reaches a crate.** When
    `git merge-tree --write-tree <passed commit> <remote tip>` yields exactly
    the pushed tree (a merge or a rebase with no conflict resolution and no
    hand edits), the hook applies the pre-commit selection above to the
@@ -475,7 +493,18 @@ every passing pre-push lint and decides what the retry lints:
    depend on `other`). The widened set is then promoted like the pre-commit
    one (step 7): half the members clippy lints or more lints the whole
    workspace. An incoming change that no package compiles (`issues/`, most of
-   `docs/` and `specs/`) lints nothing. The remote tip is the one git reports
+   `docs/` and `specs/`) lints nothing. Any other lints the whole workspace,
+   and the hook names what it reaches:
+   `the merge's change reaches <N> package(s): <names> -> whole workspace`.
+   Linting only those (`cargo clippy -p ...`) was slower (issue #688): with
+   `--no-deps`, cargo builds the members outside the list as plain
+   dependencies, with features unified over the list, and a whole-workspace
+   run never left those in the target directory. On a warm target directory
+   a retry reaching 35 members took 1233 s and 1960 s that way, and
+   `--workspace` re-checked the same 35 in 582 s. `--workspace` re-checks the
+   crates whose files changed on disk: after a merge, those the incoming
+   change reaches; after a rebase, which writes our changed files again, also
+   our crates and their dependents. The remote tip is the one git reports
    for the ref being pushed to (prek's `PRE_COMMIT_FROM_REF`), or a parent of
    the pushed commit: when the remote moved again after the fetch, prek
    reports the base of the oldest commit not yet pushed instead, which for a merge
@@ -491,18 +520,17 @@ every passing pre-push lint and decides what the retry lints:
 Every push shows what was decided. prek shows a hook's output only when the
 hook fails or is `verbose`, and `clippy-workspace` is not verbose (a passing
 lint would print every crate cargo checked), so the gate also writes each of
-its `clippy-push-gate:` lines, then `clippy passed on <N package(s) | the
-whole workspace> in <T> s` (or `failed`), to a report of the push in its
+its `clippy-push-gate:` lines, then `clippy passed on the whole workspace in
+<T> s` (or `failed`), to a report of the push in its
 cache directory. The `clippy-push-gate-report` hook, verbose and run right
 after `clippy-workspace`, prints that report and removes it. So a push whose
-lint passed and that the remote then rejected still says whether it skipped,
-narrowed (and to what, and why) or linted the whole workspace (and which
+lint passed and that the remote then rejected still says whether it skipped
+(and why) or linted the whole workspace (and what the change reaches, or which
 fallback forced it), and how long that took. A report no hook printed (an
 interrupted push) is removed after a day.
 
-A pass is recorded only after clippy succeeds, only when the working tree was
-clean and is unchanged, and also for a narrowed run (2), whose tree then
-counts as passed. The key holds every lint input that is not in the tree:
+A pass is recorded only after clippy succeeds, and only when the working tree
+was clean and is unchanged. The key holds every lint input that is not in the tree:
 the platform; the hook entry's text and arguments; `FEATURES` and the excluded
 packages; the resolved path and version output of `rustc`, `cargo`,
 `cargo-clippy` and `clippy-driver`; the `CARGO_*`/`RUST*` environment (without

@@ -35,6 +35,7 @@
 //! Run with the resource guard so provider allocations are permitted:
 //!   `AH_TEST_RESOURCE_GUARD=1 cargo test -p ah-cli --test branch_m14_e2e`
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
@@ -53,6 +54,8 @@ use tempfile::TempDir;
 mod failure_log;
 #[path = "common/private_tmux.rs"]
 mod private_tmux;
+#[path = "common/user_profile.rs"]
+mod user_profile;
 use failure_log::FailureLog;
 
 // ===========================================================================
@@ -93,7 +96,7 @@ fn create_temp_git_repo_in(parent: Option<&Path>) -> TempDir {
         let out = Command::new("git")
             .args(args)
             .current_dir(temp_dir.path())
-            .output()
+            .reliable_output()
             .expect("git");
         assert!(
             out.status.success(),
@@ -153,10 +156,11 @@ fn parse_json(output: &Output) -> serde_json::Value {
 fn detect_agentharborfs_mount() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
+        use ah_process_output::ReliableOutput;
         // Parse `mount` for the native AgentHarborFS filesystem. Prefer the
         // canonical `fskit_mount` (not the `fskit_bump_mount` variant) but accept
         // any AgentHarborFS mount as the control target.
-        let out = Command::new("mount").output().ok()?;
+        let out = Command::new("mount").reliable_output().ok()?;
         let text = String::from_utf8_lossy(&out.stdout);
         let mut fallback: Option<PathBuf> = None;
         for line in text.lines() {
@@ -208,7 +212,7 @@ fn detect_agentharborfs_mount() -> Option<PathBuf> {
 fn tmux_available() -> bool {
     Command::new("tmux")
         .arg("-V")
-        .output()
+        .reliable_output()
         .map(|o| o.status.success())
         .unwrap_or(false)
 }
@@ -220,7 +224,8 @@ fn tmux_available() -> bool {
 fn agentharborfs_mount_set() -> Vec<String> {
     #[cfg(target_os = "macos")]
     {
-        let Ok(out) = Command::new("mount").output() else {
+        use ah_process_output::ReliableOutput;
+        let Ok(out) = Command::new("mount").reliable_output() else {
             return Vec::new();
         };
         String::from_utf8_lossy(&out.stdout)
@@ -287,7 +292,7 @@ impl BranchReaper {
             .args(["--yes", "--force"])
             .env("HOME", &self.home)
             .env("AH_HOME", &self.home)
-            .output();
+            .reliable_output();
         !list_branch_ids(&self.mount).contains(&internal_id.to_string())
     }
 
@@ -313,6 +318,7 @@ impl BranchReaper {
 
 impl Drop for BranchReaper {
     fn drop(&mut self) {
+        use ah_process_output::ReliableOutput;
         // Retry-until-gone: a single delete can miss under load, and this Drop is
         // the last line of defence against the leak that started this campaign.
         for id in self.ids.lock().unwrap().iter() {
@@ -328,12 +334,15 @@ impl Drop for BranchReaper {
                 eprintln!("[m14] WARNING: unmounting leaked AgentHarborFS mount {m}");
                 #[cfg(target_os = "macos")]
                 {
-                    let _ = Command::new("umount").arg(&m).output();
-                    let _ = Command::new("diskutil").args(["unmount", "force"]).arg(&m).output();
+                    let _ = Command::new("umount").arg(&m).reliable_output();
+                    let _ = Command::new("diskutil")
+                        .args(["unmount", "force"])
+                        .arg(&m)
+                        .reliable_output();
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
-                    let _ = Command::new("umount").arg(&m).output();
+                    let _ = Command::new("umount").arg(&m).reliable_output();
                 }
             }
         }
@@ -347,7 +356,7 @@ fn list_branch_ids(mount: &Path) -> Vec<String> {
         .args(["agent", "branch", "list", "--mount"])
         .arg(mount)
         .arg("--json")
-        .output()
+        .reliable_output()
         .expect("ah agent branch list");
     if !out.status.success() {
         return Vec::new();
@@ -387,7 +396,7 @@ fn create_agentharborfs_branch(repo: &Path, home: &Path, mount: &Path) -> AgentH
         .env("AH_HOME", home)
         .env("AGENTHARBORFS_FSKIT_MOUNT_POINT", mount)
         .current_dir(repo)
-        .output()
+        .reliable_output()
         .expect("run branch create --fs-snapshots agentharborfs");
     assert!(
         out.status.success(),
@@ -463,7 +472,7 @@ fn tmux_write_in_branch(branch_view: &Path, sock: &Path, rel: &str, contents: &s
         // The server daemonizes, so a test killed before the `kill-server`
         // below would leave it running; its own job kills it then.
         .args(private_tmux::owner_watchdog_args())
-        .output()
+        .reliable_output()
         .expect("tmux new-session");
     assert!(
         start.status.success(),
@@ -489,7 +498,7 @@ fn tmux_write_in_branch(branch_view: &Path, sock: &Path, rel: &str, contents: &s
         .args(["send-keys", "-t", sess])
         .arg(&cmd)
         .arg("Enter")
-        .output()
+        .reliable_output()
         .expect("tmux send-keys");
     assert!(
         keys.status.success(),
@@ -510,7 +519,7 @@ fn tmux_write_in_branch(branch_view: &Path, sock: &Path, rel: &str, contents: &s
         .arg("-S")
         .arg(sock)
         .args(["display-message", "-p", "-t", sess, "#{pane_current_path}"])
-        .output()
+        .reliable_output()
         .expect("tmux display-message");
     let pane_cwd = String::from_utf8_lossy(&pane_cwd.stdout);
     let pane_cwd = pane_cwd.trim();
@@ -519,7 +528,7 @@ fn tmux_write_in_branch(branch_view: &Path, sock: &Path, rel: &str, contents: &s
         .arg("-S")
         .arg(sock)
         .arg("kill-server")
-        .output();
+        .reliable_output();
     let _ = std::fs::remove_file(sock);
 
     assert!(
@@ -641,7 +650,7 @@ fn e2e_branch_side_effects_visible_in_branch_invisible_on_host() {
         .env("AH_HOME", home.path())
         .env("AGENTHARBORFS_FSKIT_MOUNT_POINT", &mount)
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("branch create --exec (agentharborfs)");
     assert!(
         exec_out.status.success(),
@@ -1094,7 +1103,7 @@ fn e2e_branch_stacks_with_sandbox_and_agent() {
         .env("AH_BRANCH_EXEC_PATH", &branch.exec_path)
         .env("AH_BRANCH_EXEC_INODE", &exec_inode)
         .current_dir(&branch.exec_path)
-        .output()
+        .reliable_output()
         .expect("spawn ah sandbox");
     assert!(
         sandbox.status.success(),
@@ -1185,7 +1194,8 @@ fn cleanup_git_branch(branch: &CreatedBranch, home: &Path) {
         ])
         .env("HOME", home)
         .env("AH_HOME", home)
-        .output();
+        .envs(user_profile::user_profile_env(&home.join("profile")))
+        .reliable_output();
 }
 
 /// With a repo `[branch]` config, pre-create runs on the host BEFORE allocation
@@ -1215,10 +1225,11 @@ fn e2e_branch_pre_post_create_hooks_run_and_gate() {
         .arg(&repo_path)
         .env("HOME", home.path())
         .env("AH_HOME", home.path())
+        .envs(user_profile::user_profile_env(&home.path().join("profile")))
         .env("AH_BRANCH_PRE_CREATE", touch_hook("pre_marker.txt"))
         .env("AH_BRANCH_POST_CREATE", touch_hook("post_marker.txt"))
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("hooked create");
     log.output("trusted-hooks-create", &out);
     assert!(
@@ -1259,9 +1270,10 @@ fn e2e_branch_pre_post_create_hooks_run_and_gate() {
         .arg(&repo_path)
         .env("HOME", home.path())
         .env("AH_HOME", home.path())
+        .envs(user_profile::user_profile_env(&home.path().join("profile")))
         .env("AH_BRANCH_PRE_CREATE", "exit 7")
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("failing pre-create");
     log.output("failing-pre-create", &fail);
     assert!(
@@ -1306,9 +1318,10 @@ fn e2e_branch_pre_post_create_hooks_run_and_gate() {
         .arg(&repo_path)
         .env("HOME", home.path())
         .env("AH_HOME", home.path())
+        .envs(user_profile::user_profile_env(&home.path().join("profile")))
         .env("AH_DAEMON_DB_PATH", home.path().join("daemon.sqlite"))
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("repo hook without consent");
     log.output("repo-hook-denied", &denied);
     assert!(
@@ -1342,10 +1355,11 @@ fn e2e_branch_pre_post_create_hooks_run_and_gate() {
         .arg(&repo_path)
         .env("HOME", home.path())
         .env("AH_HOME", home.path())
+        .envs(user_profile::user_profile_env(&home.path().join("profile")))
         .env("AH_DAEMON_DB_PATH", home.path().join("daemon.sqlite"))
         .env("AH_BRANCH_TRUST_REPO_HOOKS", "1")
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("repo hook with consent");
     log.output("repo-hook-allowed", &allowed);
     assert!(
@@ -1374,7 +1388,7 @@ fn git_worktree_count(repo: &Path) -> usize {
     let out = Command::new("git")
         .args(["worktree", "list"])
         .current_dir(repo)
-        .output()
+        .reliable_output()
         .expect("git worktree list");
     String::from_utf8_lossy(&out.stdout)
         .lines()

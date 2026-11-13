@@ -8,6 +8,7 @@
 // no longer a `target_os = "linux"` restriction.
 #![cfg(feature = "local-whisper")]
 
+use ah_process_output::ReliableOutput;
 use ah_voice::backend::{AsrBackend, AudioInput, TtsBackend, TtsOptions};
 use ah_voice::model_manager::WhisperModel;
 use ah_voice::whisper_local::{
@@ -59,7 +60,7 @@ fn provisioned_real_loop_model_cache_is_complete() {
         .arg("--profile")
         .arg("real-loop")
         .arg("--check")
-        .output()
+        .reliable_output()
         .expect("run voice model provisioner check");
     log.record(format!("status={}", output.status));
     log.record(String::from_utf8_lossy(&output.stdout));

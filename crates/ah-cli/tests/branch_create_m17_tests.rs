@@ -16,6 +16,7 @@
 //! - `e2e_branch_untrusted_post_create_confined_macos` (macOS only)
 //! - `test_workspace_prepare_compatibility_and_callers_migrated`
 
+use ah_process_output::ReliableOutput;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -26,8 +27,16 @@ use tempfile::TempDir;
 mod failure_log;
 use failure_log::FailureLog;
 
-fn ah() -> Command {
+#[path = "common/user_profile.rs"]
+mod user_profile;
+
+/// `ah`, with the per-user locations it resolves (its log, Git worktrees, the
+/// AgentHarborFS mount and the daemon's default database among them) inside
+/// the test's `profile` directory. Every command of one test shares it, so a
+/// cleanup finds what the create made.
+fn ah(profile: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ah"));
+    cmd.envs(user_profile::user_profile_env(profile));
     // Isolate config discovery from the developer's real environment so a stray
     // user/system config can't introduce `[branch]` hooks under our feet.
     cmd.env_remove("AH_REMOTE_SERVER");
@@ -44,7 +53,7 @@ fn create_temp_git_repo() -> TempDir {
         let out = Command::new("git")
             .args(args)
             .current_dir(temp_dir.path())
-            .output()
+            .reliable_output()
             .expect("git");
         assert!(
             out.status.success(),
@@ -63,14 +72,14 @@ fn create_temp_git_repo() -> TempDir {
     temp_dir
 }
 
-fn cleanup_workspace(json: &serde_json::Value) {
+fn cleanup_workspace(json: &serde_json::Value, profile: &Path) {
     let (Some(token), Some(exec_path)) = (
         json.get("cleanup_token").and_then(|v| v.as_str()),
         json.get("exec_path").and_then(|v| v.as_str()),
     ) else {
         return;
     };
-    let _ = Command::new(env!("CARGO_BIN_EXE_ah"))
+    let _ = ah(profile)
         .args([
             "agent",
             "workspace",
@@ -80,14 +89,14 @@ fn cleanup_workspace(json: &serde_json::Value) {
             "--exec-path",
             exec_path,
         ])
-        .output();
+        .reliable_output();
 }
 
 fn git_worktree_count(repo: &Path) -> usize {
     let out = Command::new("git")
         .args(["worktree", "list"])
         .current_dir(repo)
-        .output()
+        .reliable_output()
         .expect("git worktree list");
     String::from_utf8_lossy(&out.stdout)
         .lines()
@@ -125,10 +134,11 @@ fn touch_hook(marker: &str) -> String {
 #[test]
 fn e2e_branch_create_matches_removed_prepare_contract() {
     let repo = create_temp_git_repo();
+    let profile = TempDir::new().expect("profile");
     let repo_path = repo.path().to_path_buf();
 
     // --- git provider (strict) ---
-    let output = ah()
+    let output = ah(profile.path())
         .args([
             "branch",
             "create",
@@ -141,7 +151,7 @@ fn e2e_branch_create_matches_removed_prepare_contract() {
         .arg("--cwd")
         .arg(&repo_path)
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("run branch create git");
     assert!(
         output.status.success(),
@@ -179,11 +189,11 @@ fn e2e_branch_create_matches_removed_prepare_contract() {
         "branch_id should be a minted id: {branch_id}"
     );
 
-    cleanup_workspace(&json);
+    cleanup_workspace(&json, profile.path());
 
     // --- agentharborfs provider (best-effort: assert contract shape IF it provisions
     // on this host; agentharborfs is frequently unavailable in CI/macOS sandboxes). ---
-    let agentharborfs = ah()
+    let agentharborfs = ah(profile.path())
         .args([
             "branch",
             "create",
@@ -194,7 +204,7 @@ fn e2e_branch_create_matches_removed_prepare_contract() {
         .arg("--cwd")
         .arg(&repo_path)
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("run branch create agentharborfs");
     if agentharborfs.status.success() {
         let ajson = parse_json(&agentharborfs);
@@ -205,7 +215,7 @@ fn e2e_branch_create_matches_removed_prepare_contract() {
             ajson.get("cleanup_token").is_some(),
             "agentharborfs must carry a cleanup_token"
         );
-        cleanup_workspace(&ajson);
+        cleanup_workspace(&ajson, profile.path());
     } else {
         // agentharborfs unavailable on this host — the git contract above is the
         // authoritative assertion. Surface a note via the test harness writer.
@@ -228,12 +238,13 @@ fn e2e_branch_create_matches_removed_prepare_contract() {
 #[test]
 fn e2e_branch_hooks_run_and_consent_gate() {
     let repo = create_temp_git_repo();
+    let profile = TempDir::new().expect("profile");
     let repo_path = repo.path().to_path_buf();
     let home = TempDir::new().expect("home");
 
     // (a) pre-create + post-create run at the right phase/cwd. Hooks are supplied
     // via env (an explicit, trusted per-invocation instruction).
-    let out = ah()
+    let out = ah(profile.path())
         .args([
             "branch",
             "create",
@@ -252,7 +263,7 @@ fn e2e_branch_hooks_run_and_consent_gate() {
         // post-create runs INSIDE the branch (cwd = exec_path, after allocation)
         .env("AH_BRANCH_POST_CREATE", touch_hook("post_marker.txt"))
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("run branch create with hooks");
     assert!(
         out.status.success(),
@@ -277,11 +288,11 @@ fn e2e_branch_hooks_run_and_consent_gate() {
         !repo_path.join("post_marker.txt").exists(),
         "post-create effect must NOT leak into the source workspace"
     );
-    cleanup_workspace(&json);
+    cleanup_workspace(&json, profile.path());
 
     // (b) a failing pre-create aborts with NO resource/intent allocated.
     let before_worktrees = git_worktree_count(&repo_path);
-    let fail = ah()
+    let fail = ah(profile.path())
         .args([
             "branch",
             "create",
@@ -297,7 +308,7 @@ fn e2e_branch_hooks_run_and_consent_gate() {
         .env("AH_HOME", home.path())
         .env("AH_BRANCH_PRE_CREATE", "exit 7")
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("run failing pre-create");
     assert!(
         !fail.status.success(),
@@ -326,7 +337,7 @@ fn e2e_branch_hooks_run_and_consent_gate() {
     )
     .expect("write repo config");
 
-    let denied = ah()
+    let denied = ah(profile.path())
         .args(["--repo"])
         .arg(&repo_path)
         .args([
@@ -343,7 +354,7 @@ fn e2e_branch_hooks_run_and_consent_gate() {
         .env("HOME", home.path())
         .env("AH_HOME", home.path())
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("run repo-hook without consent");
     assert!(
         !denied.status.success(),
@@ -361,7 +372,7 @@ fn e2e_branch_hooks_run_and_consent_gate() {
     );
 
     // With explicit consent it runs.
-    let allowed = ah()
+    let allowed = ah(profile.path())
         .args(["--repo"])
         .arg(&repo_path)
         .args([
@@ -379,7 +390,7 @@ fn e2e_branch_hooks_run_and_consent_gate() {
         .env("AH_HOME", home.path())
         .env("AH_BRANCH_TRUST_REPO_HOOKS", "1")
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("run repo-hook with consent");
     assert!(
         allowed.status.success(),
@@ -392,7 +403,7 @@ fn e2e_branch_hooks_run_and_consent_gate() {
         aexec.join("repo_hook_marker.txt").exists(),
         "consented repo hook should run inside the branch"
     );
-    cleanup_workspace(&ajson);
+    cleanup_workspace(&ajson, profile.path());
 }
 
 // =============================================================================
@@ -407,11 +418,12 @@ fn e2e_branch_hooks_run_and_consent_gate() {
 #[test]
 fn test_workspace_prepare_removed_and_callers_migrated() {
     let repo = create_temp_git_repo();
+    let profile = TempDir::new().expect("profile");
     let repo_path = repo.path().to_path_buf();
 
     // The removed subcommand must no longer be accepted: clap reports it as an
     // unrecognized subcommand and exits non-zero.
-    let prepare = ah()
+    let prepare = ah(profile.path())
         .args([
             "agent",
             "workspace",
@@ -425,7 +437,7 @@ fn test_workspace_prepare_removed_and_callers_migrated() {
         .arg("--cwd")
         .arg(&repo_path)
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("run removed subcommand");
     assert!(
         !prepare.status.success(),
@@ -435,8 +447,10 @@ fn test_workspace_prepare_removed_and_callers_migrated() {
     );
 
     // The teardown counterpart `ah agent workspace cleanup` is retained.
-    let cleanup_help =
-        ah().args(["agent", "workspace", "cleanup", "--help"]).output().expect("run");
+    let cleanup_help = ah(profile.path())
+        .args(["agent", "workspace", "cleanup", "--help"])
+        .reliable_output()
+        .expect("run");
     assert!(
         cleanup_help.status.success(),
         "`ah agent workspace cleanup` must still exist"
@@ -444,7 +458,7 @@ fn test_workspace_prepare_removed_and_callers_migrated() {
 
     // The migrated command returns the contract every former caller consumes
     // (the executor's sub-session workspaces, the daemon PrepareWorkspace RPC, task managers, executor).
-    let out = ah()
+    let out = ah(profile.path())
         .args([
             "branch",
             "create",
@@ -457,7 +471,7 @@ fn test_workspace_prepare_removed_and_callers_migrated() {
         .arg("--cwd")
         .arg(&repo_path)
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("run migrated command");
     assert!(
         out.status.success(),
@@ -478,7 +492,7 @@ fn test_workspace_prepare_removed_and_callers_migrated() {
         );
     }
     assert_eq!(json["provider"], "git");
-    cleanup_workspace(&json);
+    cleanup_workspace(&json, profile.path());
 }
 
 // =============================================================================
@@ -498,8 +512,13 @@ fn write_repo_post_create(repo_path: &Path, command: &str) {
 
 /// Run `ah branch create` against a repo with a repo-scope post-create hook,
 /// isolating config/state under `home`.
-fn branch_create_with_repo_hook(repo_path: &Path, home: &Path, consent_env: bool) -> Output {
-    let mut cmd = ah();
+fn branch_create_with_repo_hook(
+    repo_path: &Path,
+    home: &Path,
+    profile: &Path,
+    consent_env: bool,
+) -> Output {
+    let mut cmd = ah(profile);
     cmd.args(["--repo"])
         .arg(repo_path)
         .args([
@@ -520,7 +539,7 @@ fn branch_create_with_repo_hook(repo_path: &Path, home: &Path, consent_env: bool
     if consent_env {
         cmd.env("AH_BRANCH_TRUST_REPO_HOOKS", "1");
     }
-    cmd.output().expect("run branch create with repo hook")
+    cmd.reliable_output().expect("run branch create with repo hook")
 }
 
 /// A once-consented repo hook is NOT re-prompted (consent persisted in the local
@@ -530,6 +549,7 @@ fn branch_create_with_repo_hook(repo_path: &Path, home: &Path, consent_env: bool
 fn e2e_branch_hook_persisted_consent_and_reprompt_on_change() {
     let mut log = FailureLog::new("branch-m17", "persisted-consent-and-reprompt");
     let repo = create_temp_git_repo();
+    let profile = TempDir::new().expect("profile");
     let repo_path = repo.path().to_path_buf();
     let home = TempDir::new().expect("home");
 
@@ -537,7 +557,7 @@ fn e2e_branch_hook_persisted_consent_and_reprompt_on_change() {
 
     // (1) First run consents via the env override; the hook runs AND the consent
     // is persisted for this exact command text.
-    let first = branch_create_with_repo_hook(&repo_path, home.path(), true);
+    let first = branch_create_with_repo_hook(&repo_path, home.path(), profile.path(), true);
     log.output("first-consented-create", &first);
     assert!(
         first.status.success(),
@@ -549,11 +569,11 @@ fn e2e_branch_hook_persisted_consent_and_reprompt_on_change() {
         PathBuf::from(jf["exec_path"].as_str().unwrap()).join("v1_marker.txt").exists(),
         "consented hook should have run"
     );
-    cleanup_workspace(&jf);
+    cleanup_workspace(&jf, profile.path());
 
     // (2) Second run WITHOUT the env override: the identical command is already
     // consented (persisted), so it runs without re-prompting even non-TTY.
-    let second = branch_create_with_repo_hook(&repo_path, home.path(), false);
+    let second = branch_create_with_repo_hook(&repo_path, home.path(), profile.path(), false);
     log.output("second-persisted-consent-create", &second);
     assert!(
         second.status.success(),
@@ -565,12 +585,12 @@ fn e2e_branch_hook_persisted_consent_and_reprompt_on_change() {
         PathBuf::from(js["exec_path"].as_str().unwrap()).join("v1_marker.txt").exists(),
         "persisted-consent hook should have run"
     );
-    cleanup_workspace(&js);
+    cleanup_workspace(&js, profile.path());
 
     // (3) CHANGE the command text: the new text hashes differently, so prior
     // consent no longer matches → fail closed on a non-TTY (re-prompt required).
     write_repo_post_create(&repo_path, &touch_hook("v2_marker.txt"));
-    let third = branch_create_with_repo_hook(&repo_path, home.path(), false);
+    let third = branch_create_with_repo_hook(&repo_path, home.path(), profile.path(), false);
     log.output("changed-hook-denied", &third);
     assert!(
         !third.status.success(),
@@ -592,13 +612,14 @@ fn e2e_branch_hook_persisted_consent_and_reprompt_on_change() {
 #[test]
 fn e2e_branch_hook_third_party_grant_refused() {
     let repo = create_temp_git_repo();
+    let profile = TempDir::new().expect("profile");
     let repo_path = repo.path().to_path_buf();
     let home = TempDir::new().expect("home");
 
     write_repo_post_create(&repo_path, &touch_hook("grant_marker.txt"));
 
     // Even WITH the consent env override, the third-party grant floor refuses.
-    let out = ah()
+    let out = ah(profile.path())
         .args(["--repo"])
         .arg(&repo_path)
         .args([
@@ -617,7 +638,7 @@ fn e2e_branch_hook_third_party_grant_refused() {
         .env("AH_THIRD_PARTY_GRANT", "1")
         .env("AH_BRANCH_TRUST_REPO_HOOKS", "1")
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("run repo hook under third-party grant");
     assert!(
         !out.status.success(),
@@ -641,20 +662,22 @@ fn e2e_branch_hook_third_party_grant_refused() {
 fn e2e_config_explain_security_reports_branch_hooks() {
     let mut log = FailureLog::new("branch-m17", "config-explain-security-branch-hooks");
     let repo = create_temp_git_repo();
+    let profile = TempDir::new().expect("profile");
     let repo_path = repo.path().to_path_buf();
     let home = TempDir::new().expect("home");
 
     write_repo_post_create(&repo_path, &touch_hook("explain_marker.txt"));
 
     let explain = |home: &Path| -> Output {
-        ah().args(["--repo"])
+        ah(profile.path())
+            .args(["--repo"])
             .arg(&repo_path)
             .args(["config", "--explain-security"])
             .env("HOME", home)
             .env("AH_HOME", home)
             .env("AH_DAEMON_DB_PATH", home.join("daemon.sqlite"))
             .current_dir(&repo_path)
-            .output()
+            .reliable_output()
             .expect("run config --explain-security")
     };
 
@@ -686,14 +709,14 @@ fn e2e_config_explain_security_reports_branch_hooks() {
     );
 
     // Grant consent by creating the branch once with the env override (persists).
-    let created = branch_create_with_repo_hook(&repo_path, home.path(), true);
+    let created = branch_create_with_repo_hook(&repo_path, home.path(), profile.path(), true);
     log.output("consented-create", &created);
     assert!(
         created.status.success(),
         "consented create should succeed:\nstderr:{}",
         String::from_utf8_lossy(&created.stderr)
     );
-    cleanup_workspace(&parse_json(&created));
+    cleanup_workspace(&parse_json(&created), profile.path());
 
     // After consent: the same hook shows GRANTED.
     let after = explain(home.path());
@@ -715,6 +738,7 @@ fn e2e_config_explain_security_reports_branch_hooks() {
 #[cfg(target_os = "macos")]
 #[test]
 fn e2e_branch_untrusted_post_create_confined_macos() {
+    use ah_process_output::ReliableOutput;
     if !Path::new("/usr/bin/sandbox-exec").exists() {
         let _ = writeln!(
             std::io::stderr(),
@@ -723,6 +747,7 @@ fn e2e_branch_untrusted_post_create_confined_macos() {
         return;
     }
     let repo = create_temp_git_repo();
+    let profile = TempDir::new().expect("profile");
     let repo_path = repo.path().to_path_buf();
     let home = TempDir::new().expect("home");
 
@@ -741,7 +766,7 @@ fn e2e_branch_untrusted_post_create_confined_macos() {
     )
     .expect("write repo config");
 
-    let out = ah()
+    let out = ah(profile.path())
         .args(["--repo"])
         .arg(&repo_path)
         .args([
@@ -760,7 +785,7 @@ fn e2e_branch_untrusted_post_create_confined_macos() {
         .env("AH_BRANCH_TRUST_REPO_HOOKS", "1") // consent so the hook runs
         .env("AH_SANDBOX_MODE", "local") // activate session-sandbox confinement
         .current_dir(&repo_path)
-        .output()
+        .reliable_output()
         .expect("run confined post-create");
     assert!(
         out.status.success(),
@@ -780,5 +805,5 @@ fn e2e_branch_untrusted_post_create_confined_macos() {
         !escape_target.exists(),
         "confined hook must NOT be able to write outside the branch exec_path"
     );
-    cleanup_workspace(&json);
+    cleanup_workspace(&json, profile.path());
 }

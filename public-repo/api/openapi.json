@@ -4290,6 +4290,66 @@
         },
         "additionalProperties": false
       },
+      "ApplyWorkspaceTemplateRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/workspaces/{id}/template`: the server-side counterpart\nof `ah workspace init --template <NAME> [--set K=V]... [--with C]...\n[--dry-run]` (`specs/Workspace-Templates.md` §\"Server-Side Template Apply\").\n\nThe request names no path: the workspace is the `{id}` in the URL and the\nserver resolves its checkout itself.",
+        "required": [
+          "template"
+        ],
+        "properties": {
+          "connectors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Connector Extensions to enable (`--with`), in order."
+          },
+          "dryRun": {
+            "type": "boolean",
+            "description": "Compute and return the plan without writing anything (`--dry-run`)."
+          },
+          "overrides": {
+            "type": "object",
+            "description": "Option overrides by key (`--set key=value`). A key is a declared option\nor `<practice>.<option>`; it must not contain `=`.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "template": {
+            "type": "string",
+            "description": "The template Extension name (`--template`)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ApplyWorkspaceTemplateResponse": {
+        "type": "object",
+        "description": "Answer of `POST /api/v1/workspaces/{id}/template`: the document\n`ah workspace init --template ... --json` prints, with the server's host\npaths made workspace-relative.",
+        "required": [
+          "dryRun",
+          "plan"
+        ],
+        "properties": {
+          "applied": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "What the apply did (`marker_written`, `configuration_changed`,\n`directories_created`, `readmes_created`, as the CLI's `applied`);\n`null` for a dry run."
+          },
+          "dryRun": {
+            "type": "boolean",
+            "description": "Whether nothing was written because the request asked for a dry run."
+          },
+          "plan": {
+            "type": "object",
+            "description": "The `WorkspaceTemplatePlan` of `ah workspace init --json` (snake_case\nkeys, exactly as the CLI prints them): the `.ah-workspace` action, every\nmanaged configuration key marked add / update / unchanged, roles,\nescalation, schedules, triggers, directories, connectors and setup\nhints. `root` is `.` and `configuration.path` is\n`.agents/workspace.toml`; no host path is returned."
+          }
+        }
+      },
       "ApprovalPolicy": {
         "type": "string",
         "description": "Approval routing policy carried by a `suggest` grant, resolved against\norg-context authority (per-policy enforcement lands with M9).",

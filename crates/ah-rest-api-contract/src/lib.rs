@@ -442,6 +442,8 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             org::TemplateEscalationNode,
             org::WorkspaceTemplateExtension,
             org::WorkspaceTemplateCatalogResponse,
+            org::ApplyWorkspaceTemplateRequest,
+            org::ApplyWorkspaceTemplateResponse,
             org::OrgRoleNode,
             org::OrgPersonNode,
             org::SpendEnvelopeNode,

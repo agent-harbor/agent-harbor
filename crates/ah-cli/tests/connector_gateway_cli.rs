@@ -34,13 +34,17 @@
 
 #![cfg(unix)]
 
+#[path = "common/failure_log.rs"]
+mod failure_log;
+
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ah_extensions::test_support::{STRIPE_FINANCE_TOML, StubMcpServer};
+use ah_process_output::ReliableOutput;
 use ah_rest_server::ServerConfig;
 use ah_rest_server::config::AcpConfig;
 use ah_rest_server::operation_registry::{
@@ -48,6 +52,7 @@ use ah_rest_server::operation_registry::{
 };
 use ah_rest_server::test_harness::rest_harness::RestHarness;
 use ah_rest_server::test_harness::test_controller::TestTaskController;
+use failure_log::FailureLog;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -63,12 +68,48 @@ done
 "#;
 
 struct Env {
+    /// The test's own log (`target/test-logs/connector_gateway_cli/`): every
+    /// `ah` run's status and output, and, when the test ends, the gateway's
+    /// stderr, what the stdio stand-in received and what reached the
+    /// connector's endpoint. Its path is printed only on failure.
+    log: Mutex<FailureLog>,
     _home: tempfile::TempDir,
     home: PathBuf,
     workspace: tempfile::TempDir,
     scripts: tempfile::TempDir,
     stdio_log: PathBuf,
+    /// Where each gateway the test starts appends its stderr.
+    gateway_stderr: PathBuf,
     connector: StubMcpServer,
+}
+
+impl Env {
+    /// Record one finished `ah` run in the test's log.
+    fn record(&self, label: &str, output: &Output) {
+        // A poisoned lock only means an earlier write panicked; the log is
+        // still worth appending to.
+        self.log
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .output(label, output);
+    }
+
+    fn note(&self, text: &str) {
+        self.log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).note(text);
+    }
+}
+
+impl Drop for Env {
+    /// Move what the test's child processes and stand-ins saw into the log
+    /// before it closes (the log is dropped after this runs).
+    fn drop(&mut self) {
+        let gateway = std::fs::read_to_string(&self.gateway_stderr).unwrap_or_default();
+        let received = std::fs::read_to_string(&self.stdio_log).unwrap_or_default();
+        let calls = self.connector.calls();
+        self.note(&format!("gateway stderr:\n{gateway}"));
+        self.note(&format!("received by the stdio MCP stand-in:\n{received}"));
+        self.note(&format!("calls at the connector's endpoint: {calls:#?}"));
+    }
 }
 
 fn install_connector(home: &Path) {
@@ -77,7 +118,8 @@ fn install_connector(home: &Path) {
     std::fs::write(dir.join("extension.toml"), STRIPE_FINANCE_TOML).unwrap();
 }
 
-fn env() -> Env {
+/// An isolated home with the connector installed; `test` names the log file.
+fn env(test: &str) -> Env {
     let home_dir = tempfile::tempdir().unwrap();
     let home = home_dir.path().to_path_buf();
     install_connector(&home);
@@ -85,14 +127,23 @@ fn env() -> Env {
     let script = scripts.path().join("stub-mcp.sh");
     std::fs::write(&script, STUB_STDIO_SERVER).unwrap();
     std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    Env {
+    let env = Env {
+        log: Mutex::new(FailureLog::new("connector_gateway_cli", test)),
         _home: home_dir,
         home,
         workspace: tempfile::tempdir().unwrap(),
         stdio_log: scripts.path().join("received.log"),
+        gateway_stderr: scripts.path().join("gateway.stderr"),
         scripts,
         connector: StubMcpServer::start(),
-    }
+    };
+    env.note(&format!(
+        "home: {}\nworkspace: {}\nconnector endpoint: {}",
+        env.home.display(),
+        env.workspace.path().display(),
+        env.connector.url()
+    ));
+    env
 }
 
 async fn start_server(env: &Env) -> RestHarness {
@@ -187,7 +238,7 @@ fn record_one_request() -> (String, std::thread::JoinHandle<String>) {
 
 /// `ah <args> --server <server>` with an isolated home, as a user runs it.
 fn ah(env: &Env, server: &str, args: &[&str]) -> Output {
-    std::process::Command::new(env!("CARGO_BIN_EXE_ah"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ah"))
         .args(args)
         .args(["--server", server])
         .env("HOME", &env.home)
@@ -196,8 +247,10 @@ fn ah(env: &Env, server: &str, args: &[&str]) -> Output {
         .env("AH_DAEMON_PID_FILE", pid_file(env))
         .env("XDG_CONFIG_HOME", env.home.join(".config"))
         .env("XDG_RUNTIME_DIR", &env.home)
-        .output()
-        .expect("run ah")
+        .reliable_output()
+        .expect("run ah");
+    env.record(&format!("ah {} --server {server}", args.join(" ")), &output);
+    output
 }
 
 fn text(output: &Output) -> String {
@@ -218,6 +271,11 @@ struct Agent {
 
 impl Agent {
     async fn start(env: &Env, server: &str) -> Self {
+        let stderr = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&env.gateway_stderr)
+            .expect("open the gateway's stderr file");
         let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ah"))
             .args([
                 "extensions",
@@ -236,7 +294,7 @@ impl Agent {
             .env("STUB_LOG", &env.stdio_log)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit())
+            .stderr(stderr)
             .kill_on_drop(true)
             .spawn()
             .expect("spawn the gateway");
@@ -291,7 +349,7 @@ fn received_by_the_server(env: &Env) -> Vec<Value> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial(env)]
 async fn e2e_gateway_holds_write_calls_and_proposals_approve_runs_them_once() {
-    let env = env();
+    let env = env("e2e_gateway_holds_write_calls_and_proposals_approve_runs_them_once");
     // The in-process server reads the Extension store from `$AH_HOME`.
     let previous = std::env::var_os("AH_HOME");
     unsafe { std::env::set_var("AH_HOME", &env.home) };
@@ -435,8 +493,12 @@ async fn e2e_gateway_holds_write_calls_and_proposals_approve_runs_them_once() {
             .env("AH_DAEMON_DB_PATH", stranger.path().join("daemon.sqlite"))
             .env("XDG_CONFIG_HOME", stranger.path().join(".config"))
             .env("XDG_RUNTIME_DIR", stranger.path())
-            .output()
+            .reliable_output()
             .expect("run ah");
+        env.record(
+            &format!("ah proposals {} {id} (stranger's home)", verb.join(" ")),
+            &refused,
+        );
         assert!(!refused.status.success(), "{}", text(&refused));
         assert!(
             text(&refused).contains("approver credential"),
@@ -575,7 +637,7 @@ async fn e2e_gateway_holds_write_calls_and_proposals_approve_runs_them_once() {
 /// passing every call through.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_gateway_refuses_to_start_without_a_connector_policy() {
-    let env = env();
+    let env = env("the_gateway_refuses_to_start_without_a_connector_policy");
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_ah"))
         .args([
             "extensions",
@@ -590,8 +652,12 @@ async fn the_gateway_refuses_to_start_without_a_connector_policy() {
         .env("AH_DAEMON_DB_PATH", env.home.join("daemon.sqlite"))
         .env("XDG_CONFIG_HOME", env.home.join(".config"))
         .env("XDG_RUNTIME_DIR", &env.home)
-        .output()
+        .reliable_output()
         .expect("run ah");
+    env.record(
+        "ah extensions connector-gateway --extension no-such-connector -- true",
+        &output,
+    );
     assert!(!output.status.success(), "{}", text(&output));
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("no-such-connector"),

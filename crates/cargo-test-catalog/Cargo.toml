@@ -49,6 +49,7 @@ toml = { workspace = true }
 wait-timeout = { workspace = true }
 
 [dev-dependencies]
+ah-process-output = { workspace = true }
 # CLI testing
 assert_cmd = { workspace = true }
 

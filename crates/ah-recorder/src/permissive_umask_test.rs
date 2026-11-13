@@ -9,6 +9,7 @@
 //! of everything the other tests create meanwhile. The body therefore runs in
 //! a child copy of the test binary that runs only that test.
 
+use ah_process_output::ReliableOutput;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -35,7 +36,7 @@ pub(crate) fn run_under_permissive_umask(test_path: &str, body: impl FnOnce()) {
         .args(["--exact", test_path, "--nocapture", "--test-threads=1"])
         .env(CHILD_ENV, test_path)
         .env(DONE_ENV, &done)
-        .output()
+        .reliable_output()
         .expect("spawn the permissive-umask child");
     assert!(
         output.status.success() && done.exists(),

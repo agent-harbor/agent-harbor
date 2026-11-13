@@ -81,6 +81,7 @@ impl Drop for ApfsRamDisk {
 ///
 /// Returns the mount point path where the APFS volume is mounted.
 pub fn create_apfs_ramdisk(size_mb: u32) -> FsResult<PathBuf> {
+    use ah_process_output::ReliableOutput;
     // Calculate the number of 512-byte blocks needed
     // size_mb * 1024 * 1024 / 512 = size_mb * 2048
     let blocks = (size_mb as u64).saturating_mul(2048);
@@ -88,7 +89,7 @@ pub fn create_apfs_ramdisk(size_mb: u32) -> FsResult<PathBuf> {
     // Step 1: Create RAM disk and get device path
     let hdiutil_output = Command::new("hdiutil")
         .args(["attach", "-nomount", &format!("ram://{}", blocks)])
-        .output()
+        .reliable_output()
         .map_err(agentharborfs_core::error::FsError::Io)?;
 
     if !hdiutil_output.status.success() {
@@ -113,12 +114,12 @@ pub fn create_apfs_ramdisk(size_mb: u32) -> FsResult<PathBuf> {
     // Step 2: Create APFS container on the RAM disk
     let diskutil_container_output = Command::new("diskutil")
         .args(["apfs", "createContainer", device_path])
-        .output()
+        .reliable_output()
         .map_err(agentharborfs_core::error::FsError::Io)?;
 
     if !diskutil_container_output.status.success() {
         // Clean up the RAM disk on failure
-        let _ = Command::new("hdiutil").args(["detach", device_path]).output();
+        let _ = Command::new("hdiutil").args(["detach", device_path]).reliable_output();
         return Err(agentharborfs_core::error::FsError::Io(
             std::io::Error::other(format!(
                 "diskutil createContainer failed: {}",
@@ -135,15 +136,15 @@ pub fn create_apfs_ramdisk(size_mb: u32) -> FsResult<PathBuf> {
     let volume_name = "AgentHarborFSTest";
     let diskutil_volume_output = Command::new("diskutil")
         .args(["apfs", "addVolume", &container_disk, "APFS", volume_name])
-        .output()
+        .reliable_output()
         .map_err(agentharborfs_core::error::FsError::Io)?;
 
     if !diskutil_volume_output.status.success() {
         // Clean up on failure - try to delete the container and detach RAM disk
         let _ = Command::new("diskutil")
             .args(["apfs", "deleteContainer", &container_disk])
-            .output();
-        let _ = Command::new("hdiutil").args(["detach", device_path]).output();
+            .reliable_output();
+        let _ = Command::new("hdiutil").args(["detach", device_path]).reliable_output();
         return Err(agentharborfs_core::error::FsError::Io(
             std::io::Error::other(format!(
                 "diskutil addVolume failed: {}",
@@ -181,16 +182,19 @@ pub fn create_apfs_ramdisk(size_mb: u32) -> FsResult<PathBuf> {
 ///
 /// The function attempts to clean up as much as possible even if some steps fail.
 pub fn destroy_apfs_ramdisk(mount_point: &Path) -> FsResult<()> {
+    use ah_process_output::ReliableOutput;
     let mount_point_str = mount_point.to_string_lossy();
 
     // Step 1: Try to unmount the volume (this should work even if it's busy)
-    let _ = Command::new("diskutil").args(["unmount", "force", &mount_point_str]).output(); // Ignore errors, continue with cleanup
+    let _ = Command::new("diskutil")
+        .args(["unmount", "force", &mount_point_str])
+        .reliable_output(); // Ignore errors, continue with cleanup
 
     // Step 2: Try to unmount using umount if diskutil failed
-    let _ = Command::new("umount").args(["-f", &mount_point_str]).output(); // Ignore errors
+    let _ = Command::new("umount").args(["-f", &mount_point_str]).reliable_output(); // Ignore errors
 
     // Step 3: Find and delete any APFS containers associated with this mount
-    if let Ok(mount_output) = Command::new("mount").output() {
+    if let Ok(mount_output) = Command::new("mount").reliable_output() {
         let mount_info = String::from_utf8_lossy(&mount_output.stdout);
         // Look for any remaining mounts that might be related to our RAM disk
         for line in mount_info.lines() {
@@ -202,7 +206,7 @@ pub fn destroy_apfs_ramdisk(mount_point: &Path) -> FsResult<()> {
                         // Try to delete the container
                         let _ = Command::new("diskutil")
                             .args(["apfs", "deleteContainer", device])
-                            .output();
+                            .reliable_output();
                     }
                 }
             }
@@ -210,13 +214,13 @@ pub fn destroy_apfs_ramdisk(mount_point: &Path) -> FsResult<()> {
     }
 
     // Step 4: Try to detach any remaining RAM disks
-    if let Ok(hdiutil_output) = Command::new("hdiutil").arg("info").output() {
+    if let Ok(hdiutil_output) = Command::new("hdiutil").arg("info").reliable_output() {
         let hdiutil_info = String::from_utf8_lossy(&hdiutil_output.stdout);
         for line in hdiutil_info.lines() {
             if line.contains("ram://") {
                 // Extract device ID and try to detach
                 if let Some(device_part) = line.split_whitespace().next() {
-                    let _ = Command::new("hdiutil").args(["detach", device_part]).output();
+                    let _ = Command::new("hdiutil").args(["detach", device_part]).reliable_output();
                 }
             }
         }
@@ -367,6 +371,7 @@ impl RealBackstore {
     /// This function runs `diskutil apfs createSnapshot <volume> <name> -readonly`
     /// and parses the snapshot UUID from the output.
     fn apfs_create_snapshot(volume: &Path, name: &str) -> FsResult<String> {
+        use ah_process_output::ReliableOutput;
         // Run diskutil apfs createSnapshot command
         let output = Command::new("diskutil")
             .args([
@@ -376,7 +381,7 @@ impl RealBackstore {
                 name,
                 "-readonly",
             ])
-            .output()
+            .reliable_output()
             .map_err(agentharborfs_core::error::FsError::Io)?;
 
         if !output.status.success() {
@@ -439,9 +444,10 @@ impl RealBackstore {
 
     /// Delete an APFS snapshot using diskutil
     fn apfs_delete_snapshot(uuid: &str) -> FsResult<()> {
+        use ah_process_output::ReliableOutput;
         let output = Command::new("diskutil")
             .args(["apfs", "deleteSnapshot", uuid])
-            .output()
+            .reliable_output()
             .map_err(agentharborfs_core::error::FsError::Io)?;
 
         if !output.status.success() {
@@ -1122,6 +1128,7 @@ mod tests {
     /// Verifies that APFS clonefile shares disk blocks with minimal overhead.
     #[test]
     fn clonefile_creates_no_new_blocks() {
+        use ah_process_output::ReliableOutput;
         use std::process::Command;
 
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1151,7 +1158,7 @@ mod tests {
         let before_du = Command::new("du")
             .arg("-k")
             .arg(&source_path)
-            .output()
+            .reliable_output()
             .expect("du command should be available");
         let before_usage: u64 = String::from_utf8_lossy(&before_du.stdout)
             .lines()
@@ -1170,7 +1177,7 @@ mod tests {
         let after_du_source = Command::new("du")
             .arg("-k")
             .arg(&source_path)
-            .output()
+            .reliable_output()
             .expect("du command should be available");
         let after_usage_source: u64 = String::from_utf8_lossy(&after_du_source.stdout)
             .lines()
@@ -1185,7 +1192,7 @@ mod tests {
         let after_du_target = Command::new("du")
             .arg("-k")
             .arg(&target_path)
-            .output()
+            .reliable_output()
             .expect("du command should be available");
         let after_usage_target: u64 = String::from_utf8_lossy(&after_du_target.stdout)
             .lines()
@@ -2327,11 +2334,12 @@ fn m7_concurrent_writers_snapshot_read() -> Result<(), Box<dyn std::error::Error
 #[test]
 #[cfg(target_os = "macos")]
 fn m7_ramdisk_leak_test() -> Result<(), Box<dyn std::error::Error>> {
+    use ah_process_output::ReliableOutput;
     // Check for any remaining AgentHarborFSTest volumes
     use std::process::Command;
 
     let output = Command::new("mount")
-        .output()
+        .reliable_output()
         .unwrap_or_else(|_| panic!("Failed to run mount command"));
 
     let mount_info = String::from_utf8_lossy(&output.stdout);

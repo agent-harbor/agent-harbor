@@ -54,7 +54,7 @@ use super::live_runners::{LiveRunners, startup_stale_session_reconciliation};
 #[cfg(unix)]
 use super::serve::pin_daemon_runtime_root_if_configured;
 use super::serve::{
-    bind_rest_listener, configured_inbox_settings, handle_acp_connection,
+    bind_rest_listener, configured_inbox_settings, configured_manager, handle_acp_connection,
     load_daemon_rendezvous_url, resolve_active_threshold, resolve_webui_shim_path,
 };
 use super::shutdown::{OwnedEndpoints, ShutdownWatchdog, StallPoint};
@@ -1558,6 +1558,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 None
             };
 
+        let (manager_agent, inbox_claims) = configured_manager();
         let mut server_config = ah_rest_server::ServerConfig {
             bind_addr: bound,
             session_listener_addr: Some(session_bound),
@@ -1581,6 +1582,8 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             chat_history_key_storage: crate::chat_history_cmd::configured_history_key_storage(),
             data_access_policy: crate::data_access_cmd::configured_data_access_policy(),
             inbox: configured_inbox_settings(),
+            manager_agent: Some(manager_agent),
+            inbox_claims,
             step_up_factors_path: Some(step_up_factors_path),
             connector_proposals_dir: Some(connector_proposals_dir),
             // Self-Hosted-Fleet §3.9: the WebUI password hash, beside the same

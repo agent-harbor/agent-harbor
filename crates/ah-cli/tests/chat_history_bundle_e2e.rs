@@ -25,6 +25,7 @@
 #![cfg(unix)]
 #![allow(clippy::disallowed_methods)] // tests write diagnostics to their logs
 
+use ah_process_output::ReliableOutput;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -125,7 +126,7 @@ impl Device {
     }
 
     fn run(&self, log: &mut FailureLog, label: &str, args: &[&str]) -> Output {
-        let output = self.command(args).output().expect("spawn ah");
+        let output = self.command(args).reliable_output().expect("spawn ah");
         log.output(label, &output);
         output
     }

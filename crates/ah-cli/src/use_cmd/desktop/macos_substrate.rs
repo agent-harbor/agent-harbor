@@ -740,9 +740,10 @@ impl From<&RunningApp> for MacAppSummary {
 /// Shelling out to `lsappinfo` avoids linking AppKit (and pulling a full
 /// application runtime) into the CLI just to enumerate processes.
 pub fn list_running_apps() -> Result<Vec<RunningApp>> {
+    use ah_process_output::ReliableOutput;
     let output = std::process::Command::new("lsappinfo")
         .arg("list")
-        .output()
+        .reliable_output()
         .context("run lsappinfo to enumerate GUI applications")?;
     if !output.status.success() {
         bail!("lsappinfo exited with {}", output.status);

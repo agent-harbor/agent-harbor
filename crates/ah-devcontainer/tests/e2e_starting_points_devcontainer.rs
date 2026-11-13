@@ -31,6 +31,7 @@
 
 #![allow(clippy::disallowed_methods)]
 
+use ah_process_output::ReliableOutput;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -154,7 +155,7 @@ fn start_alpine_container_with_volume(
     args.push("infinity".to_string());
 
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let start_output = std::process::Command::new(bin).args(&arg_refs).output();
+    let start_output = std::process::Command::new(bin).args(&arg_refs).reliable_output();
 
     match &start_output {
         Ok(o) if o.status.success() => {
@@ -199,7 +200,7 @@ fn run_git(dir: &Path, args: &[&str]) {
         .current_dir(dir)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .output()
+        .reliable_output()
         .expect("git command failed to execute");
     assert!(
         output.status.success(),
@@ -249,7 +250,7 @@ fn create_test_repo(base_dir: &Path) -> (PathBuf, String) {
     let output = std::process::Command::new("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(&repo_dir)
-        .output()
+        .reliable_output()
         .expect("git rev-parse");
     let commit = String::from_utf8(output.stdout).expect("valid utf8").trim().to_string();
 
@@ -268,7 +269,7 @@ fn prepare_workspace_from_repo(repo_dir: &Path, workspace_dir: &Path) {
         ])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .output()
+        .reliable_output()
         .expect("git clone failed to execute");
     assert!(
         output.status.success(),
@@ -619,7 +620,7 @@ async fn e2e_starting_points_devcontainer_workflow() {
         .args(["rm", "-f", &container_name])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .output()
+        .reliable_output()
         .expect("should run docker rm -f");
     assert!(
         stop_output.status.success(),

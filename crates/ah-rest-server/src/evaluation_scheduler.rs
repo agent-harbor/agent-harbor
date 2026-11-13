@@ -462,10 +462,16 @@ impl ItemTimer {
             let elapsed = Some(on_schedule(
                 lifetime.saturating_sub(fire_margin(lifetime, schedule.decision_p90)),
             ));
+            // The acting point caps the first evaluation in every mode
+            // (operator decision, 2026-11-12): under cache-deadline a
+            // deadline later than it is not waited for, so the first
+            // evaluation is whichever comes first, as under earliest. A later
+            // deadline not evaluated yet is planned after it, below.
             return match self.mode {
                 AutoAnswerTiming::Elapsed => elapsed,
-                AutoAnswerTiming::CacheDeadline => at_deadline.or(elapsed),
-                AutoAnswerTiming::Earliest => earliest(at_deadline, elapsed),
+                AutoAnswerTiming::CacheDeadline | AutoAnswerTiming::Earliest => {
+                    earliest(at_deadline, elapsed)
+                }
             };
         };
         // After an evaluation that delivered nothing: the next point on the
@@ -683,6 +689,15 @@ pub(crate) struct ManagerItemEvaluator {
     claimant: String,
 }
 
+/// When an evaluation runs: the server's time it fired at, how far into the
+/// item's elapsed schedule, and when the claim it took expires.
+#[derive(Debug, Clone, Copy)]
+struct Evaluating {
+    now_ms: u64,
+    elapsed: Duration,
+    claim_expires_at_ms: u64,
+}
+
 /// What an evaluation made, and how long the Manager's decision took when it
 /// was asked for one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -725,17 +740,27 @@ impl ManagerItemEvaluator {
         // evaluation scheduler). The claim is released when the evaluation
         // ends, delivered, deferred or not.
         let claims = &self.state.config.inbox_claims;
-        if let Err(held) = claims.claim(&item.id, &self.claimant, now_ms) {
-            return Evaluated {
-                outcome: EvaluationOutcome::NotEvaluated(format!("claimed by {}", held.claimant)),
-                decision_time,
-            };
-        }
-        let outcome =
-            match self.try_evaluate(item, planned, now_ms, elapsed, &mut decision_time).await {
-                Ok(outcome) => outcome,
-                Err(error) => EvaluationOutcome::NotEvaluated(format!("failed: {error}")),
-            };
+        let claim = match claims.claim(&item.id, &self.claimant, now_ms) {
+            Ok(claim) => claim,
+            Err(held) => {
+                return Evaluated {
+                    outcome: EvaluationOutcome::NotEvaluated(format!(
+                        "claimed by {}",
+                        held.claimant
+                    )),
+                    decision_time,
+                };
+            }
+        };
+        let evaluating = Evaluating {
+            now_ms,
+            elapsed,
+            claim_expires_at_ms: claim.expires_at_ms,
+        };
+        let outcome = match self.try_evaluate(item, planned, evaluating, &mut decision_time).await {
+            Ok(outcome) => outcome,
+            Err(error) => EvaluationOutcome::NotEvaluated(format!("failed: {error}")),
+        };
         claims.release(&item.id, &self.claimant);
         Evaluated {
             outcome,
@@ -747,10 +772,14 @@ impl ManagerItemEvaluator {
         &self,
         item: &WaitingItem,
         planned: PlannedEvaluation,
-        now_ms: u64,
-        elapsed: Duration,
+        evaluating: Evaluating,
         decision_time: &mut Option<Duration>,
     ) -> anyhow::Result<EvaluationOutcome> {
+        let Evaluating {
+            now_ms,
+            elapsed,
+            claim_expires_at_ms,
+        } = evaluating;
         let Some(stored) = self.state.session_store.get_session(&item.session_id).await? else {
             return Ok(EvaluationOutcome::NotEvaluated(
                 "the session is gone".into(),
@@ -819,7 +848,28 @@ impl ManagerItemEvaluator {
             confidence: deadline.confidence,
         });
         let deciding = Instant::now();
-        let decided = self.framework.decide(&decision_point, &context, &consent).await;
+        // The scheduler waits for the Manager's reply for exactly the claim
+        // lifetime (`manager.claim-lifetime`; operator decision,
+        // 2026-11-12): until the claim it took expires, on the same server
+        // clock the claim is measured on, so the two cannot disagree. At
+        // expiry the evaluation is cancelled and retried as one that did not
+        // decide. Today the Manager is an LLM request, which dropping its
+        // future ends; when it is a session fork, cancelling must stop the
+        // fork too (`specs/Manager-Agent.md` § The evaluation scheduler).
+        let clock = self.state.cache_warmth.clock();
+        let claim_expiry = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+            i64::try_from(claim_expires_at_ms).unwrap_or(i64::MAX),
+        )
+        .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC);
+        let decided = tokio::select! {
+            biased;
+            decided = self.framework.decide(&decision_point, &context, &consent) => decided,
+            () = clock.sleep_until(claim_expiry) => {
+                return Ok(EvaluationOutcome::NotEvaluated(
+                    "the Manager did not reply within the claim lifetime".into(),
+                ));
+            }
+        };
         *decision_time = Some(deciding.elapsed());
         let mut outcome = decided?;
         // `deadline_step`'s rule holds at every evaluation, elapsed or at a
@@ -857,7 +907,8 @@ impl ManagerItemEvaluator {
             ));
         }
         // The claim may have lapsed while the Manager decided (it lasts
-        // 10 minutes) and another Manager taken the item: then it is theirs
+        // `manager.claim-lifetime`, measured on the server's clock) and
+        // another Manager taken the item: then it is theirs
         // to decide, and delivering too would decide the wait twice.
         if self
             .state
@@ -1058,11 +1109,135 @@ impl Drop for FinishedReport {
     }
 }
 
-/// Start the scheduler when the server was given a Manager LLM; `None`
-/// otherwise.
+/// Whether the evaluation scheduler runs, and when it does not, why: the
+/// `evaluation` field of `GET /api/v1/manager/status`
+/// (`specs/REST-Service/API.md` § Manager Status; operator decision,
+/// 2026-11-12: the operator sees the reason in the status, not only in the
+/// log).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct EvaluationStatus {
+    /// Whether the scheduler runs.
+    pub running: bool,
+    /// Why it does not; absent while it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<EvaluationStatusReason>,
+}
+
+/// Why the evaluation scheduler does not run.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct EvaluationStatusReason {
+    /// `no_manager_agent`, `manager_agent_invalid`,
+    /// `manager_agent_not_installed` or `manager_session_unavailable`.
+    pub code: String,
+    /// The agent the reason is about, as `--agent` spells it, when there is
+    /// one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// The text the server logs.
+    pub message: String,
+}
+
+impl EvaluationStatusReason {
+    fn new(code: &str, agent: Option<String>, message: String) -> Self {
+        Self {
+            code: code.to_string(),
+            agent,
+            message: format!("{message}; no item is evaluated"),
+        }
+    }
+}
+
+/// Why the server's configuration gives it no Manager agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManagerAgentUnresolved {
+    /// The configuration was read, and resolves to no usable agent.
+    NoAgent(ah_core::agent_selection::NoManagerAgent),
+    /// The configuration could not be read: a layer did not load, or set
+    /// `manager.agent` or `manager.model` to a value of the wrong type.
+    /// Reported as `manager_agent_invalid`, with the loader's message.
+    Unreadable(String),
+}
+
+/// Whether this server's evaluation scheduler runs: it does when a Manager
+/// is installed ([`ManagerEvaluationSlot`]). Otherwise the reason is what the
+/// server's configuration resolved `manager.agent` to
+/// ([`ServerConfig::manager_agent`](crate::config::ServerConfig::manager_agent)):
+/// no agent, an agent `--agent` does not accept, or one whose CLI is not
+/// installed. An agent that resolves is still no Manager while the server
+/// does not start a Manager session for it.
+pub fn evaluation_status(state: &AppState) -> EvaluationStatus {
+    use ah_core::agent_selection::NoManagerAgent;
+    if state.config.manager_evaluation.get().is_some() {
+        return EvaluationStatus {
+            running: true,
+            reason: None,
+        };
+    }
+    let reason = match &state.config.manager_agent {
+        Some(Err(ManagerAgentUnresolved::Unreadable(error))) => EvaluationStatusReason::new(
+            "manager_agent_invalid",
+            None,
+            format!("the `[manager]` configuration could not be read: {error}"),
+        ),
+        Some(Err(ManagerAgentUnresolved::NoAgent(
+            no_agent @ NoManagerAgent::NoDefaultAgent(_),
+        ))) => EvaluationStatusReason::new("no_manager_agent", None, no_agent.to_string()),
+        Some(Err(ManagerAgentUnresolved::NoAgent(no_agent @ NoManagerAgent::Invalid(_)))) => {
+            EvaluationStatusReason::new("manager_agent_invalid", None, no_agent.to_string())
+        }
+        Some(Err(ManagerAgentUnresolved::NoAgent(
+            no_agent @ NoManagerAgent::NotInstalled { agent },
+        ))) => EvaluationStatusReason::new(
+            "manager_agent_not_installed",
+            Some(agent.cli_arg().to_string()),
+            no_agent.to_string(),
+        ),
+        Some(Ok(choice)) => EvaluationStatusReason::new(
+            "manager_session_unavailable",
+            Some(choice.agent.cli_arg().to_string()),
+            format!(
+                "`manager.agent` resolves to {}, but this server does not start a Manager \
+                 session yet",
+                choice.agent.cli_arg()
+            ),
+        ),
+        None => EvaluationStatusReason::new(
+            "manager_session_unavailable",
+            None,
+            "this server was started without a Manager configuration".to_string(),
+        ),
+    };
+    EvaluationStatus {
+        running: false,
+        reason: Some(reason),
+    }
+}
+
+/// Start the scheduler when the server was given a Manager; `None`
+/// otherwise, after logging why ([`evaluation_status`]).
 pub fn start_evaluation_scheduler(state: &AppState) -> Option<tokio::task::JoinHandle<()>> {
     let Some(setup) = state.config.manager_evaluation.get() else {
-        tracing::info!("no Manager LLM is configured: the evaluation scheduler does not run");
+        if let Some(reason) = evaluation_status(state).reason {
+            // A configuration the operator can fix is a warning; a server
+            // that starts no Manager session for a valid agent is how every
+            // server runs until that session is wired, which no operator can
+            // act on.
+            if reason.code == "manager_session_unavailable" {
+                tracing::info!(
+                    code = %reason.code,
+                    agent = reason.agent.as_deref().unwrap_or(""),
+                    "the evaluation scheduler does not run: {}",
+                    reason.message
+                );
+            } else {
+                tracing::warn!(
+                    code = %reason.code,
+                    agent = reason.agent.as_deref().unwrap_or(""),
+                    "the evaluation scheduler does not run: {}",
+                    reason.message
+                );
+            }
+        }
         return None;
     };
     let evaluator = Arc::new(ManagerItemEvaluator::new(state.clone(), &setup));

@@ -9,6 +9,7 @@ license = "AGPL-3.0-only"
 publish = false
 
 [dependencies]
+ah-process-output = { workspace = true }
 
 # Fleet domain types
 ah-followerd.workspace = true

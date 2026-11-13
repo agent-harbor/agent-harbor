@@ -2544,7 +2544,7 @@ jobs:
       # version, so `npm >=10` is refused before any action runs (fixed in
       # a49608e63, first released in v0.2.14). v0.2.20 runs the build, but
       # every release so far runs Git's launcher as the Windows `sh`, which
-      # puts %USERPROFILE%in on every action's PATH, so node-build probes
+      # puts %USERPROFILE%\bin on every action's PATH, so node-build probes
       # the runner's home and is never shareable (measured with v0.2.20 on
       # 2026-11-11; fixed in 53ddb5bcc). Move this
       # to the first published release containing reprobuild 53ddb5bcc

@@ -24,6 +24,7 @@
 //! recorder re-exec and the `--no-record` path. The provider credentials are
 //! fake, non-secret values that only satisfy the adapters' launch-time checks.
 
+use ah_process_output::ReliableOutput;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -55,7 +56,7 @@ fn log_failure_hint(path: &Path) -> String {
 fn require_ah_bin() -> std::path::PathBuf {
     let bin = resolve_ah_bin();
     assert!(
-        std::process::Command::new(&bin).arg("--version").output().is_ok(),
+        std::process::Command::new(&bin).arg("--version").reliable_output().is_ok(),
         "Required binary '{}' not found or not executable.\n\
          Build it with: cargo build -p ah-cli\n\
          Or run the full suite: just test-rust",
@@ -73,22 +74,22 @@ fn require_agent_binary(agent_binary: &str) {
 }
 
 fn init_git_workspace(workspace: &Path) -> Result<()> {
-    let git_init = Command::new("git").args(["init"]).current_dir(workspace).output()?;
+    let git_init = Command::new("git").args(["init"]).current_dir(workspace).reliable_output()?;
     assert!(git_init.status.success(), "git init failed");
     let _ = Command::new("git")
         .args(["config", "user.email", "test@test.com"])
         .current_dir(workspace)
-        .output();
+        .reliable_output();
     let _ = Command::new("git")
         .args(["config", "user.name", "Test User"])
         .current_dir(workspace)
-        .output();
+        .reliable_output();
     std::fs::write(workspace.join(".gitkeep"), "")?;
-    let _ = Command::new("git").args(["add", "."]).current_dir(workspace).output();
+    let _ = Command::new("git").args(["add", "."]).current_dir(workspace).reliable_output();
     let _ = Command::new("git")
         .args(["commit", "-m", "initial"])
         .current_dir(workspace)
-        .output();
+        .reliable_output();
 
     Ok(())
 }

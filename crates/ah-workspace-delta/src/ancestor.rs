@@ -293,6 +293,7 @@ pub fn is_dirty_mode_compatible(host: &EnvironmentInfo, target: &EnvironmentInfo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
 
     use std::collections::HashSet;
     use std::path::Path;
@@ -317,7 +318,7 @@ mod tests {
             .current_dir(repo_path)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .output()
+            .reliable_output()
             .expect("failed to execute git command");
 
         assert!(

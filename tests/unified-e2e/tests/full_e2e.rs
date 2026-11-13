@@ -24,6 +24,7 @@ use ah_core::task_manager::TaskManager;
 use ah_domain_types::{
     AcpLaunchCommand, AgentChoice, AgentSoftware, AgentSoftwareBuild, TaskState,
 };
+use ah_process_output::ReliableOutput;
 use ah_rest_api_contract::{
     CreateTaskRequest, LlmApiStyle, LlmProviderConfig, OutputConfig, RepoConfig, RepoMode,
     RuntimeConfig, RuntimeType, TaskExecutorRequest,
@@ -483,7 +484,7 @@ async fn test_full_e2e_mock_agent_creates_files() {
     let git_init = std::process::Command::new("git")
         .args(["init", "--initial-branch", "main"])
         .current_dir(&workspace_dir)
-        .output()
+        .reliable_output()
         .expect("Failed to run git init");
     assert!(git_init.status.success(), "git init failed");
 
@@ -500,7 +501,7 @@ async fn test_full_e2e_mock_agent_creates_files() {
             "init",
         ])
         .current_dir(&workspace_dir)
-        .output()
+        .reliable_output()
         .expect("Failed to run git commit");
     assert!(git_commit.status.success(), "git commit failed");
 
@@ -685,7 +686,7 @@ async fn test_event_fan_out_via_rest_api() {
         let git_init = std::process::Command::new("git")
             .args(["init", "--initial-branch", "main"])
             .current_dir(workspace)
-            .output()
+            .reliable_output()
             .expect("Failed to run git init");
         assert!(git_init.status.success(), "git init failed");
 
@@ -701,7 +702,7 @@ async fn test_event_fan_out_via_rest_api() {
                 "init",
             ])
             .current_dir(workspace)
-            .output()
+            .reliable_output()
             .expect("Failed to run git commit");
         assert!(git_commit.status.success(), "git commit failed");
     }
@@ -1194,7 +1195,7 @@ async fn run_multi_phase_test<E: OrchestratorEngine>() {
     let git_init = std::process::Command::new("git")
         .args(["init", "--initial-branch", "main"])
         .current_dir(&workspace_dir)
-        .output()
+        .reliable_output()
         .expect("Failed to run git init");
     assert!(git_init.status.success(), "git init failed");
 
@@ -1210,7 +1211,7 @@ async fn run_multi_phase_test<E: OrchestratorEngine>() {
             "init",
         ])
         .current_dir(&workspace_dir)
-        .output()
+        .reliable_output()
         .expect("Failed to run git commit");
     assert!(git_commit.status.success(), "git commit failed");
 

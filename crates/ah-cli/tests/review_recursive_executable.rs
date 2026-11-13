@@ -10,6 +10,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -47,7 +48,7 @@ fn run_git(root: &Path, args: &[&str]) {
         .arg("-C")
         .arg(root)
         .args(args)
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| panic!("spawn git {args:?}: {error}"));
     assert!(
         output.status.success(),
@@ -224,14 +225,14 @@ fn live_review_pins_the_running_ah_when_ambient_path_names_an_older_version() {
     let fixture = ReviewFixture::new();
     let expected_version = Command::new(&fixture.running_ah)
         .arg("--version")
-        .output()
+        .reliable_output()
         .expect("run renamed ah --version");
     assert!(expected_version.status.success());
 
     let output = fixture
         .command()
         .args(fixture.review_args())
-        .output()
+        .reliable_output()
         .expect("run live review executable regression");
     let log = fixture.record_output("live-review-pins-running-ah-over-ambient-path", &output);
     assert!(
@@ -271,7 +272,7 @@ fn review_dry_run_keeps_human_readable_ah_command_without_executing_it() {
     let fixture = ReviewFixture::new();
     let mut args = fixture.review_args();
     args.push("--dry-run".into());
-    let output = fixture.command().args(args).output().expect("run review dry run");
+    let output = fixture.command().args(args).reliable_output().expect("run review dry run");
     let log = fixture.record_output("review-dry-run-command-display", &output);
     assert!(
         output.status.success(),

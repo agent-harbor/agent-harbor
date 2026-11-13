@@ -6,6 +6,7 @@
 //! This module handles capturing all artifacts and evidence from agent sessions,
 //! including prompts, transcripts, diffs, and verification results.
 
+use ah_process_output::ReliableOutput;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use loop_driver_poc::SnapshotRecord;
@@ -565,7 +566,7 @@ impl EvidenceCollector {
             .arg("diff")
             .arg("HEAD")
             .current_dir(&self.workspace_dir)
-            .output()
+            .reliable_output()
             .context("Failed to run git diff")?;
 
         if output.status.success() {
@@ -594,7 +595,7 @@ impl EvidenceCollector {
             .arg("-u")
             .arg(&before_path)
             .arg(&after_path)
-            .output()
+            .reliable_output()
             .context("Failed to run diff")?;
 
         // diff returns non-zero when files differ, which is expected

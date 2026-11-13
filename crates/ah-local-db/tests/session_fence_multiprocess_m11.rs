@@ -26,6 +26,7 @@
 //! zombie's. This runs on macOS: it is a pure DB + process-spawn test with no
 //! cloud or Linux-only substrate.
 
+use ah_process_output::ReliableOutput;
 use std::path::Path;
 use std::process::Command;
 
@@ -50,7 +51,7 @@ fn run_probe(
     if let Some(p) = payload {
         cmd.env("AH_PROBE_PAYLOAD", p);
     }
-    let out = cmd.output().expect("spawn ah-session-fence-probe");
+    let out = cmd.reliable_output().expect("spawn ah-session-fence-probe");
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&out.stderr);
     if !stderr.trim().is_empty() {

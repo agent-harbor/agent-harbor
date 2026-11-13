@@ -7,6 +7,7 @@
 //! for testing purposes, similar to the Ruby `setup_repo` method but tailored
 //! for Rust testing needs.
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tempfile::TempDir;
@@ -310,7 +311,7 @@ pub fn initialize_git_repo_with_config(
         let output = std_git_command()
             .args(["commit", "-m", &config.initial_commit_message])
             .current_dir(repo_path)
-            .output()?;
+            .reliable_output()?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -485,7 +486,7 @@ mod tests {
         let refs = std_git_command()
             .args(["for-each-ref", "--format=%(refname) %(objectname)"])
             .current_dir(sentinel)
-            .output()
+            .reliable_output()
             .expect("list sentinel refs");
         assert!(refs.status.success(), "for-each-ref in the sentinel");
         (
@@ -514,7 +515,7 @@ mod tests {
         for (variable, value) in ambient {
             command.env(variable, value);
         }
-        let output = command.output().expect("run the child test");
+        let output = command.reliable_output().expect("run the child test");
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -589,7 +590,7 @@ mod tests {
             let output = std_git_command()
                 .args(["rev-parse", rev])
                 .current_dir(repo)
-                .output()
+                .reliable_output()
                 .expect("rev-parse");
             assert!(
                 output.status.success(),

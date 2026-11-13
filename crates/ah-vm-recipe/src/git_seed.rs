@@ -9,6 +9,7 @@
 //! stores contain exactly one selected commit and the trees/blobs reachable
 //! from that commit. Direct submodule gitlinks receive equivalent repositories.
 
+use ah_process_output::ReliableOutput;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -1007,7 +1008,7 @@ fn tracked_patch_from_frozen_repository(
         command.arg("--ignore-submodules=all");
     }
     let output =
-        command.arg(commit).arg("--").output().with_context(|| {
+        command.arg(commit).arg("--").reliable_output().with_context(|| {
             format!("compute tracked Layer-3 source patch in {}", repo.display())
         })?;
     if !output.status.success() {
@@ -1483,7 +1484,7 @@ fn ensure_git_commit(repo: &Path, commit: &str) -> Result<()> {
         .arg("-C")
         .arg(repo)
         .args(["cat-file", "-e", &format!("{commit}^{{commit}}")])
-        .output()?;
+        .reliable_output()?;
     if !output.status.success() {
         bail!("missing Git commit {commit} in {}", repo.display());
     }
@@ -1505,7 +1506,7 @@ fn git_bytes(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
         .arg("-C")
         .arg(repo)
         .args(args)
-        .output()
+        .reliable_output()
         .with_context(|| format!("spawn git {args:?} in {}", repo.display()))?;
     if !output.status.success() {
         return Err(anyhow!(
@@ -1765,6 +1766,9 @@ ah_publish_materialization_marker() {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use ah_process_output::ReliableOutput;
+    use ah_process_output::ReliableWaitWithOutput;
     use std::any::Any;
     use std::fs::File;
     use std::io::Write;
@@ -1855,7 +1859,7 @@ mod tests {
                 .context("test command stdin unavailable")?
                 .write_all(stdin)?;
         }
-        let output = child.wait_with_output()?;
+        let output = child.reliable_wait_with_output()?;
         writeln!(log, "status={}", output.status)?;
         writeln!(log, "stdout:\n{}", String::from_utf8_lossy(&output.stdout))?;
         writeln!(log, "stderr:\n{}", String::from_utf8_lossy(&output.stderr))?;
@@ -2526,7 +2530,7 @@ mod tests {
                         .arg(&carrier)
                         .arg(&checkout)
                         .current_dir(temp.path())
-                        .output()?;
+                        .reliable_output()?;
                     writeln!(
                         log,
                         "collision={collision} status={}\nstdout:\n{}\nstderr:\n{}",
@@ -2614,7 +2618,7 @@ exec "$AH_TEST_REAL_MV" "$@"
                 .current_dir(temp.path())
                 .env("PATH", std::env::join_paths(wrapper_path)?)
                 .env("AH_TEST_REAL_MV", &real_mv)
-                .output()?;
+                .reliable_output()?;
             writeln!(
                 log,
                 "collision=racing-directory status={}\nstdout:\n{}\nstderr:\n{}",
@@ -3928,7 +3932,7 @@ tags = ["latest"]
             .env("AH_PROJECT_BUILD_ROOT", project_root)
             .env("AH_BASE_FLAVOR", "ubuntu")
             .envs(environment.iter().copied())
-            .output()
+            .reliable_output()
             .context("run dependency warmup verifier")?;
         writeln!(
             log,

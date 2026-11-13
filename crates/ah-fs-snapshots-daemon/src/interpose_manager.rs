@@ -289,6 +289,14 @@ mod platform {
             combine_cleanup_results(current_result, pending_result)
         }
 
+        /// Whether a supervisor is registered in either slot: the committed
+        /// session, or a candidate or retiring one still being cleaned up.
+        /// Both are live work for the idle-exit predicate.
+        pub async fn has_live_session(&self) -> bool {
+            let state = self.state.lock().await;
+            state.current.is_some() || state.pending.is_some()
+        }
+
         pub async fn status(&self) -> AgentHarborFsInterposeStatusData {
             let session = {
                 let state = self.state.lock().await;
@@ -1900,6 +1908,11 @@ mod platform {
             _session_id: &str,
         ) -> Result<AgentHarborFsInterposeStatusData, InterposeError> {
             Err(InterposeError::Unsupported)
+        }
+
+        /// No supervisor can exist on unsupported platforms.
+        pub async fn has_live_session(&self) -> bool {
+            false
         }
 
         pub async fn unmount(&self) -> Result<(), InterposeError> {

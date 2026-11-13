@@ -9,6 +9,7 @@
 //!   - Succeeds and flips `:status:` to `completed` when all gates pass.
 //!   - Wiki writeback targets the correct detail page, not the root index file.
 
+use ah_process_output::ReliableOutput;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -238,7 +239,7 @@ fn milestone_complete_gate_blocks_on_failures() {
     let out = Command::new(ah_bin())
         .args(["milestone", "complete", "M1", file_a.to_str().unwrap()])
         .current_dir(tmp.path())
-        .output()
+        .reliable_output()
         .unwrap();
     assert!(
         !out.status.success(),
@@ -263,7 +264,7 @@ fn milestone_complete_gate_blocks_on_failures() {
     let out = Command::new(ah_bin())
         .args(["milestone", "complete", "M1", file_b.to_str().unwrap()])
         .current_dir(tmp.path())
-        .output()
+        .reliable_output()
         .unwrap();
     assert!(
         !out.status.success(),
@@ -288,7 +289,7 @@ fn milestone_complete_gate_blocks_on_failures() {
     let out = Command::new(ah_bin())
         .args(["milestone", "complete", "M1", file_c.to_str().unwrap()])
         .current_dir(tmp.path())
-        .output()
+        .reliable_output()
         .unwrap();
     assert!(
         !out.status.success(),
@@ -313,7 +314,7 @@ fn milestone_complete_gate_blocks_on_failures() {
     let out = Command::new(ah_bin())
         .args(["milestone", "complete", "M1", file_d.to_str().unwrap()])
         .current_dir(tmp.path())
-        .output()
+        .reliable_output()
         .unwrap();
     assert!(
         out.status.success(),
@@ -339,7 +340,7 @@ fn milestone_complete_gate_blocks_on_failures() {
     let out = Command::new(ah_bin())
         .args(["milestone", "complete", "M1", file_e.to_str().unwrap()])
         .current_dir(tmp.path())
-        .output()
+        .reliable_output()
         .unwrap();
     assert!(
         out.status.success(),
@@ -466,7 +467,7 @@ fn wiki_writeback_targets_detail_page() {
     let out = Command::new(ah_bin())
         .args(["milestone", "complete", "M1", root_file.to_str().unwrap()])
         .current_dir(tmp.path())
-        .output()
+        .reliable_output()
         .unwrap();
     assert!(
         out.status.success(),
@@ -497,7 +498,7 @@ fn wiki_stub_writeback_targets_detail_page() {
     let out = Command::new(ah_bin())
         .args(["milestone", "complete", "M1", root_file.to_str().unwrap()])
         .current_dir(tmp.path())
-        .output()
+        .reliable_output()
         .unwrap();
     assert!(
         out.status.success(),

@@ -70,6 +70,7 @@
 //! refused with nothing published, and [`OutOfBandPinChannel::publish_count`]
 //! is how a test counts that rather than reading a verdict.
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 
 use crate::measurement::{StoreRoot, measure_store_path};
@@ -238,7 +239,7 @@ impl OutOfBandPinChannel for NixStorePinChannel {
             .arg("--name")
             .arg("ah-native-root-policy.json")
             .arg(&staging)
-            .output();
+            .reliable_output();
         let _ = std::fs::remove_file(&staging);
         let output = output.map_err(|err| PolicyRefusal::ChannelFailed {
             channel: self.describe(),

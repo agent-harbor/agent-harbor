@@ -641,6 +641,15 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `session_handles`: the name bindings of sessions (Session-Handles.md);
 ///   only SQLite stores claim them until milestone M7 serves them hosted.
 ///
+/// The spend ledger (Spend-Circuit-Breakers.md "Database Tables"; migration
+/// `20261107000500_spend_ledger`), which the turn settlement and pre-turn
+/// gate of that plan read and write in the local daemon and on the open
+/// server only:
+///
+/// * `spend_ledger_entries`: one row per settled LLM turn;
+/// * `spend_window_rollups`: per-scope, per-window running totals;
+/// * `spend_budget_overrides`: the audit log of approved top-ups.
+///
 /// Recording summaries (Session-Activity-States.md § "Recording summaries
 /// are kept as recordings are written"; migration
 /// `20261111000100_recording_summaries`), which only a single-user server,
@@ -671,7 +680,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 26] = [
+const UNSERVED_TENANT_TABLES: [&str; 29] = [
     "agents",
     "runtimes",
     "operations",
@@ -693,6 +702,9 @@ const UNSERVED_TENANT_TABLES: [&str; 26] = [
     "account_limit_device_status",
     "cache_gap_samples",
     "direct_sessions",
+    "spend_ledger_entries",
+    "spend_window_rollups",
+    "spend_budget_overrides",
     "session_handles",
     "recording_summaries",
     "manager_item_evaluations",

@@ -79,6 +79,7 @@
 
 #![cfg(tpm_backend)]
 
+use ah_process_output::ReliableOutput;
 use std::env;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -237,7 +238,10 @@ impl SoftwareTpm {
     /// Run a `tpm2_*` tool against this instance, returning its stdout and
     /// refusing on any non-zero exit.
     fn tpm2(&self, tool: &str, args: &[&str]) -> String {
-        let output = Command::new(tool).args(args).env("TPM2TOOLS_TCTI", self.tcti()).output();
+        let output = Command::new(tool)
+            .args(args)
+            .env("TPM2TOOLS_TCTI", self.tcti())
+            .reliable_output();
         let output = match output {
             Ok(output) => output,
             Err(e) if e.kind() == ErrorKind::NotFound => {

@@ -1,0 +1,121 @@
+#+TITLE: An ACP server launch runs its agent without account selection or the remote LLM proxy relay
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-12
+  :observed_in: agent-harbor @ 15a6cdbf33 (=agents=). From reading the code; nothing was run.
+  :area: crates/ah-cli/src/agent/access_point.rs (AgentProcessPool::get_or_spawn), crates/ah-agents/src/agent_init.rs (spawn_and_initialize), crates/ah-cli/src/agent/start.rs (AgentStartArgs::run, resolve_credentials_with_notice), crates/ah-cli/src/agent/account_resolution.rs, crates/ah-cli/src/agent/remote_llm_proxy.rs
+  :END:
+
+* Observed
+
+  Account selection is implemented in one place: =AgentStartArgs::run=
+  (=crates/ah-cli/src/agent/start.rs=). That function resolves remote mode
+  (=remote_llm_proxy::resolve_for_launch=, called at start.rs:8276), opens the
+  remote capture session that makes the proxy host choose the account
+  (=open_capture_session=, start.rs:8333), and otherwise chooses a local
+  stored account (=resolve_credentials_with_notice=, called at start.rs:8417,
+  defined at start.rs:13656, over =account_resolution::resolve_account_with_notice=).
+  Every =ah <agent>= launcher, =ah agent start= and =ah acp client= reach
+  it, and so does a REST/ACP-gateway task, whose executor spawns
+  =ah claude --no-sandbox …= (=AgentExecutor::get_agent_command=,
+  =crates/ah-core/src/agent_executor.rs:549=).
+
+  The ACP access-point loop does not. =ah agent access-point --acp-agent-cmd
+  "<adapter>"= (and =ah server= in the foreground, the server ACP.md
+  describes) spawns the downstream ACP adapter directly when the first
+  =session/new= arrives:
+
+  - =create_new_session= → =AgentProcessPool::get_or_spawn=
+    (access_point.rs:6256 → :186) → =ah_agents::spawn_and_initialize=
+    (=crates/ah-agents/src/agent_init.rs:293=) with
+    =AgentInitConfig::new().client_capabilities(…)=, which sets no
+    environment variables, so the adapter inherits the access point's own
+    environment.
+  - No stored account is resolved or projected, no remote capture session is
+    opened, no device relay or =HTTPS_PROXY= is set, and nothing is recorded
+    on a session as the account. For =claude-agent-acp= the adapter runs
+    Claude Code on whatever login the access point's =HOME= holds.
+  - The pool keeps one adapter process per agent prefix and shares it across
+    every session of every client (=AgentProcessPool=, access_point.rs:163),
+    so even a selection made at spawn would bind every later session to the
+    first session's account.
+
+  Found while answering the operator's VMP-M5 Q11 (the voice brain must
+  drive Claude Code over ACP and hit the signed-in account's weekly limit).
+
+* Expected
+
+  Not specified. Proposed: account selection is orthogonal to the running
+  mode. Before Agent Harbor starts a third-party agent process, in any mode
+  (TUI launcher, ACP client, ACP server, REST/daemon task), it runs the same
+  selection: remote mode when =[llm-proxy]= applies to the served agent
+  (capture session, device relay wrapping the agent, placeholders), otherwise
+  the local Multi-Account Selection Policy over the host's registry with the
+  stored account projected into the agent's environment, and the choice is
+  recorded on the session. ACP.md gains a "Credentials" subsection saying
+  so, and saying that an ACP server keys its adapter processes by (agent,
+  account), so sessions on different accounts never share one adapter.
+
+  This is the operator's stated design (2026-11-12): "The automatic account
+  selection logic should be completely orthogonal to the choice of running
+  mode (TUI vs ACP, etc). In other words, the account selection should kick
+  in before the third-party agent is launched, regardless of the mode". No
+  spec says it yet, so it is a spec change that needs the operator's
+  approval before the fix is implemented.
+
+  What the specs say today. They give account selection to the launchers
+  only: Credentials-Management.md § "Account Selection in =ah agent start="
+  and § "Stored accounts with the host HOME"; Remote-LLM-Proxy-Launch.md
+  § "Client side" (=ah <agent>=) and § "The ACP client (decision Q96)".
+  ACP.md § "Roles and Transports" and § "Session Creation & Workspace
+  Preparation" say the server selects the downstream agent and prepares a
+  workspace, and say nothing about accounts or the proxy.
+  Credentials-Management.md =MAS-AREQ4= ("No launch is stranded by
+  selection": "Every launch request gets an account, or a bounded wait whose
+  cause is explained", =[status:proposed]=) names no launch modes.
+
+* Evidence
+
+  Inferred from the code at =agents= 15a6cdbf33; nothing was run.
+
+  - =crates/ah-cli/src/agent/access_point.rs=: =create_new_session= calls
+    =AgentProcessPool::get_or_spawn=, whose doc comment says "This method
+    ensures only one process per agent binary is running"; the pool map is
+    keyed by =agent.prefix=. Nothing in either function reads a credential,
+    an account or the =[llm-proxy]= configuration.
+  - =crates/ah-agents/src/agent_init.rs=: =AgentInitConfig::new= documents
+    "Environment variables: empty"; =spawn_and_initialize= adds only
+    =config.env_vars= to the inherited environment (and strips Agent Harbor's
+    control-plane keys).
+  - =crates/ah-cli/src/agent/start.rs= =AgentStartArgs::run=: the remote and
+    local selection branches cited above.
+
+* Suggested direction
+
+  - The selection is a method of =AgentStartArgs= and reads its fields
+    (=home_isolation=, =account=, =launch_affinity=, =sandbox=,
+    =non_interactive=); the host-home projection helpers are =pub(super)=
+    in =agent/start_host_home_projection.rs=. A reusable "prepare the
+    launch's credentials" unit has to be extracted from the remote and local
+    selection branches of =AgentStartArgs::run= (start.rs:8276-8470) first,
+    returning the variables to set and remove, any projection home, the relay
+    handle and the account to record.
+  - Remote mode wraps the agent's command with the relay
+    (=remote_llm_proxy::prepare_agent_command=, remote_llm_proxy.rs:1556),
+    which takes an =AgentExecutor= and =AgentLaunchConfig=; the ACP-client
+    bridge mapping (=remote_llm_proxy/acp_bridge.rs=, decision Q96) already
+    maps =claude-agent-acp= to =claude=.
+  - Session-affinity and notice recording expect a session row in the daemon
+    database; access-point sessions have none.
+  - Two adapters on one stored login refresh the same OAuth token; held
+    logins are refused locally (Q25) and must stay so.
+  - The relay's lifetime must follow the pooled adapter process, not one
+    session.
+
+* Related
+
+  - issues/2026-11-12-the-daemons-acp-socket-closes-every-connection-without-a-remote-server.org
+    (the other ACP server path, which launches nothing at all without a hub)
+  - specs/ACP.md, specs/Credentials-Management.md, specs/Remote-LLM-Proxy-Launch.md

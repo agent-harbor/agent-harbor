@@ -1,0 +1,81 @@
+#+TITLE: =repro exec= spins for over an hour compiling the dev-env provider when the command-trace shim is preloaded alongside reprobuild's monitor shim
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ 0612f5df0a4 (agents) on home-pc; repro from reprobuild 0.2.19 (=/nix/store/s3izn8451fa3frnf5nrvz8688rma4ypc-reprobuild-0.2.19=); installed agent-harbor-cli 0.6.17 shim (=/nix/store/z871a4d06pqjyvcla3nwz5air4n60xdv-agent-harbor-cli-0.6.17/lib/libah_command_trace_shim.so=)
+  :area: crates/ah-command-trace-shim (auto-propagation of =LD_PRELOAD=); reprobuild =__repro-compile-provider= under =librepro_monitor_shim=
+  :END:
+
+* Observed
+
+  From a session started by Agent Harbor (so =LD_PRELOAD= names the command-trace
+  shim), =repro exec -- prek run --files <files>= in this repository never
+  finishes preparing the dev environment. The process doing the work is the
+  =sh -c 'export LD_LIBRARY_PATH=...; exec "$@"' sh .reprobuild-wrapped
+  __repro-compile-provider --module <worktree>/repro.nim ...= child of
+  =.reprobuild-wrapped internal io monitor=. It stays in state =R= on one core
+  (about 85 to 90 percent CPU, one thread, 2.4 MB resident, no children) and
+  its command line never changes to the =exec= target. Its =LD_PRELOAD= is
+  =librepro_monitor_shim.so:libah_command_trace_shim.so=.
+
+  Measured 2026-11-13: 12 minutes in this worktree before it was killed; a
+  sibling worktree of the same campaign (=agent-harbor-wt-prc0=) had a process
+  of the same shape at 1 hour 44 minutes, and the implementation session of
+  this change reported a 58-minute run that it killed. A bare =repro exec= has
+  no such cost: with the shim switched off the same step finished in 78
+  seconds (=repro dev-env: ready in 78.3s (provider compiled, environment
+  re-derived)=).
+
+  Unsetting the variable does not help: =env -u LD_PRELOAD -u
+  AH_CMDTRACE_DISABLE_AUTO_PROPAGATION repro exec -- ...= from the session's
+  shell still reached the compile with the command-trace shim in its
+  =LD_PRELOAD= (the shim writes itself back at every =execve=, as
+  [[file:2026-11-04-the-command-trace-shim-replaces-a-childs-ld-preload-dropping-every-other-preloaded-library.org]]
+  records). What worked:
+
+  #+begin_src sh
+  AH_CMDTRACE_DISABLE_SHIM=1 AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=1 \
+    env -u LD_PRELOAD repro exec -- env -u LD_PRELOAD prek run --files <files>
+  #+end_src
+
+* Impact
+
+  The documented way to run the repository's hooks (=repro exec -- prek run
+  --files ...=, AGENTS.md "Testing your changes") cannot be run by an agent in
+  an Agent Harbor session without knowing the variables above, and it fails
+  as a silent hang rather than an error, so a reviewer waits an hour for a
+  command that needs a minute and a half. The clippy hooks already work
+  around the same class of defect
+  (docs/contributors/how-to-fix-pre-commit-issues.md, "the command-trace shim
+  stopgap"); =repro exec= has no such guard.
+
+* Expected
+
+  Not specified. Proposed: a process the command-trace shim wraps either
+  completes the provider compile in the time a bare run takes, or the shim
+  detects a second preloaded monitor shim and steps aside; and
+  =how-to-fix-pre-commit-issues.md= names the working invocation until then.
+  The cause is not isolated: the spinning process is a bash whose
+  constructors (two preloaded shims) never return control to the =exec=. A
+  stack of the spinning thread was not available (=/proc/<pid>/syscall=: not
+  permitted).
+
+* Evidence
+
+  - =ps= of the spinning process: =sh -c export LD_LIBRARY_PATH=...; exec "$@"
+    sh .reprobuild-wrapped __repro-compile-provider --module
+    .../repro.nim --out .../.repro/dev-env/default/provider/project-provider=,
+    state =R=, 12 minutes of CPU in 12 minutes of wall time.
+  - =/proc/<pid>/environ=: =LD_PRELOAD= with both shim libraries and
+    =AH_CMDTRACE_SOCKET= set.
+  - The same command with the three variables above: dev-env ready in 78.3
+    seconds, and =prek run= then ran every hook for the changed files.
+
+* Related
+
+  - [[file:2026-11-04-the-command-trace-shim-replaces-a-childs-ld-preload-dropping-every-other-preloaded-library.org]]
+    (fixed 2026-11-06; this is the same family on the installed 0.6.17 shim,
+    reprobuild 0.2.19).
+  - [[file:2026-11-03-rr-record-hangs-forever-inside-an-ah-launched-session-because-of-the-command-trace-shim.org]]

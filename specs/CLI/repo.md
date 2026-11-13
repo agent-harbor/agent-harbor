@@ -708,7 +708,7 @@ reference `fix-proxy-trust`), and `daemon` (compares the PID-file build
 identity with this binary's, H9, and reads `ah daemon status`; it connects to
 nothing, so a hung or foreign daemon cannot hang the check). Issue ids:
 `desktop.accessibility-grant-missing`, `desktop.screen-recording-grant-missing`,
-`desktop.daemon-not-eligible`, `desktop.identity-unstable` (macOS),
+`desktop.identity-unstable` (macOS),
 `desktop.dependency-missing.<feature>` (Linux; remedy text, no fix),
 `proxy-trust.<ca>.<problem>`, `daemon.build-mismatch`, `daemon.not-running`, `daemon.unreachable`.
 
@@ -794,8 +794,6 @@ the daemon, not the CLI, performs desktop input and capture, and the user grants
   applications. Run `ah health fix-accessibility`, then switch on Agent Harbor
   in System Settings → Privacy & Security → Accessibility."
   `desktop.screen-recording-grant-missing` is the same for Screen Recording.
-  `desktop.daemon-not-eligible`: "The Agent Harbor daemon was not started the
-  way the OS needs to give it its own permissions. Run `ah health fix-daemon`."
   `desktop.identity-unstable`: "This build of Agent Harbor is not the signed
   app, so permissions you grant it are lost when it is rebuilt or updated."
 - **There are no per-terminal remedies to offer.** Granting a terminal, tmux or
@@ -832,7 +830,7 @@ Hermetic; nothing here needs a Mac, a prompt or a network.
   `desktop` check and both fix actions run against a real daemon started in a
   temp state directory with the `FakeBackend` (DMI-AREQ1 test strategy; the fake
   replaces only the OS calls, justified there). Cases: each grant `granted`,
-  `denied`, `not-determined`; `daemon-not-eligible`; `identity-unstable`; an
+  `denied`, `not-determined`; `identity-unstable`; an
   unreachable daemon (grants `unknown`, never `denied`); a wrong-build daemon; a
   daemon that dies between check and fix. Issue text is asserted to name "Agent
   Harbor" and to contain none of `tmux`, `iTerm`, `Terminal` or a terminal-app
@@ -860,15 +858,15 @@ Hermetic; nothing here needs a Mac, a prompt or a network.
 Each has a recommended default, pending the operator. If no answer comes,
 implement the default and record it.
 
-| #   | Choice                                                              | Recommended default                                                                                                                                                                                                                                                                                                                                                            |
-| --- | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| D1  | Two commands or one                                                 | Two (`fix-accessibility`, `fix-screen-recording`), as asked; both are thin wrappers over one `PermissionFix` parameterised by `Grant`.                                                                                                                                                                                                                                         |
-| D2  | `ah desktop doctor` after the change                                | Kept as a deprecated alias: it runs the same desktop check and prints the same report, with the same exit codes, and writes one notice to stderr (below). Removed with GA6 or two releases after the one that adds `desktop_automation`, whichever is later, and only when no in-repo caller remains. `--request-permissions` becomes an alias of running `fix-accessibility`. |
-| D3  | Default for the desktop check                                       | On by default (`--skip-desktop` opts out).                                                                                                                                                                                                                                                                                                                                     |
-| D4  | A fix for `daemon.build-mismatch` and `desktop.daemon-not-eligible` | `ah health fix-daemon` in the same campaign, built on the existing hand-over (`Daemon-Hot-Upgrades.md`) and, on macOS, the launchd start of DMI-AREQ1 D6; it restarts the daemon from the signed bundle through launchd.                                                                                                                                                       |
-| D5  | Does the fix command open System Settings                           | Yes, once per run, only when the OS will not show the prompt (a denied Screen Recording request is not shown again) or after the prompt for a grant that is applied only on restart; `--no-open-settings` suppresses it.                                                                                                                                                       |
-| D6  | Which process holds the macOS grant                                 | The daemon, started by launchd from the signed bundle (DMI-AREQ1 D6); no per-terminal, tmux or `ah`-binary grant is offered.                                                                                                                                                                                                                                                   |
-| D7  | `ah desktop` when the daemon is unreachable on macOS                | Fail with a clear message; never perform input in the CLI process (DMI-AREQ1 "Failure modes").                                                                                                                                                                                                                                                                                 |
+| #   | Choice                                               | Recommended default                                                                                                                                                                                                                                                                                                                                                            |
+| --- | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| D1  | Two commands or one                                  | Two (`fix-accessibility`, `fix-screen-recording`), as asked; both are thin wrappers over one `PermissionFix` parameterised by `Grant`.                                                                                                                                                                                                                                         |
+| D2  | `ah desktop doctor` after the change                 | Kept as a deprecated alias: it runs the same desktop check and prints the same report, with the same exit codes, and writes one notice to stderr (below). Removed with GA6 or two releases after the one that adds `desktop_automation`, whichever is later, and only when no in-repo caller remains. `--request-permissions` becomes an alias of running `fix-accessibility`. |
+| D3  | Default for the desktop check                        | On by default (`--skip-desktop` opts out).                                                                                                                                                                                                                                                                                                                                     |
+| D4  | A fix for `daemon.build-mismatch`                    | `ah health fix-daemon` in the same campaign, built on the existing hand-over (`Daemon-Hot-Upgrades.md`) and, on macOS, the launchd start of DMI-AREQ1 D6; it restarts the daemon from the signed bundle through launchd.                                                                                                                                                       |
+| D5  | Does the fix command open System Settings            | Yes, once per run, only when the OS will not show the prompt (a denied Screen Recording request is not shown again) or after the prompt for a grant that is applied only on restart; `--no-open-settings` suppresses it.                                                                                                                                                       |
+| D6  | Which process holds the macOS grant                  | The daemon, started by launchd from the signed bundle (DMI-AREQ1 D6); no per-terminal, tmux or `ah`-binary grant is offered.                                                                                                                                                                                                                                                   |
+| D7  | `ah desktop` when the daemon is unreachable on macOS | Fail with a clear message; never perform input in the CLI process (DMI-AREQ1 "Failure modes").                                                                                                                                                                                                                                                                                 |
 
 #### `ah desktop doctor`: the deprecated alias `(proposed)`
 
@@ -948,10 +946,10 @@ Behavior:
   daemon** (`RequestGrant`), so the OS attributes the grant to Agent Harbor
   whatever terminal, tmux or script ran the command, and the dialog and System
   Settings list "Agent Harbor". The command explains first and asks `[y/N]` on a
-  terminal, unless `--yes`. If the daemon is not running it starts it; if the
-  daemon is not eligible (launched outside launchd, DMI-AREQ1 decision D6) it
-  says so and points to `ah health fix-daemon` instead of raising a request that
-  would attach to the wrong process.
+  terminal, unless `--yes`. If the daemon is not running it starts it through
+  launchd, and a daemon running outside launchd is handed over to a
+  launchd-started one first (DMI-AREQ1 decision D6), so the request never
+  attaches to the wrong process.
 - **What the user must still do.** The OS grants nothing on its own: the user
   presses the dialog's button or switches the entry on in System Settings →
   Privacy & Security. The command cannot do that for the user, and never tries
@@ -1019,8 +1017,8 @@ H6 records: the native macOS report today does not probe this grant.
 ah health fix-daemon [--dry-run] [--json] [--yes]
 ```
 
-Replaces a daemon of another build, or one that is not eligible to hold the
-desktop grants (`desktop.daemon-not-eligible`), with one started from this
+Replaces a daemon of another build, or (on macOS) one started outside launchd,
+with one started from this
 installation's signed bundle (on macOS through launchd, so the OS treats it as
 its own responsible process), using the hot-upgrade hand-over where the daemon
 supports it ([Daemon-Hot-Upgrades.md](../Daemon-Hot-Upgrades.md)) and a drain of

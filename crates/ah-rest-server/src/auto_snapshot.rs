@@ -513,6 +513,7 @@ pub fn snapshot_for_file(session_id: &str, path: &Path) -> Option<SnapshotRef> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
     use ah_repo::test_helpers::create_git_repo;
     use ah_rest_api_contract::{Session, SessionEvent};
     use serde_json::json;
@@ -578,7 +579,7 @@ mod tests {
             .args(args)
             .current_dir(repo)
             .env("GIT_TERMINAL_PROMPT", "0")
-            .output()
+            .reliable_output()
             .unwrap_or_else(|err| {
                 panic!(
                     "failed to execute git {args:?}: {err}; full log: {}",
@@ -741,7 +742,7 @@ mod tests {
             .args(["worktree", "list", "--porcelain"])
             .current_dir(shadow_repo)
             .env("GIT_TERMINAL_PROMPT", "0")
-            .output()
+            .reliable_output()
             .unwrap_or_else(|err| {
                 panic!(
                     "list the worktrees of {}: {err}; full log: {}",

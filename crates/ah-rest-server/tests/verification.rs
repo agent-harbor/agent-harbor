@@ -117,6 +117,7 @@
 
 #![cfg(target_os = "linux")]
 
+use ah_process_output::ReliableOutput;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -297,7 +298,7 @@ fn agent_version(binary: &Path) -> String {
     let output = std::process::Command::new(binary)
         .arg("--version")
         .stdin(Stdio::null())
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| panic!("{} --version: {error}", binary.display()));
     let text = String::from_utf8_lossy(&output.stdout);
     text.split_whitespace()
@@ -484,7 +485,7 @@ fn git(dir: &Path, args: &[&str]) {
         .args(["-c", "user.name=m5", "-c", "user.email=m5@example.test"])
         .args(args)
         .current_dir(dir)
-        .output()
+        .reliable_output()
         .unwrap();
     assert!(
         output.status.success(),

@@ -64,6 +64,26 @@
   named by it. The unwatched agents need a decision on which store names
   their session.
 
+* Resolution (Grok watcher, 2026-11-12, on =agents=)
+
+  The Grok half is implemented. Grok's =--resume <id>= / =--continue= reopen
+  the same =<session-uuid>= directory; only =--fork-session= copies the history
+  to a new id (=docs/research/Grok-Session-File-Format.md= § "Resume
+  Semantics"), so the directory name identifies the conversation across
+  launches. =crates/ah-agents/src/session_watchers/grok.rs= now has
+  =session_header_event(path)=, which returns a =SessionHeader= whose
+  =session_id= is the UUID parent directory of =chat_history.jsonl= (=None=
+  when that directory name is not a UUID); =watch_loop= sends it first, before
+  any entries, whether or not =start_from_end= is set. A unit test
+  =session_header_is_named_by_the_session_uuid_directory= covers it. The
+  lineage total then resolves through =agent_session_report_from_header=
+  unchanged.
+
+  Still open: the watcher-less agents (Cursor, Copilot Chat, Windsurf, Zed,
+  Muse, the mock agent) report no native session id; and a =--fork-session=
+  launch starts a new directory with no link to its parent (joining them would
+  need the fork source from =summary.json= or the launch arguments).
+
 * Related
 
   - milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org (M5)

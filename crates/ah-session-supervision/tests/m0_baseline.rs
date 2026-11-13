@@ -743,7 +743,13 @@ fn test_session_supervision_verification_status_vocabulary() {
 #[test]
 fn test_session_supervision_verification_registry_org_scope() {
     let log = unique_log("test_session_supervision_verification_registry_org_scope");
-    let mapping = REQUIREMENT_TEST_MANIFEST[0];
+    // The fixture registers its owner as `pending`, and validation requires the
+    // manifest status to equal the registry status, so the fixture needs an
+    // owner that the manifest still lists as planned.
+    let mapping = *REQUIREMENT_TEST_MANIFEST
+        .iter()
+        .find(|mapping| mapping.owner.status == RequirementOwnerStatus::Planned)
+        .expect("the manifest keeps at least one planned owner");
     let expected = HashSet::from([mapping.requirement_id.to_string()]);
     let entry = format!(
         "    - test_name: {}\n      status: pending\n",
@@ -1251,6 +1257,7 @@ fn test_session_supervision_tlc_model_and_negative_controls() {
 #[cfg(windows)]
 #[test]
 fn test_session_supervision_windows_atomic_tool_cache_publication() {
+    use ah_process_output::ReliableOutput;
     let log = unique_log("test_session_supervision_windows_atomic_tool_cache_publication");
     let root = repository_root();
     // Windows PowerShell 5.1 does not populate `$PSScriptRoot` when `-File`
@@ -1287,7 +1294,7 @@ fn test_session_supervision_windows_atomic_tool_cache_publication() {
         .arg(&harness)
         .arg("-LogRoot")
         .arg(&harness_log_root)
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| {
             panic!(
                 "launch atomic-cache harness: {error}; log={}",

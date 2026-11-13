@@ -1,0 +1,13 @@
+HTTP/1.1 200 Connection Established
+
+HTTP/2 200 
+date: Thu, 12 Nov 2026 22:09:25 GMT
+content-type: application/x-apple-diskimage
+content-length: 413319240
+cache-control: max-age=14400, must-revalidate
+etag: "395d450b820e2b07371f37ca9425e76e-79"
+last-modified: Sun, 08 Nov 2026 20:41:12 GMT
+accept-ranges: bytes
+server: cloudflare
+cf-cache-status: REVALIDATED
+

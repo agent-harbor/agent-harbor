@@ -39,6 +39,7 @@
 //! the exit status is what `Restart=on-failure` reads (systemd.service(5),
 //! <https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#Restart=>).
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -131,7 +132,7 @@ impl Fixture {
             .env("XDG_CONFIG_HOME", &self.config_home)
             .env("PATH", &self.path)
             .args(["server", "autostart", verb, "--json"])
-            .output()
+            .reliable_output()
             .with_context(|| format!("run ah server autostart {verb}"))?;
         log.record(format!(
             "$ ah server autostart {verb} --json\nstatus={:?}\n--- stdout ---\n{}\n--- stderr ---\n{}",

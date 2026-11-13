@@ -21,6 +21,7 @@ test-support = ["dep:tempfile"]
 
 [dependencies]
 ah-config-types = { workspace = true }
+ah-process-output = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
 bytes = "1"

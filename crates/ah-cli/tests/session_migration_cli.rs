@@ -114,6 +114,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 #[path = "common/agy_fixture.rs"]
 mod agy_fixture;
 #[path = "common/cursor_fixture.rs"]
@@ -3001,7 +3002,7 @@ fn test_r5_resume_command_is_shell_quoted() {
         .arg("-c")
         .arg(format!("{cd_part} && pwd -P"))
         .current_dir(&env.unrelated_cwd)
-        .output()
+        .reliable_output()
         .expect("run /bin/sh");
     log.output("sh-cd", &shell);
     assert!(shell.status.success(), "the cd part runs");
@@ -3926,7 +3927,10 @@ fn test_r7_resume_command_carries_the_quoted_rearm_prompt() {
     let command = json["resume_command"].as_str().expect("resume_command").to_string();
     log.note(&format!("resume command: {command}"));
 
-    let syntax = Command::new("/bin/sh").args(["-n", "-c", &command]).output().expect("sh -n");
+    let syntax = Command::new("/bin/sh")
+        .args(["-n", "-c", &command])
+        .reliable_output()
+        .expect("sh -n");
     log.output("sh-n", &syntax);
     assert!(syntax.status.success(), "sh -n parses the resume command");
     assert_eq!(
@@ -3959,7 +3963,7 @@ fn test_r7_resume_command_carries_the_quoted_rearm_prompt() {
         .args(["-c", &command])
         .current_dir(&env.unrelated_cwd)
         .env("PATH", format!("{}:/usr/bin:/bin", stub_dir.display()))
-        .output()
+        .reliable_output()
         .expect("run the resume command");
     log.output("sh-run", &run);
     assert!(run.status.success());

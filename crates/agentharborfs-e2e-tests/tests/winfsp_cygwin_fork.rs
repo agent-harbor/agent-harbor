@@ -257,6 +257,7 @@ fn skip(reason: &str) {
 /// the fork chain on machines whose host layout doesn't match this
 /// probe's assumptions.
 fn msys_dll_rebased() -> Option<bool> {
+    use ah_process_output::ReliableOutput;
     // Anchor at CARGO_MANIFEST_DIR so the test works whether it runs
     // from workspace root, from `crates/agentharborfs-e2e-tests`, or via
     // nextest's per-binary working directory.
@@ -266,7 +267,10 @@ fn msys_dll_rebased() -> Option<bool> {
         .find(|d| d.join("scripts").join("winfsp-rebase-check.sh").is_file())
         .map(|d| d.join("scripts").join("winfsp-rebase-check.sh"))?;
     let bash = which_bash()?;
-    let output = Command::new(&bash).arg(script.to_string_lossy().as_ref()).output().ok()?;
+    let output = Command::new(&bash)
+        .arg(script.to_string_lossy().as_ref())
+        .reliable_output()
+        .ok()?;
     match output.status.code() {
         Some(0) => Some(true),
         Some(1) => Some(false),
@@ -282,6 +286,7 @@ fn msys_dll_rebased() -> Option<bool> {
 /// fix.
 #[test]
 fn cygwin_bash_fork_chain_survives_on_winfsp_overlay() {
+    use ah_process_output::ReliableOutput;
     let Some(ah) = ah_binary_path() else {
         skip(
             "ah.exe not found in target/{release,debug}/ — build it via \
@@ -432,7 +437,7 @@ fn cygwin_bash_fork_chain_survives_on_winfsp_overlay() {
                     let _ = child.kill();
                     let _ = Command::new("taskkill")
                         .args(["/PID", &child.id().to_string(), "/T", "/F"])
-                        .output();
+                        .reliable_output();
                     let mut so = Vec::new();
                     let mut se = Vec::new();
                     use std::io::Read;
@@ -529,7 +534,8 @@ fn cygwin_bash_fork_chain_survives_on_winfsp_overlay() {
 /// when nothing but WSL is on PATH so the test's premise stays
 /// honest.  Mirrors `env.ps1::Resolve-BashCommand`.
 fn which_bash() -> Option<PathBuf> {
-    let output = Command::new("where").arg("bash.exe").output().ok()?;
+    use ah_process_output::ReliableOutput;
+    let output = Command::new("where").arg("bash.exe").reliable_output().ok()?;
     if !output.status.success() {
         return None;
     }
