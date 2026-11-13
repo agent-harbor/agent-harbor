@@ -4557,8 +4557,13 @@ impl fuser::Filesystem for AgentHarborFsFuse {
 
         let path_bytes = match self.inode_to_path(ino) {
             Some(p) => p,
+            // A virtual inode the kernel resolved but that has no path mapping
+            // (e.g. `/branches`, whose BRANCHES_INO is not in the path table):
+            // it exists and simply has no extended attributes. `listxattr(2)`
+            // must report an empty list, not ENOENT — the wrong errno makes
+            // GNU `ls` print a `?` after the directory's mode bits.
             None => {
-                reply.error(ENOENT);
+                reply.size(0);
                 return;
             }
         };
@@ -4582,7 +4587,23 @@ impl fuser::Filesystem for AgentHarborFsFuse {
                     reply.error(libc::ERANGE);
                 }
             }
-            Err(FsError::NotFound) => reply.error(ENOENT),
+            // The kernel only issues listxattr against an inode it already
+            // resolved (via lookup/getattr), so the object exists. A core
+            // NotFound/Unsupported here means it has no extended attributes we
+            // model — e.g. a virtual node such as `/branches` or
+            // `/.agentharborfs`, or a lower-only object on a provider that
+            // models no xattrs. `listxattr(2)` on a file with no attributes
+            // must report an empty list, never ENOENT; the wrong errno makes
+            // GNU `ls` unable to classify the entry and print a `?` after its
+            // mode bits. (The core already maps lower-only files to an empty
+            // list; this is the boundary belt for everything else.)
+            Err(FsError::NotFound) | Err(FsError::Unsupported) => {
+                if size == 0 {
+                    reply.size(0);
+                } else {
+                    reply.data(&[]);
+                }
+            }
             Err(_) => reply.error(EIO),
         }
     }

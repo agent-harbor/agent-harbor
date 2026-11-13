@@ -2022,6 +2022,11 @@ wait-out-session-limit-up-to = "15m"
 # sessions move off it. A single 401 never marks an account.
 auth-failure-persists-for = "3m"
 auth-failure-min-count = 2
+# Remote LLM proxy host only (RLP-AREQ7): how often an account its provider refuses
+# because its organization does not allow the subscription login is re-checked
+# with one minimal request (at most one output token), until its access returns.
+# The re-check that finds it served spends that request of the account's quota.
+organization-refusal-recheck-interval = "1h"
 
 [credentials.selection]
 # Hard cap on the live sessions one account serves under SelectionStrategy::Auto.
@@ -2094,6 +2099,14 @@ RoutingRuleMatch, DefaultUnmatchedPolicy}` (`[credentials.routing]`, carried by
   The window takes the `wait-out-session-limit-up-to` syntax, default **3 minutes**,
   clamped to 30 s - 1 h; the count defaults to **2**, and a smaller value counts as 2,
   so one `401` alone never marks an account.
+- **`organization-refusal-recheck-interval`** (`[credentials.switching]`) is read by
+  the remote LLM proxy host only, from the same file, and re-read like the keys above
+  (RLP-AREQ7,
+  [Remote-LLM-Proxy-Account-Selection.md § Tracking a refusal to its resolution](Remote-LLM-Proxy-Account-Selection.md#tracking-a-refusal-to-its-resolution)).
+  It takes the `wait-out-session-limit-up-to` syntax, defaults to **1 hour** and is
+  clamped to 10 minutes - 24 hours: the first re-check of an account its organization
+  refuses comes this long after the refusal, then one per interval. The interval of a
+  check already scheduled applies from the next check on.
 - **Enforcement.** The policy above is enforced at session admission
   (`resolve_contract`), launch credential selection, `ah review`, ask-expert and the
   proxy session a launch prepares (provider check, static alternates, dynamic reload

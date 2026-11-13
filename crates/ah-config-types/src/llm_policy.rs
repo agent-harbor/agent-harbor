@@ -270,6 +270,17 @@ pub struct CredentialSwitchingConfig {
     /// `401` never marks an account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_failure_min_count: Option<u32>,
+    /// How often the remote LLM proxy re-checks an account its provider
+    /// refuses because its organization does not allow the subscription login
+    /// (RLP-AREQ7, `specs/Remote-LLM-Proxy-Account-Selection.md` § Tracking a
+    /// refusal to its resolution): the first re-check this long after the
+    /// refusal, then one per interval while it stands. Same syntax as
+    /// `wait-out-session-limit-up-to`; default `"1h"`, clamped to 10 minutes -
+    /// 24 hours. A re-check that finds the account served spends one request
+    /// of at most one output token of its quota.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
+    pub organization_refusal_recheck_interval: Option<WaitOutThreshold>,
 }
 
 /// `[credentials.interventions]`: where the proxies may change an agent's

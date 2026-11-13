@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: ORT1 on nixos-ci-bare-004, then ORT2; the manager deploys after ORT2
-  :last_updated: 2026-11-08
-  :current_milestone: ORT1
+  :next_steps: ORT2 (infra Grafana tables and alert rule); the manager deploys after ORT2
+  :last_updated: 2026-11-13
+  :current_milestone: ORT2
   :executive_summary: Re-check refused accounts until their access returns, keep the episode visible for 30 days, operator notes, metrics, a Grafana table and an alert (RLP-AREQ7).
   :END:
 
@@ -40,7 +40,7 @@
 
 ** ORT1: The proxy re-checks refused accounts and keeps the episode
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: medium
    :END:
@@ -51,12 +51,12 @@
     resolution.
 
 *** Deliverables
-    - [ ] =ah-credentials= =account_health=: =RecoveryCause::Recheck=; the
+    - [x] =ah-credentials= =account_health=: =RecoveryCause::Recheck=; the
           record fields =rechecks=, =last_recheck_at_ms=,
           =last_recheck_outcome=, =last_recheck_detail=; ended
           organization-refusal records kept 30 days (others: a day);
           unknown fields kept on rewrite.
-    - [ ] =llm-api-proxy= serve-remote: the re-check task (interval key
+    - [x] =llm-api-proxy= serve-remote: the re-check task (interval key
           =organization-refusal-recheck-interval= in
           =[credentials.switching]=, default 1 h, clamped 10 min - 24 h; one
           in flight per account; the setup-token probe's request shape);
@@ -64,44 +64,53 @@
           states, a =429= that is not the refusal counting as restored and
           marking the account limited; =account_recovered= logged with
           reason =recheck=.
-    - [ ] Metrics: =account_health_cause=,
+    - [x] Metrics: =account_health_cause=,
           =account_refused_since_timestamp_seconds=,
           =account_refusal_last_recheck_timestamp_seconds=,
           =account_refusal_rechecks_total=,
           =account_refusal_resolved_timestamp_seconds= (Remote-LLM-Proxy.md
           § Metrics); the =accounts= status document carries the same fields.
-    - [ ] =ah credentials note <ACCOUNT> <TEXT>= / =--clear= (registry entry,
+    - [x] =ah credentials note <ACCOUNT> <TEXT>= / =--clear= (registry entry,
           500-character limit); =ah credentials status= human and =--json=
           views as CLI/credentials.md states.
 
 *** Verification
     - test_name: org_refusal_recheck_restores_account
+      file: crates/llm-api-proxy/tests/remote_org_refusal_recheck.rs
       description: scenario with the fixture provider; an account refused (403 form) leaves selection at the first refusal; the provider starts serving it; within one (shortened) interval the re-check reports restored, the mark ends with cause recheck, and the next new session is bound to the account
-      status: pending
+      status: passing 2026-11-13
     - test_name: org_refusal_recheck_still_refused_keeps_mark
+      file: crates/llm-api-proxy/tests/remote_org_refusal_recheck.rs
       description: re-checks against a provider that keeps refusing (401 and 403 forms) count up, keep the mark, and never select the account
-      status: pending
+      status: passing 2026-11-13
     - test_name: org_refusal_recheck_429_counts_as_restored_and_limited
+      file: crates/llm-api-proxy/tests/remote_org_refusal_recheck.rs
       description: a re-check answered with a non-refusal 429 ends the mark and marks the account limited until the reset it names
-      status: pending
+      status: passing 2026-11-13
     - test_name: org_refusal_recheck_inconclusive_on_5xx_and_timeout
+      file: crates/llm-api-proxy/tests/remote_org_refusal_recheck.rs
       description: 5xx, timeout and an unloadable credential leave the mark and schedule the next check at the next interval
-      status: pending
+      status: passing 2026-11-13
     - test_name: org_refusal_recheck_one_in_flight_and_interval_clamped
+      file: crates/llm-api-proxy/tests/remote_org_refusal_recheck.rs
       description: a slow re-check is never doubled; intervals below 10 min and above 24 h are clamped
-      status: pending
+      status: passing 2026-11-13
     - test_name: org_refusal_resolved_record_kept_30_days
+      file: crates/llm-api-proxy/tests/remote_org_refusal_recheck.rs
       description: an ended refusal record survives a restart and is dropped only 30 days after it ended; a non-refusal episode keeps the one-day rule
-      status: pending
+      status: passing 2026-11-13
     - test_name: org_refusal_metrics_exported
+      file: crates/llm-api-proxy/tests/remote_org_refusal_recheck.rs
       description: the admin metrics endpoint exports the five new series with the right values across refused, re-checked and resolved; no free-text label
-      status: pending
+      status: passing 2026-11-13
     - test_name: credentials_note_set_clear_and_shown
+      file: crates/ah-cli/tests/credentials_status.rs
       description: ah credentials note sets, replaces and clears a note; status human and --json show it with note_at_ms; over-long text is refused
-      status: pending
+      status: passing 2026-11-13
     - test_name: org_refusal_recheck_spends_quota_only_when_restored
+      file: crates/llm-api-proxy/tests/remote_org_refusal_recheck.rs
       description: the fixture provider counts inference calls: refused re-checks are answered without serving, and exactly one served request per episode
-      status: pending
+      status: passing 2026-11-13
 
 ** ORT2: Grafana shows refused accounts and alerts on a refusal
    :PROPERTIES:
