@@ -13722,6 +13722,11 @@ impl FsCore {
 
     pub fn xattr_set(&self, pid: &PID, path: &Path, name: &str, value: &[u8]) -> FsResult<()> {
         let nscope = self.branch_for_process(pid);
+        // Copy a lower-only file up before recording an xattr on it, as the
+        // `ensure_overlay_copy_up` doc comment already lists setxattr among its
+        // callers. Without this the node lookup below finds nothing for a
+        // not-yet-copied-up lower file and setxattr fails ENOENT.
+        self.ensure_overlay_copy_up(pid, path)?;
         let (node_id, _) = self.resolve_path(pid, path)?;
         let mut nodes = self.nodes.lock().unwrap();
         if let Some(node) = nodes.get_mut(nscope, &node_id) {
@@ -13775,6 +13780,10 @@ impl FsCore {
 
     pub fn xattr_remove(&self, pid: &PID, path: &Path, name: &str) -> FsResult<()> {
         let nscope = self.branch_for_process(pid);
+        // Copy a lower-only file up first (as setxattr does), so removexattr
+        // resolves the file and reports "no such attribute" rather than
+        // failing ENOENT on a pristine workspace file.
+        self.ensure_overlay_copy_up(pid, path)?;
         let (node_id, _) = self.resolve_path(pid, path)?;
         let mut nodes = self.nodes.lock().unwrap();
         if let Some(node) = nodes.get_mut(nscope, &node_id) {
