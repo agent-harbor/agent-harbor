@@ -73,6 +73,13 @@
   - e0ee160af, which fixed the macOS build break of the same comparison
     (=libc= defines no =SI_USER= for Apple targets) and so made this
     observable.
+  - eb4e391ce9 (=ah agent start= passes stops on on macOS) made the
+    adopted-row wait read =AH_TREE_SIGNAL_SENDER= through
+    =start::launch_tree_signal_sender=, because the environment is
+    scrubbed before that wait is prepared. Nothing tests that read: while
+    this issue stands, the macOS =siginfo_origin= never consults the
+    sender. The =TreeWide= test suggested above should drive it through
+    that wait.
 
 * Owner
 
