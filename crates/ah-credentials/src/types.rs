@@ -511,6 +511,46 @@ pub struct Account {
     /// this device has seen its entry; `None` before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<crate::vault_account::AccountVaultView>,
+
+    /// The operator's short note on the account (`ah credentials note`;
+    /// RLP-AREQ7): typically why the provider refuses it and who resolves
+    /// it. Free text of at most [`MAX_NOTE_CHARS`] characters on one line,
+    /// local to this host's registry (never synced), shown by `ah credentials
+    /// status` and never exported as a metric label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+
+    /// When [`Self::note`] was written (Unix ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_at_ms: Option<i64>,
+}
+
+/// The longest operator note, in characters (`ah credentials note`).
+pub const MAX_NOTE_CHARS: usize = 500;
+
+/// The operator's note text as it is stored: trimmed, non-empty, on one
+/// line (no control character), at most [`MAX_NOTE_CHARS`] characters. The
+/// note is shown on every surface that shows the account, so it is also
+/// not the place for a secret; that is the operator's to keep.
+pub fn normalize_note(text: &str) -> crate::error::Result<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(crate::error::Error::Validation(
+            "a note cannot be empty (use --clear to remove it)".to_string(),
+        ));
+    }
+    let length = text.chars().count();
+    if length > MAX_NOTE_CHARS {
+        return Err(crate::error::Error::Validation(format!(
+            "a note is at most {MAX_NOTE_CHARS} characters; this one has {length}"
+        )));
+    }
+    if text.chars().any(char::is_control) {
+        return Err(crate::error::Error::Validation(
+            "a note is one line without control characters".to_string(),
+        ));
+    }
+    Ok(text.to_string())
 }
 
 impl Account {
@@ -532,6 +572,8 @@ impl Account {
             holder: None,
             credentials: Vec::new(),
             vault: None,
+            note: None,
+            note_at_ms: None,
         }
     }
 
@@ -1427,5 +1469,21 @@ usage-percent = 10
             telemetry.verify_notes,
             Some("Connection failed".to_string())
         );
+    }
+
+    #[test]
+    fn a_note_is_trimmed_at_most_500_characters_on_one_line_and_not_empty() {
+        assert_eq!(
+            normalize_note("  unpaid invoice  ").unwrap(),
+            "unpaid invoice"
+        );
+        assert!(
+            normalize_note(&"é".repeat(MAX_NOTE_CHARS)).is_ok(),
+            "500 characters, not bytes"
+        );
+        assert!(normalize_note(&"x".repeat(MAX_NOTE_CHARS + 1)).is_err());
+        assert!(normalize_note("   ").is_err());
+        assert!(normalize_note("two\nlines").is_err());
+        assert!(normalize_note("bell\u{7}").is_err());
     }
 }
