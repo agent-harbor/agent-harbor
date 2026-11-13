@@ -21,8 +21,8 @@
 //!
 //! # Platform-Specific Electron Locations
 //!
-//! - **macOS**: `/Applications/AgentHarbor.app/Contents/MacOS/AgentHarbor`
-//! - **Windows**: `%PROGRAMFILES%\AgentHarbor\AgentHarbor.exe`
+//! - **macOS**: `/Applications/Agent Harbor.app/Contents/MacOS/Agent Harbor`
+//! - **Windows**: `%PROGRAMFILES%\Agent Harbor\Agent Harbor.exe`
 //! - **Linux**: `/usr/lib/agent-harbor/agent-harbor` or `~/.local/share/agent-harbor/agent-harbor`
 //!
 //! # Example
@@ -251,37 +251,92 @@ fn find_auto_interpreter() -> Result<NodejsCommand> {
 // Electron Binary Location
 // =============================================================================
 
+/// The Electron app's product name: `productName` in
+/// `electron-app/electron-builder.yml`.
+///
+/// electron-builder names the installed app after it on macOS and Windows, so
+/// the installed Electron binary is found by this name alone:
+///
+/// - macOS: the bundle is `<name>.app` and its `CFBundleExecutable` is
+///   `Contents/MacOS/<name>`;
+/// - Windows: NSIS and MSI install into a directory called `<name>` (under
+///   Program Files for a per-machine install, under `%LOCALAPPDATA%\Programs`
+///   for a per-user one), and the executable is `<name>.exe`.
+///
+/// Both hold only while the builder config sets no `executableName` (which
+/// would rename the binaries) or `menuCategory` (which would add a directory
+/// level), while the `nsis` and `msi` sections each set `oneClick: false` or
+/// `perMachine: true`, and while the name stays within the characters the
+/// Windows targets accept as a directory name (without both of the last two,
+/// the installers use `package.json`'s `name` as the directory). A test reads the builder config and checks all of this, so the two
+/// cannot drift apart again; `nix/macos-app.nix` checks the same line.
+///
+/// - https://www.electron.build/configuration#productName
+/// - https://www.electron.build/configuration#executableName
+/// - https://www.electron.build/nsis#how-do-i-customize-the-install-directory
+///
+/// `AgentHarbor.app` (no space) is not this app: it is the native Swift host
+/// of the FSKit extension (`apps/macos/AgentHarbor`), whose executable cannot
+/// run Node.js, so it must never be a candidate.
+pub const ELECTRON_APP_PRODUCT_NAME: &str = "Agent Harbor";
+
+/// The Electron binary of an app bundle installed in `applications_dir`
+/// (`/Applications`, `~/Applications`, or any directory a test lays out).
+pub fn macos_installed_electron_binary(applications_dir: &Path) -> PathBuf {
+    applications_dir
+        .join(format!("{ELECTRON_APP_PRODUCT_NAME}.app"))
+        .join("Contents")
+        .join("MacOS")
+        .join(ELECTRON_APP_PRODUCT_NAME)
+}
+
+/// The Electron binary of an app installed by the NSIS or MSI installer into
+/// `programs_dir` (Program Files, `%LOCALAPPDATA%\Programs`, or any directory
+/// a test lays out).
+pub fn windows_installed_electron_binary(programs_dir: &Path) -> PathBuf {
+    programs_dir
+        .join(ELECTRON_APP_PRODUCT_NAME)
+        .join(format!("{ELECTRON_APP_PRODUCT_NAME}.exe"))
+}
+
 /// Platform-specific paths where the Electron binary is expected to be found.
 ///
 /// These paths correspond to the standard installation locations for the
 /// Agent Harbor GUI application on each platform.
 #[cfg(target_os = "macos")]
 fn electron_binary_candidates() -> Vec<PathBuf> {
-    vec![
+    let mut applications_dirs = vec![
         // Standard macOS application bundle location
-        PathBuf::from("/Applications/AgentHarbor.app/Contents/MacOS/AgentHarbor"),
-        // User-specific application installation
-        dirs::home_dir()
-            .map(|h| h.join("Applications/AgentHarbor.app/Contents/MacOS/AgentHarbor"))
-            .unwrap_or_default(),
-    ]
+        PathBuf::from("/Applications"),
+    ];
+    // User-specific application installation
+    if let Some(home) = dirs::home_dir() {
+        applications_dirs.push(home.join("Applications"));
+    }
+    applications_dirs
+        .iter()
+        .map(|dir| macos_installed_electron_binary(dir))
+        .collect()
 }
 
 #[cfg(target_os = "windows")]
 fn electron_binary_candidates() -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
+    let mut programs_dirs = Vec::new();
 
-    // Standard Program Files location
+    // Per-machine install (the NSIS installer's only scope, since it sets
+    // `perMachine: true`, and the MSI's when the user picks it). A 64-bit
+    // `ah.exe` sees the 64-bit Program Files here, which is where the x64 and
+    // arm64 installers put the app.
     if let Ok(program_files) = std::env::var("PROGRAMFILES") {
-        candidates.push(PathBuf::from(program_files).join("AgentHarbor\\AgentHarbor.exe"));
+        programs_dirs.push(PathBuf::from(program_files));
     }
 
-    // User-local installation (AppData)
+    // Per-user install (the MSI's default scope)
     if let Some(local_app_data) = dirs::data_local_dir() {
-        candidates.push(local_app_data.join("Programs\\AgentHarbor\\AgentHarbor.exe"));
+        programs_dirs.push(local_app_data.join("Programs"));
     }
 
-    candidates
+    programs_dirs.iter().map(|dir| windows_installed_electron_binary(dir)).collect()
 }
 
 #[cfg(target_os = "linux")]
@@ -336,11 +391,23 @@ fn electron_binary_candidates() -> Vec<PathBuf> {
 ///
 /// # Platform-Specific Locations
 ///
-/// - **macOS**: `/Applications/AgentHarbor.app/Contents/MacOS/AgentHarbor`
-/// - **Windows**: `%PROGRAMFILES%\AgentHarbor\AgentHarbor.exe`
+/// - **macOS**: `/Applications/Agent Harbor.app/Contents/MacOS/Agent Harbor`
+///   or the same under `~/Applications`
+/// - **Windows**: `%PROGRAMFILES%\Agent Harbor\Agent Harbor.exe` or the same
+///   under `%LOCALAPPDATA%\Programs`
 /// - **Linux**: `/usr/lib/agent-harbor/agent-harbor` or `~/.local/share/agent-harbor/agent-harbor`
 pub fn find_electron_binary() -> Result<PathBuf> {
-    for candidate in electron_binary_candidates() {
+    find_electron_binary_in(&electron_binary_candidates())
+}
+
+/// The first of `candidates` that is an executable file, or `NotFound`
+/// listing all of them.
+///
+/// [`find_electron_binary`] passes the platform's install locations; tests
+/// pass locations under a temporary directory.
+pub fn find_electron_binary_in(candidates: &[PathBuf]) -> Result<PathBuf> {
+    for candidate in candidates {
+        let candidate = candidate.clone();
         // Skip empty paths (from failed home_dir lookups)
         if candidate.as_os_str().is_empty() {
             continue;
@@ -379,14 +446,19 @@ pub fn find_electron_binary() -> Result<PathBuf> {
     Err(NodejsInterpreterError::NotFound {
         message: format!(
             "Could not find Electron binary. Expected locations:\n{}",
-            expected_electron_paths_help()
+            electron_paths_help(candidates)
         ),
     })
 }
 
 /// Generate help text listing expected Electron binary paths for the current platform.
 fn expected_electron_paths_help() -> String {
-    electron_binary_candidates()
+    electron_paths_help(&electron_binary_candidates())
+}
+
+/// Help text listing `candidates`, one per line.
+fn electron_paths_help(candidates: &[PathBuf]) -> String {
+    candidates
         .iter()
         .filter(|p| !p.as_os_str().is_empty())
         .map(|p| format!("  - {}", p.display()))
@@ -757,6 +829,7 @@ fn is_electron_binary(path: &Path) -> bool {
     if let Some(filename) = path.file_name().and_then(|n| n.to_str()) {
         let filename_lower = filename.to_lowercase();
         if filename_lower.contains("electron")
+            || filename_lower.contains(&ELECTRON_APP_PRODUCT_NAME.to_lowercase())
             || filename_lower.contains("agentharbor")
             || filename_lower.contains("agent-harbor")
         {
@@ -849,7 +922,7 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn test_nodejs_command_from_electron() {
-        let path = PathBuf::from("/Applications/AgentHarbor.app/Contents/MacOS/AgentHarbor");
+        let path = PathBuf::from("/Applications/Agent Harbor.app/Contents/MacOS/Agent Harbor");
         let cmd = NodejsCommand::from_electron(path.clone());
 
         assert_eq!(cmd.path, path);
@@ -920,10 +993,30 @@ mod tests {
         // Platform-specific checks
         #[cfg(target_os = "macos")]
         {
-            assert!(candidates.iter().any(|p| {
-                p.to_string_lossy()
-                    .contains("/Applications/AgentHarbor.app/Contents/MacOS/AgentHarbor")
-            }));
+            let mut expected = vec![PathBuf::from(
+                "/Applications/Agent Harbor.app/Contents/MacOS/Agent Harbor",
+            )];
+            if let Some(home) = dirs::home_dir() {
+                expected
+                    .push(home.join("Applications/Agent Harbor.app/Contents/MacOS/Agent Harbor"));
+            }
+            assert_eq!(candidates, expected);
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(program_files) = std::env::var("PROGRAMFILES") {
+                assert_eq!(
+                    candidates.first(),
+                    Some(&PathBuf::from(program_files).join("Agent Harbor\\Agent Harbor.exe"))
+                );
+            }
+            if let Some(local_app_data) = dirs::data_local_dir() {
+                assert_eq!(
+                    candidates.last(),
+                    Some(&local_app_data.join("Programs\\Agent Harbor\\Agent Harbor.exe"))
+                );
+            }
         }
 
         #[cfg(target_os = "linux")]
@@ -1032,7 +1125,10 @@ mod tests {
             "/home/user/.local/share/agent-harbor/agent-harbor"
         )));
 
-        // Windows Electron paths
+        // Windows Electron paths: the installed app (#686), and the older name
+        assert!(is_electron_binary(Path::new(
+            "C:\\Program Files\\Agent Harbor\\Agent Harbor.exe"
+        )));
         assert!(is_electron_binary(Path::new(
             "C:\\Program Files\\AgentHarbor\\AgentHarbor.exe"
         )));
@@ -1046,6 +1142,183 @@ mod tests {
         assert!(!is_electron_binary(Path::new(
             "C:\\Program Files\\nodejs\\node.exe"
         )));
+    }
+
+    /// The installed-app lookup (#686) and the builder config it follows.
+    ///
+    /// The lookup is tested on fake installs under temporary directories,
+    /// never against the host's `/Applications` or Program Files (which may
+    /// hold a real install). Each layout is spelled out literally here rather
+    /// than built with the functions under test, so a wrong name in them fails.
+    mod installed_app {
+        use super::*;
+
+        fn builder_config_text() -> String {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../electron-app/electron-builder.yml");
+            fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
+        }
+
+        fn builder_config_lines() -> Vec<String> {
+            builder_config_text().lines().map(|line| line.trim().to_string()).collect()
+        }
+
+        /// The trimmed lines of the builder config's top-level `name:`
+        /// section: from its key to the next unindented, non-comment line.
+        fn builder_config_section(name: &str) -> Vec<String> {
+            let text = builder_config_text();
+            let key = format!("{name}:");
+            let mut lines = text.lines();
+            assert!(
+                lines.any(|line| line.trim_end() == key),
+                "electron-app/electron-builder.yml has no top-level `{key}` section"
+            );
+            lines
+                .take_while(|line| {
+                    line.is_empty() || line.starts_with([' ', '\t']) || line.starts_with('#')
+                })
+                .map(|line| line.trim().to_string())
+                .collect()
+        }
+
+        /// `ELECTRON_APP_PRODUCT_NAME` is the builder config's `productName`,
+        /// and nothing in the config makes electron-builder name the installed
+        /// app anything else (see the constant's documentation).
+        #[test]
+        #[serial_test::parallel(env)]
+        fn product_name_is_the_one_electron_builder_installs_under() {
+            let lines = builder_config_lines();
+            let product_name_line = format!("productName: {ELECTRON_APP_PRODUCT_NAME}");
+            assert!(
+                lines.contains(&product_name_line),
+                "electron-app/electron-builder.yml has no `{product_name_line}` line"
+            );
+            for key in ["executableName:", "menuCategory:"] {
+                assert!(
+                    !lines.iter().any(|line| line.starts_with(key)),
+                    "electron-app/electron-builder.yml sets `{key}`, which moves the installed \
+                     binary away from the paths `ah` searches"
+                );
+            }
+            // electron-builder's `getWindowsInstallationDirName` names the
+            // install directory after the product only for an assisted
+            // (`oneClick: false`) or per-machine installer, and only when the
+            // product name is within the character set below; otherwise it
+            // uses `package.json`'s `name` (`agent-harbor-gui`).
+            for target in ["nsis", "msi"] {
+                let section = builder_config_section(target);
+                assert!(
+                    section
+                        .iter()
+                        .any(|line| line == "oneClick: false" || line == "perMachine: true"),
+                    "the `{target}` section of electron-app/electron-builder.yml sets neither \
+                     `oneClick: false` nor `perMachine: true`, so its installer would not use \
+                     {ELECTRON_APP_PRODUCT_NAME:?} as the install directory"
+                );
+            }
+            assert!(
+                ELECTRON_APP_PRODUCT_NAME
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | ' ' | '.')),
+                "the Windows installers would not use {ELECTRON_APP_PRODUCT_NAME:?} as the \
+                 install directory"
+            );
+        }
+
+        #[test]
+        #[serial_test::parallel(env)]
+        fn macos_bundle_is_found_in_an_applications_dir() {
+            let applications = TempDir::new().unwrap();
+            let binary = applications.path().join("Agent Harbor.app/Contents/MacOS/Agent Harbor");
+            create_executable(&binary);
+
+            let candidates = [macos_installed_electron_binary(applications.path())];
+            assert_eq!(find_electron_binary_in(&candidates).unwrap(), binary);
+        }
+
+        /// `AgentHarbor.app` is the FSKit extension's Swift host, not
+        /// Electron: a host with only that bundle has no Electron to find.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn macos_fskit_host_bundle_is_not_taken_for_electron() {
+            let applications = TempDir::new().unwrap();
+            create_executable(
+                &applications.path().join("AgentHarbor.app/Contents/MacOS/AgentHarbor"),
+            );
+
+            let candidates = [macos_installed_electron_binary(applications.path())];
+            match find_electron_binary_in(&candidates) {
+                Err(NodejsInterpreterError::NotFound { message }) => assert!(
+                    message.contains("Agent Harbor.app/Contents/MacOS/Agent Harbor"),
+                    "the error should name the path searched: {message}"
+                ),
+                other => panic!("expected NotFound, got {other:?}"),
+            }
+        }
+
+        /// The system Applications dir is searched first, the user's second.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn macos_user_applications_dir_is_searched_after_the_system_one() {
+            let system = TempDir::new().unwrap();
+            let user = TempDir::new().unwrap();
+            let user_binary = user.path().join("Agent Harbor.app/Contents/MacOS/Agent Harbor");
+            create_executable(&user_binary);
+            let candidates = [
+                macos_installed_electron_binary(system.path()),
+                macos_installed_electron_binary(user.path()),
+            ];
+            assert_eq!(find_electron_binary_in(&candidates).unwrap(), user_binary);
+
+            let system_binary = system.path().join("Agent Harbor.app/Contents/MacOS/Agent Harbor");
+            create_executable(&system_binary);
+            assert_eq!(find_electron_binary_in(&candidates).unwrap(), system_binary);
+        }
+
+        /// A bundle whose executable lost its executable bits is skipped.
+        #[cfg(unix)]
+        #[test]
+        #[serial_test::parallel(env)]
+        fn macos_bundle_without_an_executable_binary_is_skipped() {
+            use std::os::unix::fs::PermissionsExt;
+            let applications = TempDir::new().unwrap();
+            let binary = applications.path().join("Agent Harbor.app/Contents/MacOS/Agent Harbor");
+            create_executable(&binary);
+            fs::set_permissions(&binary, fs::Permissions::from_mode(0o644)).unwrap();
+
+            let candidates = [macos_installed_electron_binary(applications.path())];
+            assert!(find_electron_binary_in(&candidates).is_err());
+        }
+
+        /// Per-machine (Program Files) and per-user (`%LOCALAPPDATA%\Programs`)
+        /// installs share one layout under their programs dir.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn windows_install_is_found_in_a_programs_dir() {
+            let program_files = TempDir::new().unwrap();
+            let user_programs = TempDir::new().unwrap();
+            let binary = user_programs.path().join("Agent Harbor").join("Agent Harbor.exe");
+            create_executable(&binary);
+
+            let candidates = [
+                windows_installed_electron_binary(program_files.path()),
+                windows_installed_electron_binary(user_programs.path()),
+            ];
+            assert_eq!(find_electron_binary_in(&candidates).unwrap(), binary);
+        }
+
+        /// The old `AgentHarbor\AgentHarbor.exe` layout is not what the
+        /// installers produce.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn windows_old_install_layout_is_not_found() {
+            let program_files = TempDir::new().unwrap();
+            create_executable(&program_files.path().join("AgentHarbor").join("AgentHarbor.exe"));
+
+            let candidates = [windows_installed_electron_binary(program_files.path())];
+            assert!(find_electron_binary_in(&candidates).is_err());
+        }
     }
 
     /// Test Auto mode fallback chain.
@@ -1202,9 +1475,9 @@ mod tests {
     fn test_explicit_electron_path_mode() {
         let temp_dir = TempDir::new().unwrap();
         // Create a path that looks like Electron
-        let electron_dir = temp_dir.path().join("AgentHarbor.app/Contents/MacOS");
+        let electron_dir = temp_dir.path().join("Agent Harbor.app/Contents/MacOS");
         fs::create_dir_all(&electron_dir).unwrap();
-        let test_electron = electron_dir.join("AgentHarbor");
+        let test_electron = electron_dir.join("Agent Harbor");
 
         // Create executable file
         File::create(&test_electron).unwrap();

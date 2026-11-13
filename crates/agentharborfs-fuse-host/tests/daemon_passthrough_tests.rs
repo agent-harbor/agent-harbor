@@ -253,7 +253,7 @@ mod fuse_tests {
 
         fn stop(&mut self, log: &mut TestLog) -> TestResult {
             self.client
-                .unmount_agentharborfs_fuse()
+                .unmount_agentharborfs_fuse(b"")
                 .map_err(|error| format!("unmount isolated daemon FUSE filesystem: {error}"))?;
             wait_until(SHUTDOWN_TIMEOUT, "test-owned FUSE host exit", || {
                 let Some(group) = self.fuse_group else {
@@ -288,7 +288,7 @@ mod fuse_tests {
             }
             // These paths and process groups were created by this harness.
             // Never use a global daemonctl lookup, `pkill`, or a shared mount.
-            let _ = self.client.unmount_agentharborfs_fuse();
+            let _ = self.client.unmount_agentharborfs_fuse(b"");
             if let Some(group) = self.fuse_group {
                 let _ = send_group_signal(group, libc::SIGKILL);
             }

@@ -9366,7 +9366,6 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         args.agent_software.as_deref(),
         &crate::activity_tree::TreeFeed::None,
         state_feed.is_some(),
-        true,
     );
     // The session's activity record, shared by the hook task and the codex settle task (LU-M5).
     let activity = std::sync::Arc::new(std::sync::Mutex::new(
@@ -9453,20 +9452,15 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                     Some(ah_recorder::ipc::IpcCommand::Snapshot { response_tx, .. }) => {
                         let _ = response_tx.send(ah_recorder::ipc::Response::error("Snapshot requests use the passthrough snapshot channel".into()));
                     }
-                    Some(ah_recorder::ipc::IpcCommand::SubAgent { started, tool_use_id, response_tx }) => {
-                        // A sub-agent of the launch started or stopped (LU-M5): the tracker
-                        // holds it open until its stop, so a checkpoint waits for it.
-                        // With the state feed the transcript ledger keeps the
-                        // sub-agents, by agent id (T1); the hooks' copy, by
-                        // call id, would count each one twice.
-                        if hook_state_feed.is_none() {
-                            let signal = if started {
-                                ah_agent_activity::Signal::SubAgentStarted { id: tool_use_id }
-                            } else {
-                                ah_agent_activity::Signal::SubAgentFinished { id: tool_use_id }
-                            };
-                            apply_activity_and_forward(&activity, signal, true, &hook_feed, hook_events.as_ref()).await;
-                        }
+                    Some(ah_recorder::ipc::IpcCommand::SubAgent { response_tx, .. }) => {
+                        // A sub-agent of the launch started or stopped. The
+                        // transcript ledger keeps the sub-agents, by agent id
+                        // (T1); the hooks' copy, by call id, would count each
+                        // one twice, and without the ledger it does not stand
+                        // in for it: the class is then unobservable, and a
+                        // signal would make it known (operator decision,
+                        // 2026-11-12; Session-Activity-States.md § Where the
+                        // state is computed and how it travels).
                         let _ = response_tx.send(ah_recorder::ipc::Response::success(0, 0, ah_recorder::now_ns()));
                     }
                     Some(ah_recorder::ipc::IpcCommand::TuiInjection { response_tx, .. }) => {
@@ -12479,8 +12473,6 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         args.agent_software.as_deref(),
         &tree_feed,
         state_feed.is_some(),
-        // The native recorder refuses the sub-agent hooks (`IpcCommand::SubAgent`).
-        false,
     );
     let (tree_tx, mut tree_rx) = mpsc::unbounded_channel::<Vec<ah_agent_activity::Signal>>();
     #[cfg(target_os = "linux")]
