@@ -81,7 +81,7 @@ Concretely, the CLI spawns the same Electron binary that powers `ah ask`. The El
 
 - Open a Playwright `BrowserContext` against the profile's `<profile>/browsers/chromium` directory using `session.fromPath(...)`-backed `BrowserWindow`s (see [README › Electron Profile Model](README.md#electron-profile-model)).
 - Inject the `browser` global into a sandboxed script context, evaluate the user's TypeScript/JavaScript code, and stream artifacts back over the RPC channel.
-- Close the context and exit when the script returns or throws.
+- Keep the page open between scripts for a durable instance, or close the context and exit when the script returns or throws for a per-command one ([Instance Lifecycle](#the-durable-host-and-its-page)).
 
 ### Instance Lifecycle
 
@@ -103,6 +103,31 @@ Compared to `ah desktop` sessions, browser instances are cheap to recreate and m
 
 The remainder of this section describes only the browser-specific surface; see the shared spec for everything else (resolution order, `attach` semantics, `--start-shell`, etc.).
 
+#### The durable host and its page
+
+An instance created **explicitly** — `ah browser instance new`, or `--new` on a per-page command — is served by a durable host: the hidden `ah browser internal-host --durable` process launches the Electron automation host, opens **one page** (`sessionOpen` with `keepOpen: true`, so the page is not closed on the session timeout), and keeps both for the instance's lifetime. `instance new` returns only once that page is open, so the next command, or the person in front of a `--headed` window, finds it there.
+
+- **Commands act on the instance's page.** `run-script`, `screenshot`, `dom`, `eval` and `network` targeting the instance (by `--instance`, `AH_BROWSER_INSTANCE`, `attach`, or default resolution) send their script to the host, which runs it with `sessionEvalScript` on the page it keeps. Navigation, cookies, form state and anything a person did in the window carry over from one command to the next. `--url` is optional for the convenience commands: given, the command navigates first, as before; omitted, it acts on the current page without navigating. Without `--url` a command needs a durable instance; otherwise it fails before starting anything and says to pass `--url` or create one.
+- **Visibility is decided at spawn.** `--headed` shows the window on the operator's desktop (on Linux, on the display the host was started with). A per-page command that passes `--headed` for an instance created without it fails. The viewport is fixed at creation too (`instance new --viewport-size WxH`); a different `--viewport-size` on a later command is ignored with a warning.
+- **Transport.** The host listens on a loopback TCP port and publishes the port and a random 256-bit token in `<runtime-dir>/agent-harbor/browser-entities/<id>.host` (owner-only, mode 0600) next to the registration, whose `rpc_endpoint` is `ah-browser-host://<profile-root>?headed=<bool>`. One JSON line each way per command; commands are served one at a time, in arrival order. A command that cannot reach the host fails; it never starts a second Electron on the profile, which could not see the instance's page.
+- **Site modes.** The host opens the page with the profile's site modes and refuses a command whose reading of the profile's modes differs (`PROFILE_NOT_READY`): changed modes apply to a new instance, never silently to an old one.
+- **A window the person closed** is reopened (blank) on the next command, which gets a warning saying so.
+- **Teardown.** `instance kill` (SIGTERM to the host), idle reaping, and removal of the registration make the host shut Electron down and delete its state file; a host that dies abruptly takes Electron with it, because the automation host exits when its stdin closes. If Electron exits, the host removes the registration and exits.
+- **Older Electron hosts.** A host that does not confirm `keepOpen` (`keep_open: true` in the `sessionOpen` result) predates durable instances; `instance new` warns, and the instance falls back to the per-command behaviour below.
+
+Implicit auto-creation (the last step of default resolution, when a command names no instance) still creates a keepalive-only instance, as does `doctor --new` and the test script backends (`AH_BROWSER_SCRIPT_BACKEND=local|playwright`): each command then starts its own Electron, navigates to `--url` (required there), and shuts it down, so a one-off command does not leave a browser running. Only the profile's cookies persist between such commands. `instance info`/`list` report which kind an instance is (`mode`: `durable` or `per-command`, and `headed`).
+
+The motivating case is a sign-in handoff. The person signs in to a site in a visible window, including password and second factor; an agent then fills a form on the same page:
+
+```bash
+ah browser instance new --profile acme-dev --name enroll --headed --idle-timeout 0
+ah browser eval --instance enroll --url https://developer.example.com/enroll --js 'document.title'
+# … the person signs in in the window …
+ah browser eval --instance enroll --js 'location.href'          # the page the person left
+ah browser run-script --instance enroll ./fill-form.js            # acts on that page
+ah browser instance kill enroll
+```
+
 ### Subcommands
 
 `ah browser` exposes a small command surface around the instance lifecycle described above. Six **per-page commands** drive an instance: a diagnostic command (`doctor`), an open-ended scripting command (`run-script`), and four convenience wrappers (`screenshot`, `dom`, `eval`, `network`) that are syntactic sugar over `run-script` with a pre-packaged script. One **`instance` sub-group** manages instance lifetime explicitly.
@@ -114,26 +139,26 @@ ah browser run-script   [SCRIPT_PATH] [--profile NAME] [--service SVC]
                         [--output-dir DIR] [--headed] [--timeout SECS]
                         [--json]
 ah browser screenshot   [--profile NAME] [--instance ID|NAME] [--new]
-                        --url URL --output FILE
+                        [--url URL] --output FILE
                         [--service SVC] [--headed] [--full-page]
                         [--wait-for SELECTOR] [--timeout SECS]
 ah browser dom          [--profile NAME] [--instance ID|NAME] [--new]
-                        --url URL
-                        [--service SVC] [--accessibility | --html]
+                        [--url URL]
+                        [--service SVC] [--headed] [--accessibility | --html]
                         [--selector SELECTOR] [--wait-for SELECTOR]
                         [--timeout SECS] [--output FILE]
 ah browser eval         [--profile NAME] [--instance ID|NAME] [--new]
-                        --url URL --js EXPR
-                        [--service SVC] [--wait-for SELECTOR]
+                        [--url URL] --js EXPR
+                        [--service SVC] [--headed] [--wait-for SELECTOR]
                         [--timeout SECS] [--json]
 ah browser network      [--profile NAME] [--instance ID|NAME] [--new]
-                        --url URL
-                        [--service SVC] [--filter REGEX] [--include-body]
+                        [--url URL]
+                        [--service SVC] [--headed] [--filter REGEX] [--include-body]
                         [--duration SECS] [--timeout SECS]
                         [--output FILE]
 
 ah browser instance new      --profile NAME [--name NAME] [--idle-timeout SECS]
-                             [--start-shell] [--headed] [--json]
+                             [--start-shell] [--headed] [--viewport-size WxH] [--json]
 ah browser instance list     [--profile NAME] [--json]
 ah browser instance info     <ID|NAME> [--json]
 ah browser instance attach   <ID|NAME>
@@ -195,9 +220,11 @@ Script execution follows the same lifecycle as [`ah desktop run-script`](../Comp
 
 The script does **not** run in the user's Node.js — it runs inside the Electron host, sharing the renderer's event loop with the page itself. Long-running synchronous code in the user script blocks the page, so scripts must `await`.
 
+`--url` on the convenience commands below is optional when the command targets a durable instance ([The durable host and its page](#the-durable-host-and-its-page)): omitted, the command acts on the instance's current page.
+
 #### `ah browser screenshot`
 
-Navigates the profile to `--url`, optionally waits for `--wait-for`, takes a PNG screenshot, and writes it to `--output`. With `--full-page`, captures the entire scroll-extent rather than just the viewport.
+Navigates the profile to `--url` (or stays on a durable instance's current page), optionally waits for `--wait-for`, takes a PNG screenshot, and writes it to `--output`. With `--full-page`, captures the entire scroll-extent rather than just the viewport.
 
 #### `ah browser dom`
 
@@ -208,7 +235,7 @@ Dumps the DOM of `--url`. The two output flavors are mutually exclusive:
 
 #### `ah browser eval`
 
-Runs a single JavaScript expression in the page context and prints the result. The expression must be either an arbitrary expression or an `async () => ...` arrow function — the CLI auto-wraps a bare expression in `(async () => (<expr>))()`. With `--json`, the result is JSON-stringified (and the CLI errors if it is not JSON-serializable); without `--json`, the result is `String(value)` for primitives and a compact JSON form for objects.
+Runs a single JavaScript expression in the page context and prints the result. The expression must be either an arbitrary expression or an `async () => ...` arrow function — the CLI auto-wraps a bare expression in `(async () => (<expr>))()`. A returned promise or any other thenable is awaited in the page's own realm, so pages whose `Promise` is replaced (Zone.js on Angular sites) return the settled value, never the promise object. With `--json`, the result is JSON-stringified (and the CLI errors if it is not JSON-serializable); without `--json`, the CLI prints the value once: a string as is, anything else as JSON.
 
 ```bash
 ah browser eval --profile claude --service claude \
@@ -225,8 +252,8 @@ Navigates to `--url` and records HTTP traffic for `--duration` seconds (default 
 
 Explicit lifetime management for browser instances. The semantics of `new`, `list`, `info`, `attach`, `shell`, and `kill` — including stdout contracts, env-var integration, the `--start-shell` flow, and stale-entry reaping — are inherited verbatim from [Automation-Session-Lifecycle § Lifecycle subcommands](../Automation-Session-Lifecycle.md#vocabulary-across-commands). The browser-specific bits are:
 
-- `instance new` requires `--profile <NAME>` (the instance is profile-bound for its lifetime). `--headed` toggles the Electron window visibility at spawn time and cannot be changed later.
-- `instance info` adds browser-specific fields to the JSON record: `current_url`, `loaded_state`, and `cookies_count`. The base record format is defined in the shared spec.
+- `instance new` requires `--profile <NAME>` (the instance is profile-bound for its lifetime). It starts the durable host and returns once the page is open. `--headed` toggles the Electron window visibility at spawn time and cannot be changed later.
+- `instance info` adds browser-specific fields to the JSON record: `current_url` (asked of a durable instance's page; `about:blank` otherwise), `loaded_state` (`page-open` for a durable instance, `lifecycle-ready` otherwise), `cookies_count`, `mode` (`durable` or `per-command`) and `headed`. The base record format is defined in the shared spec.
 - `instance kill` is symmetric with `rm -f`: already-reaped IDs return exit 0 with a warning. `--all` is required to kill everything at once.
 
 Examples:
@@ -266,10 +293,16 @@ declare const browser: {
   /** Accessibility snapshot or rendered HTML, scoped to the current page or a selector. */
   dom(opts?: DomOptions): Promise<AccessibilityNode | string>;
 
-  /** PNG screenshot. The returned `path` is relative to `--output-dir`. */
+  /**
+   * PNG screenshot. The returned `path` is relative to `--output-dir`; a
+   * `name` without an extension gets `.png`.
+   */
   screenshot(name: string, opts?: ScreenshotOptions): Promise<{ path: string }>;
 
-  /** Evaluate in the page context. Identical to `page.evaluate()`. */
+  /**
+   * Evaluate in the page context, like `page.evaluate()`. A thenable result is
+   * awaited in the page's realm (Zone.js `ZoneAwarePromise` included).
+   */
   evaluate<T = unknown>(
     jsExprOrFn: string | ((...args: unknown[]) => T),
     ...args: unknown[]
@@ -288,6 +321,21 @@ declare const browser: {
   /** Convenience helpers. */
   click(selector: string, opts?: { timeout?: number }): Promise<void>;
   type(selector: string, text: string, opts?: { delay?: number; timeout?: number }): Promise<void>;
+  /**
+   * Select the options of a `<select>` whose value (or, failing that, trimmed
+   * label) is given, then fire `input` and `change`. Resolves to the selected
+   * values. Rejects with `SELECTOR_NOT_FOUND`, changing nothing, when no
+   * `<select>` matches or a wanted value matches no option.
+   */
+  selectOption(selector: string, values: string | string[]): Promise<string[]>;
+  /**
+   * Attach local files to an `<input type=file>`, as a person choosing them
+   * would (`input.files` replaced, `input` and `change` fired). Paths must be
+   * absolute (the host's working directory is not the caller's) and name
+   * regular files; at most 50 MiB per call. Rejects with `SELECTOR_NOT_FOUND`
+   * when no file input matches and `EVAL_ERROR` for a bad path or size.
+   */
+  setInputFiles(selector: string, paths: string | string[]): Promise<void>;
   waitFor(
     selector: string,
     opts?: { timeout?: number; state?: 'attached' | 'visible' | 'hidden' },
@@ -302,7 +350,11 @@ declare const browser: {
   /** Profile metadata (read from `metadata.json`). */
   readonly profile: { name: string; root: string };
 
-  /** Best-effort explicit teardown. The host always tears down on script return. */
+  /**
+   * Best-effort explicit teardown; a no-op. A per-command host tears down when
+   * the script returns; a durable instance's page stays open for the next
+   * command.
+   */
   dispose(): Promise<void>;
 };
 ```

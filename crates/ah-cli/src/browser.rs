@@ -275,9 +275,15 @@ pub struct NewInstanceArgs {
     #[arg(long)]
     pub start_shell: bool,
 
-    /// Request a headed browser window when the Electron host is wired in
+    /// Show the instance's browser window on the desktop (for example so a
+    /// person can sign in before an agent drives the page). Decided here:
+    /// an instance cannot be switched between hidden and shown later.
     #[arg(long)]
     pub headed: bool,
+
+    /// Browser viewport size as WIDTHxHEIGHT for the instance's page
+    #[arg(long, value_name = "WxH")]
+    pub viewport_size: Option<BrowserViewport>,
 
     /// Emit JSON instead of the bare instance ID
     #[arg(long)]
@@ -426,9 +432,10 @@ pub struct ScreenshotArgs {
     #[arg(long)]
     pub service: Option<String>,
 
-    /// URL to capture
+    /// URL to capture. Optional with a durable instance: omitted, the command
+    /// acts on the instance's current page without navigating.
     #[arg(long)]
-    pub url: String,
+    pub url: Option<String>,
 
     /// Output PNG file
     #[arg(long)]
@@ -477,13 +484,18 @@ pub struct DomArgs {
     #[arg(long)]
     pub service: Option<String>,
 
-    /// URL to inspect
+    /// URL to inspect. Optional with a durable instance: omitted, the command
+    /// acts on the instance's current page without navigating.
     #[arg(long)]
-    pub url: String,
+    pub url: Option<String>,
 
     /// Return an accessibility snapshot
     #[arg(long)]
     pub accessibility: bool,
+
+    /// Show the browser window when this command creates the instance
+    #[arg(long)]
+    pub headed: bool,
 
     /// Return rendered HTML
     #[arg(long)]
@@ -532,13 +544,18 @@ pub struct EvalArgs {
     #[arg(long)]
     pub service: Option<String>,
 
-    /// URL to evaluate against
+    /// URL to evaluate against. Optional with a durable instance: omitted, the command
+    /// acts on the instance's current page without navigating.
     #[arg(long)]
-    pub url: String,
+    pub url: Option<String>,
 
     /// JavaScript expression or async arrow function
     #[arg(long)]
     pub js: String,
+
+    /// Show the browser window when this command creates the instance
+    #[arg(long)]
+    pub headed: bool,
 
     /// Wait for a CSS selector, or text=<literal>, before evaluating
     #[arg(long)]
@@ -575,13 +592,18 @@ pub struct NetworkArgs {
     #[arg(long)]
     pub service: Option<String>,
 
-    /// URL to navigate to
+    /// URL to navigate to. Optional with a durable instance: omitted, the command
+    /// acts on the instance's current page without navigating.
     #[arg(long)]
-    pub url: String,
+    pub url: Option<String>,
 
     /// Regex used to filter captured request URLs
     #[arg(long)]
     pub filter: Option<String>,
+
+    /// Show the browser window when this command creates the instance
+    #[arg(long)]
+    pub headed: bool,
 
     /// Browser viewport size as WIDTHxHEIGHT, for example 390x844
     #[arg(long, value_name = "WxH")]
@@ -618,6 +640,19 @@ pub struct HostArgs {
 
     #[arg(long, default_value_t = DEFAULT_IDLE_TIMEOUT_SECS)]
     pub idle_timeout: u64,
+
+    /// Run the Electron automation host and keep the instance's page open
+    /// (see `browser_host`); without it the host is a keepalive only.
+    #[arg(long)]
+    pub durable: bool,
+
+    /// Show the durable instance's window.
+    #[arg(long)]
+    pub headed: bool,
+
+    /// The durable instance's viewport.
+    #[arg(long, value_name = "WxH")]
+    pub viewport_size: Option<BrowserViewport>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -684,6 +719,8 @@ impl NewInstanceArgs {
             name: self.name,
             idle_timeout: Duration::from_secs(validate_idle_timeout(self.idle_timeout)?),
             headed: self.headed,
+            durable: true,
+            viewport: self.viewport_size.unwrap_or_default(),
         })
         .await?;
 
@@ -751,17 +788,27 @@ impl InfoInstanceArgs {
             }
         };
 
+        let view = instance_view(&entity);
+        let current_url = view.endpoint.as_ref().and_then(durable_current_url);
+        let json = entity_json_with_url(&entity, current_url.as_deref());
         if self.json {
-            println!("{}", serde_json::to_string_pretty(&entity_json(&entity))?);
+            println!("{}", serde_json::to_string_pretty(&json)?);
         } else {
             println!("ID:        {}", entity.id);
             println!("Name:      {}", entity.name.as_deref().unwrap_or("-"));
             println!("Profile:   {}", entity.profile);
             println!("PID:       {}", entity.pid);
             println!("Idle:      {}s", entity.idle_timeout_seconds);
-            println!("URL:       about:blank");
-            println!("State:     lifecycle-ready");
-            println!("Cookies:   0");
+            println!("Mode:      {}", view.mode);
+            println!("Headed:    {}", if view.headed { "yes" } else { "no" });
+            println!(
+                "URL:       {}",
+                json["current_url"].as_str().unwrap_or("about:blank")
+            );
+            println!(
+                "State:     {}",
+                json["loaded_state"].as_str().unwrap_or("-")
+            );
         }
 
         Ok(())
@@ -860,11 +907,15 @@ impl DoctorArgs {
         let instance = if self.new {
             let profile = self.profile.clone().unwrap_or_else(|| "default".to_string());
             Some(
+                // Doctor's canary starts its own Electron on the profile, so
+                // its instance must not hold one open.
                 create_instance(CreateInstanceOptions {
                     profile,
                     name: None,
                     idle_timeout: Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
                     headed: false,
+                    durable: false,
+                    viewport: BrowserViewport::default(),
                 })
                 .await?,
             )
@@ -966,11 +1017,12 @@ impl RunScriptArgs {
             new_instance: self.new,
             headed: self.headed,
             timeout,
-            viewport: self.viewport_size.unwrap_or_default(),
+            viewport: self.viewport_size,
+            acts_on_current_page: false,
         })
         .await?;
 
-        let execution = execute_browser_script(&run, &script, BrowserScriptOptions::default())
+        let execution = execute_browser_script(&mut run, &script, BrowserScriptOptions::default())
             .await
             .unwrap_or_else(BrowserScriptExecution::from_error);
         let artifacts = materialize_artifacts(&execution.artifacts, &output_dir)?;
@@ -1203,7 +1255,7 @@ impl ScreenshotArgs {
         let output_dir = output_parent_dir(&self.output)?;
         let artifact_name = output_file_name(&self.output)?;
         let script = screenshot_command_script(
-            &self.url,
+            self.url.as_deref(),
             timeout,
             self.wait_for.as_deref(),
             &artifact_name,
@@ -1217,10 +1269,11 @@ impl ScreenshotArgs {
             new_instance: self.new,
             headed: self.headed,
             timeout,
-            viewport: self.viewport_size.unwrap_or_default(),
+            viewport: self.viewport_size,
+            acts_on_current_page: self.url.is_none(),
         })
         .await?;
-        let execution = execute_browser_script(&run, &script, BrowserScriptOptions::default())
+        let execution = execute_browser_script(&mut run, &script, BrowserScriptOptions::default())
             .await
             .unwrap_or_else(BrowserScriptExecution::from_error);
         let artifacts = materialize_artifacts(&execution.artifacts, &output_dir)?;
@@ -1271,7 +1324,7 @@ impl DomArgs {
         let selector = option_js_string(self.selector.as_deref())?;
         let script = format!(
             r#"
-await browser.goto({url}, {{ waitUntil: "domcontentloaded", timeout: {timeout_ms} }});
+{goto}
 {wait}
 const value = await browser.dom({{ html: {html}, accessibility: {accessibility}, selector: {selector} }});
 return {{
@@ -1280,8 +1333,7 @@ return {{
   bytes: Buffer.byteLength(typeof value === "string" ? value : JSON.stringify(value), "utf8")
 }};
 "#,
-            url = js_string(&self.url)?,
-            timeout_ms = timeout.as_millis(),
+            goto = goto_line(self.url.as_deref(), timeout)?,
             wait = wait,
             html = self.html,
             accessibility = !self.html,
@@ -1294,12 +1346,13 @@ return {{
             service: self.service,
             instance: self.instance,
             new_instance: self.new,
-            headed: false,
+            headed: self.headed,
             timeout,
-            viewport: self.viewport_size.unwrap_or_default(),
+            viewport: self.viewport_size,
+            acts_on_current_page: self.url.is_none(),
         })
         .await?;
-        let execution = execute_browser_script(&run, &script, BrowserScriptOptions::default())
+        let execution = execute_browser_script(&mut run, &script, BrowserScriptOptions::default())
             .await
             .unwrap_or_else(BrowserScriptExecution::from_error);
         let mut payload = execution.result.clone().unwrap_or(Value::Null);
@@ -1330,13 +1383,12 @@ impl EvalArgs {
         let js = eval_expression_script(&self.js)?;
         let script = format!(
             r#"
-await browser.goto({url}, {{ waitUntil: "domcontentloaded", timeout: {timeout_ms} }});
+{goto}
 {wait}
 const value = await browser.evaluate({js});
 return {{ value, kind: "json" }};
 "#,
-            url = js_string(&self.url)?,
-            timeout_ms = timeout.as_millis(),
+            goto = goto_line(self.url.as_deref(), timeout)?,
             wait = wait,
             js = js,
         );
@@ -1346,12 +1398,13 @@ return {{ value, kind: "json" }};
             service: self.service,
             instance: self.instance,
             new_instance: self.new,
-            headed: false,
+            headed: self.headed,
             timeout,
-            viewport: self.viewport_size.unwrap_or_default(),
+            viewport: self.viewport_size,
+            acts_on_current_page: self.url.is_none(),
         })
         .await?;
-        let execution = execute_browser_script(&run, &script, BrowserScriptOptions::default())
+        let execution = execute_browser_script(&mut run, &script, BrowserScriptOptions::default())
             .await
             .unwrap_or_else(BrowserScriptExecution::from_error);
         let payload = execution.result.clone().unwrap_or(Value::Null);
@@ -1379,7 +1432,7 @@ impl NetworkArgs {
         let script = format!(
             r#"
 browser.clearNetwork();
-await browser.goto({url}, {{ waitUntil: "domcontentloaded", timeout: {timeout_ms} }});
+{goto}
 if ({duration_ms} > 0) {{
   await new Promise(resolve => setTimeout(resolve, {duration_ms}));
 }}
@@ -1387,8 +1440,7 @@ const matcher = {filter} === null ? null : new RegExp({filter});
 const entries = (await browser.network()).filter(entry => !matcher || matcher.test(entry.url));
 return {{ entries, duration_ms: {duration_ms}, truncated: false }};
 "#,
-            url = js_string(&self.url)?,
-            timeout_ms = timeout.as_millis(),
+            goto = goto_line(self.url.as_deref(), timeout)?,
             duration_ms = self.duration * 1000,
             filter = filter,
         );
@@ -1398,13 +1450,14 @@ return {{ entries, duration_ms: {duration_ms}, truncated: false }};
             service: self.service,
             instance: self.instance,
             new_instance: self.new,
-            headed: false,
+            headed: self.headed,
             timeout,
-            viewport: self.viewport_size.unwrap_or_default(),
+            viewport: self.viewport_size,
+            acts_on_current_page: self.url.is_none(),
         })
         .await?;
         let execution = execute_browser_script(
-            &run,
+            &mut run,
             &script,
             BrowserScriptOptions {
                 include_body: self.include_body,
@@ -1435,6 +1488,12 @@ impl HostArgs {
         let lock_path = self.profile_root.join(PROFILE_LOCK_FILE);
         wait_for_registration(&registry, &self.id, browser_registration_timeout()?).await?;
 
+        if self.durable {
+            let result = self.run_durable().await;
+            remove_lock_if_matches(&lock_path, &self.id);
+            return result;
+        }
+
         loop {
             sleep(Duration::from_millis(250)).await;
             let entity = match registry.get(&self.id)? {
@@ -1460,6 +1519,50 @@ impl HostArgs {
     }
 }
 
+impl HostArgs {
+    /// Serve the instance from a durable Electron host until it is killed,
+    /// reaped or Electron exits (`browser_host`).
+    async fn run_durable(&self) -> Result<()> {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        // `instance kill` sends SIGTERM: stop serving and shut Electron down
+        // instead of dying with it still open. (A host killed outright still
+        // takes Electron with it: the automation host exits when its stdin
+        // closes.)
+        let stop = Arc::new(AtomicBool::new(false));
+        #[cfg(unix)]
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            signal_hook::flag::register(signal, Arc::clone(&stop))
+                .context("installing the browser host's signal handlers")?;
+        }
+        let site_policy = match agent_browser_profiles::load_profile(&self.profile_root)
+            .with_context(|| format!("loading browser profile {}", self.profile_root.display()))
+            .and_then(|profile| profile_site_policy(&profile))
+        {
+            Ok(policy) => policy,
+            Err(err) => {
+                // `instance new` is waiting for the host's state: tell it why.
+                crate::browser_host::publish_failure(&self.id, &err);
+                return Err(err);
+            }
+        };
+        let viewport = self.viewport_size.unwrap_or_default();
+        let config = crate::browser_host::DurableHostConfig {
+            id: self.id.clone(),
+            profile_root: self.profile_root.clone(),
+            headed: self.headed,
+            width: viewport.width,
+            height: viewport.height,
+            idle_timeout: Duration::from_secs(self.idle_timeout),
+            site_modes: (!site_policy.is_unrestricted()).then(|| site_policy.to_wire_json()),
+        };
+        tokio::task::spawn_blocking(move || crate::browser_host::run_durable_host(config, stop))
+            .await
+            .context("browser host task panicked")?
+    }
+}
+
 struct CommandRunOptions {
     command: &'static str,
     profile: Option<String>,
@@ -1468,7 +1571,11 @@ struct CommandRunOptions {
     new_instance: bool,
     headed: bool,
     timeout: Duration,
-    viewport: BrowserViewport,
+    /// `None`: the command did not pass `--viewport-size`.
+    viewport: Option<BrowserViewport>,
+    /// The command has no `--url`: it acts on the current page, which only a
+    /// durable instance has.
+    acts_on_current_page: bool,
 }
 
 struct BrowserCommandRun {
@@ -1479,8 +1586,15 @@ struct BrowserCommandRun {
     service: Option<String>,
     instance: Entity,
     instance_created: bool,
+    /// The instance's durable host, when one serves it: commands run on its
+    /// open page instead of starting their own Electron.
+    host: Option<crate::browser_host::HostEndpoint>,
+    /// Show the window of a per-command Electron (the instance was created
+    /// headed, or this command asked for it).
+    headed: bool,
     timeout: Duration,
     viewport: BrowserViewport,
+    warnings: Vec<String>,
     started_at: chrono::DateTime<Utc>,
     started_instant: Instant,
 }
@@ -1501,6 +1615,8 @@ struct ElectronBrowserScriptRequest {
     script: String,
     timeout: Duration,
     viewport: BrowserViewport,
+    /// Show the window (`--headed`) instead of rendering offscreen.
+    headed: bool,
     options: BrowserScriptOptions,
 }
 
@@ -1562,12 +1678,15 @@ impl BrowserCommandRun {
         let registry = Registry::open(EntityKind::Browser)?;
         let profile_seed =
             resolve_profile_seed(options.profile.as_deref(), options.service.as_deref())?;
+        let viewport = options.viewport.unwrap_or_default();
         let (instance, instance_created) = if options.new_instance {
             let entity = create_instance(CreateInstanceOptions {
                 profile: profile_seed.clone(),
                 name: None,
                 idle_timeout: Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
                 headed: options.headed,
+                durable: true,
+                viewport,
             })
             .await?;
             eprintln!("Created browser instance: {}", entity.id);
@@ -1580,17 +1699,73 @@ impl BrowserCommandRun {
             )? {
                 Some(entity) => (entity, false),
                 None => {
+                    if options.acts_on_current_page {
+                        bail!(no_current_page_message(None));
+                    }
+                    // Implicit auto-creation keeps the per-command Electron:
+                    // a one-off command should not leave a browser running.
                     let entity = create_instance(CreateInstanceOptions {
                         profile: profile_seed.clone(),
                         name: None,
                         idle_timeout: Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
                         headed: options.headed,
+                        durable: false,
+                        viewport,
                     })
                     .await?;
                     (entity, true)
                 }
             }
         };
+
+        let (durable, instance_headed) =
+            crate::browser_host::endpoint_mode(instance.rpc_endpoint.as_deref());
+        if options.headed && !instance_created && !instance_headed {
+            bail!(
+                "browser instance {} was started without --headed; whether its window is shown \
+                 is decided when it starts. Kill it (`ah browser instance kill {}`) and create it \
+                 again with `ah browser instance new --headed`",
+                display_entity_name(&instance),
+                display_entity_name(&instance)
+            );
+        }
+        let mut warnings = Vec::new();
+        let host = if durable && !script_backend_is_node_runtime() {
+            match crate::browser_host::read_host_state(&instance.id)? {
+                Some(file) => match file.state {
+                    crate::browser_host::HostState::Ready(endpoint) => {
+                        if options.viewport.is_some_and(|requested| {
+                            requested.width != endpoint.width || requested.height != endpoint.height
+                        }) {
+                            warnings.push(format!(
+                                "--viewport-size is ignored: instance {} keeps the {}x{} viewport \
+                                 it was created with",
+                                instance.id, endpoint.width, endpoint.height
+                            ));
+                        }
+                        Some(endpoint)
+                    }
+                    crate::browser_host::HostState::PerCommand { .. } => None,
+                    crate::browser_host::HostState::Failed { message } => {
+                        bail!(
+                            "browser instance {} failed to start: {message}",
+                            instance.id
+                        )
+                    }
+                },
+                None => bail!(
+                    "browser instance {} has no running Electron host; kill it and create a \
+                     new one",
+                    instance.id
+                ),
+            }
+        } else {
+            None
+        };
+
+        if options.acts_on_current_page && host.is_none() && !script_backend_is_node_runtime() {
+            bail!(no_current_page_message(Some(&instance)));
+        }
 
         let _ = registry.touch(&instance.id);
         let profile_dir = agent_browser_profiles::resolve_profile_dir(Some(&instance.profile))
@@ -1605,8 +1780,11 @@ impl BrowserCommandRun {
             service: options.service,
             instance,
             instance_created,
+            host,
+            headed: options.headed || instance_headed,
             timeout: options.timeout,
-            viewport: options.viewport,
+            viewport,
+            warnings,
             started_at: Utc::now(),
             started_instant: Instant::now(),
         })
@@ -1623,6 +1801,13 @@ impl BrowserCommandRun {
     ) -> Result<()> {
         let finished_at = Utc::now();
         let wall_ms = self.started_instant.elapsed().as_millis() as u64;
+        if !json_output {
+            for warning in &self.warnings {
+                eprintln!("Warning: {warning}");
+            }
+        }
+        let mut warnings = warnings;
+        warnings.splice(0..0, self.warnings.drain(..));
         let (status, exit_code) = match error.as_ref().map(|err| err.code.as_str()) {
             None => ("ok", 0),
             Some("TIMEOUT") => ("error", EXIT_TIMEOUT),
@@ -1664,6 +1849,23 @@ impl BrowserCommandRun {
         }
         Ok(())
     }
+}
+
+/// Why a command without `--url` cannot run: only a durable instance keeps a
+/// page between commands.
+fn no_current_page_message(instance: Option<&Entity>) -> String {
+    let target = match instance {
+        Some(entity) => format!(
+            "browser instance {} has no page kept open between commands (it was created \
+             implicitly, or by an older `ah`)",
+            display_entity_name(entity)
+        ),
+        None => "no browser instance with an open page was found".to_string(),
+    };
+    format!(
+        "{target}. Pass --url, or create one with `ah browser instance new --profile NAME` and \
+         target it with --instance"
+    )
 }
 
 impl BrowserScriptExecution {
@@ -1739,11 +1941,14 @@ fn format_duration(duration: Duration) -> String {
 }
 
 async fn execute_browser_script(
-    run: &BrowserCommandRun,
+    run: &mut BrowserCommandRun,
     script: &str,
     options: BrowserScriptOptions,
 ) -> Result<BrowserScriptExecution> {
     let backend = std::env::var("AH_BROWSER_SCRIPT_BACKEND").ok();
+    if let (Some(endpoint), false) = (run.host.clone(), script_backend_is_node_runtime()) {
+        return execute_browser_script_via_host(run, &endpoint, script, options).await;
+    }
     if let Some(label @ ("local" | "playwright")) = backend.as_deref() {
         if !run.site_policy.is_unrestricted() {
             return Ok(site_modes_unenforced_execution(label, &run.profile.name));
@@ -1878,6 +2083,74 @@ fn execute_browser_script_node_runtime(
     })
 }
 
+/// Run the script on a durable instance's open page, through its host
+/// (`browser_host`). The host's warnings (a window it had to reopen) join
+/// the command's.
+async fn execute_browser_script_via_host(
+    run: &mut BrowserCommandRun,
+    endpoint: &crate::browser_host::HostEndpoint,
+    script: &str,
+    options: BrowserScriptOptions,
+) -> Result<BrowserScriptExecution> {
+    let body =
+        crate::browser_host::HostRequestBody::Eval(Box::new(crate::browser_host::EvalRequest {
+            script: script.to_string(),
+            profile: json!({
+                "name": run.profile.name,
+                "root": run.profile.path.display().to_string(),
+            }),
+            options: json!({
+                "timeoutMs": run.timeout.as_millis() as u64,
+                "includeBody": options.include_body,
+                "memoryCapBytes": options.memory_cap_bytes,
+            }),
+            site_modes: (!run.site_policy.is_unrestricted())
+                .then(|| run.site_policy.to_wire_json()),
+            timeout_ms: run.timeout.as_millis() as u64,
+        }));
+    let endpoint = endpoint.clone();
+    let wait = crate::browser_host::eval_wait(run.timeout);
+    let response =
+        tokio::task::spawn_blocking(move || crate::browser_host::call_host(&endpoint, body, wait))
+            .await
+            .context("browser host client task panicked")?
+            .with_context(|| format!("reaching browser instance {}", run.instance.id))?;
+    let Some(response) = response else {
+        return Ok(BrowserScriptExecution::timeout(run.timeout));
+    };
+    run.warnings.extend(response.warnings);
+    if !response.ok {
+        let error = response.error.unwrap_or(crate::browser_host::HostError {
+            code: "INTERNAL".to_string(),
+            message: "the browser instance host returned an error without details".to_string(),
+        });
+        return Ok(BrowserScriptExecution {
+            result: None,
+            artifacts: Vec::new(),
+            events: Vec::new(),
+            error: Some(BrowserScriptError {
+                code: error.code,
+                message: error.message,
+                refusal: None,
+            }),
+        });
+    }
+    execution_from_session_eval_value(response.value.unwrap_or(Value::Null))
+}
+
+/// A `sessionEvalScript` result (`{ result, artifacts, events, error }`) as
+/// an execution.
+fn execution_from_session_eval_value(value: Value) -> Result<BrowserScriptExecution> {
+    Ok(BrowserScriptExecution {
+        result: value.get("result").cloned(),
+        artifacts: serde_json::from_value(
+            value.get("artifacts").cloned().unwrap_or(Value::Array(Vec::new())),
+        )?,
+        events: value.get("events").and_then(Value::as_array).cloned().unwrap_or_default(),
+        error: value.get("error").cloned().map(serde_json::from_value).transpose()?,
+    })
+}
+
 async fn execute_browser_script_electron(
     run: &BrowserCommandRun,
     script: &str,
@@ -1890,6 +2163,7 @@ async fn execute_browser_script_electron(
         script: script.to_string(),
         timeout: run.timeout,
         viewport: run.viewport,
+        headed: run.headed,
         options,
     };
     execute_browser_script_electron_with_timeout(request)
@@ -1988,6 +2262,7 @@ fn execute_browser_script_electron_blocking(
         electron_browser_session_options(
             request.timeout,
             request.viewport,
+            request.headed,
             request.site_modes.as_ref(),
         ),
         json!({
@@ -2011,24 +2286,17 @@ fn execute_browser_script_electron_blocking(
     if let Err(err) = shutdown_result {
         tracing::debug!(error = %err, "Electron shutdown after browser script failed");
     }
-    let value = result?;
-    Ok(BrowserScriptExecution {
-        result: value.get("result").cloned(),
-        artifacts: serde_json::from_value(
-            value.get("artifacts").cloned().unwrap_or(Value::Array(Vec::new())),
-        )?,
-        events: value.get("events").and_then(Value::as_array).cloned().unwrap_or_default(),
-        error: value.get("error").cloned().map(serde_json::from_value).transpose()?,
-    })
+    execution_from_session_eval_value(result?)
 }
 
 fn electron_browser_session_options(
     timeout: Duration,
     viewport: BrowserViewport,
+    headed: bool,
     site_modes: Option<&Value>,
 ) -> Value {
     let mut options = json!({
-        "headless": true,
+        "headless": !headed,
         "startUrl": "about:blank",
         "timeout": timeout.as_millis() as u64,
         "width": viewport.width,
@@ -2236,7 +2504,7 @@ await browser.waitForText({needle}, {{ timeout: {timeout_ms} }});
 }
 
 fn screenshot_command_script(
-    url: &str,
+    url: Option<&str>,
     timeout: Duration,
     wait_for: Option<&str>,
     artifact_name: &str,
@@ -2265,15 +2533,14 @@ await browser.evaluate(async (settleMs) => {{
     let prefer_playwright = wait_for.is_some();
     Ok(format!(
         r#"
-await browser.goto({url}, {{ waitUntil: "domcontentloaded", timeout: {timeout_ms} }});
+{goto}
 {wait}
 {scroll_wait_target}
 {settle}
-const shot = await browser.screenshot({artifact_name}, {{ fullPage: {full_page}, preferPlaywright: {prefer_playwright} }});
+const shot = await browser.screenshot({artifact_name}, {{ fullPage: {full_page}, preferPlaywright: {prefer_playwright}, keepName: true }});
 return {{ path: shot.path, full_page: {full_page} }};
 "#,
-        url = js_string(url)?,
-        timeout_ms = timeout.as_millis(),
+        goto = goto_line(url, timeout)?,
         wait = wait,
         scroll_wait_target = scroll_wait_target,
         settle = settle,
@@ -2281,6 +2548,20 @@ return {{ path: shot.path, full_page: {full_page} }};
         full_page = full_page,
         prefer_playwright = prefer_playwright,
     ))
+}
+
+/// The convenience commands' navigation: `browser.goto(url)`, or nothing
+/// when `--url` was omitted and the command acts on the durable instance's
+/// current page.
+fn goto_line(url: Option<&str>, timeout: Duration) -> Result<String> {
+    Ok(match url {
+        Some(url) => format!(
+            r#"await browser.goto({url}, {{ waitUntil: "domcontentloaded", timeout: {timeout_ms} }});"#,
+            url = js_string(url)?,
+            timeout_ms = timeout.as_millis(),
+        ),
+        None => String::new(),
+    })
 }
 
 fn screenshot_scroll_wait_target(wait_for: Option<&str>, full_page: bool) -> Result<String> {
@@ -2640,8 +2921,19 @@ fn print_human_browser_result(command: &str, envelope: &Value) -> Result<()> {
                 envelope["result"]["path"].as_str().unwrap_or("screenshot written"),
             )?;
         }
-        "dom" | "eval" | "network" => {
-            write_browser_stdout_line(&serde_json::to_string_pretty(&envelope["result"])?)?;
+        // `result` repeats an object payload's fields beside `payload` (for
+        // `--json` consumers); people get the payload once.
+        "eval" => {
+            let value = &envelope["result"]["payload"]["value"];
+            match value.as_str() {
+                Some(text) => write_browser_stdout_line(text)?,
+                None => write_browser_stdout_line(&serde_json::to_string_pretty(value)?)?,
+            }
+        }
+        "dom" | "network" => {
+            write_browser_stdout_line(&serde_json::to_string_pretty(
+                &envelope["result"]["payload"],
+            )?)?;
         }
         _ => write_browser_stdout_line(&serde_json::to_string_pretty(envelope)?)?,
     }
@@ -2666,6 +2958,20 @@ struct CreateInstanceOptions {
     name: Option<String>,
     idle_timeout: Duration,
     headed: bool,
+    /// Start a durable host (Electron kept open with one page) instead of a
+    /// keepalive. Explicit creation (`instance new`, `--new`) asks for it;
+    /// implicit auto-creation and `doctor --new` do not.
+    durable: bool,
+    viewport: BrowserViewport,
+}
+
+/// The test script backends (`AH_BROWSER_SCRIPT_BACKEND=local|playwright`)
+/// run a fresh Node runtime per command and never use an Electron host.
+fn script_backend_is_node_runtime() -> bool {
+    matches!(
+        std::env::var("AH_BROWSER_SCRIPT_BACKEND").as_deref(),
+        Ok("local" | "playwright")
+    )
 }
 
 async fn create_instance(options: CreateInstanceOptions) -> Result<Entity> {
@@ -2689,7 +2995,15 @@ async fn create_instance(options: CreateInstanceOptions) -> Result<Entity> {
     let lock_path = profile.path.join(PROFILE_LOCK_FILE);
     let lock = acquire_profile_lock(&lock_path, &id, &profile.name)?;
 
-    let mut host = spawn_lifecycle_host(&id, &profile.path, options.idle_timeout)?;
+    let durable = options.durable && !script_backend_is_node_runtime();
+    let mut host = spawn_lifecycle_host(&LifecycleHostSpawn {
+        id: &id,
+        profile_root: &profile.path,
+        idle_timeout: options.idle_timeout,
+        durable,
+        headed: options.headed,
+        viewport: options.viewport,
+    })?;
     let host_pid = host.id();
 
     let host_info = match read_process_info(host_pid)? {
@@ -2706,10 +3020,10 @@ async fn create_instance(options: CreateInstanceOptions) -> Result<Entity> {
         pid_start_time: host_info.start_time,
         owner_pid: owner.pid,
         owner_pid_start_time: owner.start_time,
-        rpc_endpoint: Some(format!(
-            "local-lifecycle-host://{}?headed={}",
-            profile.path.display(),
-            options.headed
+        rpc_endpoint: Some(crate::browser_host::endpoint_for(
+            durable,
+            &profile.path,
+            options.headed,
         )),
         idle_timeout: options.idle_timeout,
     })?;
@@ -2717,6 +3031,29 @@ async fn create_instance(options: CreateInstanceOptions) -> Result<Entity> {
     if let Some(status) = host.try_wait().context("checking browser lifecycle host readiness")? {
         let _ = registry.remove(&id);
         bail!("browser lifecycle host exited during registration: {status}");
+    }
+    if durable {
+        // `instance new` returns once the page is open, so the next command
+        // (or the person, for a headed instance) finds it there.
+        let state = crate::browser_host::wait_for_host_state(&id, &mut host);
+        let failure = match state {
+            Ok(crate::browser_host::HostState::Ready(_)) => None,
+            Ok(crate::browser_host::HostState::PerCommand { reason }) => {
+                eprintln!("Warning: {reason}");
+                None
+            }
+            Ok(crate::browser_host::HostState::Failed { message }) => Some(anyhow!(message)),
+            Err(err) => Some(err),
+        };
+        if let Some(err) = failure {
+            let _ = registry.remove(&id);
+            let _ = host.kill();
+            let _ = host.wait();
+            crate::browser_host::remove_host_state(&id);
+            return Err(err.context(format!(
+                "starting the Electron automation host for browser instance {id}"
+            )));
+        }
     }
     std::mem::forget(host);
 
@@ -2875,25 +3212,37 @@ fn acquire_profile_lock(
     }
 }
 
-fn spawn_lifecycle_host(
-    id: &str,
-    profile_root: &Path,
+struct LifecycleHostSpawn<'a> {
+    id: &'a str,
+    profile_root: &'a Path,
     idle_timeout: Duration,
-) -> Result<std::process::Child> {
+    durable: bool,
+    headed: bool,
+    viewport: BrowserViewport,
+}
+
+fn spawn_lifecycle_host(spawn: &LifecycleHostSpawn<'_>) -> Result<std::process::Child> {
     let exe = std::env::current_exe().context("resolving current ah executable")?;
     let mut command = Command::new(exe);
     command
         .arg("browser")
         .arg("internal-host")
         .arg("--id")
-        .arg(id)
+        .arg(spawn.id)
         .arg("--profile-root")
-        .arg(profile_root)
+        .arg(spawn.profile_root)
         .arg("--idle-timeout")
-        .arg(idle_timeout.as_secs().to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .arg(spawn.idle_timeout.as_secs().to_string());
+    if spawn.durable {
+        command.arg("--durable").arg("--viewport-size").arg(format!(
+            "{}x{}",
+            spawn.viewport.width, spawn.viewport.height
+        ));
+        if spawn.headed {
+            command.arg("--headed");
+        }
+    }
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     configure_lifecycle_host_process_group(&mut command);
     // Windows: the three `Stdio::null()` streams and `DETACHED_PROCESS` above
     // only control the host's *own* std handles and console — they do NOT stop
@@ -3051,18 +3400,71 @@ fn resolve_target_instance(
     Ok(registry.resolve_default(std::process::id(), profile)?)
 }
 
+/// What `instance list/info` know about an instance's host.
+struct InstanceView {
+    /// `durable` (a host keeps the page open) or `per-command`.
+    mode: &'static str,
+    headed: bool,
+    endpoint: Option<crate::browser_host::HostEndpoint>,
+}
+
+fn instance_view(entity: &Entity) -> InstanceView {
+    let (durable, headed) = crate::browser_host::endpoint_mode(entity.rpc_endpoint.as_deref());
+    let endpoint = durable
+        .then(|| crate::browser_host::read_host_state(&entity.id).ok().flatten())
+        .flatten()
+        .and_then(|file| match file.state {
+            crate::browser_host::HostState::Ready(endpoint) => Some(endpoint),
+            _ => None,
+        });
+    InstanceView {
+        mode: if endpoint.is_some() {
+            "durable"
+        } else {
+            "per-command"
+        },
+        headed,
+        endpoint,
+    }
+}
+
+/// The current URL of a durable instance's page, asked of its host.
+fn durable_current_url(endpoint: &crate::browser_host::HostEndpoint) -> Option<String> {
+    let response = crate::browser_host::call_host(
+        endpoint,
+        crate::browser_host::HostRequestBody::Status,
+        crate::browser_host::status_wait(),
+    )
+    .ok()??;
+    response.value?.get("current_url")?.as_str().map(str::to_string)
+}
+
 fn entity_json(entity: &Entity) -> Value {
+    entity_json_with_url(entity, None)
+}
+
+fn entity_json_with_url(entity: &Entity, current_url: Option<&str>) -> Value {
+    let view = instance_view(entity);
     let mut value = serde_json::to_value(entity).expect("entity serializes");
     if let Value::Object(ref mut map) = value {
         map.insert(
             "current_url".to_string(),
-            Value::String("about:blank".to_string()),
+            Value::String(current_url.unwrap_or("about:blank").to_string()),
         );
         map.insert(
             "loaded_state".to_string(),
-            Value::String("lifecycle-ready".to_string()),
+            Value::String(
+                if view.endpoint.is_some() {
+                    "page-open"
+                } else {
+                    "lifecycle-ready"
+                }
+                .to_string(),
+            ),
         );
         map.insert("cookies_count".to_string(), Value::Number(0.into()));
+        map.insert("mode".to_string(), Value::String(view.mode.to_string()));
+        map.insert("headed".to_string(), Value::Bool(view.headed));
     }
     value
 }
@@ -3109,6 +3511,8 @@ fn kill_one(registry: &Registry, target: &str) -> Result<Option<String>> {
     let _ = registry.remove(&entity.id)?;
     terminate_process(entity.pid);
     remove_lock_if_matches(&lock_path, &entity.id);
+    // The host removes it too on its way out; a host that died first cannot.
+    crate::browser_host::remove_host_state(&entity.id);
     Ok(Some(id))
 }
 
@@ -3386,11 +3790,11 @@ async fn run_electron_session_open_canary(
             "width": 800,
             "height": 600,
         }),
-        timeout,
+        Instant::now() + timeout,
     );
     let shutdown_result = client.shutdown();
     match (result, shutdown_result) {
-        (Ok(instance_id), Ok(())) => Ok(instance_id),
+        (Ok(opened), Ok(())) => Ok(opened.instance_id),
         (Err(err), _) => Err(err),
         (Ok(_), Err(err)) => Err(err),
     }
@@ -3648,11 +4052,15 @@ mod tests {
     #[serial_test::parallel(env)]
     fn test_session_options_carry_site_modes_only_when_given() {
         let viewport = BrowserViewport::default();
-        let plain = electron_browser_session_options(Duration::from_secs(5), viewport, None);
+        let plain = electron_browser_session_options(Duration::from_secs(5), viewport, false, None);
         assert!(plain.get("siteModes").is_none());
+        assert_eq!(plain["headless"], true);
+        let headed = electron_browser_session_options(Duration::from_secs(5), viewport, true, None);
+        assert_eq!(headed["headless"], false);
         let wire =
             json!({ "default": "agent", "sites": [{ "site": "a.example", "mode": "read-only" }] });
-        let with = electron_browser_session_options(Duration::from_secs(5), viewport, Some(&wire));
+        let with =
+            electron_browser_session_options(Duration::from_secs(5), viewport, false, Some(&wire));
         assert_eq!(with["siteModes"], wire);
         assert_eq!(with["startUrl"], "about:blank");
     }
@@ -3902,6 +4310,7 @@ mod tests {
                 width: 390,
                 height: 844,
             },
+            false,
             None,
         );
         log.record(serde_json::to_string(&options).expect("serialize options"));
@@ -4006,7 +4415,7 @@ mod tests {
         );
 
         let script = screenshot_command_script(
-            "http://127.0.0.1:3122/tasks/task-1",
+            Some("http://127.0.0.1:3122/tasks/task-1"),
             Duration::from_secs(9),
             Some("[data-testid=user-content-long-summary]"),
             "task.png",
@@ -4048,7 +4457,7 @@ mod tests {
         let mut log = TestLog::new("screenshot_command_script_does_not_scroll_text_wait_target");
 
         let script = screenshot_command_script(
-            "http://127.0.0.1:3122/tasks/task-1",
+            Some("http://127.0.0.1:3122/tasks/task-1"),
             Duration::from_secs(9),
             Some("text=Curated-Backlog"),
             "task.png",
@@ -4087,7 +4496,7 @@ mod tests {
         );
 
         let script = screenshot_command_script(
-            "http://127.0.0.1:3122/tasks/task-1",
+            Some("http://127.0.0.1:3122/tasks/task-1"),
             Duration::from_secs(9),
             None,
             "task.png",

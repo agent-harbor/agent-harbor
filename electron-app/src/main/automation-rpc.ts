@@ -346,6 +346,140 @@ export interface StartSessionRequest {
 /**
  * Request parameters for opening a profile-bound browser automation instance.
  */
+/**
+ * Wrap a page-side expression so `executeJavaScript` returns its settled
+ * value. The wrapper is a native async function, whose `await` resolves any
+ * thenable: on Zone.js pages (Angular) `window.Promise` is replaced by
+ * `ZoneAwarePromise`, which Electron does not recognise as a promise and
+ * would serialise as `{ __zone_symbol__state, __zone_symbol__value }`.
+ */
+export function awaitInPageRealm(expression: string): string {
+  return `(async () => await (${expression}\n))()`;
+}
+
+/** Show and focus a window, stealing focus from other apps where supported. */
+function bringWindowToFront(window: BrowserWindow): void {
+  try {
+    if (typeof window.show === 'function') window.show();
+    if (typeof window.focus === 'function') window.focus();
+    if (typeof app.focus === 'function') app.focus({ steal: true });
+  } catch (error) {
+    console.error('[AutomationRpcServer] Could not bring the window to the front:', error);
+  }
+}
+
+/** `browser.screenshot(name)`'s file name: a bare name gets `.png`. */
+export function screenshotArtifactName(name: string, keepName: boolean): string {
+  if (keepName || /\.[A-Za-z0-9]{1,5}$/.test(name)) return name;
+  return `${name}.png`;
+}
+
+/** Per-call cap on the bytes `browser.setInputFiles` reads and sends to the page. */
+export const MAX_INPUT_FILES_BYTES = 50 * 1024 * 1024;
+
+interface InputFilePayload {
+  name: string;
+  mimeType: string;
+  base64: string;
+}
+
+const INPUT_FILE_MIME_TYPES: Record<string, string> = {
+  '.pdf': 'application/pdf',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.txt': 'text/plain',
+  '.csv': 'text/csv',
+  '.json': 'application/json',
+  '.zip': 'application/zip',
+  '.doc': 'application/msword',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xls': 'application/vnd.ms-excel',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+};
+
+/**
+ * Read the files `browser.setInputFiles` attaches. Paths must be absolute
+ * (the automation host's working directory is not the caller's) and name
+ * regular files; together they stay under {@link MAX_INPUT_FILES_BYTES}.
+ */
+export async function readInputFiles(paths: string[]): Promise<InputFilePayload[]> {
+  const { readFile, stat: statFile } = await import('fs/promises');
+  const { basename, extname, isAbsolute } = await import('path');
+  const files: InputFilePayload[] = [];
+  let total = 0;
+  for (const path of paths) {
+    if (typeof path !== 'string' || !isAbsolute(path)) {
+      throw browserError('EVAL_ERROR', `setInputFiles needs absolute file paths: ${String(path)}`);
+    }
+    const info = await statFile(path).catch(() => null);
+    if (!info?.isFile()) {
+      throw browserError('EVAL_ERROR', `setInputFiles: not a readable file: ${path}`);
+    }
+    total += info.size;
+    if (total > MAX_INPUT_FILES_BYTES) {
+      throw browserError(
+        'EVAL_ERROR',
+        `setInputFiles: files exceed the ${MAX_INPUT_FILES_BYTES}-byte cap per call`,
+      );
+    }
+    files.push({
+      name: basename(path),
+      mimeType: INPUT_FILE_MIME_TYPES[extname(path).toLowerCase()] ?? 'application/octet-stream',
+      base64: (await readFile(path)).toString('base64'),
+    });
+  }
+  return files;
+}
+
+/**
+ * Page script for `browser.setInputFiles`: replace the input's files through
+ * a `DataTransfer` and fire `input` and `change`, as a person's file choice
+ * does. Evaluates to false when no `<input type=file>` matches.
+ */
+export function setInputFilesScript(selector: string, files: InputFilePayload[]): string {
+  return `(() => {
+    const input = document.querySelector(${JSON.stringify(selector)});
+    if (!input || input.tagName !== "INPUT" || input.type !== "file") return false;
+    const transfer = new DataTransfer();
+    for (const file of ${JSON.stringify(files)}) {
+      const bytes = Uint8Array.from(atob(file.base64), c => c.charCodeAt(0));
+      transfer.items.add(new File([bytes], file.name, { type: file.mimeType }));
+    }
+    input.files = transfer.files;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    return true;
+  })()`;
+}
+
+/**
+ * Page script for `browser.selectOption`: select the options whose value (or,
+ * failing that, visible label) is wanted, then fire `input` and `change`.
+ * Evaluates to `{ selected, missing }` (the selected option values, and the
+ * wanted entries no option matched), or null when no `<select>` matches.
+ */
+export function selectOptionScript(selector: string, wanted: string[]): string {
+  return `(() => {
+    const select = document.querySelector(${JSON.stringify(selector)});
+    if (!select || select.tagName !== "SELECT") return null;
+    const wanted = ${JSON.stringify(wanted)};
+    const options = Array.from(select.options);
+    const matches = wanted
+      .map(w => options.find(o => o.value === w) ?? options.find(o => o.label.trim() === w))
+      .filter(Boolean);
+    const missing = wanted.filter(w => !options.some(o => o.value === w || o.label.trim() === w));
+    if (missing.length > 0) return { selected: [], missing };
+    if (!select.multiple && matches.length > 1) matches.length = 1;
+    for (const option of options) option.selected = matches.includes(option);
+    select.dispatchEvent(new Event("input", { bubbles: true }));
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+    return { selected: options.filter(o => o.selected).map(o => o.value), missing };
+  })()`;
+}
+
 export interface SessionOpenRequest {
   /** Path to the Agent Browser Profile root. */
   profile: string;
@@ -367,6 +501,15 @@ export interface SessionOpenRequest {
      * restricted. See `browser-automation/site-modes.ts`.
      */
     siteModes?: unknown;
+    /**
+     * Keep the window (and its page) open until the host shuts down instead
+     * of closing it `timeout` after it opened. `ah browser instance new`
+     * sets it: a durable instance serves many commands on one page, and the
+     * person may take minutes to sign in (Browser-Command.md § Instance
+     * Lifecycle). The result then confirms it with `keep_open: true`, so an
+     * `ah` talking to an older host that would close the page can tell.
+     */
+    keepOpen?: boolean;
   };
 }
 
@@ -1091,17 +1234,21 @@ export class AutomationRpcServer {
    * Electron sees the same login state without an extra copy step.
    *
    * Returns the bare instance id, or, when the caller sent
-   * `options.siteModes`, `{ instance_id, site_modes_enforced: true }` so
-   * `ah browser` can refuse to drive a restricted profile through a host that
-   * would silently ignore the modes.
+   * `options.siteModes` or `options.keepOpen`, `{ instance_id }` with
+   * `site_modes_enforced: true` and/or `keep_open: true` so `ah browser` can
+   * refuse to drive a restricted profile through a host that would silently
+   * ignore the modes, and can tell a host that would close a durable
+   * instance's page on the session timeout.
    */
   private async handleSessionOpen(
     params: unknown,
-  ): Promise<string | { instance_id: string; site_modes_enforced: true }> {
+  ): Promise<string | { instance_id: string; site_modes_enforced?: true; keep_open?: true }> {
     const request = this.validateSessionOpenRequest(params);
+    const keepOpen = request.options?.keepOpen === true;
 
     try {
       const instance = await this.openBrowserAutomationInstance(request.profile, {
+        closeOnTimeout: !keepOpen,
         headless: request.options?.headless,
         startUrl: request.options?.startUrl,
         timeout: request.options?.timeout,
@@ -1109,10 +1256,20 @@ export class AutomationRpcServer {
         height: request.options?.height,
         sitePolicy: request.sitePolicy,
       });
-      if (request.sitePolicy !== undefined) {
-        return { instance_id: instance.id, site_modes_enforced: true };
+      if (keepOpen && request.options?.headless === false) {
+        // A durable headed window is there for the person (to sign in, say):
+        // bring it to the front, since the automation host was started in
+        // the background and macOS would otherwise leave it behind.
+        bringWindowToFront(instance.window);
       }
-      return instance.id;
+      if (request.sitePolicy === undefined && !keepOpen) {
+        return instance.id;
+      }
+      return {
+        instance_id: instance.id,
+        ...(request.sitePolicy !== undefined ? { site_modes_enforced: true as const } : {}),
+        ...(keepOpen ? { keep_open: true as const } : {}),
+      };
     } catch (error) {
       if (error instanceof RpcError) {
         throw error;
@@ -2182,6 +2339,9 @@ export class AutomationRpcServer {
         1,
         MAX_AUTOMATION_SESSION_TIMEOUT_MS,
       );
+      if (options.keepOpen !== undefined && typeof options.keepOpen !== 'boolean') {
+        throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.keepOpen must be a boolean');
+      }
       if (options.width !== undefined && typeof options.width !== 'number') {
         throw new RpcError(JsonRpcErrorCode.InvalidParams, 'options.width must be a number');
       }
@@ -2490,7 +2650,7 @@ export class AutomationRpcServer {
     const runInPage = async <T>(script: string): Promise<T> => {
       let value: T;
       try {
-        value = (await webContents.executeJavaScript(script, true)) as T;
+        value = (await webContents.executeJavaScript(awaitInPageRealm(script), true)) as T;
       } catch (error) {
         throwUnreportedSiteModeRefusal(instance);
         throw browserError(
@@ -2544,9 +2704,13 @@ export class AutomationRpcServer {
           type?: string;
           quality?: number;
           preferPlaywright?: boolean;
+          /** Internal (`ah browser screenshot`): use `name` exactly as given. */
+          keepName?: boolean;
         },
       ) => {
         const preferPlaywright = opts?.preferPlaywright === true;
+        // The artifact is PNG; give a bare name its extension.
+        name = screenshotArtifactName(name, opts?.keepName === true);
         if (!preferPlaywright && !opts?.selector && webContents.isOffscreen()) {
           const image = await this.captureBrowserWindowPng(
             instance,
@@ -2604,7 +2768,7 @@ export class AutomationRpcServer {
           typeof jsExprOrFn === 'function'
             ? `(${jsExprOrFn.toString()})(...${JSON.stringify(args)})`
             : String(jsExprOrFn);
-        return runInPage<unknown>(`Promise.resolve(${source})`);
+        return runInPage<unknown>(source);
       },
       popups: async () => {
         instance.childWindows = instance.childWindows.filter(w => !w.isDestroyed());
@@ -2632,7 +2796,7 @@ export class AutomationRpcServer {
             ? `(${expr.toString()})(...${JSON.stringify(args)})`
             : String(expr);
         try {
-          return await popup.webContents.executeJavaScript(`Promise.resolve(${source})`, true);
+          return await popup.webContents.executeJavaScript(awaitInPageRealm(source), true);
         } catch (error) {
           throw browserError(
             errorCodeFromMessage(error, 'EVAL_ERROR'),
@@ -2684,6 +2848,29 @@ export class AutomationRpcServer {
           })()`,
         );
         if (!ok) throw browserError('SELECTOR_NOT_FOUND', `selector not found: ${selector}`);
+      },
+      selectOption: async (selector: string, values: string | string[]) => {
+        const wanted = (Array.isArray(values) ? values : [values]).map(String);
+        const outcome = await runInPage<{ selected: string[]; missing: string[] } | null>(
+          selectOptionScript(selector, wanted),
+        );
+        if (outcome === null) {
+          throw browserError('SELECTOR_NOT_FOUND', `select element not found: ${selector}`);
+        }
+        if (outcome.missing.length > 0) {
+          throw browserError(
+            'SELECTOR_NOT_FOUND',
+            `no option with value or label ${JSON.stringify(outcome.missing)} in ${selector}`,
+          );
+        }
+        return outcome.selected;
+      },
+      setInputFiles: async (selector: string, paths: string | string[]) => {
+        const files = await readInputFiles(Array.isArray(paths) ? paths : [paths]);
+        const ok = await runInPage<boolean>(setInputFilesScript(selector, files));
+        if (!ok) {
+          throw browserError('SELECTOR_NOT_FOUND', `file input not found: ${selector}`);
+        }
       },
       waitFor: async (selector: string, opts?: { timeout?: number; state?: string }) => {
         const deadline = operationDeadline(opts?.timeout);

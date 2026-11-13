@@ -1795,6 +1795,17 @@ pub(crate) struct FetchConversationsResponse {
     pub(crate) throttle_stop: Option<BackfillThrottleStop>,
 }
 
+/// The outcome of a `sessionOpen` call ([`ElectronRpcClient::call_session_open`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionOpened {
+    /// The Electron host's id for the opened browser instance.
+    pub(crate) instance_id: String,
+    /// The host confirmed `keepOpen` (`keep_open: true`): the page stays open
+    /// until the host shuts down. An older host omits it and closes the page
+    /// on the session timeout.
+    pub(crate) keep_open: bool,
+}
+
 fn append_cdp_loopback_flags(cmd: &mut Command) {
     cmd.arg("--remote-debugging-port=0");
     cmd.arg("--remote-debugging-address=127.0.0.1");
@@ -2346,39 +2357,6 @@ impl ElectronRpcClient {
         )
     }
 
-    /// Open a profile-bound browser session through the M2 `sessionOpen` RPC.
-    pub(crate) fn call_session_open(
-        &mut self,
-        profile_path: &std::path::Path,
-        options: serde_json::Value,
-        timeout: Duration,
-    ) -> Result<String> {
-        let id = self.send_rpc_request(
-            "sessionOpen",
-            serde_json::json!({
-                "profile": profile_path.to_string_lossy(),
-                "options": options,
-            }),
-        )?;
-
-        let deadline = Instant::now() + timeout;
-        loop {
-            let Some(line) = recv_electron_stdout_line(
-                &self.stdout_rx,
-                deadline,
-                "Timeout waiting for sessionOpen response",
-            )?
-            else {
-                anyhow::bail!("Electron process exited before sessionOpen response");
-            };
-            trace!(line = %line, "Received from Electron");
-
-            if let Some(result) = Self::match_rpc_response(&line, id)? {
-                return Self::instance_id_from_session_open_result(result);
-            }
-        }
-    }
-
     /// Fail closed unless the `sessionOpen` result confirms that the host
     /// enforces the site modes it was sent (`site_modes_enforced: true`).
     fn ensure_site_modes_enforced(result: &serde_json::Value) -> Result<()> {
@@ -2417,6 +2395,22 @@ impl ElectronRpcClient {
         eval_options: serde_json::Value,
         timeout: Duration,
     ) -> Result<serde_json::Value> {
+        let deadline = Instant::now() + timeout;
+        let opened = self.call_session_open(profile_path, open_options, deadline)?;
+        self.call_session_eval(&opened.instance_id, &eval_options, deadline)
+    }
+
+    /// Open a profile-bound browser session (`sessionOpen`) and return its
+    /// instance id. The session stays open in this host until it is closed or
+    /// the host shuts down; with `keepOpen` in `open_options` it does not
+    /// close on its own timeout either ([`SessionOpened::keep_open`] says
+    /// whether the host confirmed that).
+    pub(crate) fn call_session_open(
+        &mut self,
+        profile_path: &std::path::Path,
+        open_options: serde_json::Value,
+        deadline: Instant,
+    ) -> Result<SessionOpened> {
         // Per-site modes (BRW-AREQ3) only protect anything if the host
         // enforces them. A host that predates them would accept and ignore
         // the option, so it must confirm, or the run is refused.
@@ -2429,8 +2423,7 @@ impl ElectronRpcClient {
             }),
         )?;
 
-        let deadline = Instant::now() + timeout;
-        let instance_id = loop {
+        loop {
             let Some(line) = recv_electron_stdout_line(
                 &self.stdout_rx,
                 deadline,
@@ -2444,10 +2437,26 @@ impl ElectronRpcClient {
                 if requires_site_modes {
                     Self::ensure_site_modes_enforced(&result)?;
                 }
-                break Self::instance_id_from_session_open_result(result)?;
+                let keep_open =
+                    result.get("keep_open").and_then(serde_json::Value::as_bool) == Some(true);
+                return Ok(SessionOpened {
+                    instance_id: Self::instance_id_from_session_open_result(result)?,
+                    keep_open,
+                });
             }
-        };
+        }
+    }
 
+    /// Evaluate an AH Browser script (`sessionEvalScript`) in a session this
+    /// host opened with [`Self::call_session_open`], on whatever page it is
+    /// showing. A JSON-RPC error becomes the script's typed `error` (as
+    /// `{ result, artifacts, events, error }`), so callers handle one shape.
+    pub(crate) fn call_session_eval(
+        &mut self,
+        instance_id: &str,
+        eval_options: &serde_json::Value,
+        deadline: Instant,
+    ) -> Result<serde_json::Value> {
         let eval_id = self.send_rpc_request(
             "sessionEvalScript",
             serde_json::json!({
@@ -2497,6 +2506,11 @@ impl ElectronRpcClient {
                 .result
                 .ok_or_else(|| anyhow!("sessionEvalScript response missing result"));
         }
+    }
+
+    /// Whether the Electron process is still running (not yet exited).
+    pub(crate) fn is_running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
     }
 
     /// Handle a single streaming event with appropriate formatting.
