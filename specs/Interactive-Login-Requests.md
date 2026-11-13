@@ -536,7 +536,10 @@ templates, and an expiry. Nothing is granted by default. Two layers decide
 what a session holds: a workspace policy sets the ceiling and the defaults for
 its sessions, and each session can be narrowed, or raised up to the ceiling,
 when it is launched or later, usually by naming a capability profile the
-operator defined (for example a procurement profile). Organization policy can
+operator defined (for example a procurement profile). A grant limited to
+message templates covers only messages Agent Harbor renders itself from an
+approved template and the field values the agent supplies; text the agent
+writes, even if it names a template, is not covered. Organization policy can
 cap what may be granted at all ([Organizational-Context](Organizational-Context.md)).
 Grants are listed where the person can revoke them, and each use is audited.
 

@@ -1,0 +1,54 @@
+#+TITLE: A workspace delete racing another SQLite writer answers 500 "database is locked"
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-09
+  :observed_in: agent-harbor @ 50509db69e1 with the EP5 part B1 changes (enabled-practices branch)
+  :area: crates/ah-rest-server/src/handlers/workspaces.rs (delete_workspace), crates/ah-local-db/src/connection.rs (Database::begin_tenant_tx)
+  :END:
+
+* Observed
+
+  =e2e_practices_schedule_retired_on_workspace_deletion=
+  (=tests/e2e-tests/acp-client-runs-scenario/tests/practice_schedules_e2e.rs=)
+  deletes a workspace over =DELETE /api/v1/workspaces/{id}= on a single-user
+  server over SQLite while two scheduled fires were launching their tasks. In
+  one of six runs the request answered:
+
+  #+begin_example
+  500 {"title":"Database Error","detail":"Database operation failed: Database error: error returned from database: (code: 5) database is locked"}
+  #+end_example
+
+  =delete_workspace= opens =Database::begin_tenant_tx=, which on SQLite is
+  sqlx's deferred =BEGIN=, reads (=CatalogCaller::resolve=,
+  =WorkspaceCatalog::get=) and then writes (=WorkspaceCatalog::delete=). In WAL
+  mode a deferred transaction that read before another connection committed a
+  write cannot upgrade to a writer: SQLite answers =SQLITE_BUSY= at once,
+  without waiting out =busy_timeout=
+  (https://www.sqlite.org/lang_transaction.html, "BEGIN DEFERRED";
+  https://www.sqlite.org/rescode.html#busy_snapshot). Not confirmed with the
+  extended result code; the immediate 500 under concurrent task launches fits it.
+
+  Every handler that reads then writes in one =begin_tenant_tx= has the same
+  window; =issues/2026-10-16-a-channel-update-fails-with-busy-snapshot-under-concurrent-writes.org=
+  records it for =PATCH /api/v1/manager/channels/{id}=.
+
+  The race predates EP5 part B1: the concurrent writers were the fired tasks'
+  launches, which any task launch performs, and B1 adds no writer to the
+  deletion's path (its reconciler reacts to =WorkspaceEvent::Deleted=, which
+  =delete_workspace= publishes after its transaction committed).
+
+* Expected
+
+  Not specified. Proposed (=specs/State-Persistence.md= assumes the local
+  SQLite store serves concurrent writers): a request is not refused because
+  another writer committed while it ran — a read-then-write tenant transaction on SQLite
+  begins =IMMEDIATE= (or the handler retries the whole transaction on
+  =SQLITE_BUSY_SNAPSHOT=), so the delete waits for the writer as
+  =busy_timeout= intends.
+
+* Workaround in the test
+
+  The EP5 test lets the fired runs end before it deletes the workspace; the
+  deletion's own behaviour is what the test checks.

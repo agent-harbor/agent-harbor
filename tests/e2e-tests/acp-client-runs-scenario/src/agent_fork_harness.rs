@@ -332,6 +332,90 @@ impl ForkRun {
         })
     }
 
+    /// `agy acp` (Antigravity's ACP server, 1.5.5 on) against this run.
+    ///
+    /// - **Binary.** `$AH_TEST_AGY` when set, else `agy` on `PATH`. The dev
+    ///   shell pins agy 1.2.3, which has no `acp` subcommand.
+    /// - **Endpoint.** Its Cloud Code traffic goes to this run's proxy
+    ///   (`--cloud_code_endpoint`), which serves those routes.
+    /// - **Credential.** A run-local OAuth file whose access token is the
+    ///   parent's proxy credential, so the scenario routes by key.
+    /// - **Hermetic.** agy also checks the token against Google's userinfo
+    ///   endpoint, and tolerates its failure. Every other host goes to a
+    ///   closed local port, so nothing leaves the machine.
+    ///
+    /// The language server's port is in the `agy-acp.log` the run writes
+    /// ([`ah_agents::agent_fork::agy::AgyLanguageServer::from_log`]).
+    pub fn agy_acp(&self) -> Result<AcpHostConfig> {
+        let program = match std::env::var_os("AH_TEST_AGY") {
+            Some(path) => PathBuf::from(path),
+            None => require_binary("agy")?,
+        };
+        let token = self
+            .home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("antigravity-oauth-token");
+        std::fs::create_dir_all(token.parent().context("the token path has a parent")?)?;
+        std::fs::write(
+            &token,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "auth_method": "consumer",
+                "token": {
+                    "access_token": PARENT_KEY,
+                    "token_type": "Bearer",
+                    "refresh_token": "agent-harbor-test-refresh-token",
+                    "expiry": "2099-01-01T00:00:00Z"
+                }
+            }))?,
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600))?;
+        }
+        let mut env = vec![
+            ("HOME".to_string(), self.home.display().to_string()),
+            ("USERPROFILE".to_string(), self.home.display().to_string()),
+            // Port 9 (discard) is closed: any host but the local proxy fails.
+            ("HTTPS_PROXY".to_string(), "http://127.0.0.1:9".to_string()),
+            ("HTTP_PROXY".to_string(), "http://127.0.0.1:9".to_string()),
+            ("NO_PROXY".to_string(), "127.0.0.1,localhost".to_string()),
+        ];
+        for (key, dir) in [
+            ("XDG_CONFIG_HOME", ".config"),
+            ("XDG_DATA_HOME", ".local/share"),
+            ("XDG_STATE_HOME", ".local/state"),
+            ("XDG_CACHE_HOME", ".cache"),
+        ] {
+            let path = self.home.join(dir);
+            std::fs::create_dir_all(&path)?;
+            env.push((key.to_string(), path.display().to_string()));
+        }
+        Ok(AcpHostConfig {
+            program,
+            args: vec![
+                "acp".to_string(),
+                "--cloud_code_endpoint".to_string(),
+                self.base_url(),
+                "--disable-telemetry".to_string(),
+                "--dangerously-skip-permissions".to_string(),
+                "--log-file".to_string(),
+                self.agy_log().display().to_string(),
+            ],
+            env,
+            env_remove: scrubbed(),
+            working_dir: self.work.clone(),
+            stderr_log: Some(self.log("agy-acp-stderr")),
+            request_timeout: TURN_TIMEOUT,
+        })
+    }
+
+    /// The log `agy acp` writes, which names its language server's port.
+    pub fn agy_log(&self) -> PathBuf {
+        self.dir().join("agy-acp.log")
+    }
+
     /// claude-code-acp (the ACP adapter around Claude Code) against this run.
     pub fn claude_code_acp(&self) -> Result<AcpHostConfig> {
         let claude = self.claude_cli()?;
@@ -712,7 +796,8 @@ impl Captured {
             return false;
         };
         let mut texts = Vec::new();
-        match item.get("content") {
+        // Anthropic and OpenAI items carry `content`; Gemini items, `parts`.
+        match item.get("content").or_else(|| item.get("parts")) {
             Some(Value::String(text)) => texts.push(text.clone()),
             Some(Value::Array(blocks)) => {
                 for block in blocks {
@@ -723,7 +808,12 @@ impl Captured {
             }
             _ => {}
         }
-        texts.iter().any(|text| text.trim_start().starts_with(marker))
+        texts.iter().any(|text| {
+            let text = text.trim_start();
+            // Antigravity wraps the user's words in `<USER_REQUEST>`.
+            let text = text.strip_prefix("<USER_REQUEST>").map(str::trim_start).unwrap_or(text);
+            text.starts_with(marker)
+        })
     }
 
     /// Whether the request arrived under `key`.

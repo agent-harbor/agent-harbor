@@ -12,6 +12,7 @@
 //! source does not state a value, the entry says `Undeclared` with the reason
 //! instead of filling the gap.
 
+use std::ffi::OsString;
 use std::sync::OnceLock;
 
 use ah_domain_types::agent_version::parse_agent_version;
@@ -28,7 +29,7 @@ use crate::capability::{
 use crate::key::{Backend, CapabilityKey, VersionRange};
 use crate::recipe::{
     ArgPart, CwdPolicy, EnvBinding, EnvValue, IdFormat, LaunchRecipe, OptionPreservation,
-    ParserConventions, PathRole, PromptSlot, SecretRef, ValueSlot,
+    ParserConventions, PathRole, PromptSlot, RenderError, RenderInput, SecretRef, ValueSlot,
 };
 
 /// The ACP reference for `session/load` (the `loadSession` agent capability).
@@ -92,6 +93,106 @@ pub enum Refusal {
         key: String,
         disposition: TestDisposition,
     },
+    /// The software has no native resume launch recipe: its resume operation
+    /// is a protocol request, unsupported, or undeclared.
+    NoResumeRecipe { key: String, reason: String },
+    /// The software resumes by a native recipe, but Agent Harbor has no
+    /// production session writer for it (§7.3: no AHR import mode), so there
+    /// is no session Agent Harbor can write for that recipe to resume.
+    NoSessionWriter { key: String, store: String },
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownSoftware { name } => write!(f, "unknown agent software {name:?}"),
+            Self::AmbiguousSoftwareName { name, wire, alias } => write!(
+                f,
+                "agent name {name:?} is ambiguous: it is {wire:?} on the wire and {alias:?} as \
+                 an alias"
+            ),
+            Self::UnsupportedBackend { software, backend } => {
+                write!(
+                    f,
+                    "{software:?} is not classified for the {backend} backend"
+                )
+            }
+            Self::ProbeFailed { reason } => write!(f, "the capability probe failed: {reason}"),
+            Self::ProbeDigestInvalid { digest } => {
+                write!(
+                    f,
+                    "the probe's executable digest {digest:?} is not sha256:<hex>"
+                )
+            }
+            Self::VersionUnreadable { output } => {
+                write!(f, "no version can be read from {output:?}")
+            }
+            Self::NoTestedVersionRange { key } => {
+                write!(f, "{key} declares no tested version range")
+            }
+            Self::VersionOutsideRange { key, version } => {
+                write!(f, "version {version} is outside the tested range of {key}")
+            }
+            Self::ProbeUndeclared { key, reason } => {
+                write!(f, "{key} declares no probe: {reason}")
+            }
+            Self::NotSupported { key, disposition } => {
+                write!(f, "{key} is not supported for supervision: {disposition:?}")
+            }
+            Self::NoResumeRecipe { key, reason } => {
+                write!(f, "{key} has no native resume recipe: {reason}")
+            }
+            Self::NoSessionWriter { key, store } => write!(
+                f,
+                "Agent Harbor has no session writer for {key}, so it cannot produce the native \
+                 store ({store}) its resume reads"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+/// The native resume recipe of one integration, with what rendering it needs.
+/// Every surface that resumes an agent by its own command line renders from
+/// this, so they cannot disagree on the spelling.
+#[derive(Debug, Clone, Copy)]
+pub struct ResumeRecipe<'a> {
+    /// The capability the recipe belongs to; `None` only for a test-only
+    /// entry ([`test_only`]), which no production lookup returns.
+    pub capability: Option<&'a RecoveryCapability>,
+    /// The identity format the native id is checked against.
+    pub id_format: &'a IdFormat,
+    /// The recipe.
+    pub recipe: &'a LaunchRecipe,
+}
+
+impl ResumeRecipe<'_> {
+    /// The executable the recipe runs (`claude`, `codex`, `agy`).
+    pub fn program(&self) -> &str {
+        &self.recipe.program
+    }
+
+    /// [`LaunchRecipe::passthrough_args`]: what an `ah <agent>` launcher
+    /// hands the agent after `--` to resume `native_id`.
+    pub fn passthrough_args(&self, native_id: &str) -> Result<Vec<String>, RenderError> {
+        self.recipe.passthrough_args(self.id_format, native_id)
+    }
+
+    /// [`LaunchRecipe::direct_argv`]: the direct command's arguments, run in
+    /// the caller's own environment and working directory.
+    pub fn direct_argv(
+        &self,
+        native_id: &str,
+        prompt: Option<&str>,
+    ) -> Result<Vec<String>, RenderError> {
+        self.recipe.direct_argv(self.id_format, native_id, prompt)
+    }
+
+    /// [`LaunchRecipe::render_argv`]: the direct command's arguments.
+    pub fn render_argv(&self, input: &RenderInput) -> Result<Vec<OsString>, RenderError> {
+        self.recipe.render_argv(self.id_format, input)
+    }
 }
 
 /// What a probe of the actual binary or backend returned.
@@ -228,6 +329,65 @@ impl Registry {
             executable_digest: executable_digest.clone(),
             revision_id: capability.revision_id(),
         })
+    }
+
+    /// The native resume recipe of canonical `software`: the resume
+    /// operation of its native CLI entry, when that is a launch. Every other
+    /// software, and an operation that is a protocol request or undeclared,
+    /// is refused; nothing falls back to a generic spelling.
+    pub fn native_resume(&self, software: AgentSoftware) -> Result<ResumeRecipe<'_>, Refusal> {
+        let capability = self.classification(software, Backend::NativeCli)?;
+        match &capability.operations.resume {
+            Operation::Launch { recipe } => Ok(ResumeRecipe {
+                capability: Some(capability),
+                id_format: &capability.identity.format,
+                recipe,
+            }),
+            Operation::Protocol { method, .. } => Err(Refusal::NoResumeRecipe {
+                key: capability.key.to_string(),
+                reason: format!("its resume is the protocol request {method}"),
+            }),
+            Operation::Unsupported { reason } | Operation::Undeclared { reason } => {
+                Err(Refusal::NoResumeRecipe {
+                    key: capability.key.to_string(),
+                    reason: reason.clone(),
+                })
+            }
+        }
+    }
+
+    /// The native resume recipe of `software` when Agent Harbor can also
+    /// write the session it resumes: the entry has a production session
+    /// writer (§7.3, an AHR import mode). This is the condition under which a
+    /// fork or a dormant session is restored by resuming the agent rather
+    /// than by replaying its prompts.
+    pub fn seeded_resume(&self, software: AgentSoftware) -> Result<ResumeRecipe<'_>, Refusal> {
+        let resume = self.native_resume(software)?;
+        let capability = resume.capability.expect("a registry lookup names its capability");
+        if capability.ahr_import.is_none() {
+            let store = match &capability.materialization {
+                Materialization::NativeStore { location } => location.clone(),
+                Materialization::ProviderQuery => "the provider's state".to_string(),
+                Materialization::ProtocolLoad => "the protocol's session".to_string(),
+                Materialization::Undeclared { reason } => reason.clone(),
+            };
+            return Err(Refusal::NoSessionWriter {
+                key: capability.key.to_string(),
+                store,
+            });
+        }
+        Ok(resume)
+    }
+
+    /// The software whose sessions Agent Harbor can write and then resume
+    /// natively ([`Self::seeded_resume`]), in `AgentSoftware::all()` order:
+    /// the cells of the native resume history matrix.
+    pub fn seeded_resume_software(&self) -> Vec<AgentSoftware> {
+        AgentSoftware::all()
+            .iter()
+            .copied()
+            .filter(|software| self.seeded_resume(*software).is_ok())
+            .collect()
     }
 
     /// Decide a supervised launch for a selection: only a `Supported` entry
@@ -558,6 +718,9 @@ fn build_entries() -> Vec<RecoveryCapability> {
 fn claude_native() -> RecoveryCapability {
     let software = AgentSoftware::Claude;
     let mut entry = base(software, Backend::NativeCli, IdentityKind::LocalSession);
+    // r2 (2026-11-13, NI-M5): the live-upgrade declaration's sub-agent report
+    // is the task ledger, no longer the PreToolUse / SubagentStop hooks.
+    entry.revision = 2;
     entry.key.versions = VersionRange::tested("2.1.312", "2.1.312");
     entry.identity = DurableIdentity {
         kind: IdentityKind::LocalSession,
@@ -621,8 +784,8 @@ fn claude_native() -> RecoveryCapability {
         ),
         turn_end_report: declared("the Stop hook → Session awaiting input (verified, lab)"),
         sub_agent_report: declared(
-            "Agent tool: PreToolUse (matcher Agent) at the call, SubagentStop at the end \
-             (verified, 2.1.312)",
+            "the task ledger: an async_launched toolUseResult starts the sub-agent, its \
+             <task-notification> with a <status> ends it (measured, 2.1.312, NI-M5)",
         ),
         background_store: declared(
             "background shells and Monitor watchers are processes in the session tree and do \
@@ -1016,8 +1179,15 @@ fn goose_native() -> RecoveryCapability {
     entry.operations.resume = Operation::Launch {
         recipe: LaunchRecipe {
             program: s("goose"),
+            // goose's own CLI (third-party/goose crates/goose-cli/src/cli.rs):
+            // `goose session --resume --session-id <id>`, where
+            // `--session-id` "Requires --resume". `session` is the
+            // interactive mode; the `ah goose` launcher picks it, or `run`
+            // for one non-interactive turn, which takes the same options.
             argv: vec![
-                ArgPart::lit("session"),
+                ArgPart::LauncherMode {
+                    value: s("session"),
+                },
                 ArgPart::lit("--resume"),
                 id_option("--session-id"),
             ],
@@ -1044,18 +1214,13 @@ fn goose_native() -> RecoveryCapability {
             "ah-core session_forker.rs AgentLaunchConfig::to_cli_args (Goose: `--resume \
            --session-id <id>`)",
         ),
-        s("ah-cli resume_launch.rs RESUME_OPTION (`--resume <id>`)"),
         s("ah-agents goose/mod.rs launcher (`session` without a prompt)"),
-        s("third-party/goose crates/goose-cli/src/cli.rs (`--session-id` requires --resume)"),
-        s("specs/3rd-Party-Agents/Goose.md (`goose session --resume`, most recent only)"),
-    ];
-    entry.disposition = TestDisposition::Blocked {
-        reason: s(
-            "the resume spellings disagree (session_forker.rs `--resume --session-id <id>`, \
-                   resume_launch.rs `--resume <id>`) and specs/3rd-Party-Agents/Goose.md states \
-                   only `goose session --resume` (most recent session), not resume by id",
+        s(
+            "third-party/goose crates/goose-cli/src/cli.rs (`goose session --resume --session-id \
+           <id>`; `--session-id` requires --resume)",
         ),
-    };
+        s("specs/3rd-Party-Agents/Goose.md § Session continuation (resume by id)"),
+    ];
     entry
 }
 
@@ -1307,4 +1472,50 @@ fn antigravity_cli_native() -> RecoveryCapability {
         s("ah-agents antigravity.rs launcher (--model, --dangerously-skip-permissions)"),
     ];
     entry
+}
+
+/// Recipes for test agents. They are not registry entries: no production
+/// lookup ([`Registry::native_resume`], [`canonical_software`]) returns them,
+/// and they carry no [`RecoveryCapability`], so they can never admit a
+/// supervised launch. They exist so that tests driving the forker with the
+/// in-repo mock agent use a declared recipe instead of a generic fallback.
+pub mod test_only {
+    use std::sync::OnceLock;
+
+    use super::ResumeRecipe;
+    use crate::recipe::{
+        ArgPart, CwdPolicy, IdFormat, LaunchRecipe, OptionPreservation, ParserConventions,
+        ValueSlot,
+    };
+
+    /// The resume of `crates/mock-agent`: `mock-agent --resume <session file>`.
+    /// Its "native id" is the path of the session file the forker wrote.
+    pub fn mock_agent_resume() -> ResumeRecipe<'static> {
+        static RECIPE: OnceLock<(IdFormat, LaunchRecipe)> = OnceLock::new();
+        let (id_format, recipe) = RECIPE.get_or_init(|| {
+            let test_only = "the mock agent is a test fixture";
+            (
+                IdFormat::opaque(),
+                LaunchRecipe {
+                    program: "mock-agent".to_string(),
+                    argv: vec![ArgPart::NativeId {
+                        slot: ValueSlot::Option {
+                            flag: "--resume".to_string(),
+                        },
+                    }],
+                    env: Vec::new(),
+                    cwd: CwdPolicy::ExactRecordedDirectory,
+                    model: OptionPreservation::undeclared(test_only),
+                    sandbox: OptionPreservation::undeclared(test_only),
+                    approval: OptionPreservation::undeclared(test_only),
+                    parser: ParserConventions::UNKNOWN,
+                },
+            )
+        });
+        ResumeRecipe {
+            capability: None,
+            id_format,
+            recipe,
+        }
+    }
 }

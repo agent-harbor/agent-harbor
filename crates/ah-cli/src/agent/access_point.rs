@@ -150,19 +150,30 @@ impl AgentProcess {
     }
 }
 
+/// The key of a pooled adapter process: the agent (its prefix) and the account
+/// it carries. Sessions on different accounts never share one adapter
+/// (`specs/ACP.md` § "Credentials").
+type AdapterPoolKey = (String, crate::agent::launch_credentials::AccountKey);
+
 /// Pool of shared agent processes
 ///
 /// Manages agent process instances, allowing multiple sessions to share
-/// the same agent process. Each agent binary (e.g., opencode, goose) has
-/// at most one running process at a time.
+/// the same agent process. Each (agent binary, account) pair has at most one
+/// running process at a time (`specs/ACP.md` § "Credentials").
 ///
 /// Note: Access Point stores AgentProcess (AgentDescriptor + SharedAgentProcess)
 /// whereas ACP Pool stores only SharedAgentProcess. Both use similar pooling logic
 /// but with different value types, so we maintain separate implementations.
 #[derive(Clone)]
 struct AgentProcessPool {
-    /// Map of agent prefix to agent process (descriptor + shared process)
-    processes: Arc<RwLock<HashMap<String, Arc<AgentProcess>>>>,
+    /// Map of (agent prefix, account) to agent process (descriptor + shared process)
+    processes: Arc<RwLock<HashMap<AdapterPoolKey, Arc<AgentProcess>>>>,
+
+    /// Held while a session selects its account and finds or starts the
+    /// adapter for it, so two sessions selecting the same account start one
+    /// adapter, and an account's login is prepared (a claude.ai token
+    /// refreshed) by one start at a time.
+    spawn_lock: Arc<tokio::sync::Mutex<()>>,
 
     /// Idle timeout for agent processes with no active sessions
     ///
@@ -175,37 +186,76 @@ impl AgentProcessPool {
     fn new(idle_timeout: Duration) -> Self {
         Self {
             processes: Arc::new(RwLock::new(HashMap::new())),
+            spawn_lock: Arc::new(tokio::sync::Mutex::new(())),
             idle_timeout,
         }
     }
 
-    /// Get or spawn an agent process for the given agent descriptor
+    /// Get or spawn the agent process that serves a new session.
     ///
-    /// This method ensures only one process per agent binary is running.
-    /// The session_registry is used for message routing.
+    /// The session's account is selected first, in every case
+    /// ([`crate::agent::launch_credentials::select_for_adapter`]): an adapter
+    /// already carrying that account is reused; otherwise a new one is
+    /// started with that account's credentials. A selection that fails fails
+    /// the session and starts nothing. The session_registry is used for
+    /// message routing.
     async fn get_or_spawn(
         &self,
         agent: &AgentDescriptor,
         init_params: &Value,
         session_registry: &SessionRegistry,
+        cwd: Option<&Path>,
+        session_id: &str,
     ) -> Result<Arc<AgentProcess>> {
         let prefix = &agent.prefix;
+        let _spawning = self.spawn_lock.lock().await;
 
-        // Check if agent already exists in pool
+        let selection = crate::agent::launch_credentials::select_for_adapter(
+            crate::agent::launch_credentials::AdapterSelectionRequest {
+                adapter: &agent.cmd,
+                cwd,
+                session_id,
+            },
+        )
+        .await?;
+        let key: AdapterPoolKey = (prefix.clone(), selection.pool_key().clone());
+
+        // Check if an adapter of this account already exists in the pool
         {
             let processes = self.processes.read().await;
-            if let Some(agent_proc) = processes.get(prefix) {
-                debug!(prefix = %prefix, "reusing existing agent process from pool");
+            if let Some(agent_proc) = processes.get(&key) {
+                // The session's account, recorded where an access-point
+                // session is recorded: it has no session row
+                // (`specs/ACP.md` § "Credentials").
+                info!(
+                    session_id = %session_id,
+                    prefix = %prefix,
+                    account = %key.1,
+                    "access-point session joins the adapter of its account"
+                );
                 return Ok(agent_proc.clone());
             }
         }
 
         // Spawn new agent process using shared initialization logic
-        info!(prefix = %prefix, "spawning new agent process");
+        info!(prefix = %prefix, account = %key.1, "spawning new agent process");
 
-        let init_config = AgentInitConfig::new().client_capabilities(init_params.clone());
+        let launch = selection.prepare_launch().await?;
+        info!(
+            session_id = %session_id,
+            prefix = %prefix,
+            mode = %key.1.mode.as_str(),
+            selected = %key.1,
+            account = %launch.account.as_deref().unwrap_or("<agent's own login>"),
+            "access-point session starts an adapter on its account"
+        );
 
-        let init_result = spawn_and_initialize(&agent.cmd, &init_config)
+        let init_config = AgentInitConfig::new()
+            .client_capabilities(init_params.clone())
+            .env_vars(launch.env_vars)
+            .env_remove(launch.env_remove);
+
+        let init_result = spawn_and_initialize(&launch.command, &init_config)
             .await
             .context("spawn and initialize agent")?;
 
@@ -229,19 +279,19 @@ impl AgentProcessPool {
             session_registry.clone(),
         );
 
-        // Register in pool so subsequent sessions can reuse this agent
+        // Register in pool so subsequent sessions on this account reuse this agent
         {
             let mut processes = self.processes.write().await;
-            processes.insert(prefix.clone(), agent_process.clone());
+            processes.insert(key, agent_process.clone());
         }
 
         Ok(agent_process)
     }
 
+    /// The number of adapter processes the pool holds.
     #[allow(dead_code)]
-    async fn remove(&self, prefix: &str) -> Option<Arc<AgentProcess>> {
-        let mut processes = self.processes.write().await;
-        processes.remove(prefix)
+    async fn len(&self) -> usize {
+        self.processes.read().await.len()
     }
 }
 
@@ -2398,7 +2448,12 @@ impl AccessPointArgs {
             result
         } else {
             // ACP-only mode (backward compatible)
-            self.run_acp_loop(listener, agents, idx, registry, agent_pool).await
+            let result = self.run_acp_loop(listener, agents, idx, registry, agent_pool).await;
+            // Re-import what the adapters refreshed and remove the
+            // projection homes made for them (`specs/ACP.md`
+            // § "Credentials"); a home left behind is reclaimed later.
+            crate::agent::launch_credentials::release_adapter_projections().await;
+            result
         }
     }
 
@@ -6211,6 +6266,12 @@ async fn create_new_session(
     // chain fails would silently discard the requested isolation boundary.
     let mut workspace_dir: Option<PathBuf> = None;
     let mut workspace_cleanup: Option<WorkspaceCleanupArgs> = None;
+    // The directory the client named, whose governed repositories' LLM
+    // policy narrows the session's account (`specs/ACP.md` § "Credentials").
+    let requested_cwd = session_params_readonly
+        .and_then(|p| p.get("cwd"))
+        .and_then(|v| v.as_str())
+        .map(PathBuf::from);
     if let Some(cwd) = session_params_readonly.and_then(|p| p.get("cwd")).and_then(|v| v.as_str()) {
         let cwd_path = PathBuf::from(cwd);
         let prepared = require_access_point_workspace(
@@ -6251,14 +6312,32 @@ async fn create_new_session(
         }
     }
 
-    // Get or spawn agent from pool
+    // Select the session's account, then get or spawn the adapter of that
+    // account from the pool (`specs/ACP.md` § "Credentials").
     let agent_process = match agent_pool
-        .get_or_spawn(chosen_agent, &init_params, &registry)
+        .get_or_spawn(
+            chosen_agent,
+            &init_params,
+            &registry,
+            requested_cwd.as_deref(),
+            &generated_session_id,
+        )
         .await
         .context("get or spawn agent from pool")
     {
         Ok(agent_process) => agent_process,
         Err(error) => {
+            // The client is told why its session was not created; no adapter
+            // was started for it.
+            if let Err(send_error) = send_session_failure(
+                &mut client_writer,
+                session_msg.get("id").cloned(),
+                &format!("{error:#}"),
+            )
+            .await
+            {
+                warn!(error = %send_error, "could not report a failed session/new to the client");
+            }
             let cleanup = cleanup_access_point_workspace(workspace_cleanup.take()).await;
             return combine_access_point_failure_and_cleanup(error, cleanup);
         }
@@ -6778,6 +6857,26 @@ async fn send_parse_error(
         "error": {
             "code": -32700,
             "message": format!("parse error: {message}"),
+        }
+    });
+    client_writer.send(err.to_string()).await?;
+    Ok(())
+}
+
+/// Answer a `session/new` that could not be served (its account could not be
+/// selected, or its adapter could not be started) with a JSON-RPC internal
+/// error naming why (`specs/ACP.md` § "Credentials", "Selection failure").
+async fn send_session_failure(
+    client_writer: &mut FramedWrite<WriteHalf<BoxedIpcStream>, LinesCodec>,
+    id: Option<Value>,
+    message: &str,
+) -> Result<()> {
+    let err = json!({
+        "jsonrpc": "2.0",
+        "id": id.unwrap_or(json!(null)),
+        "error": {
+            "code": -32603,
+            "message": message,
         }
     });
     client_writer.send(err.to_string()).await?;

@@ -1093,12 +1093,24 @@ impl TlsMitmProxy {
         ca_key_pem: &str,
     ) -> Result<Self> {
         let listen_addr = config.listen_addr;
-        let task_tracker = config.task_tracker.clone();
-        let interceptor = MitmInterceptor::from_config_with_ca(config, ca_cert_pem, ca_key_pem)?;
         let listener = TcpListener::bind(listen_addr)
             .await
             .with_context(|| format!("bind MITM listener {}", listen_addr))?;
+        Self::with_listener_and_ca(config, listener, ca_cert_pem, ca_key_pem)
+    }
 
+    /// [`Self::bind_with_ca`] on a listener the caller already holds
+    /// (`config.listen_addr` is not used): one bound by another process and
+    /// inherited, for a wrapper whose sandbox refuses it every `bind(2)`
+    /// (MACSB-AREQ2, `specs/Sandboxing/Local-Sandboxing-on-macOS.md`).
+    pub fn with_listener_and_ca(
+        config: TlsMitmConfig,
+        listener: TcpListener,
+        ca_cert_pem: &str,
+        ca_key_pem: &str,
+    ) -> Result<Self> {
+        let task_tracker = config.task_tracker.clone();
+        let interceptor = MitmInterceptor::from_config_with_ca(config, ca_cert_pem, ca_key_pem)?;
         Ok(Self {
             listener,
             interceptor,
@@ -6202,6 +6214,16 @@ async fn apply_monitor_bootstrap(
     let Some((codec, decoded)) = decode_request_body(headers, &body) else {
         return BootstrapStage::Forward(body);
     };
+    // TEST-ONLY (feature `manager-feed-poc`, Manager option E measurement):
+    // answer a marked journal-feed turn without forwarding it.
+    #[cfg(feature = "manager-feed-poc")]
+    if let Some(stage) = crate::manager_feed_poc::stage() {
+        if let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&decoded) {
+            if stage.is_feed_turn(&payload) {
+                return BootstrapStage::Respond(stage.answer(target, headers, &payload).await);
+            }
+        }
+    }
     // Parsing every inference body only for a fold would tax every exchange of
     // every session; the reserved id prefix is a cheap test for a synthesized
     // turn, and an unsettled bootstrap needs the parse to decide anyway.
@@ -6545,6 +6567,19 @@ where
 }
 
 fn build_upstream_client(upstream_ca_cert_path: Option<&Path>) -> Result<reqwest::Client> {
+    upstream_client_builder(upstream_ca_cert_path)?
+        .build()
+        .context("build upstream HTTP client")
+}
+
+/// The builder of the HTTP client the proxy calls providers with: rustls, the
+/// outbound guard of the tests, and `upstream_ca_cert_path`'s roots when
+/// given. The caller adds what its calls need (a timeout, no redirects) and
+/// builds it; the proxy's own calls (the forwarded requests, the
+/// organization-refusal re-check) all trust the same simulated providers.
+pub(crate) fn upstream_client_builder(
+    upstream_ca_cert_path: Option<&Path>,
+) -> Result<reqwest::ClientBuilder> {
     // Tests set the outbound guard (`ah_credentials::outbound_guard`): a host
     // they did not route to a simulator is refused, never reached.
     let mut builder =
@@ -6563,7 +6598,7 @@ fn build_upstream_client(upstream_ca_cert_path: Option<&Path>) -> Result<reqwest
             builder = builder.add_root_certificate(cert);
         }
     }
-    builder.build().context("build upstream HTTP client")
+    Ok(builder)
 }
 
 pub(crate) fn first_pem_cert_der(pem: &str) -> Result<Vec<u8>> {

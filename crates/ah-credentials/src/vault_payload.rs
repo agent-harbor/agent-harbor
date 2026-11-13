@@ -327,6 +327,10 @@ impl RegistryVaultPayload {
             // (`crate::vault_account`), never the materialized copy's.
             credentials: Vec::new(),
             vault: None,
+            // An operator's note is this host's own (`ah credentials note`),
+            // never part of the synced credential.
+            note: None,
+            note_at_ms: None,
         }
     }
 }

@@ -14,7 +14,9 @@
 //! are honestly deferred to EX6.
 
 use axum::Json;
-use axum::extract::{Path, Query};
+use axum::extract::{Path, Query, State};
+
+use crate::state::AppState;
 use serde::Deserialize;
 
 use crate::error::{ServerError, ServerResult};
@@ -270,6 +272,7 @@ pub async fn get_extra(Path(name): Path<String>) -> ServerResult<Json<ExtraInfo>
     tag = "extras"
 )]
 pub async fn add_extra(
+    State(state): State<AppState>,
     Json(req): Json<AddExtraRequest>,
 ) -> ServerResult<Json<ExtrasMutationResponse>> {
     let paths = host_paths();
@@ -278,6 +281,10 @@ pub async fn add_extra(
     let policy = host_trust_policy(&paths);
     let outcome = manage::add_extra(&paths, &req.name, from.as_deref(), scope, &policy)
         .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+    // An Extension install, update or removal in the server's store, which
+    // every organization resolves: their practice-owned resources follow it
+    // (Enabled-Practices EP5).
+    state.practice_resources.request_all();
     Ok(Json(ExtrasMutationResponse {
         scope: scope.as_str().to_string(),
         reference: req.name,
@@ -312,6 +319,7 @@ pub struct RemoveExtraQuery {
     tag = "extras"
 )]
 pub async fn remove_extra(
+    State(state): State<AppState>,
     Path(name): Path<String>,
     Query(query): Query<RemoveExtraQuery>,
 ) -> ServerResult<Json<ExtrasMutationResponse>> {
@@ -319,6 +327,10 @@ pub async fn remove_extra(
     let scope = parse_scope(query.scope.as_deref())?;
     let default = manage::remove_extra(&paths, &name, scope, query.purge)
         .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+    // An Extension install, update or removal in the server's store, which
+    // every organization resolves: their practice-owned resources follow it
+    // (Enabled-Practices EP5).
+    state.practice_resources.request_all();
     Ok(Json(ExtrasMutationResponse {
         scope: scope.as_str().to_string(),
         reference: name,
@@ -342,6 +354,7 @@ pub async fn remove_extra(
     tag = "extras"
 )]
 pub async fn install_extra(
+    State(state): State<AppState>,
     Json(req): Json<AddExtraRequest>,
 ) -> ServerResult<Json<ExtrasMutationResponse>> {
     let paths = host_paths();
@@ -358,6 +371,10 @@ pub async fn install_extra(
         &policy,
     )
     .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+    // An Extension install, update or removal in the server's store, which
+    // every organization resolves: their practice-owned resources follow it
+    // (Enabled-Practices EP5).
+    state.practice_resources.request_all();
     Ok(Json(ExtrasMutationResponse {
         scope: scope.as_str().to_string(),
         reference: req.name,

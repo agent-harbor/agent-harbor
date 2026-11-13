@@ -28,6 +28,7 @@ pub mod db_time;
 pub mod delegated_agents;
 pub mod dialect;
 pub mod direct_sessions;
+pub mod email_agent_messages;
 pub mod enrollment;
 pub mod event_spool;
 pub mod execution_contracts;
@@ -326,6 +327,10 @@ pub use conversation_dispatches::{
     APPROVALS as DISPATCH_APPROVALS, ConversationDispatches, NewDispatch, StoredDispatch,
 };
 pub use direct_sessions::{DirectSessionRecord, DirectSessions};
+pub use email_agent_messages::{
+    EmailAgentMessages, EmailThreadOwner, EmailThreadOwnerKind, NewAgentMessage,
+    StoredAgentMessage, normalize_message_id,
+};
 pub use execution_contracts::{
     CALLER_KINDS, ContractInsertOutcome, ExecutionContracts, NewContract, StoredContract,
 };
@@ -427,7 +432,7 @@ pub use session_obligations::{
     RecoveryAttempt, RecoveryClaim, RecoveryClaimAuthority, RecoveryStatusUpdate,
     RedactedLaunchCapsule, RuntimePayloadClassification, SessionObligation,
     SessionObligationLifecycleOperation, SessionObligationLifecycleProbe, SessionObligationStore,
-    StartEffects, StartPhase, StoredContinuationOperation,
+    StartEffects, StartPhase, StoredContinuationOperation, redact_launch_arguments,
 };
 /// Who spawned a session, in the one encoding the ledger stores it in — shared
 /// by `ah review`'s registrar and the REST server's durable session store so
@@ -692,10 +697,11 @@ pub use models::{
     ChannelMessageFilter,
     ChannelMessageRecord,
     ChannelMessageStore,
+    // Login request types (Interactive-Login-Requests M0, top-level durable resource)
+    CreateApprovalRequestParams,
     CreateAuditEventParams,
     // Feedback types (task-centric)
     CreateFeedbackRequestParams,
-    // Login request types (Interactive-Login-Requests M0, top-level durable resource)
     CreateLoginRequestParams,
     // Starting point types (M7 — Session Starting Points)
     CreateStartingPointArtifactParams,
@@ -743,6 +749,7 @@ pub use models::{
     RepositoryCatalogRecord,
     RepositoryCatalogStore,
     RepositoryMetadataRecord,
+    RequestKind,
     RuntimeRecord,
     RuntimeStore,
     SessionListFilter,
@@ -790,10 +797,10 @@ pub use vm_lifecycle::{
 /// The server's index of recorded sessions under tenancy
 /// (`specs/Fleet-Session-Archive.md` §4, FSA5).
 pub use chat_history::session_index::{
-    IndexedTurnKind, MatchTier, SessionExcerptTurn, SessionExcerptWindow, SessionIndexAppend,
-    SessionIndexAppendOutcome, SessionIndexBacklogItem, SessionIndexDocument, SessionIndexEntry,
-    SessionIndexExcerpt, SessionIndexHit, SessionIndexMetadata, SessionIndexQuery,
-    SessionIndexSearch,
+    IndexedTurnKind, MatchTier, PreparedSessionIndex, SessionExcerptTurn, SessionExcerptWindow,
+    SessionIndexAppend, SessionIndexAppendOutcome, SessionIndexBacklogItem, SessionIndexDocument,
+    SessionIndexEntry, SessionIndexExcerpt, SessionIndexHit, SessionIndexMetadata,
+    SessionIndexQuery, SessionIndexSearch,
 };
 /// Encrypted and `zstd`-compressed chat & coding session history store, `.ahr`
 /// archive encryption at rest, HMAC-SHA-256 blind-index search, and background

@@ -664,6 +664,13 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// * `manager_item_evaluations`: each waiting item's evaluation record.
 ///
+/// The messages agents sent from an agent mailbox (Communication-Channels.md
+/// EML-AREQ1; migration `20261113000100_email_agent_messages`), which only a
+/// server polling a mailbox of its own keeps:
+///
+/// * `email_agent_messages`: each sent message's `Message-ID`, thread and
+///   owner.
+///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
 /// as are the commit sweep's own tables (see
@@ -671,7 +678,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 27] = [
+const UNSERVED_TENANT_TABLES: [&str; 28] = [
     "agents",
     "runtimes",
     "operations",
@@ -699,6 +706,7 @@ const UNSERVED_TENANT_TABLES: [&str; 27] = [
     "session_handles",
     "recording_summaries",
     "manager_item_evaluations",
+    "email_agent_messages",
 ];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";

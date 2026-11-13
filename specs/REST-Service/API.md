@@ -1699,6 +1699,13 @@ accepted as an alias of `balanced`. The choice is per entry, so a task
 with several agents can name several accounts. How the choice binds is
 [Credentials-Management.md § Account Selection in `ah agent start`](../Credentials-Management.md#account-selection-in-ah-agent-start).
 
+A task's agent gets its account from the same selection as every other mode
+(approved 2026-11-12 by Zahary Karadjov;
+[ACP.md § Credentials](../ACP.md#credentials)): the executor starts the agent
+with `ah <agent>` (`ah acp client` for `acp`, `ah agent start` for the
+internal types), which runs the selection, remote or local, before the agent
+process starts and binds the choice to the task's session.
+
 #### Context Breakdown
 
 Approved by the operator on 2026-11-11
@@ -6526,6 +6533,14 @@ SHA-256 of a token; its value appears once, in the issue response.
   `unknown`. Every other credential (no header, a user session, an API key,
   a device token, a revoked or expired service token) gets `401`
   `llm_proxy_service_token_required`.
+  Introspection, and the service-token check of both service routes, only
+  read, and read through the database's read pool (`Database::read_pool`):
+  on a SQLite database, read-only connections that no writer holds, which
+  under WAL see every committed write and never wait for a writer. The proxy
+  fails closed when introspection stalls, so it must not queue behind the
+  server's writes: a session import's index writes once left the shared pool
+  with no idle connection and stalled introspection for seconds
+  (Fleet-Session-Archive FSA13).
 - `PUT /api/v1/llm-proxy/registration` (**proxy service token only**) → `200`
   `LlmProxyRegistration`. Body `{ "url": "https://...", "sha256": "<CA DER
 SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {

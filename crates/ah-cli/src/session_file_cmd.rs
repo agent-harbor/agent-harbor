@@ -1664,6 +1664,7 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         | SessionEvent::Participant(_)
         | SessionEvent::ContextInjection(_)
         | SessionEvent::LoginRequired(_)
+        | SessionEvent::ApprovalRequired(_)
         | SessionEvent::LinkSpans(_)
         | SessionEvent::SessionWaitingForRateLimitReset(_)
         | SessionEvent::SessionRateLimitWaitCompleted(_)

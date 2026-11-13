@@ -527,15 +527,21 @@ impl InVmLocalServices {
 }
 
 /// The Node.js interpreter that runs the manager harness on this executor.
-fn manager_harness_node(
+///
+/// Looked up on Tokio's blocking pool: the lookup probes each runtime it
+/// finds, and waits up to 20 s for one that hangs, which must not hold the
+/// executor's async worker.
+async fn manager_harness_node(
     interpreter: &ah_domain_types::NodejsInterpreter,
 ) -> Result<ah_core::nodejs_interpreter::NodejsCommand, PullRpcError> {
-    ah_core::nodejs_interpreter::find_nodejs_interpreter(interpreter).map_err(|err| {
-        PullRpcError::internal(format!(
-            "execute_agent: the manager-harness agent needs a Node.js interpreter on this \
-             executor: {err}"
-        ))
-    })
+    ah_core::nodejs_interpreter::find_nodejs_interpreter_async(interpreter)
+        .await
+        .map_err(|err| {
+            PullRpcError::internal(format!(
+                "execute_agent: the manager-harness agent needs a Node.js interpreter on this \
+                 executor: {err}"
+            ))
+        })
 }
 
 /// The command that runs the manager harness for a hosted
@@ -4303,15 +4309,22 @@ fn native_session_file_matches_launch_filters(
     expected_cwd: Option<&Path>,
     session_start_cutoff: Option<std::time::SystemTime>,
 ) -> bool {
-    let agent_type = match agent {
-        AgentSoftware::Claude => ah_core::observed_events::AgentType::ClaudeCode,
-        AgentSoftware::Codex => ah_core::observed_events::AgentType::Codex,
-        AgentSoftware::Goose => ah_core::observed_events::AgentType::Goose,
-        AgentSoftware::Opencode => ah_core::observed_events::AgentType::OpenCode,
-        AgentSoftware::Grok => ah_core::observed_events::AgentType::Grok,
-        AgentSoftware::Copilot => ah_core::observed_events::AgentType::Copilot,
-        AgentSoftware::AntiGravity => ah_core::observed_events::AgentType::AntiGravity,
-        _ => return expected_cwd.is_none() && session_start_cutoff.is_none(),
+    // The canonical conversion, for the agents whose native session files
+    // this upload discovers (`native_session_file_belongs_to_agent`).
+    use ah_core::observed_events::AgentType;
+    let Some(agent_type) = AgentType::from_software(agent).filter(|agent_type| {
+        matches!(
+            agent_type,
+            AgentType::ClaudeCode
+                | AgentType::Codex
+                | AgentType::Goose
+                | AgentType::OpenCode
+                | AgentType::Grok
+                | AgentType::Copilot
+                | AgentType::AntiGravity
+        )
+    }) else {
+        return expected_cwd.is_none() && session_start_cutoff.is_none();
     };
     match (expected_cwd, session_start_cutoff) {
         (Some(expected_cwd), Some(cutoff)) => {
@@ -4840,6 +4853,7 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::Participant(_)
         | RestSessionEvent::ContextInjection(_)
         | RestSessionEvent::LoginRequired(_)
+        | RestSessionEvent::ApprovalRequired(_)
         | RestSessionEvent::SessionWaitingForRateLimitReset(_)
         | RestSessionEvent::SessionRateLimitWaitCompleted(_)
         | RestSessionEvent::SessionAccountSwitched(_)
@@ -5512,9 +5526,11 @@ impl LocalServices for InVmLocalServices {
         // A hosted deployment places `taskExecutor.engine: "manager-harness"`
         // work here as the `manager-harness` agent: this executor runs the
         // harness, never the hosted server.
-        let manager_harness = (request.agent == ah_executor_control_proto::MANAGER_HARNESS_AGENT)
-            .then(|| manager_harness_node(&ah_domain_types::NodejsInterpreter::Auto))
-            .transpose()?;
+        let manager_harness = if request.agent == ah_executor_control_proto::MANAGER_HARNESS_AGENT {
+            Some(manager_harness_node(&ah_domain_types::NodejsInterpreter::Auto).await?)
+        } else {
+            None
+        };
         let binary = if acp_agent_cmd.is_some() {
             locate_ah_binary().display().to_string()
         } else if let Some(nodejs) = manager_harness.as_ref() {

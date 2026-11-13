@@ -77,6 +77,7 @@ import { timelineMomentsToSessionEvents } from '../../lib/session-timeline-event
 import { useSudoApprovals } from '../../hooks/useSudoApprovals';
 import { useDomainApprovals } from '../../hooks/useDomainApprovals';
 import { useSuggestions } from '../../hooks/useSuggestions';
+import { useApprovalRequests } from '../../hooks/useApprovalRequests';
 import { useLoginRequests } from '../../hooks/useLoginRequests';
 import type { StatusFilter } from '../../viewmodel/modified-files-vm';
 import { TaskDetailsLayoutVM } from '../../viewmodel/task-details-layout-vm';
@@ -1984,6 +1985,17 @@ export function createTaskDetailsPageVM(
   // in place. Cancelling withdraws the request (tearing down the surface).
   const loginRequests = useLoginRequests({ taskId: taskScopedId, api: services.api });
 
+  // Approval requests (APR-AREQ2): the step an agent wants a person to approve
+  // (an `approval_request` inbox item). Surfaces the `ApprovalRequestCard` with
+  // the step's exact content, evidence, expiry and required category, and the
+  // approve / edit-and-approve / reject actions, while one is pending for this
+  // task or its focused session.
+  const approvalRequests = useApprovalRequests({
+    taskId: taskScopedId,
+    sessionId: liveFocusedSessionId,
+    api: services.api,
+  });
+
   const sessionInfos = createMemo((): SessionInfo[] => {
     const resp = taskSessionGraph();
     if (!resp) return [];
@@ -2306,6 +2318,7 @@ export function createTaskDetailsPageVM(
     initialActivityEventsOwnerSessionId,
     isFilesVisible,
     isTaskListVisible,
+    approvalRequests,
     loginRequests,
     managerFollowup,
     milestoneData,

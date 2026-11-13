@@ -2648,6 +2648,9 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::LoginRequired(_) => {
                             "LoginRequired".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::ApprovalRequired(_) => {
+                            "ApprovalRequired".to_string()
+                        }
                         ah_rest_api_contract::types::SessionEvent::LinkSpans(_) => {
                             "LinkSpans".to_string()
                         }
@@ -4249,6 +4252,7 @@ fn convert_api_session_event(
         | ApiSessionEvent::Participant(_)
         | ApiSessionEvent::ContextInjection(_)
         | ApiSessionEvent::LoginRequired(_)
+        | ApiSessionEvent::ApprovalRequired(_)
         | ApiSessionEvent::LinkSpans(_)
         | ApiSessionEvent::SessionWaitingForRateLimitReset(_)
         | ApiSessionEvent::SessionRateLimitWaitCompleted(_)

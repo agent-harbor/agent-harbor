@@ -798,13 +798,18 @@ impl ClaudeHardeningFlags {
 }
 
 /// The arguments of the verification run, after the binary.
+///
+/// # Errors
+///
+/// Claude Code's resume of `session_id` (the recovery capability registry's
+/// recipe) refuses it: it is not a session UUID.
 pub fn verify_args(
     flags: ClaudeHardeningFlags,
     endpoint_url: &str,
     proxy_url: &str,
     session_id: &str,
     probe: &str,
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     let mut args = vec!["-p".to_string()];
     if flags.bare {
         args.push("--bare".into());
@@ -820,14 +825,19 @@ pub fn verify_args(
         args.push("--settings".into());
         args.push(json!({"env": child_env(endpoint_url, proxy_url)}).to_string());
     }
+    args.extend(
+        ah_recovery_capability::registry()
+            .native_resume(ah_domain_types::AgentSoftware::Claude)
+            .map_err(|refusal| refusal.to_string())?
+            .passthrough_args(session_id)
+            .map_err(|error| error.to_string())?,
+    );
     args.extend([
-        "--resume".to_string(),
-        session_id.to_string(),
         "--fork-session".to_string(),
         "--no-session-persistence".to_string(),
         probe.to_string(),
     ]);
-    args
+    Ok(args)
 }
 
 async fn hardening_flags(binary: &Path) -> ClaudeHardeningFlags {
@@ -945,7 +955,8 @@ async fn verify_claude_resume_checked(
         "This is `ah session migrate --verify` checking that this migrated session loads \
          (verification {nonce}). Reply with {VERIFY_REPLY}."
     );
-    let args = verify_args(flags, &endpoint.url, &proxy.url, request.session_id, &probe);
+    let args = verify_args(flags, &endpoint.url, &proxy.url, request.session_id, &probe)
+        .map_err(|err| setup("building the verification command", &err))?;
 
     let mut command = crate::binary_resolver::agent_command(&binary.to_string_lossy());
     command
@@ -1054,6 +1065,9 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use ah_process_output::ReliableOutput;
+
+    /// A Claude Code session id (the registry's identity format is a UUID).
+    const VERIFY_SESSION: &str = "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b";
 
     fn entry(kind: &str, content: Value) -> String {
         json!({"type": kind, "isSidechain": false, "message": {"role": kind, "content": content}})
@@ -1193,16 +1207,17 @@ mod tests {
             flags,
             "http://127.0.0.1:1",
             "http://127.0.0.1:2",
-            "id-1",
+            VERIFY_SESSION,
             "probe",
-        );
+        )
+        .expect("a session UUID renders");
         assert_eq!(&args[..2], ["-p", "--bare"]);
         let tail: Vec<&str> = args.iter().rev().take(5).rev().map(String::as_str).collect();
         assert_eq!(
             tail,
             [
                 "--resume",
-                "id-1",
+                VERIFY_SESSION,
                 "--fork-session",
                 "--no-session-persistence",
                 "probe"
@@ -1219,13 +1234,24 @@ mod tests {
         let sources = args.iter().position(|arg| arg == "--setting-sources").unwrap();
         assert_eq!(args[sources + 1], "");
 
-        let plain = verify_args(ClaudeHardeningFlags::default(), "u", "p", "id-1", "probe");
+        let plain = verify_args(
+            ClaudeHardeningFlags::default(),
+            "u",
+            "p",
+            VERIFY_SESSION,
+            "probe",
+        )
+        .expect("a session UUID renders");
+        assert!(
+            verify_args(ClaudeHardeningFlags::default(), "u", "p", "id-1", "probe").is_err(),
+            "an id that is not a session UUID is refused"
+        );
         assert_eq!(
             plain,
             [
                 "-p",
                 "--resume",
-                "id-1",
+                VERIFY_SESSION,
                 "--fork-session",
                 "--no-session-persistence",
                 "probe"

@@ -17,19 +17,59 @@
 //! - Selection reads [`AccountHealthMonitor::is_unhealthy`]: an unhealthy
 //!   account is held back like a limited one, and a session bound to it is
 //!   moved before its next request.
+//! - An account its organization refuses (RLP-AREQ7) is re-checked off the
+//!   request path: [`AccountHealthMonitor::due_rechecks`] hands out the
+//!   checks that are due, one in flight per account
+//!   ([`RecheckTicket`]), and [`AccountHealthMonitor::finish_recheck`]
+//!   records what each found. The request itself is `super::recheck`'s.
 //! - Every change is written to the store's [`ACCOUNT_HEALTH_FILE`]
 //!   (`ah_credentials::account_health`), which is also read back when the
 //!   proxy starts, so an unhealthy mark survives a restart.
 
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use ah_credentials::account_health::{
     ACCOUNT_HEALTH_FILE, AccountHealthBook, AccountHealthRecord, HealthSettings, HealthTransition,
-    SecondChannelCheck, SecondChannelResult, health_now_ms, read_account_health,
+    RecheckOutcome, SecondChannelCheck, SecondChannelResult, health_now_ms, read_account_health,
     write_account_health,
 };
 use ah_domain_types::AgentSoftware;
+
+/// The reason `account_recovered` is logged with when a re-check ended the
+/// mark (RLP-AREQ7).
+pub const RECOVERED_BY_RECHECK: &str = "recheck";
+
+/// One re-check of an account its organization refuses that has been
+/// handed out, and the claim that no other starts for the account until it
+/// is dropped (one in flight per account).
+pub struct RecheckTicket {
+    monitor: AccountHealthMonitor,
+    /// `<agent>:<name>`.
+    pub account_id: String,
+    /// The account's own agent.
+    pub agent: AgentSoftware,
+    /// The account's name.
+    pub name: String,
+}
+
+impl Drop for RecheckTicket {
+    fn drop(&mut self) {
+        self.monitor
+            .inner
+            .rechecking
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.account_id);
+    }
+}
+
+impl std::fmt::Debug for RecheckTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecheckTicket").field("account_id", &self.account_id).finish()
+    }
+}
 
 /// Shared account health of one proxy process. Cheap to clone; every clone
 /// is the same monitor.
@@ -48,6 +88,11 @@ struct Inner {
     /// Serializes writes: each takes the book's state when its turn comes,
     /// so the last write carries the latest state.
     write_turn: tokio::sync::Mutex<()>,
+    /// The accounts with a re-check in flight ([`RecheckTicket`]).
+    rechecking: Mutex<HashSet<String>>,
+    /// The re-checks recorded since the start, by account id and outcome
+    /// (the `account_refusal_rechecks_total` counter).
+    recheck_counts: Mutex<BTreeMap<(String, RecheckOutcome), u64>>,
 }
 
 impl std::fmt::Debug for AccountHealthMonitor {
@@ -68,6 +113,7 @@ impl AccountHealthMonitor {
     /// `dir`. Set once; a second call is ignored and returns `false`. Records
     /// already in memory win over the file's.
     pub fn attach_store(&self, dir: PathBuf) -> bool {
+        let mut dropped = 0;
         if let Some(file) = read_account_health(&dir) {
             let restored = AccountHealthBook::from_file(file);
             let mut book = self.lock();
@@ -75,9 +121,17 @@ impl AccountHealthMonitor {
             for record in book.records() {
                 merged.insert_record(record.clone());
             }
+            // Records the retention no longer keeps (a day for an ended
+            // episode, 30 days for an ended organization refusal) go now, so
+            // neither the status nor the file shows them after a restart.
+            dropped = merged.prune(health_now_ms());
             *book = merged;
         }
-        self.inner.store.set(dir).is_ok()
+        let attached = self.inner.store.set(dir).is_ok();
+        if attached && dropped > 0 {
+            self.persist();
+        }
+        attached
     }
 
     /// Check suspect accounts through `check` (Credential-Automation's
@@ -100,10 +154,105 @@ impl AccountHealthMonitor {
             .is_some_and(AccountHealthRecord::needs_operator)
     }
 
-    /// Every record, by account id (`<agent>:<name>`), for the admin
-    /// surface's status and metrics (`crate::remote::observability`).
+    /// Every record the retention still keeps, by account id
+    /// (`<agent>:<name>`), for the admin surface's status and metrics
+    /// (`crate::remote::observability`).
     pub fn records(&self) -> Vec<AccountHealthRecord> {
-        self.lock().records().cloned().collect()
+        let now_ms = health_now_ms();
+        self.lock()
+            .records()
+            .filter(|record| record.is_kept_at(now_ms))
+            .cloned()
+            .collect()
+    }
+
+    /// The re-checks due now (RLP-AREQ7) that are not already in flight:
+    /// every account its organization refuses whose scheduled time has come,
+    /// each claimed by a [`RecheckTicket`] that holds the account's place
+    /// until it is dropped.
+    pub fn due_rechecks(&self, settings: &HealthSettings) -> Vec<RecheckTicket> {
+        let due = self.lock().rechecks_due(health_now_ms(), settings);
+        let mut rechecking =
+            self.inner.rechecking.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        due.into_iter()
+            .filter_map(|account_id| {
+                let (agent, name) = account_id.split_once(':')?;
+                let Ok(agent) = agent.parse::<AgentSoftware>() else {
+                    tracing::debug!(account = %account_id, "cannot re-check an account of an unknown agent");
+                    return None;
+                };
+                let name = name.to_string();
+                rechecking.insert(account_id.clone()).then(|| RecheckTicket {
+                    monitor: self.clone(),
+                    account_id,
+                    agent,
+                    name,
+                })
+            })
+            .collect()
+    }
+
+    /// Record what the re-check of `ticket` found (RLP-AREQ7): `detail` is
+    /// the provider's error code or HTTP status, or why the check could not
+    /// be made. `restored` ends the mark (logged as `account_recovered`,
+    /// reason `recheck`); the others leave it. Persists, and counts the
+    /// check unless a verification had already ended the mark.
+    pub fn finish_recheck(
+        &self,
+        ticket: RecheckTicket,
+        outcome: RecheckOutcome,
+        detail: &str,
+        settings: &HealthSettings,
+    ) -> HealthTransition {
+        let now_ms = health_now_ms();
+        let (transition, refused_since) = {
+            let mut book = self.lock();
+            let refused_since =
+                book.record(&ticket.account_id).map(AccountHealthRecord::refused_since);
+            (
+                book.record_recheck(&ticket.account_id, outcome, Some(detail), now_ms, settings),
+                refused_since,
+            )
+        };
+        if transition == HealthTransition::Unchanged {
+            return transition;
+        }
+        *self
+            .inner
+            .recheck_counts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry((ticket.account_id.clone(), outcome))
+            .or_default() += 1;
+        match transition {
+            HealthTransition::Recovered => tracing::info!(
+                account = %ticket.account_id,
+                reason = %RECOVERED_BY_RECHECK,
+                episode_secs = refused_since.map(|since| now_ms.saturating_sub(since) / 1000),
+                detail,
+                "account_recovered: the provider serves the account again; it is selectable"
+            ),
+            _ => tracing::info!(
+                account = %ticket.account_id,
+                outcome = outcome.as_str(),
+                detail,
+                "re-check of an account its organization refuses: the mark stands"
+            ),
+        }
+        self.persist();
+        transition
+    }
+
+    /// The re-checks recorded since the start, as (account id, outcome,
+    /// count), for the `account_refusal_rechecks_total` counter.
+    pub fn recheck_counts(&self) -> Vec<(String, RecheckOutcome, u64)> {
+        self.inner
+            .recheck_counts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .map(|((account_id, outcome), count)| (account_id.clone(), *outcome, *count))
+            .collect()
     }
 
     /// Whether a second-channel check is installed.

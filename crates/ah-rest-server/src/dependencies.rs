@@ -166,12 +166,15 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 19] = [
 /// (`20261111000100_recording_summaries`), which only a single-user server
 /// keeps, and the Manager's evaluation records
 /// (`20261112000100_manager_item_evaluations`), which only a server with a
-/// Manager installed keeps (no real-hosted server installs one yet). The
+/// Manager installed keeps (no real-hosted server installs one yet), and the
+/// messages agents sent from an agent mailbox
+/// (`20261113000100_email_agent_messages`), which only a server polling a
+/// mailbox of its own keeps. The
 /// feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 27] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 28] = [
     "agents",
     "runtimes",
     "operations",
@@ -199,6 +202,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 27] = [
     "session_handles",
     "recording_summaries",
     "manager_item_evaluations",
+    "email_agent_messages",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and
@@ -5555,6 +5559,7 @@ impl DefaultServerDependencies {
             // wake-up step when this is `None` so the Runner picks up
             // the change on its next poll instead.
             scheduled_tasks_wakeup_tx: None,
+            practice_resources: Default::default(),
             scheduled_tasks_clock: std::sync::Arc::new(
                 ah_scheduled_tasks_runtime::SystemClock::new(),
             ),

@@ -269,6 +269,10 @@ async fn tenant_isolation_on_rest() {
         notify_on_failure: false,
         created_at: now,
         updated_at: now,
+        workspace_uid: None,
+        repository_id: None,
+        owner: None,
+        retired_at: None,
     };
     let task_a = make_task(TENANT_A, "task-a");
     let task_b = make_task(TENANT_B, "task-b");
@@ -587,6 +591,10 @@ async fn cross_tenant_get_returns_404() {
         notify_on_failure: false,
         created_at: now,
         updated_at: now,
+        workspace_uid: None,
+        repository_id: None,
+        owner: None,
+        retired_at: None,
     };
     store.create_task(&task_a).await.expect("create");
 

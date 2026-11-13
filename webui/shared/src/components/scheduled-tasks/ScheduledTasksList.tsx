@@ -14,13 +14,15 @@
  *   - =scheduled-task-row-{id}= — per-row container.
  *   - =pause-button-{id}=, =resume-button-{id}=,
  *     =trigger-button-{id}=, =delete-button-{id}= — per-row actions.
- *   - =scheduled-tasks-error= — error banner (when present).
+ *   - =managed-badge-{id}= — "Managed by practice <title>" on a practice-owned row.
+ *   - =scheduled-tasks-error= — error banner (when present), which also relays
+ *     the server's refusal of an action (deleting a practice-owned task).
  *   - =scheduled-tasks-empty= — empty-state banner.
  */
 
 import { For, Show, createSignal, onCleanup, onMount } from 'solid-js';
 import type { ScheduledTasksListVM } from '../../viewmodel/scheduled-tasks-list-vm.js';
-import type { ScheduledTaskDto } from '../../services/scheduled-tasks-client.js';
+import { managedByLabel, type ScheduledTaskDto } from '../../services/scheduled-tasks-client.js';
 
 export interface ScheduledTasksListProps {
   vm: ScheduledTasksListVM;
@@ -110,6 +112,17 @@ function Row(props: {
         >
           {props.row.name}
         </button>
+        <Show when={managedByLabel(props.row)}>
+          {label => (
+            <span
+              data-testid={`managed-badge-${props.row.id}`}
+              class="ml-2 inline-flex rounded-full bg-blue-900/30 px-2 py-0.5 text-xs text-blue-300"
+              title="Its schedule, target and concurrency come from the practice's options"
+            >
+              Managed by {label()}
+            </span>
+          )}
+        </Show>
       </td>
       <td class="px-3 py-2 text-secondary">{summary()}</td>
       <td class="px-3 py-2">

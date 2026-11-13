@@ -210,3 +210,120 @@ fn rename_in_a_lower_only_subdir_under_posix_enforcement_from_another_branch() {
     assert!(core.getattr_in_branch(branch, &pid, p("/src/lib.rs")).is_ok());
     assert!(core.getattr_in_branch(branch, &pid, p("/src/sedTMPxx")).is_err());
 }
+
+// Regression (dogfood 2026-11-13): a symlink present in the workspace before the
+// session — the `.git -> ../.repo/projects/<repo>.git` gitlink every repo in a
+// `repro` workspace carries — has no node in the branch. `getattr_in_branch`
+// falls through to the lower, so `lstat` correctly reported a symlink of the
+// right size, but `readlink_in_branch` resolved only the branch's own nodes and
+// answered `NotFound`. Through the FUSE host that surfaced as `readlink(2)`
+// returning ENOENT for a link that plainly exists: `ls` printed `cannot read
+// symbolic link '.git': No such file or directory`, and every `realpath()` walk
+// of the link (git's lockfile probe among them) broke. Two concurrent dogfood
+// sessions on gpu-server-002 reported it independently.
+#[cfg(unix)]
+#[test]
+fn readlink_in_branch_reads_a_lower_only_symlink() {
+    let (temp, core, pid, branch) = overlay();
+    let p = Path::new;
+
+    // A relative, gitlink-style symlink that lives only on the lower layer
+    // (added after the core was built — the host lower is read live).
+    std::os::unix::fs::symlink("../.repo/projects/x.git", temp.path().join("lower/.git"))
+        .expect("create a lower-only symlink");
+
+    // lstat already classifies it as a symlink (the getattr lower fallback).
+    let attrs = core
+        .getattr_in_branch(branch, &pid, p("/.git"))
+        .expect("lstat the lower-only symlink");
+    assert!(
+        attrs.is_symlink,
+        "a lower-only link must lstat as a symlink"
+    );
+
+    // readlink must return its target, not ENOENT.
+    assert_eq!(
+        core.readlink_in_branch(branch, &pid, p("/.git"))
+            .expect("readlink a lower-only symlink"),
+        "../.repo/projects/x.git"
+    );
+
+    // A lower-only regular file is not a symlink: readlink(2) says EINVAL, not
+    // ENOENT — the distinction `realpath()` relies on to keep walking.
+    assert!(matches!(
+        core.readlink_in_branch(branch, &pid, p("/src/lib.rs")),
+        Err(FsError::InvalidArgument)
+    ));
+}
+
+// Regression (dogfood 2026-11-13): `copy_file_range` resolved the source and
+// destination handles' nodes in `branch_for_process(pid)` instead of the branch
+// each handle was opened in. A copy can arrive on a process whose own branch is
+// not the operated one — the shell running `cat README > tmp` opens the `tmp`
+// write handle, then forks+execs `cat`, which inherits the fd and issues the
+// copy with its own (child) pid. Looking the nodes up in the caller's branch
+// answered NotFound → the FUSE host returned ENOENT, which `cat` reports as
+// "README.md: No such file or directory" and does not fall back from, so a
+// `cmd > tmp && mv tmp file` atomic save silently truncated the file. Here the
+// process's branch is the default while the handles live in `branch`.
+#[test]
+fn copy_file_range_resolves_in_the_handles_branch_not_the_process_branch() {
+    let (_temp, core, pid, branch) = overlay();
+    let p = Path::new;
+    assert_ne!(
+        branch,
+        BranchId::DEFAULT,
+        "handles must live on a non-default branch"
+    );
+
+    // src and dst both created IN `branch` (so Handle::branch == branch), while
+    // the process itself is bound to the default branch.
+    let src = core
+        .create_in_branch(branch, &pid, p("/cfr_src.txt"), &rw_create())
+        .expect("create src in branch");
+    assert_eq!(core.write(&pid, src, 0, b"COPYDATA").expect("write src"), 8);
+    let dst = core
+        .create_in_branch(branch, &pid, p("/cfr_dst.txt"), &rw_create())
+        .expect("create dst in branch");
+
+    // The copy must resolve both nodes via the handles' branch, not the pid's.
+    let copied = core
+        .copy_file_range(&pid, src, dst, 0, 0, 8)
+        .expect("copy_file_range must resolve nodes in the handles' branch");
+    assert_eq!(copied, 8, "all 8 bytes copied");
+
+    core.close(&pid, src).ok();
+    core.close(&pid, dst).ok();
+    // The destination grew to hold the copied bytes.
+    let dst_attrs = core.getattr_in_branch(branch, &pid, p("/cfr_dst.txt")).expect("stat dst");
+    assert_eq!(dst_attrs.len, 8, "destination holds the copied bytes");
+}
+
+// Regression (dogfood 2026-11-13): `listxattr(2)` on a file present only on the
+// lower layer answered ENOENT. The file plainly exists, so POSIX requires an
+// empty list, never ENOENT. Through the FUSE host the wrong errno made GNU `ls`
+// unable to classify the entry, so it printed a `?` after the mode bits of
+// every unmodified file in the workspace (`drwxr-xr-x? …`). `getxattr` for a
+// missing attribute must likewise be ENODATA (NotFound), the same answer an
+// in-branch file with no such attribute gives.
+#[test]
+fn xattr_queries_on_a_lower_only_file_do_not_answer_enoent() {
+    let (_temp, core, pid, _branch) = overlay();
+    let p = Path::new;
+
+    // `/src/lib.rs` is written into the lower by the `overlay()` helper and has
+    // no overlay node, so it is resolved through the lower fallback. The
+    // pid-scoped calls resolve against the process's own (default) branch.
+    let names = core
+        .xattr_list(&pid, p("/src/lib.rs"))
+        .expect("listxattr a lower-only file must not be ENOENT");
+    assert!(names.is_empty(), "a lower file with no xattrs lists none");
+
+    assert!(
+        matches!(
+            core.xattr_get(&pid, p("/src/lib.rs"), "user.absent"),
+            Err(FsError::NotFound)
+        ),
+        "getxattr of a missing attr on a lower-only file is ENODATA (NotFound), not an error"
+    );
+}

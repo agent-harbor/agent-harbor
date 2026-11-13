@@ -1386,6 +1386,13 @@ pub struct ExtraManifest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prompt_fragments: Vec<PromptFragment>,
 
+    /// `[[schedules]]` — schedule templates the server materializes as
+    /// practice-owned scheduled tasks in every instantiation scope where the
+    /// Extension is effective (`specs/Extensions.md` § "`[[schedules]]`",
+    /// [`crate::owned_parts`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schedules: Vec<crate::owned_parts::SchedulePart>,
+
     /// `[[options]]` — the typed, user-settable options schema; values
     /// interpolate into pieces via `${options.<key>}`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1723,6 +1730,7 @@ impl ExtraManifest {
             )));
         }
         self.validate_practice_fields()?;
+        crate::owned_parts::validate_schedule_parts(self)?;
         self.validate_workspace_template()?;
         self.validate_saas_connector()?;
         if let Some(readme) = &self.readme {

@@ -42,9 +42,21 @@
 //!   subscription login marks the account unhealthy on its **first**
 //!   occurrence ([`AccountHealthBook::record_organization_refusal`]). It is
 //!   an organization admin's setting, not a transient fault, so neither the
-//!   window nor a retry can tell anything more. It needs an operator: only a
-//!   verification after the mark ends it, never a successful answer, which
-//!   the account's other endpoints (its profile, its usage) keep giving.
+//!   window nor a retry can tell anything more. Someone outside the fleet
+//!   has to act: only a verification after the mark, or the proxy's own
+//!   re-check (below), ends it, never a successful answer to another
+//!   endpoint, which the account's profile and usage endpoints keep giving.
+//! - **the re-check** (RLP-AREQ7, `specs/Remote-LLM-Proxy-Account-Selection.md`
+//!   § Tracking a refusal to its resolution): the outside cause of that
+//!   refusal ends at a time nobody tells the proxy, so the proxy re-checks
+//!   the account with one minimal inference request per interval
+//!   ([`HealthSettings::recheck_interval`]) and reports what it found to
+//!   [`AccountHealthBook::record_recheck`]: `restored` ends the mark with the
+//!   recovery cause [`RecoveryCause::Recheck`]; `refused` and `inconclusive`
+//!   leave it. The record keeps the count and the last outcome, and an ended
+//!   refusal episode is kept [`ORGANIZATION_REFUSAL_RECORD_KEPT_FOR`] (30
+//!   days; other ended episodes [`RESOLVED_RECORD_KEPT_FOR`]) so the operator
+//!   sees how it was resolved.
 //!
 //! The module is pure: every transition takes `now_ms`, so the rules are
 //! unit-tested without waiting. [`health_now_ms`] is the clock the proxy
@@ -82,6 +94,24 @@ pub const DEFAULT_MIN_AUTH_FAILURES: u32 = 2;
 /// `ah credentials status`) after its last event.
 pub const RESOLVED_RECORD_KEPT_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// How long the record of an ended organization-refusal episode is kept
+/// after it ended (RLP-AREQ7): long enough for the operator to see when and
+/// how the refusal was resolved.
+pub const ORGANIZATION_REFUSAL_RECORD_KEPT_FOR: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// The default interval between the re-checks of an account its
+/// organization refuses (`organization-refusal-recheck-interval` of
+/// `[credentials.switching]`).
+pub const DEFAULT_RECHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+/// The shortest configurable re-check interval: the re-check that finds an
+/// account restored spends a request of the account's quota.
+pub const MIN_RECHECK_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+/// The longest configurable re-check interval: a restored account is
+/// selectable again within a day.
+pub const MAX_RECHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// The health file's name in the proxy's store.
 pub const ACCOUNT_HEALTH_FILE: &str = "account-health.json";
 
@@ -117,6 +147,9 @@ pub struct HealthSettings {
     pub window: Duration,
     /// The fewest `401`s across the window.
     pub min_failures: u32,
+    /// How often an account its organization refuses is re-checked
+    /// (RLP-AREQ7).
+    pub recheck_interval: Duration,
 }
 
 impl Default for HealthSettings {
@@ -124,6 +157,7 @@ impl Default for HealthSettings {
         Self {
             window: DEFAULT_PERSISTENCE_WINDOW,
             min_failures: DEFAULT_MIN_AUTH_FAILURES,
+            recheck_interval: DEFAULT_RECHECK_INTERVAL,
         }
     }
 }
@@ -141,7 +175,24 @@ impl HealthSettings {
             min_failures: min_failures
                 .unwrap_or(DEFAULT_MIN_AUTH_FAILURES)
                 .max(DEFAULT_MIN_AUTH_FAILURES),
+            recheck_interval: DEFAULT_RECHECK_INTERVAL,
         }
+    }
+
+    /// These settings with the configured re-check interval (absent: the
+    /// default), clamped to [`MIN_RECHECK_INTERVAL`]-[`MAX_RECHECK_INTERVAL`].
+    pub fn with_recheck_interval(self, interval: Option<Duration>) -> Self {
+        Self {
+            recheck_interval: interval
+                .unwrap_or(DEFAULT_RECHECK_INTERVAL)
+                .clamp(MIN_RECHECK_INTERVAL, MAX_RECHECK_INTERVAL),
+            ..self
+        }
+    }
+
+    /// The re-check interval in milliseconds.
+    pub fn recheck_interval_ms(&self) -> i64 {
+        i64::try_from(self.recheck_interval.as_millis()).unwrap_or(i64::MAX)
     }
 
     /// The window in milliseconds.
@@ -189,6 +240,19 @@ pub enum UnhealthyCause {
     /// unhealthy as recorded, and the rest of the file is still read.
     #[serde(other)]
     Unrecognised,
+}
+
+impl UnhealthyCause {
+    /// The wire and display spelling (the `cause` label of the
+    /// `account_health_cause` metric).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Persisted => "persisted",
+            Self::SecondChannelConfirmed => "second_channel_confirmed",
+            Self::OrganizationRefused => "organization_refused",
+            Self::Unrecognised => "unrecognised",
+        }
+    }
 }
 
 /// What a second-channel check found
@@ -257,6 +321,12 @@ pub enum RecoveryCause {
     /// A successful verification recorded in the registry after the episode
     /// began (`ah credentials verify`, a re-authentication, a new login).
     Verified,
+    /// The proxy's own re-check of an account its organization refused found
+    /// inference served again (RLP-AREQ7).
+    Recheck,
+    /// A cause a later build wrote, read by this one.
+    #[serde(other)]
+    Unrecognised,
 }
 
 impl RecoveryCause {
@@ -265,6 +335,39 @@ impl RecoveryCause {
         match self {
             Self::Success => "success",
             Self::Verified => "verified",
+            Self::Recheck => "recheck",
+            Self::Unrecognised => "unrecognised",
+        }
+    }
+}
+
+/// What one re-check of an account its organization refuses found
+/// (RLP-AREQ7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecheckOutcome {
+    /// The provider still refuses the account (the organization refusal).
+    Refused,
+    /// The provider served the account, or answered it with a limit: the
+    /// access is back.
+    Restored,
+    /// The check proved nothing (another status, a timeout, a credential the
+    /// proxy could not load).
+    Inconclusive,
+    /// An outcome a later build wrote, read by this one.
+    #[serde(other)]
+    Unrecognised,
+}
+
+impl RecheckOutcome {
+    /// The wire and display spelling (the `outcome` label of the
+    /// `account_refusal_rechecks_total` metric).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Refused => "refused",
+            Self::Restored => "restored",
+            Self::Inconclusive => "inconclusive",
+            Self::Unrecognised => "unrecognised",
         }
     }
 }
@@ -312,6 +415,38 @@ pub struct AccountHealthRecord {
     /// How the episode ended, once it has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovered: Option<Recovery>,
+    /// When the account was first refused by its organization in this
+    /// episode (Unix ms). [`Self::unhealthy_at_ms`] moves with every later
+    /// refusal (a verification must postdate the latest one), so "refused
+    /// since" is kept apart. Absent in a record from before RLP-AREQ7.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused_since_ms: Option<i64>,
+    /// When the next re-check is due (Unix ms): the first interval after the
+    /// mark, then the interval after each check. Set by the proxy that
+    /// schedules the checks; `ah credentials status` shows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_recheck_at_ms: Option<i64>,
+    /// The re-checks of the episode.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rechecks: u32,
+    /// When the last re-check finished (Unix ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_recheck_at_ms: Option<i64>,
+    /// What it found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_recheck_outcome: Option<RecheckOutcome>,
+    /// The provider's error code or the HTTP status of the last re-check, or
+    /// the reason the proxy could not make it: never a response body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_recheck_detail: Option<String>,
+    /// Fields a later build wrote: kept when this build rewrites the record,
+    /// so an older proxy never drops what a newer one recorded.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
 }
 
 impl AccountHealthRecord {
@@ -329,6 +464,13 @@ impl AccountHealthRecord {
             cause: None,
             second_channel: None,
             recovered: None,
+            refused_since_ms: None,
+            next_recheck_at_ms: None,
+            rechecks: 0,
+            last_recheck_at_ms: None,
+            last_recheck_outcome: None,
+            last_recheck_detail: None,
+            extra: BTreeMap::new(),
         }
     }
 
@@ -347,11 +489,60 @@ impl AccountHealthRecord {
             && now_ms.saturating_sub(self.last_failure_at_ms) > self.window_ms
     }
 
-    /// Whether the account is unhealthy for a cause only an operator can
-    /// clear (its organization refused it): a successful answer does not.
+    /// Whether the account is unhealthy because its organization refused it:
+    /// a cause outside the fleet. A successful answer to another endpoint
+    /// does not clear it; only a verification after the latest refusal, or
+    /// the proxy's own re-check (RLP-AREQ7), does.
     pub fn needs_operator(&self) -> bool {
         self.state == HealthState::Unhealthy
             && self.cause == Some(UnhealthyCause::OrganizationRefused)
+    }
+
+    /// When this organization refusal began (Unix ms): the first refusal of
+    /// the episode. A record from before [`Self::refused_since_ms`] reads its
+    /// mark's time.
+    pub fn refused_since(&self) -> i64 {
+        self.refused_since_ms
+            .or(self.unhealthy_at_ms)
+            .unwrap_or(self.first_failure_at_ms)
+    }
+
+    /// When the next re-check of this refused account is due (Unix ms): as
+    /// scheduled, else one `interval_ms` after the refusal began.
+    pub fn recheck_due_at(&self, interval_ms: i64) -> i64 {
+        self.next_recheck_at_ms
+            .unwrap_or_else(|| self.refused_since().saturating_add(interval_ms))
+    }
+
+    /// The end of an organization-refusal episode this record keeps (the
+    /// operator's `refusal resolved ...`), once it has ended.
+    pub fn resolved_refusal(&self) -> Option<Recovery> {
+        if self.state == HealthState::Healthy
+            && self.cause == Some(UnhealthyCause::OrganizationRefused)
+        {
+            self.recovered
+        } else {
+            None
+        }
+    }
+
+    /// Whether the record is still kept at `now_ms`: an open episode always;
+    /// an ended organization-refusal episode for
+    /// [`ORGANIZATION_REFUSAL_RECORD_KEPT_FOR`] after it ended (so the
+    /// operator sees how it was resolved), any other ended or lapsed one for
+    /// [`RESOLVED_RECORD_KEPT_FOR`].
+    pub fn is_kept_at(&self, now_ms: i64) -> bool {
+        if self.state_at(now_ms) != HealthState::Healthy {
+            return true;
+        }
+        let (kept_for, ended_at) = match self.resolved_refusal() {
+            // Counted from the end of the episode itself, not from the
+            // latest event the record holds.
+            Some(recovery) => (ORGANIZATION_REFUSAL_RECORD_KEPT_FOR, recovery.at_ms),
+            None => (RESOLVED_RECORD_KEPT_FOR, self.last_event_ms()),
+        };
+        let keep_ms = i64::try_from(kept_for.as_millis()).unwrap_or(i64::MAX);
+        now_ms.saturating_sub(ended_at) <= keep_ms
     }
 
     /// Whether the rule marks the account at the record's last `401`.
@@ -366,8 +557,20 @@ impl AccountHealthRecord {
         self.cause = Some(cause);
     }
 
+    /// The organization's refusal began at `now_ms` (the mark was just set):
+    /// remember when, and schedule the first re-check one interval later.
+    fn begin_refusal(&mut self, now_ms: i64, settings: &HealthSettings) {
+        self.refused_since_ms = Some(now_ms);
+        self.next_recheck_at_ms = Some(now_ms.saturating_add(settings.recheck_interval_ms()));
+        self.rechecks = 0;
+        self.last_recheck_at_ms = None;
+        self.last_recheck_outcome = None;
+        self.last_recheck_detail = None;
+    }
+
     fn recover(&mut self, cause: RecoveryCause, now_ms: i64) {
         self.state = HealthState::Healthy;
+        self.next_recheck_at_ms = None;
         self.recovered = Some(Recovery {
             cause,
             at_ms: now_ms,
@@ -381,6 +584,7 @@ impl AccountHealthRecord {
             self.unhealthy_at_ms,
             self.second_channel.as_ref().map(|check| check.at_ms),
             self.recovered.map(|recovery| recovery.at_ms),
+            self.last_recheck_at_ms,
         ]
         .into_iter()
         .flatten()
@@ -407,8 +611,9 @@ impl AccountHealthRecord {
             HealthState::Unhealthy => match self.cause {
                 Some(UnhealthyCause::OrganizationRefused) => format!(
                     "refused by its organization ({ORGANIZATION_REFUSED_CLASS}): its \
-                     subscription access is disabled; needs an operator, then \
-                     `ah credentials verify`"
+                     subscription access is disabled; someone outside the fleet has to \
+                     restore it, and the proxy re-checks until it does (or run \
+                     `ah credentials verify` once it is)"
                 ),
                 Some(UnhealthyCause::Unrecognised) => {
                     format!(
@@ -440,6 +645,8 @@ impl AccountHealthRecord {
                     match recovery.cause {
                         RecoveryCause::Success => "a successful response",
                         RecoveryCause::Verified => "a successful verification",
+                        RecoveryCause::Recheck => "a successful re-check",
+                        RecoveryCause::Unrecognised => "a cause a newer build recorded",
                     }
                 ),
                 None => format!("{count} did not recur within {window}"),
@@ -452,6 +659,9 @@ impl AccountHealthRecord {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AccountHealthBook {
     records: BTreeMap<String, AccountHealthRecord>,
+    /// Top-level fields of the file the book was read from that this build
+    /// does not know ([`AccountHealthFile::extra`]), written back as read.
+    file_extra: BTreeMap<String, serde_json::Value>,
 }
 
 /// What an event did to an account's health.
@@ -468,6 +678,9 @@ pub enum HealthTransition {
     BecameUnhealthy,
     /// A suspect or unhealthy account recovered.
     Recovered,
+    /// A re-check of a refused account was recorded and the mark stands
+    /// (RLP-AREQ7).
+    Rechecked,
 }
 
 impl HealthTransition {
@@ -491,6 +704,7 @@ impl AccountHealthBook {
                 .into_iter()
                 .map(|record| (record.account_id.clone(), record))
                 .collect(),
+            file_extra: file.extra,
         }
     }
 
@@ -569,10 +783,16 @@ impl AccountHealthBook {
                 record.last_failure_at_ms = record.last_failure_at_ms.max(now_ms);
                 record.failure_class = ORGANIZATION_REFUSED_CLASS.to_string();
                 let was_unhealthy = record.state == HealthState::Unhealthy;
+                let was_refused = record.needs_operator();
                 // The mark's time is the refusal's (also for an account
                 // already unhealthy by persistence): a verification must
                 // postdate it to clear the mark ([`Self::recover`]).
                 record.mark_unhealthy(UnhealthyCause::OrganizationRefused, now_ms);
+                if !was_refused {
+                    // The refusal begins here: its re-checks are counted and
+                    // scheduled from this answer, not from a later one.
+                    record.begin_refusal(now_ms, settings);
+                }
                 if was_unhealthy {
                     HealthTransition::Unchanged
                 } else {
@@ -589,9 +809,67 @@ impl AccountHealthBook {
                     settings,
                 );
                 record.mark_unhealthy(UnhealthyCause::OrganizationRefused, now_ms);
+                record.begin_refusal(now_ms, settings);
                 self.records.insert(account_id.to_string(), record);
                 HealthTransition::BecameUnhealthy
             }
+        }
+    }
+
+    /// The accounts whose re-check is due at `now_ms` (RLP-AREQ7): marked
+    /// unhealthy by their organization's refusal, with the next re-check
+    /// scheduled at or before `now_ms` (or, for a record that schedules
+    /// none, one `settings.recheck_interval` after the refusal began).
+    pub fn rechecks_due(&self, now_ms: i64, settings: &HealthSettings) -> Vec<String> {
+        let interval_ms = settings.recheck_interval_ms();
+        self.records
+            .values()
+            .filter(|record| {
+                record.needs_operator() && record.recheck_due_at(interval_ms) <= now_ms
+            })
+            .map(|record| record.account_id.clone())
+            .collect()
+    }
+
+    /// Record a finished re-check of `account_id` (RLP-AREQ7): what it found
+    /// (`outcome`) and its non-secret `detail` (the provider's error code or
+    /// the HTTP status, or why the proxy could not make the check; anything
+    /// else is dropped), at `now_ms`. The next one is scheduled one
+    /// `settings.recheck_interval` later.
+    ///
+    /// [`RecheckOutcome::Restored`] ends the mark with
+    /// [`RecoveryCause::Recheck`]: unlike the profile and usage endpoints,
+    /// an inference answer is the thing the refusal withheld, so it is
+    /// first-hand evidence that the access is back (it needs no verification
+    /// recorded after the mark). [`RecheckOutcome::Refused`] and
+    /// [`RecheckOutcome::Inconclusive`] keep it. A record no longer marked by
+    /// the organization's refusal (a verification ended it while the check
+    /// was in flight) is left as it is.
+    pub fn record_recheck(
+        &mut self,
+        account_id: &str,
+        outcome: RecheckOutcome,
+        detail: Option<&str>,
+        now_ms: i64,
+        settings: &HealthSettings,
+    ) -> HealthTransition {
+        let Some(record) =
+            self.records.get_mut(account_id).filter(|record| record.needs_operator())
+        else {
+            return HealthTransition::Unchanged;
+        };
+        record.rechecks = record.rechecks.saturating_add(1);
+        record.last_recheck_at_ms = Some(now_ms);
+        record.last_recheck_outcome = Some(outcome);
+        record.last_recheck_detail =
+            detail.filter(|detail| is_error_code(detail)).map(str::to_string);
+        record.next_recheck_at_ms = Some(now_ms.saturating_add(settings.recheck_interval_ms()));
+        if outcome == RecheckOutcome::Restored {
+            record.recover(RecoveryCause::Recheck, now_ms);
+            record.next_recheck_at_ms = None;
+            HealthTransition::Recovered
+        } else {
+            HealthTransition::Rechecked
         }
     }
 
@@ -699,15 +977,16 @@ impl AccountHealthBook {
         self.records.values()
     }
 
-    /// Drop the records of episodes that ended (recovered or lapsed) more
-    /// than [`RESOLVED_RECORD_KEPT_FOR`] before `now_ms`. Open episodes are
-    /// never dropped.
-    pub fn prune(&mut self, now_ms: i64) {
-        let keep_ms = i64::try_from(RESOLVED_RECORD_KEPT_FOR.as_millis()).unwrap_or(i64::MAX);
-        self.records.retain(|_, record| {
-            record.state_at(now_ms) != HealthState::Healthy
-                || now_ms.saturating_sub(record.last_event_ms()) <= keep_ms
-        });
+    /// Drop the records no longer kept at `now_ms`
+    /// ([`AccountHealthRecord::is_kept_at`]): episodes that ended or lapsed
+    /// more than [`RESOLVED_RECORD_KEPT_FOR`] ago, and ended
+    /// organization-refusal episodes more than
+    /// [`ORGANIZATION_REFUSAL_RECORD_KEPT_FOR`] ago. Open episodes are never
+    /// dropped. Returns how many records went.
+    pub fn prune(&mut self, now_ms: i64) -> usize {
+        let before = self.records.len();
+        self.records.retain(|_, record| record.is_kept_at(now_ms));
+        before - self.records.len()
     }
 
     /// The file form of the book at `now_ms` (pruned).
@@ -718,6 +997,7 @@ impl AccountHealthBook {
             format: ACCOUNT_HEALTH_FORMAT.to_string(),
             written_at_ms: now_ms,
             accounts: book.records.into_values().collect(),
+            extra: self.file_extra.clone(),
         }
     }
 }
@@ -732,6 +1012,9 @@ pub struct AccountHealthFile {
     pub written_at_ms: i64,
     /// One record per account with an open or recent episode.
     pub accounts: Vec<AccountHealthRecord>,
+    /// Top-level fields a later build wrote, kept on rewrite.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 /// The health file's path in the store `credentials_dir`.
@@ -767,9 +1050,14 @@ pub async fn write_account_health(
 /// Google `{"error":{"status":"UNAUTHENTICATED"}}`, an OAuth resource server
 /// `{"error":"invalid_token"}`. [`UNCLASSIFIED_FAILURE`] when none is named.
 pub fn auth_failure_class(body: &[u8]) -> String {
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return UNCLASSIFIED_FAILURE.to_string();
-    };
+    provider_error_code(body).unwrap_or_else(|| UNCLASSIFIED_FAILURE.to_string())
+}
+
+/// The error code a provider's error `body` names (see
+/// [`auth_failure_class`] for the shapes), never its message; `None` when it
+/// names none.
+pub fn provider_error_code(body: &[u8]) -> Option<String> {
+    let value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
     let error = value.get("error");
     let candidates = [
         error.and_then(|error| error.get("code")),
@@ -780,10 +1068,10 @@ pub fn auth_failure_class(body: &[u8]) -> String {
     ];
     for text in candidates.into_iter().flatten().filter_map(serde_json::Value::as_str) {
         if is_error_code(text) {
-            return text.to_string();
+            return Some(text.to_string());
         }
     }
-    UNCLASSIFIED_FAILURE.to_string()
+    None
 }
 
 /// Whether a provider answer of `status` with `body` is the organization
@@ -871,6 +1159,53 @@ pub const TEST_CLOCK_OFFSET_FILE_ENV: &str = "AH_ACCOUNT_HEALTH_TEST_CLOCK_OFFSE
 /// [`TEST_CLOCK_OFFSET_FILE_ENV`] in a `test-support` build.
 pub fn health_now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis().saturating_add(test_clock_offset_ms())
+}
+
+/// How often the proxy looks for re-checks that are due (RLP-AREQ7). The
+/// schedule itself is [`HealthSettings::recheck_interval`]; this only bounds
+/// how late a due check starts.
+pub const RECHECK_POLL_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How long one re-check may take before it counts as `inconclusive` (the
+/// setup-token probe's bound, `ah_account_limits::probe::PROBE_TIMEOUT`).
+pub const RECHECK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Environment variable overriding [`RECHECK_POLL_INTERVAL`] (milliseconds).
+/// Read only in a `test-support` build, so a test that moves the health clock
+/// past the interval sees the check start within a moment.
+pub const TEST_RECHECK_POLL_MS_ENV: &str = "AH_ORGANIZATION_REFUSAL_RECHECK_POLL_MS";
+
+/// Environment variable overriding [`RECHECK_TIMEOUT`] (milliseconds). Read
+/// only in a `test-support` build, so a test of the timeout does not wait
+/// half a minute.
+pub const TEST_RECHECK_TIMEOUT_MS_ENV: &str = "AH_ORGANIZATION_REFUSAL_RECHECK_TIMEOUT_MS";
+
+/// [`RECHECK_POLL_INTERVAL`], or the test override.
+pub fn recheck_poll_interval() -> Duration {
+    test_duration_override(TEST_RECHECK_POLL_MS_ENV).unwrap_or(RECHECK_POLL_INTERVAL)
+}
+
+/// [`RECHECK_TIMEOUT`], or the test override.
+pub fn recheck_timeout() -> Duration {
+    test_duration_override(TEST_RECHECK_TIMEOUT_MS_ENV).unwrap_or(RECHECK_TIMEOUT)
+}
+
+/// The positive milliseconds in the environment variable `name`, in a
+/// `test-support` build only.
+fn test_duration_override(name: &str) -> Option<Duration> {
+    #[cfg(feature = "test-support")]
+    {
+        std::env::var(name)
+            .ok()
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .filter(|millis| *millis > 0)
+            .map(Duration::from_millis)
+    }
+    #[cfg(not(feature = "test-support"))]
+    {
+        let _ = name;
+        None
+    }
 }
 
 fn test_clock_offset_ms() -> i64 {
@@ -1359,6 +1694,145 @@ mod tests {
         }
         std::fs::write(account_health_path(dir.path()), b"{\"format\":\"other\"}").unwrap();
         assert_eq!(read_account_health(dir.path()), None);
+    }
+
+    // RLP-AREQ7: the re-check's state machine.
+
+    #[test]
+    fn a_recheck_that_finds_the_account_served_ends_the_mark_with_cause_recheck() {
+        let mut book = AccountHealthBook::new();
+        book.record_organization_refusal(ID, 0, &settings());
+        let hour = 60 * MIN;
+        assert!(
+            book.rechecks_due(hour - 1, &settings()).is_empty(),
+            "not due before an interval"
+        );
+        assert_eq!(book.rechecks_due(hour, &settings()), [ID]);
+        assert_eq!(
+            book.record_recheck(ID, RecheckOutcome::Restored, Some("200"), hour, &settings()),
+            HealthTransition::Recovered
+        );
+        let record = book.record(ID).unwrap();
+        assert_eq!(record.state, HealthState::Healthy);
+        assert_eq!(
+            record.recovered.map(|recovery| recovery.cause),
+            Some(RecoveryCause::Recheck)
+        );
+        assert_eq!(
+            (record.rechecks, record.last_recheck_outcome),
+            (1, Some(RecheckOutcome::Restored))
+        );
+        assert!(!book.is_unhealthy(ID));
+        assert!(
+            book.rechecks_due(100 * hour, &settings()).is_empty(),
+            "an ended episode is not re-checked"
+        );
+    }
+
+    #[test]
+    fn a_refused_or_inconclusive_recheck_keeps_the_mark_and_schedules_the_next() {
+        let mut book = AccountHealthBook::new();
+        book.record_organization_refusal(ID, 0, &settings());
+        let hour = 60 * MIN;
+        for (round, outcome) in (1..).zip([
+            RecheckOutcome::Refused,
+            RecheckOutcome::Inconclusive,
+            RecheckOutcome::Refused,
+        ]) {
+            let at = round * hour;
+            assert_eq!(
+                book.record_recheck(ID, outcome, Some("permission_error"), at, &settings()),
+                HealthTransition::Rechecked
+            );
+            let record = book.record(ID).unwrap();
+            assert!(record.needs_operator(), "the mark stands");
+            assert_eq!(i64::from(record.rechecks), round);
+            assert_eq!(record.next_recheck_at_ms, Some(at + hour));
+            assert!(book.rechecks_due(at + hour - 1, &settings()).is_empty());
+            assert_eq!(book.rechecks_due(at + hour, &settings()), [ID]);
+        }
+    }
+
+    #[test]
+    fn a_recheck_detail_that_is_not_an_error_code_is_dropped() {
+        let mut book = AccountHealthBook::new();
+        book.record_organization_refusal(ID, 0, &settings());
+        book.record_recheck(
+            ID,
+            RecheckOutcome::Refused,
+            Some("OAuth authentication is currently not allowed"),
+            MIN,
+            &settings(),
+        );
+        assert_eq!(book.record(ID).unwrap().last_recheck_detail, None);
+    }
+
+    #[test]
+    fn the_recheck_interval_is_clamped_to_ten_minutes_and_a_day() {
+        let interval = |text: Option<u64>| {
+            settings().with_recheck_interval(text.map(Duration::from_secs)).recheck_interval
+        };
+        assert_eq!(interval(None), DEFAULT_RECHECK_INTERVAL);
+        assert_eq!(interval(Some(60)), MIN_RECHECK_INTERVAL);
+        assert_eq!(interval(Some(30 * 60)), Duration::from_secs(30 * 60));
+        assert_eq!(interval(Some(100 * 3600)), MAX_RECHECK_INTERVAL);
+    }
+
+    #[test]
+    fn a_recheck_after_a_verification_ended_the_mark_changes_nothing() {
+        let mut book = AccountHealthBook::new();
+        book.record_organization_refusal(ID, 0, &settings());
+        book.record_verified(ID, MIN);
+        assert_eq!(
+            book.record_recheck(ID, RecheckOutcome::Refused, None, 2 * MIN, &settings()),
+            HealthTransition::Unchanged
+        );
+        assert_eq!(book.record(ID).unwrap().rechecks, 0);
+    }
+
+    #[test]
+    fn an_ended_refusal_is_kept_thirty_days_and_another_episode_a_day() {
+        let day = 24 * 60 * MIN;
+        let mut book = AccountHealthBook::new();
+        book.record_organization_refusal(ID, 0, &settings());
+        book.record_recheck(ID, RecheckOutcome::Restored, Some("200"), MIN, &settings());
+        book.record_auth_failure("codex:b", "x", 0, &settings());
+        book.record_success("codex:b", 1_000);
+        assert_eq!(
+            book.clone().prune(2 * day),
+            1,
+            "the day-old ordinary episode goes"
+        );
+        let mut kept = book.clone();
+        kept.prune(30 * day);
+        assert!(
+            kept.record(ID).is_some(),
+            "exactly 30 days after it ended: kept"
+        );
+        assert!(kept.record("codex:b").is_none());
+        kept.prune(30 * day + MIN + 1);
+        assert!(kept.record(ID).is_none(), "past 30 days: dropped");
+    }
+
+    #[test]
+    fn fields_a_later_build_wrote_survive_a_rewrite() {
+        let json = serde_json::json!({
+            "format": ACCOUNT_HEALTH_FORMAT,
+            "written_at_ms": 5,
+            "future_top": {"a": 1},
+            "accounts": [{
+                "account_id": ID, "state": "unhealthy", "cause": "organization_refused",
+                "failure_class": ORGANIZATION_REFUSED_CLASS, "failures": 1,
+                "first_failure_at_ms": 0, "last_failure_at_ms": 0, "unhealthy_at_ms": 0,
+                "window_ms": 1, "min_failures": 2, "future_field": "kept",
+                "last_recheck_outcome": "something_new"
+            }]
+        });
+        let file: AccountHealthFile = serde_json::from_value(json).unwrap();
+        let book = AccountHealthBook::from_file(file);
+        let rewritten = serde_json::to_value(book.to_file(10)).unwrap();
+        assert_eq!(rewritten["future_top"], serde_json::json!({"a": 1}));
+        assert_eq!(rewritten["accounts"][0]["future_field"], "kept");
     }
 
     #[test]

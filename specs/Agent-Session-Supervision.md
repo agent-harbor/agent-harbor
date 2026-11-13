@@ -335,6 +335,55 @@ All transition, claim, epoch, attempt, and terminal writes use database
 compare-and-swap or equivalent transaction isolation. A stale supervisor cannot
 overwrite a newer claim or a terminal proof.
 
+### 3.1 What a launch records, and when it becomes live
+
+A production launch adapter builds the capsule from the final launch values,
+never from a copy it keeps for the purpose, and the library owns the redaction
+so no adapter invents its own:
+
+1. **Arguments.** Every option that takes a credential (`--api-key`,
+   `--llm-api-key`, `--token`, a `bearer` scheme, an `Authorization` header,
+   `-u` credentials, and any option whose name ends in `apikey`, `token`,
+   `password`, `passwd` or `secret` and is followed by a value rather than by
+   another long option) is removed together with its value, unless the value is
+   a credential reference, a digest or an `env://` reference. A quantity such
+   as `--max-token 4096` and a boolean flag such as `--show-token` are not
+   credentials and are kept. An `--env NAME=value` keeps `NAME` and drops
+   `value`. Secrets stay out of the capsule by being absent: a masked
+   placeholder would fail the validator that guards the ledger. A launch
+   whose projection the validator still refuses is itself refused before
+   anything starts.
+2. **Prompt.** The task prompt is user content of unbounded size that may
+   itself contain secrets. The capsule records its SHA-256
+   (`prompt:sha256:<hex>`) in the prompt's place; recovery reads the recorded
+   prompt snapshot, not the launch argv.
+3. **Environment.** Variable names only, sorted and de-duplicated; values are
+   never read into the capsule. A credential with no registered reference (an
+   explicit one-off key, a key supplied in the environment) is recorded by name
+   alone, because §3 allows a secret to be stored only as a reference. Whether
+   and how AH retains such a credential so that recovery can reuse it is not
+   decided here: it is an open requirement of M1. Until it is decided nothing
+   is retained, and a recovery that needs the credential finds none, which is
+   the missing-credential case of SS-3.
+4. **Order.** The adapter commits the obligation and capsule and pins the
+   runtime payload; commits the allocation fence and the `allocated` phase;
+   re-prepares the command independently and requires it to equal the
+   committed capsule; then consumes the one-shot launch fence and spawns in the
+   same step. A failure before the fence is consumed starts nothing. A failure
+   at or after consumption (spawn error, or a spawn whose acknowledgement could
+   not be written) leaves the consumed, outstanding fence in `launching`; the
+   adapter never retries the spawn and never launches again under it, and
+   reconciliation (section 4) resolves it with evidence.
+5. **Live.** `launching` becomes `live` only with a verified process identity
+   read from the process the executor started: PID, kernel start time, host
+   boot id, and the containment identity the executor created (its process
+   group). Where a platform cannot yet produce that identity (macOS and
+   Windows until M4m and M4w), the obligation stays `launching`; an identity is
+   never invented.
+6. **Scope.** The start sequence covers a session's first launch. A relaunch
+   after a stop, interruption or resume is a recovery attempt under a recovery
+   claim (section 4), not a second start.
+
 ## 4. Reconciliation and exclusive recovery
 
 The daemon runs the supervisor before accepting new work at startup, then

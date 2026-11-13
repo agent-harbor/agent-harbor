@@ -1203,15 +1203,15 @@ if base:
 /// through the production `AH_CLAUDE_BINARY` seam, and return it. It answers
 /// `--version` with `version` — which decides whether the capability record
 /// verifies the session — and otherwise runs [`STAND_IN_CLAUDE_PY`], recording
-/// into `dir/agent`.
+/// into `records`.
 ///
 /// The `sh` half drops the command-trace shim the transparent-capture wrapper
 /// preloads before it starts the interpreter. The stand-in reaches the proxy
 /// through `ANTHROPIC_BASE_URL`, as Claude Code does, so the shim's connect
 /// redirection plays no part; and on macOS its `arm64` dylib cannot be loaded
 /// into an `arm64e` system interpreter, which would abort the stand-in.
-fn write_stand_in_claude(dir: &Path, version: &str) -> PathBuf {
-    let out = dir.join("agent");
+fn write_stand_in_claude(dir: &Path, records: &Path, version: &str) -> PathBuf {
+    let out = records.to_path_buf();
     std::fs::create_dir_all(&out).expect("create the stand-in's record directory");
     std::fs::write(out.join("request.json"), first_turn().to_string())
         .expect("write the stand-in's first request");
@@ -1683,7 +1683,14 @@ async fn launch_with_ah_agent_start(
         let status = Command::new("git").args(git).current_dir(&work).status().expect("run git");
         assert!(status.success(), "git {git:?} failed");
     }
-    let claude = write_stand_in_claude(dir.path(), version);
+    // What the stand-in agent and the proxy front record goes INSIDE the
+    // workspace, the one directory every sandbox posture lets the launch
+    // write: a `ah claude` cell runs under the default sandbox, and the macOS
+    // profile grants the workspace and the launch's own temporary directory,
+    // not the fixture's root beside them
+    // (specs/Agent-Notification-Channel.md, ANC-AREQ2).
+    let records = work.join(".fixture-records");
+    let claude = write_stand_in_claude(dir.path(), &records.join("agent"), version);
     let upstream = FakeUpstream::start().await;
     let (proxy, shim) = llm_api_proxy_and_shim();
 
@@ -1734,7 +1741,7 @@ async fn launch_with_ah_agent_start(
         .env("AH_REQUEST_CAPTURE_OUT_DIR", &capture_dir)
         .env("AH_LOG_LEVEL", "info")
         .kill_on_drop(true);
-    let wrapper_argv_file = dir.path().join("llm-api-proxy.argv");
+    let wrapper_argv_file = records.join("llm-api-proxy.argv");
     let managed = match path {
         ProxyPath::TransparentCapture => {
             let front = write_recording_proxy_front(dir.path(), &proxy, &wrapper_argv_file);
@@ -1790,7 +1797,7 @@ async fn launch_with_ah_agent_start(
             .ok()
             .map(|text| serde_json::from_str::<Value>(&text).expect("the stand-in records JSON"))
     };
-    let launch = read_json(dir.path().join("agent").join("launch.json"));
+    let launch = read_json(records.join("agent").join("launch.json"));
     let agent_argv: Vec<String> = launch
         .as_ref()
         .and_then(|launch| serde_json::from_value(launch["argv"].clone()).ok())
@@ -1798,7 +1805,7 @@ async fn launch_with_ah_agent_start(
     let agent_base_url = launch
         .as_ref()
         .and_then(|launch| launch["anthropic_base_url"].as_str().map(str::to_string));
-    let response = read_json(dir.path().join("agent").join("response.json"));
+    let response = read_json(records.join("agent").join("response.json"));
 
     // ---- the proxy's end ----
     let (handed, wrapper_session, prepared_answer, note_handed) = match path {
@@ -1960,9 +1967,37 @@ fn assert_bootstrap_wired(run: &AgentStartRun) {
 
     // ---- Claude is allowed exactly the command the proxy will have it run ----
     assert_eq!(
-        settings,
-        json!({"permissions": {"allow": [permission_allow_rule("Bash", &spec.command)]}}),
+        settings["permissions"],
+        json!({"allow": [permission_allow_rule("Bash", &spec.command)]}),
         "{variant}: Claude's process settings allow exactly the bound command, and nothing else"
+    );
+    // The process settings carry one more entry, which is not the
+    // bootstrap's: an interactive Claude Code in the verified range is
+    // launched with Agent Harbor's status-line command, which reports its
+    // prompt cache (`specs/Inbox-Prioritization.md` § "Sources, in order of
+    // precedence", item 1). Pinned here so the settings stay those two
+    // entries and nothing broader (`specs/Agent-Notification-Channel.md`
+    // § "Launching the agent for it").
+    let status_line = &settings["statusLine"];
+    assert!(
+        status_line["type"] == "command"
+            && status_line["command"]
+                .as_str()
+                .is_some_and(|command| command.ends_with(" agent status-line")),
+        "{variant}: the status line is Agent Harbor's own command: {settings}"
+    );
+    let mut keys: Vec<&str> = settings
+        .as_object()
+        .expect("--settings is a JSON object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["permissions", "statusLine"],
+        "{variant}: Claude's process settings hold the allow rule and the status line, and \
+         nothing else"
     );
     let (written, scanned) = run.settings_files_mentioning("agent monitor");
     assert!(

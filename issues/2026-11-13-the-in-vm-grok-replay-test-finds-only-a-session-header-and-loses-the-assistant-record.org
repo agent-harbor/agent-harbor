@@ -1,0 +1,52 @@
+#+TITLE: The in-VM Grok replay test finds only a session header and loses the assistant record
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ db2b65744f
+  :area: =crates/ah-cli/src/server/in_vm_local_services.rs=, =crates/ah-agents/src/session_watchers/grok.rs=
+  :END:
+
+* Observed
+
+  =server::in_vm_local_services::tests::native_session_replay_accepts_grok_uuid_v7_and_rejects_unproven_path=
+  fails on a clean =origin/agents= checkout:
+
+  #+begin_example
+  panicked at crates/ah-cli/src/server/in_vm_local_services.rs:10280:9:
+  guest replay lost the UUIDv7-attributed Grok session
+  #+end_example
+
+  Discovery selects the correct file (one candidate, =ownership_proven: true=),
+  but =collect_native_session_event_lines_once= returns a single event, a
+  =SessionHeader= for the UUIDv7 session with an empty =cwd=. No event
+  carries the fixture's =TARGET_GROK_SENTINEL= assistant content
+  (={"type":"assistant","content":"TARGET_GROK_SENTINEL"}=).
+
+* Expected
+
+  Not specified. Proposed: the test states its own contract. A guest replay
+  of a Grok session whose ownership is proven delivers that session's
+  records, including its assistant record. Whether the defect is in the
+  replay (it now stops after the header) or in the fixture (the record shape
+  no longer matches what the Grok watcher converts) has not been diagnosed.
+  =a00dd18c7b= ("name a Grok session by its chat_history directory for
+  lineage") is the most recent change to the Grok watcher, and the
+  =SessionHeader= event may come from it. This is a guess, not a bisect
+  result.
+
+* Evidence
+
+  In a clean worktree at =origin/agents= (=db2b65744f=), inside the dev shell:
+
+  #+begin_example
+  just test-rust-package-focused ah-cli --lib -E 'test(=server::in_vm_local_services::tests::native_session_replay_accepts_grok_uuid_v7_and_rejects_unproven_path)'
+  #+end_example
+
+  Summary: 1 test run: 0 passed, 1 failed. The test's log file records
+  =candidates=, =events= and =depth_error= as described above.
+
+* Related
+
+  None.

@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: NI-M8 (every recording runs its own ledger; operator decision, 2026-11-12), then NI-M5 (real Claude Code lab). NI-M7 (the operator's session-ending decisions of 2026-11-12). The ledger-sourced misses of NI-M6's BEFORE sample (issues/2026-11-11-ledger-sourced-sessions-report-no-background-work-their-screens-show.org), then NI-M5 (real Claude Code lab), then NI-M6's AFTER half once pin 21 is deployed. NI-M2 follow-up: attribute the 75 late continuations and the 42 unattributed task notifications of § Evidence.
+  :next_steps: The operator's decisions 2 and 3 of 2026-11-13 (NI-M8 § Hand-off (2026-11-13, the operator's decisions 2 and 3)). NI-M7 (the operator's session-ending decisions of 2026-11-12). The ledger-sourced misses of NI-M6's BEFORE sample (issues/2026-11-11-ledger-sourced-sessions-report-no-background-work-their-screens-show.org), then NI-M6's AFTER half once pin 21 is deployed. NI-M2 follow-up: attribute the 75 late continuations and the 42 unattributed task notifications of § Evidence.
   :last_updated: 2026-11-12
   :current_milestone: NI-M4
   :executive_summary: Planned: "needs input" becomes the operator-waiting state only; a session whose sub-agents, background commands or monitors still run is waiting on background work and stays out of the inbox, proven step by step by scenario files.
@@ -95,7 +95,7 @@
 
 *** Deliverables
     - [X] =ah-agent-activity=: =ClaudeTaskLedger= (rules T1 to T8 over transcript lines of the main and sub-agent transcripts) and =session_state= with the precedence and the two predicates of the spec.
-    - [ ] The Claude Code declaration: =sub_agent_report= is the task ledger once NI-M5 measures it (the version probe fails an unmeasured report); its classes are unobservable until the recorder runs the ledger (NI-M3).
+    - [X] The Claude Code declaration: =sub_agent_report= is the task ledger, measured by NI-M5 (2026-11-13), and the version probe exercises it with a sub-agent check of its own (=LabScreenDriver::sub_agent_check=); its classes are unobservable until the recorder runs the ledger (NI-M3).
     - [X] The replay =crates/ah-agent-activity/examples/replay_transcripts.rs=, running the shipped ledger and tracker over a host's transcripts (it replaced a Python model the review found to measure other rules).
 
 *** Verification
@@ -272,17 +272,48 @@
 
 ** NI-M5: Real Claude Code confirms the shapes
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-11-13
    :depends_on: NI-M2
    :END:
 
+*** Spec Changes
+    - spec: specs/Live-Upgrades.md
+      sections: Versions no declaration covers ("Unavailable per check"; new "The sub-agent check")
+      summary: Claude Code's =sub_agent_report= is no longer a check the lab cannot exercise: the driver runs a scenario of its own in which the agent starts a background sub-agent, and the transcripts, replayed through the ledger as the recorder reads them, must hold that one sub-agent after its launch and none after its notification. A sub-agent not counted or not ended fails the check; a lab that cannot run it leaves it unavailable.
+      approval: follows from the manager's decision of 2026-11-13 (switch the declaration with its version probe); reported to the operator
+    - spec: specs/Session-Activity-States.md
+      sections: Where the state is computed and how it travels (Live Upgrades)
+      summary: The declaration's =sub_agent_report= is the task ledger, measured by NI-M5, instead of "becomes the ledger once measured".
+      approval: as above
+
 *** Deliverables
-    - [ ] A lab test that runs real Claude Code against the scenario mock and compares its transcript lines with =ClaudeTranscript='s; then the Claude Code declaration names the ledger as its =sub_agent_report=.
+    - [X] A lab test that runs real Claude Code against the scenario mock and compares its transcript lines with =ClaudeTranscript='s; then the Claude Code declaration names the ledger as its =sub_agent_report=.
+    - [X] =ah_agent_activity::read_transcript_lines= / =replay_lines= (=claude_replay.rs=): a session's transcripts read back as the recorder's watcher reads them (a record written again whole is read once; one with an earlier =uuid= and other content is a line of its own) and replayed through the ledger at each line's own time; the lab and the probe use it.
+    - [X] The dev shell's claude-code is 2.1.312 (2d43bf72d).
+
+*** Completed (2026-11-13, successor session)
+    The lab is green on the dev shell's Claude Code 2.1.312 (2d43bf72d bumps it), and the declaration's =sub_agent_report= is the task ledger with a version-probe check of its own; the Live-Upgrades.md and Session-Activity-States.md changes above. An adversarial review found: the lab's Bash shape could be read from the sub-agent's foreground call; notifications were judged per line, not per block; a lab problem could become a cached probe failure; the spec claimed a measurement the milestone still listed as pending; three places still named the hooks as the report (Live-Upgrades.md's table, Claude-Code.md's declaration, the recovery registry, now revision 2); the replay mixed sessions and let a line without a timestamp move the clock. All fixed.
+    Measured on 2.1.312 while doing it: the version probe's Claude Code starts in auto mode, whose first classified tool call through a gateway stops on a classifier-billing dialog, so the sub-agent check runs it with =--permission-mode default=; Claude Code refuses a long foreground =sleep= in a tool call ("Blocked: standalone sleep 60", "Blocked: sleep 60 followed by: ..."), so the lab's sub-agent waits in an until-loop of short sleeps.
+
+*** Hand-off (2026-11-13)
+    State: in progress. The lab and its scenario are on branch =wip/ni-m5-lab= (not on =agents=); the last run on 2.1.312 was stopped mid-build for the pin 21 fix, after the transcript-copy fix below, so whether it passes is not known. The lab is =tests/e2e-tests/acp-client-runs-scenario/tests/ni_m5_real_claude_lab.rs= with =tests/scenarios/session-state-lab/ni_m5_background_work.yaml=: real Claude Code in its TUI (=CompactionRun::launch_claude=) against the proxy, which scripts Claude Code's own tools by name (=Agent=, =Bash= with =run_in_background=, =ToolSearch= =select:Monitor=, then =Monitor= after a =toolRoundBoundaryFor: [claude]= boundary); the sub-agent's requests are the =sub_agent= role, matched by a marker in its prompt.
+    Findings:
+    - The dev shell pins Claude Code 2.1.300, which has no Monitor tool (=ToolSearch select:Monitor= answers "No matching deferred tools found"; with or without the remote flag cache). 2.1.312 and 2.1.322 have it. The lab was run with 2.1.312 from the store first on PATH; under the dev shell's own claude it cannot pass. Bumping the dev shell's claude-code (flake.nix) is the open decision.
+    - Claude Code offers tool search to a non-Anthropic endpoint only with =ENABLE_TOOL_SEARCH=true= (the lab sets it).
+    - On 2.1.312 the stand-in's shapes hold: Agent =toolUseResult= has =isAsync=, =status: async_launched=, =agentId=, =description= (plus =resolvedModel=, =prompt=, =outputFile=, =canContinueAgent=, =canReadOutputFile=); Bash has =backgroundTaskId=, =stdout=, =stderr=, =interrupted=; Monitor has =taskId=, =timeoutMs=, =persistent=; each end is a queue =enqueue= of a =<task-notification>= with =<task-id>= and =<status>=, then a =dequeue=; a Monitor event carries no =<status>=.
+    - Claude Code writes some records a second time (same =uuid=, no =toolUseResult=); the lab reads each once, as the recorder does.
+    Decided (manager, 2026-11-13): bump the agent-harbor dev shell's claude-code from 2.1.300 to 2.1.312, the version the fleet runs, in its own commit with the lock and hash updates it needs, and confirm =nix develop= still builds.
+    Next, in this order: that bump; the lab (branch =wip/ni-m5-lab=, b1ce6b640) green on 2.1.312, its ledger replay included; the Claude Code declaration's =sub_agent_report= switched to the task ledger (Live-Upgrades.md, crates/ah-agent-activity/src/declaration.rs) with its version probe; a revert check, a reviewer, and a push to =agents=.
+    The NI-M8 mechanism (each recording pinned to its own agent process; a contended lease joins for Claude Code and degrades without a session map) was confirmed by the operator on 2026-11-13 (AHR-Event-Fusion.md rule 3).
 
 *** Verification
     - test_name: test_ni_m5_real_claude_background_agent_lab
-      description: Real Claude Code against the scenario mock launches a background sub-agent, a background command and a Monitor; the transcript lines match the shapes the stand-in emits.
-      status: pending
+      description: Real Claude Code against the scenario mock launches a background sub-agent, a background command and a Monitor; the transcript lines match the shapes the stand-in emits, and the task ledger replaying them (one session, read as the recorder reads it) counts one task of each class at the turn's end and none once each has notified. Fails with a clear message when Claude Code refuses the sub-agent's tool call.
+      status: passing (2026-11-13, Claude Code 2.1.312 from the dev shell, 94 s; red with T1 disabled in the ledger: sub_agents 0 at the turn's end)
+    - test_name: claude_code_reports_its_sub_agent_through_the_ledger
+      description: The version probe's sub-agent check (=LabScreenDriver::sub_agent_check=) on real Claude Code: a background sub-agent counted by the ledger after its launch and ended by its own notification. Unit tests: =probe_driver::tests=, =probe_driver_join= (a wrong reading fails, no reading is unavailable), =claude_replay::tests=.
+      status: passing (2026-11-13, 2.1.312, crates/ah-agent-activity/tests/probe_lab_agents.rs, ignored without the agent and the mock; red with T1 disabled)
 
 ** NI-M6: The live hub, read-only
    :PROPERTIES:
@@ -458,7 +489,8 @@
 
 ** NI-M8: Every recording runs its own ledger (operator decision, 2026-11-12)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
+   :completed: 2026-11-13
    :depends_on: NI-M4
    :END:
 
@@ -478,11 +510,11 @@
     - spec: specs/AHR-Event-Fusion.md
       sections: Native Session Ownership Invariant, rule 3 (and rule 4's candidate set)
       summary: Each agent's store declares a session map (Claude Code's live-session registry; Codex's open rollout, Linux; none for the others). A launch-valid session is the child's, another's (never forwarded, never a second session) or unmapped. The first recording of a tuple takes its exclusive lease; a later one of an agent with a session map takes a companion lease beside it instead of losing native ingestion, and follows only its child's sessions; an unmapped session is followed only by a first recording no companion has joined since its launch. An agent without a map keeps the earlier behaviour.
-      approval: operator decision, 2026-11-12 (the mechanism is this session's reading of it, to be confirmed)
+      approval: operator decision, 2026-11-12; the mechanism confirmed by the operator, 2026-11-13 (the session map pins each recording to its agent process; a contended lease joins where the agent's store maps sessions to processes, Claude Code today, and reports unknown otherwise; the leases and the import ledger stay outside the AHR)
     - spec: specs/Session-Activity-States.md
       sections: Where the state is computed and how it travels (Live Upgrades; Every recording runs its own ledger)
       summary: Replaces NI-M4's rejected text. Every Claude Code recording runs its own ledger on its own transcript; which agents the session map covers; where no ledger follows the recording's own transcript, sub_agents and the classes only the ledger reports are unobservable; Claude Code's sub-agent hooks do not stand in for the ledger.
-      approval: operator decision, 2026-11-12 (wording to be confirmed)
+      approval: operator decision, 2026-11-12; confirmed by the operator, 2026-11-13
     - spec: specs/Local-State-Channels.md
       sections: State roots (the native-session leases)
       summary: Channels meet on one lease and see each other's companion leases.
@@ -510,3 +542,20 @@
     - test_name: test_ni_m8_a_companion_continues_only_its_own_agents_session
       description: A companion whose launch continues the most recent Codex session (=codex resume --last=) does not follow a rollout another recording's agent runs, and follows one its own agent runs (review finding).
       status: passing (2026-11-12; red with the rule 3 check on continued sessions disabled)
+
+*** Hand-off (2026-11-13)
+    State: NI-M8 completed and pushed to =agents= (0612f5df0..cd1970cc9): dc33b4811, f4ebe0f74 and 9b3b8361f (spec), b8f83ef46 and cd1970cc9 (code), rebased onto ledger-miss's T0 (759ce1a27), which it needs: without T0 a companion whose agent cannot be attributed follows no transcript and its feed read the ledger's classes as known and empty.
+    Evidence: ah-agents focused 13/13 on the final tree (the NI-M8 tests, the /clear and continued-session tests, the T0 test), runner_prepare_upgrade_lu_m6 11/11, ah-tui activity_tree 5/5, clippy on the whole workspace at push. Each new test went red with its fix disabled. An adversarial review found a companion continuing another recording's Codex session, nested recordings, Windows pid placement, the lease listing for agents without a map, the descriptor-scan cost and a companion-lease removal race; all fixed in cd1970cc9 with the spec in 9b3b8361f. Not fixed (fail closed or bounded): registry entries without =procStart= are trusted by pid alone; the registry is re-read every pass.
+    Approval: the mechanism (session map, companion leases, nearest recording) is this session's reading of the operator's decision of 2026-11-12, to be confirmed.
+    Not verified: =command_trace_bridge::live_anti_halting= tests failed on this host with and without NI-M8 (code not touched); not run on a clean =agents=.
+    Follow-up (2026-11-13, blocked pin 21): two lease tests still asserted the exclusive lease NI-M8 replaced and failed on =agents=; rewritten to assert the guarantee they protect (no session attributed to two recordings) under rule 3: 6dccb6f8f (ah-tui =native_session_lease_tests=: Claude Code's second recorder joins, Gemini's degrades to no native ingestion) and 488e66c87 (ah-agents =a_root_created_after_one_launch_still_excludes_the_next=: the late-root launch is the first's companion on one tuple, and the first sees it). Both red with the companion join disabled.
+*** Hand-off (2026-11-13, the operator's decisions 2 and 3)
+    The operator decided on 2026-11-13 (to the session that finished NI-M5): (1) NI-M8's mechanism is confirmed, recorded in 39e790fec; (2) rebuild the ledger from the AHR when a recorder restarts: after a live-upgrade runner replacement the new recorder replays the AHR's recorded transcript lines through the ledger, so the counts come back at once instead of staying unknown until the watcher follows the transcript again, and unknown still blocks while the replay is incomplete; (3) record each attribution decision in the AHR, as an observation event saying which native session the recording followed and why (the child's own, joined, unmapped while alone, or unknown), for auditing. Each is to be specced, then built test first, with a revert check, a reviewer and a push.
+    State: 1 done. 2 and 3 not specced and not built.
+    Findings for 2 (read in code; the first is not yet shown by a test):
+    - The adopted runner is never told which Claude Code session its resumed agent continues: =RecorderLaunch= and =runner_adopt::apply= carry no =resume_native_session= (only the =ah claude= launcher sets it, =agent_launchers.rs=), and =launch_resume= has no Claude arm (=recorder_ingest.rs=). The resumed transcript predates the new runner's launch, so it is in the pre-spawn baseline and its watcher never follows it: T0 never fires and the new runner's ledger classes stay unobservable, which blocks its next checkpoint. Fixing this is the precondition of the operator's "instead of staying unknown until the watcher follows the transcript again".
+    - The AHR does not hold the transcript lines the ledger reads: =fusion_feed_from_session_file_event= (crates/ah-tui/src/record.rs) records derived =ToolUse= / =UserInput= / =ToolResult= events at the read time, and drops =queue-operation=, =system= and =attachment= lines, =toolUseResult=, =isSidechain=, the =uuid= and each line's own =timestamp=. A replay needs the recorder to record what the ledger reads first. Proposed (asked of the operator, unanswered): record, per transcript line the ledger reads, a compact projection of the fields the ledger uses, rather than the raw line.
+    - =ah_agent_activity::read_session_lines= / =replay_lines= (=claude_replay.rs=, NI-M5) replay a session's lines through the ledger and are the routine a replay from the AHR can reuse.
+    The failing test: branch =wip/ni-d2-resume-ledger= (=the_resumed_{headless,native}_runner_knows_its_ledgers_classes= in crates/ah-cli/tests/runner_upgrade_resume_lu_m6.rs). The stand-in now writes a real transcript and registry entry where the agent says its directories are (the fixture's own paths were not the agent's). The old runner's precondition passes for the headless runner, which then never fences for the upgrade after =PrepareUpgrade= and a turn end; the native runner publishes no state at all in this fixture. Next: find why the headless runner does not fence once its ledger knows its classes (read the states it publishes after =PrepareUpgrade=), then why the native one publishes none, before the test can fail where it should.
+    Findings for 3: the verdict is =SessionAttribution { Child, Another, Unmapped }= (=session_attribution.rs=, =pub(crate)=), made in =run_watch_loop= (=recorder_ingest.rs=) and only logged; first versus companion is the private =TupleRole=. The watcher's channel to the recorder carries only =SessionFileEvent=s, so the event needs a way through it; =lineage::agent_session_report_from_header= is the precedent for an AHR event derived from watcher output. =test_ni_m8_concurrent_recordings_each_count_their_own_sub_agents= (crates/ah-cli/tests/runner_prepare_upgrade_lu_m6.rs) reads AHR observations and is the model for its test.
+    Open questions to the operator (2026-11-13): decision 1 names Claude Code only; Codex's open-rollout session map on Linux is kept as written. For decision 2, a projection of the ledger's fields or the raw lines.

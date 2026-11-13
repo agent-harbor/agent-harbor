@@ -815,7 +815,11 @@ impl ManagerItemEvaluator {
                     recent,
                 )
             }
-            InboxItemKind::LoginRequest | InboxItemKind::AsyncFeedback => {
+            // An approval is a person's decision (APR-AREQ2): no agent, the
+            // Manager included, approves a request an agent raised.
+            InboxItemKind::LoginRequest
+            | InboxItemKind::ApprovalRequest
+            | InboxItemKind::AsyncFeedback => {
                 return Ok(EvaluationOutcome::Deferred(
                     "not a decision for the Manager".into(),
                 ));
@@ -853,9 +857,9 @@ impl ManagerItemEvaluator {
         // 2026-11-12): until the claim it took expires, on the same server
         // clock the claim is measured on, so the two cannot disagree. At
         // expiry the evaluation is cancelled and retried as one that did not
-        // decide. Today the Manager is an LLM request, which dropping its
-        // future ends; when it is a session fork, cancelling must stop the
-        // fork too (`specs/Manager-Agent.md` § The evaluation scheduler).
+        // decide. Dropping the Manager's future ends it: an LLM request ends,
+        // and a Manager session's fork is discarded
+        // (`crate::manager_session::SessionForkManagerLlm`).
         let clock = self.state.cache_warmth.clock();
         let claim_expiry = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
             i64::try_from(claim_expires_at_ms).unwrap_or(i64::MAX),
@@ -1491,10 +1495,18 @@ async fn sync(
         // The Manager cannot log in for the operator. A wait refines in
         // place, so an item already tracked as an ended turn that turned out
         // to be a login request keeps its id: its timer is dropped here.
+        //
+        // Nor are the Manager's own sessions' waits evaluated (§ The
+        // Manager's own waits): their questions go to the operator, an
+        // evaluation fork's ended turn is not an item at all, and whether
+        // the canonical session's ended turns are evaluated is not decided.
         if matches!(
             item.kind,
-            InboxItemKind::LoginRequest | InboxItemKind::AsyncFeedback
-        ) {
+            InboxItemKind::LoginRequest
+                | InboxItemKind::ApprovalRequest
+                | InboxItemKind::AsyncFeedback
+        ) || item.manager_role.is_some()
+        {
             let was_tracked = tracked.remove(&item.id).is_some();
             if resumed.remove(&item.id).is_some() || was_tracked {
                 delete_record(state, &item.id).await;

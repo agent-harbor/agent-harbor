@@ -332,6 +332,28 @@ A process can be given two copies of the shim: two files of one build (cargo's `
   first call resolves the real function with `dlsym(RTLD_NEXT)`, and for bash that first `waitpid`
   is often the one in its `SIGCHLD` handler.
 
+### 9. Images that run under a seccomp filter (Linux)
+
+The shim makes syscalls the traced program never asked for: at `exit` it may connect to the
+recorder, and describing the process takes `getppid`, `socket` and `connect`. A process that has
+installed a seccomp filter which kills on an unlisted syscall turns any of them into SIGSYS. OpenSSH
+10's pre-authentication child, `sshd-auth`, is one: it closes every descriptor above 2 (which
+detaches the shim's recorder connection), installs the filter, and calls `exit`. The shim reconnected
+there, the child was killed, and the client saw `Connection reset by peer`
+(`kex_exchange_identification`); on a host whose commands run under the shim, every loopback `sshd`
+test failed that way.
+
+- The shim cannot ask whether a filter is installed: `prctl(PR_GET_SECCOMP)` and `seccomp(2)` are
+  syscalls the same filter kills. So it recognises the image, by the basename of `/proc/self/exe`.
+  The only image so named is `sshd-auth`, an exact match: `sshd` and `sshd-session` run unsandboxed
+  and stay traced.
+- In such an image the shim's state is `Disabled`, exactly as in a Node.js process (where the
+  shim is likewise inert): no connection at load, none at `exit` or in any other hook, no self-report.
+  Propagation stays on, so the authenticated session and the commands it starts are traced.
+- Adding an image to the list needs the same evidence: a measured kill naming the syscall
+  (`journalctl -k`, `type=1326`), and a test that runs the image's behaviour under the shim
+  (`tests/seccomp_sandboxed_image.rs`).
+
 ## Verification Strategy
 
 - **Unit tests**: `ah-command-trace-client` exercises handshake and SSZ serialization, and that a reused descriptor is never written to or closed. `ah-command-trace-proto` covers message encoding/decoding.
