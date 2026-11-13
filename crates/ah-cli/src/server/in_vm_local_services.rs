@@ -4847,6 +4847,7 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::Participant(_)
         | RestSessionEvent::ContextInjection(_)
         | RestSessionEvent::LoginRequired(_)
+        | RestSessionEvent::ApprovalRequired(_)
         | RestSessionEvent::SessionWaitingForRateLimitReset(_)
         | RestSessionEvent::SessionRateLimitWaitCompleted(_)
         | RestSessionEvent::SessionAccountSwitched(_)

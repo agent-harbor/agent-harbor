@@ -114,7 +114,8 @@ impl SessionForkManagerLlm {
                 Some(
                     kind @ (ah_inbox::InboxItemKind::BlockedQuestion
                     | ah_inbox::InboxItemKind::PermissionGate
-                    | ah_inbox::InboxItemKind::LoginRequest),
+                    | ah_inbox::InboxItemKind::LoginRequest
+                    | ah_inbox::InboxItemKind::ApprovalRequest),
                 ) => {
                     return Err(ManagerLlmError::Provider(format!(
                         "the Manager fork {fork} waits on {kind:?} instead of deciding"

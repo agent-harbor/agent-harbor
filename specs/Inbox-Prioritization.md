@@ -79,11 +79,19 @@ manager's **draft answer** is shown on the item once it exists
 | Ended turn awaiting the user | stopped                    | yes           |
 | Permission gate              | stopped                    | yes           |
 | Login request                | stopped or degraded        | yes           |
+| Approval request             | stopped                    | yes           |
 | Async feedback request       | still working              | no            |
 
 Only a **stopped** session lets its cache age: a running agent keeps refreshing its
 prefix with every request. The cache-warmth boost below therefore applies to the
-first four kinds only. The recency boost applies to the same four.
+first five kinds only. The recency boost applies to the same five.
+
+An approval request is an irreversible outward step an agent prepared and waits
+to take (`Interactive-Login-Requests.md`, APR-AREQ1). Its item shows what will
+happen, the evidence and the expiry, and the person approves it, edits a text
+step and approves it, or rejects it with a reason. Only a person holding the
+request's category decides it, so the Manager never answers one on its own
+authority (`Organizational-Context.md`).
 
 ## Session Priority
 

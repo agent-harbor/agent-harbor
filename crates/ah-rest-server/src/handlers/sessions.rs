@@ -1416,6 +1416,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::Participant(_) => "participant",
         SessionEvent::ContextInjection(_) => "context_injection",
         SessionEvent::LoginRequired(_) => "login_required",
+        SessionEvent::ApprovalRequired(_) => "approval_required",
         SessionEvent::LinkSpans(_) => "link_spans",
         SessionEvent::SessionWaitingForRateLimitReset(_) => "session_waiting_for_rate_limit_reset",
         SessionEvent::SessionRateLimitWaitCompleted(_) => "session_rate_limit_wait_completed",
@@ -1570,6 +1571,10 @@ fn event_label(event: &SessionEvent) -> String {
         SessionEvent::LoginRequired(event) => {
             let provider = String::from_utf8_lossy(&event.provider);
             format!("Login required: sign in to {}", provider.trim())
+        }
+        SessionEvent::ApprovalRequired(event) => {
+            let summary = String::from_utf8_lossy(&event.summary);
+            format!("Approval required: {}", summary.trim())
         }
         SessionEvent::LinkSpans(event) => {
             format!("Link spans: {} span(s)", event.spans.len())
@@ -1885,6 +1890,10 @@ impl LegacySessionEventSummary {
             SessionEvent::LoginRequired(login) => {
                 self.activity.awaiting_input_source =
                     Some(String::from_utf8_lossy(&login.request).into_owned());
+            }
+            SessionEvent::ApprovalRequired(approval) => {
+                self.activity.awaiting_input_source =
+                    Some(String::from_utf8_lossy(&approval.request).into_owned());
             }
             SessionEvent::SessionActivityObservation(observation)
                 if observation.name.as_slice() == ah_agent_activity::STATE_EVENT.as_bytes()

@@ -1143,6 +1143,7 @@ export type InboxItemKind =
   | 'ended_turn'
   | 'permission_gate'
   | 'login_request'
+  | 'approval_request'
   | 'async_feedback';
 
 /** Why an inbox item is boosted one level. */

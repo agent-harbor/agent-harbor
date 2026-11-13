@@ -697,10 +697,11 @@ pub use models::{
     ChannelMessageFilter,
     ChannelMessageRecord,
     ChannelMessageStore,
+    // Login request types (Interactive-Login-Requests M0, top-level durable resource)
+    CreateApprovalRequestParams,
     CreateAuditEventParams,
     // Feedback types (task-centric)
     CreateFeedbackRequestParams,
-    // Login request types (Interactive-Login-Requests M0, top-level durable resource)
     CreateLoginRequestParams,
     // Starting point types (M7 — Session Starting Points)
     CreateStartingPointArtifactParams,
@@ -748,6 +749,7 @@ pub use models::{
     RepositoryCatalogRecord,
     RepositoryCatalogStore,
     RepositoryMetadataRecord,
+    RequestKind,
     RuntimeRecord,
     RuntimeStore,
     SessionListFilter,
