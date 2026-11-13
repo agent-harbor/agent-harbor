@@ -3795,8 +3795,9 @@ pub(crate) const INTERNAL_ENV_VARS: &[&str] = &[
     // The command supervisor that started this launch, named to it on macOS
     // so that a stop the supervisor sent the whole tree is not forwarded to
     // the agent a second time (`ah_proc_contain::walk::tree_signal_sender`).
-    // Read when the launch installs its stop-signal handling, before this
-    // scrub; true of this hop only — an agent's own launches run under no
+    // Read once, at this scrub, and kept for the launch's own stop-signal
+    // handling and its capture wrapper (`launch_tree_signal_sender`); true of
+    // this hop only — an agent's own launches run under no
     // such supervisor, and one that inherited the pid would read that
     // process's every `kill(2)` as tree-wide and swallow it. Spelled out
     // because the constant's module is Unix-only; a test pins the two.
@@ -3851,6 +3852,9 @@ pub(crate) const INTERNAL_ENV_VARS: &[&str] = &[
 /// spawned or exec'd.
 #[allow(unused_unsafe)] // remove_var is unsafe in Rust 2024
 fn scrub_internal_env_vars() {
+    // Read before it goes: the launch still needs it after the scrub.
+    #[cfg(unix)]
+    let _ = launch_tree_signal_sender();
     for var in INTERNAL_ENV_VARS {
         std::env::remove_var(var);
     }
@@ -3871,6 +3875,39 @@ fn scrub_internal_env_vars_after<T>(resolve: impl FnOnce() -> T) -> T {
     let resolved = resolve();
     scrub_internal_env_vars();
     resolved
+}
+
+/// The command supervisor this launch runs under, as it named itself in
+/// `AH_TREE_SIGNAL_SENDER` (macOS; `ah_proc_contain::walk::tree_signal_sender`),
+/// read once: [`scrub_internal_env_vars`] takes the variable out of this
+/// process's environment, and the launch still needs it afterwards, to tell
+/// the supervisor's tree-wide stop from one addressed to it alone.
+#[cfg(unix)]
+pub(crate) fn launch_tree_signal_sender() -> Option<libc::pid_t> {
+    static SENDER: std::sync::OnceLock<Option<libc::pid_t>> = std::sync::OnceLock::new();
+    *SENDER.get_or_init(ah_proc_contain::walk::tree_signal_sender)
+}
+
+/// Name `sender`, the command supervisor this launch runs under, to the
+/// request-capture wrapper `command` starts (`llm-api-proxy
+/// raw-tls-mitm-launch`), which forwards stops to the agent as this launch
+/// forwards them to it, and must tell the supervisor's tree-wide stop apart
+/// as well (specs/LLM-Request-Capture.md, "When capture runs"). The wrapper
+/// reads the name and does not pass it to the agent. A command that is the
+/// agent itself is not given it: the agent's own launches run under no such
+/// supervisor ([`INTERNAL_ENV_VARS`]).
+#[cfg(unix)]
+pub(crate) fn name_tree_signal_sender_to_capture_wrapper(
+    command: &mut std::process::Command,
+    sender: Option<libc::pid_t>,
+) {
+    let Some(sender) = sender else {
+        return;
+    };
+    // The subcommand `agent_launchers` builds the wrapper with.
+    if command.get_args().any(|arg| arg == "raw-tls-mitm-launch") {
+        command.env("AH_TREE_SIGNAL_SENDER", sender.to_string());
+    }
 }
 
 /// Parent variables that are runtime inputs rather than build-shell state or
@@ -4865,6 +4902,8 @@ impl AgentStartArgs {
             cmd.env(ah_logging::AH_LOG_FILE_ENV, log_path);
         }
         cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+        #[cfg(unix)]
+        name_tree_signal_sender_to_capture_wrapper(cmd.as_std_mut(), launch_tree_signal_sender());
         // Stdin is the one stream that must NOT be blindly inherited: agents that
         // take their prompt on stdin (Claude Code / Codex in `--print` mode) have
         // a redirect to a prompt file, and an unconditional `Stdio::inherit()`
@@ -4912,19 +4951,23 @@ impl AgentStartArgs {
             None
         };
         // This process is the launcher its callers know: a session stop, a
-        // closed terminal or a killed launcher addresses its PID. On Linux the
-        // command runs as its stand-in, so those signals reach the command
+        // closed terminal or a killed launcher addresses its PID. On Linux and
+        // macOS the command runs as its stand-in, so those signals reach the command
         // (the request-capture wrapper, which passes them on to the agent),
         // the command dies with this process, and the exit code is the
         // command's, as it would have been had the agent replaced this
         // process. See `ah_proc_contain::forward_signals`.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let code = match &waited {
             Some(waited) => waited.exit_code(),
             None => {
                 let mut std_cmd = cmd.into_std();
+                let tree_sender = launch_tree_signal_sender();
                 let status = tokio::task::spawn_blocking(move || {
-                    ah_proc_contain::forward_signals::run_as_stand_in(&mut std_cmd)
+                    ah_proc_contain::forward_signals::run_as_stand_in_under(
+                        &mut std_cmd,
+                        tree_sender,
+                    )
                 })
                 .await
                 .context("the launch thread panicked")?
@@ -4932,7 +4975,7 @@ impl AgentStartArgs {
                 ah_proc_contain::forward_signals::stand_in_exit_code(status)
             }
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let code = match &waited {
             Some(waited) => waited.exit_code(),
             None => cmd
@@ -4998,9 +5041,9 @@ impl AgentStartArgs {
 
     /// Make the launch again after its agent met `limit` at start
     /// ([`crate::agent::limit_rollover`]), saying so on stderr, and return the
-    /// re-made launch's exit code. On Linux the re-made launch runs as this
-    /// process's stand-in, as the agent did (signals reach it, it dies with
-    /// this process).
+    /// re-made launch's exit code. On Linux and macOS the re-made launch runs
+    /// as this process's stand-in, as the agent did (signals reach it, it dies
+    /// with this process).
     #[allow(clippy::disallowed_methods)] // a one-line notice for the caller
     async fn rerun_after_limit_at_start(
         watch: &crate::agent::limit_rollover::LimitRolloverWatch,
@@ -5025,20 +5068,27 @@ impl AgentStartArgs {
             attempt = watch.attempt + 1,
             "The agent met a usage limit at start; re-making the launch on the next account"
         );
-        // Only the Linux stand-in borrows it mutably.
-        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        // Only the Unix launches borrow it mutably.
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut command = watch.rerun_command()?;
-        #[cfg(target_os = "linux")]
+        // The re-run is this launch again, under the same supervisor: it
+        // reads the name and takes it out of its environment as this one did.
+        #[cfg(unix)]
+        if let Some(sender) = launch_tree_signal_sender() {
+            command.env("AH_TREE_SIGNAL_SENDER", sender.to_string());
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
+            let tree_sender = launch_tree_signal_sender();
             let status = tokio::task::spawn_blocking(move || {
-                ah_proc_contain::forward_signals::run_as_stand_in(&mut command)
+                ah_proc_contain::forward_signals::run_as_stand_in_under(&mut command, tree_sender)
             })
             .await
             .context("the launch thread panicked")?
             .context("Failed to re-make the launch")?;
             Ok(ah_proc_contain::forward_signals::stand_in_exit_code(status))
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let status = tokio::process::Command::from(command)
                 .status()
