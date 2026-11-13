@@ -281,7 +281,7 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
 - [ ] A pluggable captcha-solver provider interface with a monthly spend cap
   and audit, used only when the session holds the captcha capability (AQ2);
   no provider configured by default, and no real provider account in tests.
-- [ ] Per-site modes in the profile configuration: agent, read-only,
+- [X] Per-site modes in the profile configuration: agent, read-only,
   operator-only.
 
 *** Verification
@@ -295,8 +295,9 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
   description: On a fixture captcha page, a session without the capability hands off to the person; with it, a fake solver provider is called once and its cost counted against the cap; past the cap it hands off.
   status: pending
 - test_name: operator_only_site_refused
+  file: crates/ah-cli/tests/browser_site_modes.rs
   description: An agent navigation to a site in operator-only mode is refused before loading it; read-only mode refuses form submission.
-  status: pending
+  status: passing
 - test_name: just browser-real-sites
   description: The live suite runs on m3 and writes a per-site report; a blocked site is reported without retries beyond the configured one.
   status: pending

@@ -1,0 +1,49 @@
+#+TITLE: Site modes are enforced only by ah browser, not by the other paths that drive a profile's pages
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ 3219877a1
+  :area: crates/ah-cli/src/credentials/setup_browser.rs, electron-app/src/main/setup-browser.ts, electron-app/src/main/automation-rpc.ts (startSession, awaitLogin)
+  :END:
+
+* Observed
+
+  The per-site modes of a profile (=siteModes= in =metadata.json=, AQ6 of
+  =milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org=) are
+  sent to the Electron host only by =ah browser= (=execute_browser_script_electron=
+  passes =options.siteModes= to =sessionOpen=). The other paths that open the
+  same Agent Browser Profile's pages never read the block:
+
+  - the Tier-1 forwarding setup browser (=ElectronSetupBrowser=,
+    =setupBrowserOpen= / =setupBrowserAct=) with =--browser-profile <NAME>=,
+    which drives a playbook through the profile's =browsers/chromium=;
+  - =ah ask --browser= and the provider automations (=startSession=), and the
+    =awaitLogin= handoff, which open the profile's Electron session.
+
+  A site the operator set =operator-only= in that profile is therefore still
+  reachable through those paths.
+
+* Expected
+
+  BRW-AREQ3 (=specs/Browser-Automation/Browser-Command.md=): "Each site has a
+  mode the operator sets in the profile's configuration". The requirement
+  attaches the mode to the profile, not to one command; the enforcement text
+  under § Site modes covers only =ah browser= ("enforces it on every command
+  that drives a page"). Whether the operator-facing handoffs (=awaitLogin=, the
+  visible setup window the person drives) are in scope is not specified.
+  Proposed: every agent-driven path that opens a profile's pages enforces its
+  modes or refuses a restricted profile; paths where the person drives the
+  window are exempt and say so.
+
+* Evidence
+
+  Inferred from the code, not measured: =grep -rn siteModes crates/ah-cli/src=
+  finds only =browser.rs=, =cloud_coding.rs= (=call_session_eval_script=) and
+  =browser_profiles/commands.rs= (display only);
+  =handleSessionOpen= is the only host handler that parses =siteModes=.
+
+* Related
+
+  BRW-AREQ3; AQ6 per-site modes deliverable.
