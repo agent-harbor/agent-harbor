@@ -1439,6 +1439,43 @@ impl Server {
                 "/login-requests/:id/transition",
                 post(handlers::login::transition_login_request),
             )
+            // Approval requests (APR-AREQ1, APR-AREQ2): an irreversible outward
+            // step an agent prepared waits on a person holding the grant.
+            .route(
+                "/approval-requests",
+                post(handlers::approvals::create_approval_request)
+                    .get(handlers::approvals::list_approval_requests),
+            )
+            .route(
+                "/approval-requests/:id",
+                get(handlers::approvals::get_approval_request),
+            )
+            .route(
+                "/approval-requests/:id/decision",
+                post(handlers::approvals::decide_approval_request),
+            )
+            .route(
+                "/approval-requests/:id/withdraw",
+                post(handlers::approvals::withdraw_approval_request),
+            )
+            // Session capabilities (APR-AREQ4): policy, grants, revocation.
+            .route(
+                "/capability-policy",
+                get(handlers::session_capabilities::get_capability_policy),
+            )
+            .route(
+                "/capability-policy/:scope",
+                put(handlers::session_capabilities::put_capability_policy),
+            )
+            .route(
+                "/capability-grants",
+                post(handlers::session_capabilities::create_capability_grants)
+                    .get(handlers::session_capabilities::list_capability_grants),
+            )
+            .route(
+                "/capability-grants/:id/revoke",
+                post(handlers::session_capabilities::revoke_capability_grant),
+            )
             // POST /tasks/{id}/login-requests - create a task-linked login request
             .route(
                 "/tasks/:id/login-requests",

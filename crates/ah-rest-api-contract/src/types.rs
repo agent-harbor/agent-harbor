@@ -3548,6 +3548,9 @@ pub enum InboxItemKind {
     PermissionGate,
     /// The agent waits on a login.
     LoginRequest,
+    /// The agent waits on a person's approval of an irreversible outward
+    /// step it prepared (`specs/Interactive-Login-Requests.md` APR-AREQ1).
+    ApprovalRequest,
     /// The agent asked for feedback and keeps working.
     AsyncFeedback,
 }
@@ -6785,6 +6788,48 @@ pub struct SessionLoginRequiredEvent {
     pub timestamp: u64,
 }
 
+/// Session-lifecycle event: the session parked because an **irreversible
+/// outward step** it prepared waits on a person's approval
+/// (`specs/Interactive-Login-Requests.md` § Approval requests, APR-AREQ1).
+///
+/// The sibling of [`SessionLoginRequiredEvent`] and handled the same way: it is
+/// emitted **alongside** [`SessionEvent::SessionAwaitingInput`] (see
+/// [`crate::SessionEvent::approval_required`]) and released **only** by
+/// delivering the decision through `Session::deliver` (which emits
+/// `SessionResumed{deliverer = system}`). The inbox card keys off it,
+/// correlated to the approval request by `request`.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionApprovalRequiredEvent {
+    /// The approval request id that opened the wait; correlates with the
+    /// [`SessionAwaitingInputEvent::request`] emitted for the same park.
+    /// UTF-8 encoded for SSZ compatibility.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub request: Vec<u8>,
+    /// The Organizational-Context category a decider must hold
+    /// (`publication.approve`, `spend.approve`, `legal.approve`). UTF-8
+    /// encoded.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub category: Vec<u8>,
+    /// One line saying what will happen if the step is approved. UTF-8
+    /// encoded.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub summary: Vec<u8>,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
 /// SSZ has no signed integer type, so a signed field is carried as the
 /// two's-complement bit pattern of a fixed 8-byte `u64` (the same width and
 /// layout as the `u64` fields beside it). JSON keeps the natural signed
@@ -7392,6 +7437,13 @@ pub enum SessionEvent {
     /// ([`UsageTimingFold`]). Appended last so every earlier SSZ union index
     /// is unchanged.
     LlmUsageTiming(SessionLlmUsageTimingEvent),
+    /// Session-lifecycle: the session parked because an **irreversible outward
+    /// step** it prepared waits on a person's approval, awaiting the decision
+    /// via `Session::deliver`. Emitted alongside `SessionAwaitingInput`,
+    /// mirroring `LoginRequired`. Appended last so every earlier SSZ union
+    /// index is unchanged. See `specs/Interactive-Login-Requests.md`
+    /// § Approval requests.
+    ApprovalRequired(SessionApprovalRequiredEvent),
 }
 
 /// See [`SessionEvent::LlmUsageTiming`].
@@ -7586,6 +7638,7 @@ impl SessionEvent {
             SessionEvent::Participant(event) => event.timestamp,
             SessionEvent::ContextInjection(event) => event.timestamp,
             SessionEvent::LoginRequired(event) => event.timestamp,
+            SessionEvent::ApprovalRequired(event) => event.timestamp,
             SessionEvent::LinkSpans(event) => event.timestamp,
             SessionEvent::SessionWaitingForRateLimitReset(event) => event.timestamp,
             SessionEvent::SessionRateLimitWaitCompleted(event) => event.timestamp,
@@ -8564,6 +8617,26 @@ impl SessionEvent {
             request: request.into().into_bytes(),
             provider: provider.into().into_bytes(),
             surface: surface.into().into_bytes(),
+            timestamp,
+        })
+    }
+
+    /// Create an `ApprovalRequired` lifecycle event: the session parked
+    /// because the step summarized by `summary` waits on a person holding
+    /// `category`, correlated with the `request` (the approval request id,
+    /// the same id carried by the `SessionAwaitingInput` emitted for the same
+    /// park). Mirrors [`Self::login_required`]. See
+    /// `specs/Interactive-Login-Requests.md` § Approval requests.
+    pub fn approval_required(
+        request: impl Into<String>,
+        category: impl Into<String>,
+        summary: impl Into<String>,
+        timestamp: u64,
+    ) -> Self {
+        Self::ApprovalRequired(SessionApprovalRequiredEvent {
+            request: request.into().into_bytes(),
+            category: category.into().into_bytes(),
+            summary: summary.into().into_bytes(),
             timestamp,
         })
     }

@@ -341,6 +341,7 @@ impl WaitFold {
             | SessionEvent::SessionAwaitingInputKind(_)
             | SessionEvent::AgentQuestion(_)
             | SessionEvent::LoginRequired(_)
+            | SessionEvent::ApprovalRequired(_)
             | SessionEvent::SessionResumed(_)
             | SessionEvent::UserInput(_)
             | SessionEvent::ToolUse(_) => true,
@@ -360,6 +361,7 @@ impl WaitFold {
                 | SessionEvent::SessionAwaitingInputKind(_)
                 | SessionEvent::AgentQuestion(_)
                 | SessionEvent::LoginRequired(_)
+                | SessionEvent::ApprovalRequired(_)
         )
     }
 
@@ -385,6 +387,13 @@ impl WaitFold {
                 Some(String::from_utf8_lossy(&question.prompt).into_owned()),
             ),
             SessionEvent::LoginRequired(_) => self.park(event, Kind::LoginRequest, None),
+            // The card shows what will happen, so the step's summary rides in
+            // the item's question text.
+            SessionEvent::ApprovalRequired(approval) => self.park(
+                event,
+                Kind::ApprovalRequest,
+                Some(String::from_utf8_lossy(&approval.summary).into_owned()),
+            ),
             // The releases (module docs).
             SessionEvent::SessionResumed(_) => {
                 self.waiting = None;
@@ -495,6 +504,7 @@ fn outlives_agent(kind: ah_inbox::InboxItemKind) -> bool {
         ah_inbox::InboxItemKind::BlockedQuestion
             | ah_inbox::InboxItemKind::PermissionGate
             | ah_inbox::InboxItemKind::LoginRequest
+            | ah_inbox::InboxItemKind::ApprovalRequest
     )
 }
 
@@ -583,6 +593,7 @@ fn specificity(kind: ah_inbox::InboxItemKind) -> u8 {
         ah_inbox::InboxItemKind::BlockedQuestion => 1,
         ah_inbox::InboxItemKind::PermissionGate => 2,
         ah_inbox::InboxItemKind::LoginRequest => 3,
+        ah_inbox::InboxItemKind::ApprovalRequest => 3,
     }
 }
 
@@ -940,6 +951,7 @@ fn wire_kind(kind: ah_inbox::InboxItemKind) -> InboxItemKind {
         ah_inbox::InboxItemKind::EndedTurn => InboxItemKind::EndedTurn,
         ah_inbox::InboxItemKind::PermissionGate => InboxItemKind::PermissionGate,
         ah_inbox::InboxItemKind::LoginRequest => InboxItemKind::LoginRequest,
+        ah_inbox::InboxItemKind::ApprovalRequest => InboxItemKind::ApprovalRequest,
         ah_inbox::InboxItemKind::AsyncFeedback => InboxItemKind::AsyncFeedback,
     }
 }

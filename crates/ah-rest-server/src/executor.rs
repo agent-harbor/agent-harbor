@@ -986,6 +986,7 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::Participant(_) => "participant",
         SessionEvent::ContextInjection(_) => "context_injection",
         SessionEvent::LoginRequired(_) => "login_required",
+        SessionEvent::ApprovalRequired(_) => "approval_required",
         SessionEvent::LinkSpans(_) => "link_spans",
         SessionEvent::SessionWaitingForRateLimitReset(_) => "session_waiting_for_rate_limit_reset",
         SessionEvent::SessionRateLimitWaitCompleted(_) => "session_rate_limit_wait_completed",

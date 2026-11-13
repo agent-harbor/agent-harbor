@@ -118,7 +118,7 @@ Serves EML-AREQ1.
 
 ** AQ2: Approval requests on the login-request substrate
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on:
 :complexity: large
 :END:
@@ -126,44 +126,81 @@ Serves EML-AREQ1.
 Serves APR-AREQ1, APR-AREQ2 and APR-AREQ4.
 
 *** Deliverables
-- [ ] An approval request kind on the durable request substrate of
+- [x] An approval request kind on the durable request substrate of
   Interactive-Login-Requests.md (lifecycle, resume, REST, audit), carrying
   the step's exact content, evidence, expiry and required
   Organizational-Context category.
-- [ ] An inbox item kind for it (Inbox-Prioritization.md § Inbox Items,
+- [x] An inbox item kind for it (Inbox-Prioritization.md § Inbox Items,
   =InboxItemKind=), with approve, edit-and-approve for text steps, and
   reject with a reason.
-- [ ] Only a person holding the named grant can approve; an agent's attempt
+- [x] Only a person holding the named grant can approve; an agent's attempt
   is refused and audited.
-- [ ] Session capabilities (APR-AREQ4): the capability list; grants with
+- [x] Session capabilities (APR-AREQ4): the capability list; grants with
   limits (caps per step and period, counterparties or payees, sites,
   templates, expiry); workspace policy as ceiling and defaults, per-session
   narrowing or raising up to it, capability profiles, an organization cap;
   listing, revocation and audit; nothing granted by default.
-- [ ] Notify-and-delay: a granted step is announced in the inbox and waits a
+- [x] Notify-and-delay: a granted step is announced in the inbox and waits a
   per-capability cancel window; cancelling stops it; a window of 0 runs at
   once without an inbox notice (still audited).
 
 *** Verification
 - test_name: approval_request_blocks_until_person_approves
   description: An agent raises a request for a message to a new counterparty; the session is parked until a person with publication.approve approves; the agent then resumes with the approved (edited) text.
-  status: pending
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E binary(approval_requests): 9 passed, 0 failed
 - test_name: approval_request_refuses_agent_approver
   description: An approval attempted with an agent's credentials, or by a person without the grant, is refused and audited; the request stays Pending.
-  status: pending
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  status: passing 2026-11-13; same run; mutation shown: with the grant check in decide_approval_request disabled (=if false && !caller_holds=) the test fails at the ungranted-person assertion (approval_requests.rs:662), re-run 2026-11-13 after the merge; restored, it passes
   falsifying_mutation: Dropping the grant check makes this test fail.
 - test_name: approval_request_expires_and_withdraws
   description: A request past its expiry becomes Expired and the waiting session observes it; a cancelled requester leaves it Withdrawn.
-  status: pending
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E binary(approval_requests): 9 passed, 0 failed
 - test_name: capability_grant_covers_only_its_limits
-  description: A grant for messaging counterparties {A,B} from template T lets T go to A without an approval request, raises one for T to C and for another text to A, and stops after revocation.
-  status: pending
+  description: A grant for messaging counterparties {A,B} from template T lets a message Agent Harbor renders from T go to A without an approval request, raises one for T to C, for another template and for free text to A, and stops after revocation.
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E binary(approval_requests): 9 passed, 0 failed
+- test_name: free_text_labelled_with_a_granted_template_still_needs_approval
+  description: A free-text message the agent wrote, labelled with the name of a template the grant covers (or carrying a forged render mark), raises an approval request; only text Agent Harbor renders from the approved template and the agent's field values is covered. The render path refuses text alongside fields, an unknown template, a missing, extra or overlong field, and does not expand a placeholder inside a value.
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E binary(approval_requests): 9 passed, 0 failed; mutation shown: with the template check in CapabilityLimits::covers matching the template name alone (=rendered_from_template= ignored), the test fails at "free text under a granted template's name must wait for a person"; restored, it passes
+  falsifying_mutation: Matching a template by name alone, without requiring that Agent Harbor rendered the text, makes this test fail.
 - test_name: capability_ceiling_caps_session_grant
   description: A session cannot be raised above its workspace policy's ceiling or the organization cap; the attempt is refused and audited.
-  status: pending
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E binary(approval_requests): 9 passed, 0 failed
 - test_name: granted_step_waits_cancel_window
   description: With a 10-minute window, a granted step is announced in the inbox and runs only after the window; cancelling in the window stops it. With a window of 0 it runs at once and no inbox item appears, but the audit has it.
-  status: pending
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E binary(approval_requests): 9 passed, 0 failed
+
+*** Notes
+- A grant limited to message templates covers only a message Agent Harbor
+  renders itself: the workspace policy holds the approved templates
+  (=templates=, text with ={{field}}= placeholders, set by a person holding
+  =org.change=), the agent raises a message step with =template= and
+  =templateFields= and no text, and the server renders the text from the
+  template and those values (each value at most 500 characters, substituted
+  literally, every field required, none extra). The server alone sets
+  =renderedFromTemplate=; the covering check needs it. Text the agent wrote,
+  whatever template name it carries, waits for a person.
+- Capability grants, policies and approval requests are rows of the
+  =login_requests= table (=kind= and =approval= columns, migration
+  20261113000200, numbered after the email agent-messages migration
+  20261113000100 that landed first); the REST surface is =/approval-requests=,
+  =/capability-policy= and =/capability-grants=.
+- An agent is told from a person by the credential the server validated (an
+  SDK token or a JWT with the =agent= role is an agent's). A local server with
+  REST authentication off sees no credential and takes the caller for the
+  developer; see issues/2026-11-12-an-unauthenticated-local-server-cannot-tell-an-agent-from-the-person-on-the-approval-decision-route.org.
+- Not built here: a WebUI card for the approval item (the item kind, the REST
+  decision routes, the electron notification and the CLI label exist), and the
+  prepared live surface and vault payment method of APR-AREQ3 and APR-AREQ5
+  (AQ4).
+- The cancel window runs on the server's clock: a read of the request settles
+  a due step at once, and the 30-second sweep settles the rest.
 
 ** AQ3: Agents start threads with new addresses
 :PROPERTIES:
