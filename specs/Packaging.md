@@ -944,6 +944,22 @@ binary as a Node.js runtime) looks for it by electron-builder's `productName`,
 `Agent Harbor.app/Contents/MacOS/Agent Harbor`, and never under the SwiftUI
 app's name, whose executable is not Electron.
 
+Finding the app is not enough to run the ah-lib loop driver with it. The
+driver compiles to CommonJS and `require()`s the ESM-only
+`@agent-harbor/sdk`, `@agent-harbor/workflow-sdk` and
+`@agent-harbor/milestones-file`, which needs a runtime with `require(esm)`
+(Node.js 20.19, 22.12, 23 or newer). The automatic interpreter choice
+(`NodejsInterpreter::Auto`, `crates/ah-core/src/nodejs_interpreter.rs`)
+therefore runs each runtime it finds, Electron first and then `node` on
+`PATH`, with a probe that reads Node.js's `process.features.require_module`,
+and takes the first that reports it. The Electron 33 the app pins embeds
+Node.js 20.18, which does not, so today the installed app is skipped and a
+system Node.js is required: see
+[the open issue](../issues/2026-11-13-the-installed-apps-electron-33-cannot-load-the-esm-only-sdk-so-workflows-need-a-system-node.org).
+Before the probe existed, finding the app (since the lookup used its real
+name) made every `ah review` and `ah exec` workflow on a Mac with the app
+installed fail with `ERR_REQUIRE_ESM` before any agent started.
+
 ```
 Agent Harbor.app/                    # Electron app bundle (one per architecture)
   Contents/
