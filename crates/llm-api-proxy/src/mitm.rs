@@ -6557,6 +6557,19 @@ where
 }
 
 fn build_upstream_client(upstream_ca_cert_path: Option<&Path>) -> Result<reqwest::Client> {
+    upstream_client_builder(upstream_ca_cert_path)?
+        .build()
+        .context("build upstream HTTP client")
+}
+
+/// The builder of the HTTP client the proxy calls providers with: rustls, the
+/// outbound guard of the tests, and `upstream_ca_cert_path`'s roots when
+/// given. The caller adds what its calls need (a timeout, no redirects) and
+/// builds it; the proxy's own calls (the forwarded requests, the
+/// organization-refusal re-check) all trust the same simulated providers.
+pub(crate) fn upstream_client_builder(
+    upstream_ca_cert_path: Option<&Path>,
+) -> Result<reqwest::ClientBuilder> {
     // Tests set the outbound guard (`ah_credentials::outbound_guard`): a host
     // they did not route to a simulator is refused, never reached.
     let mut builder =
@@ -6575,7 +6588,7 @@ fn build_upstream_client(upstream_ca_cert_path: Option<&Path>) -> Result<reqwest
             builder = builder.add_root_certificate(cert);
         }
     }
-    builder.build().context("build upstream HTTP client")
+    Ok(builder)
 }
 
 pub(crate) fn first_pem_cert_der(pem: &str) -> Result<Vec<u8>> {

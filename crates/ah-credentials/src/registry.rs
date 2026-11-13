@@ -113,6 +113,30 @@ impl AccountRegistry {
         Ok(())
     }
 
+    /// Set (`Some(text)`, stamped `at_ms`) or clear (`None`) the operator's
+    /// note of the account `(name, agent)` (`ah credentials note`;
+    /// RLP-AREQ7). The text is validated by [`crate::types::normalize_note`];
+    /// a refused note changes nothing. Clearing a note that is not there is
+    /// not an error.
+    pub async fn set_note(
+        &self,
+        name: &str,
+        agent: &AgentSoftware,
+        note: Option<&str>,
+        at_ms: i64,
+    ) -> Result<()> {
+        let note = note.map(crate::types::normalize_note).transpose()?;
+        let mut registry = self.registry.write().await;
+        let account = registry
+            .accounts
+            .iter_mut()
+            .find(|account| account.name == name && &account.agent == agent)
+            .ok_or_else(|| Error::AccountNotFound(name.to_string()))?;
+        account.note_at_ms = note.as_ref().map(|_| at_ms);
+        account.note = note;
+        Ok(())
+    }
+
     /// Update an account's last used timestamp
     pub async fn mark_account_used(&self, identifier: &str) -> Result<()> {
         let mut registry = self.registry.write().await;

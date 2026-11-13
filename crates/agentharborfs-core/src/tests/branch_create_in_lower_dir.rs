@@ -256,6 +256,49 @@ fn readlink_in_branch_reads_a_lower_only_symlink() {
     ));
 }
 
+// Regression (dogfood 2026-11-13): `copy_file_range` resolved the source and
+// destination handles' nodes in `branch_for_process(pid)` instead of the branch
+// each handle was opened in. A copy can arrive on a process whose own branch is
+// not the operated one — the shell running `cat README > tmp` opens the `tmp`
+// write handle, then forks+execs `cat`, which inherits the fd and issues the
+// copy with its own (child) pid. Looking the nodes up in the caller's branch
+// answered NotFound → the FUSE host returned ENOENT, which `cat` reports as
+// "README.md: No such file or directory" and does not fall back from, so a
+// `cmd > tmp && mv tmp file` atomic save silently truncated the file. Here the
+// process's branch is the default while the handles live in `branch`.
+#[test]
+fn copy_file_range_resolves_in_the_handles_branch_not_the_process_branch() {
+    let (_temp, core, pid, branch) = overlay();
+    let p = Path::new;
+    assert_ne!(
+        branch,
+        BranchId::DEFAULT,
+        "handles must live on a non-default branch"
+    );
+
+    // src and dst both created IN `branch` (so Handle::branch == branch), while
+    // the process itself is bound to the default branch.
+    let src = core
+        .create_in_branch(branch, &pid, p("/cfr_src.txt"), &rw_create())
+        .expect("create src in branch");
+    assert_eq!(core.write(&pid, src, 0, b"COPYDATA").expect("write src"), 8);
+    let dst = core
+        .create_in_branch(branch, &pid, p("/cfr_dst.txt"), &rw_create())
+        .expect("create dst in branch");
+
+    // The copy must resolve both nodes via the handles' branch, not the pid's.
+    let copied = core
+        .copy_file_range(&pid, src, dst, 0, 0, 8)
+        .expect("copy_file_range must resolve nodes in the handles' branch");
+    assert_eq!(copied, 8, "all 8 bytes copied");
+
+    core.close(&pid, src).ok();
+    core.close(&pid, dst).ok();
+    // The destination grew to hold the copied bytes.
+    let dst_attrs = core.getattr_in_branch(branch, &pid, p("/cfr_dst.txt")).expect("stat dst");
+    assert_eq!(dst_attrs.len, 8, "destination holds the copied bytes");
+}
+
 // Regression (dogfood 2026-11-13): `listxattr(2)` on a file present only on the
 // lower layer answered ENOENT. The file plainly exists, so POSIX requires an
 // empty list, never ENOENT. Through the FUSE host the wrong errno made GNU `ls`

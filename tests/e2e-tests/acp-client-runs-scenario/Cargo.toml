@@ -553,6 +553,9 @@ anti-halting-recorded-harness = { workspace = true }
 stuck-binaries = { workspace = true }
 
 [dev-dependencies]
+# NI-M5 (`ni_m5_real_claude_lab`): the task ledger the recorder runs, replayed
+# over real Claude Code's transcript lines.
+ah-agent-activity = { workspace = true }
 # Agent Notification Channel M4 (`notification_hook_matrix`): the real
 # notification schema and queue the installed hook drains, and the
 # `sessions` record it resolves the session against.
@@ -687,6 +690,14 @@ harness = true
 [[test]]
 name = "agent_compaction"
 path = "tests/agent_compaction.rs"
+harness = true
+
+# NI-M5 (milestones/2026-11-05-Needs-Input-Classifier.milestones.org): real
+# Claude Code's background sub-agent, command and Monitor lines, compared with
+# the stand-in's and replayed through the task ledger.
+[[test]]
+name = "ni_m5_real_claude_lab"
+path = "tests/ni_m5_real_claude_lab.rs"
 harness = true
 
 # Agent Notification Channel M4: per agent (Codex, Gemini CLI, Cline), a fake

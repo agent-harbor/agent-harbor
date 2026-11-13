@@ -22,7 +22,7 @@
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
-use ah_credentials::account_health::{HealthState, SecondChannelResult};
+use ah_credentials::account_health::{HealthState, SecondChannelResult, UnhealthyCause};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
@@ -207,6 +207,54 @@ pub struct AccountStatus {
     pub live_sessions: u32,
     /// The latest reading of each of its limit windows.
     pub windows: Vec<WindowStatus>,
+    /// Why it is unhealthy now (`persisted`, `second_channel_confirmed`,
+    /// `organization_refused`), while it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub health_cause: Option<String>,
+    /// When its organization first refused it (Unix ms), while it does
+    /// (RLP-AREQ7).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused_since_ms: Option<i64>,
+    /// The re-checks of the organization refusal's episode, open or ended.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub rechecks: u32,
+    /// When the last re-check finished (Unix ms).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_recheck_at_ms: Option<i64>,
+    /// What it found (`refused`, `restored`, `inconclusive`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_recheck_outcome: Option<String>,
+    /// The provider's error code or HTTP status of the last re-check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_recheck_detail: Option<String>,
+    /// When the next re-check is due (Unix ms), while the account is refused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_recheck_at_ms: Option<i64>,
+    /// When an organization refusal ended (Unix ms), for as long as its
+    /// record is kept (30 days).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_at_ms: Option<i64>,
+    /// How it ended (`recheck`, `verified`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<String>,
+    /// The re-checks recorded since the proxy started, per outcome (the
+    /// `account_refusal_rechecks_total` counter); only the outcomes counted
+    /// at least once.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recheck_outcomes: Vec<RecheckCount>,
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
+}
+
+/// The re-checks of one account that found one outcome.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RecheckCount {
+    /// `refused`, `restored` or `inconclusive`.
+    pub outcome: String,
+    /// Re-checks since the start.
+    pub count: u64,
 }
 
 /// The latest reading of one limit window.
@@ -330,6 +378,16 @@ fn account_entry<'m>(
             limited_until_ms: None,
             live_sessions: 0,
             windows: Vec::new(),
+            health_cause: None,
+            refused_since_ms: None,
+            rechecks: 0,
+            last_recheck_at_ms: None,
+            last_recheck_outcome: None,
+            last_recheck_detail: None,
+            next_recheck_at_ms: None,
+            resolved_at_ms: None,
+            resolved_by: None,
+            recheck_outcomes: Vec::new(),
         }
     })
 }
@@ -370,6 +428,32 @@ impl RemoteStatus {
             status.failure_class = Some(record.failure_class.clone());
             status.failures = record.failures;
             status.second_channel = record.second_channel.clone();
+            if status.state == HealthState::Unhealthy {
+                status.health_cause = record.cause.map(|cause| cause.as_str().to_string());
+            }
+            // The organization refusal (RLP-AREQ7), while it stands and for
+            // as long as the ended episode's record is kept.
+            if record.needs_operator() {
+                status.refused_since_ms = Some(record.refused_since());
+                status.next_recheck_at_ms = record.next_recheck_at_ms;
+            }
+            if record.cause == Some(UnhealthyCause::OrganizationRefused) {
+                status.rechecks = record.rechecks;
+                status.last_recheck_at_ms = record.last_recheck_at_ms;
+                status.last_recheck_outcome =
+                    record.last_recheck_outcome.map(|outcome| outcome.as_str().to_string());
+                status.last_recheck_detail = record.last_recheck_detail.clone();
+            }
+            if let Some(resolved) = record.resolved_refusal() {
+                status.resolved_at_ms = Some(resolved.at_ms);
+                status.resolved_by = Some(resolved.cause.as_str().to_string());
+            }
+        }
+        for (account_id, outcome, count) in accounts.book.health().recheck_counts() {
+            account_entry(&mut by_id, &account_id).recheck_outcomes.push(RecheckCount {
+                outcome: outcome.as_str().to_string(),
+                count,
+            });
         }
         let book = accounts.book.observed(now_ms);
         for (account_id, until) in &book.limited {
@@ -561,6 +645,68 @@ pub fn render_metrics(status: &RemoteStatus) -> String {
                 labels.push(("state", state.as_str().to_string()));
                 (labels, flag(account.state == state))
             })
+        }),
+    );
+    // RLP-AREQ7: an account its organization refuses, its re-checks and the
+    // resolution. Labels are agent, account, a fixed cause and a fixed
+    // outcome: never a note, a message or a status text.
+    text.family(
+        "account_health_cause",
+        MetricKind::Gauge,
+        "1 for the cause of the account's current unhealthy mark (persisted, \
+         second_channel_confirmed, organization_refused); no sample while it is not unhealthy.",
+        status.accounts.iter().filter_map(|account| {
+            let cause = account.health_cause.as_ref()?;
+            let mut labels = account_labels(account);
+            labels.push(("cause", cause.clone()));
+            Some((labels, 1.0))
+        }),
+    );
+    text.family(
+        "account_refused_since_timestamp_seconds",
+        MetricKind::Gauge,
+        "When the account's organization first refused it, Unix seconds, while the refusal stands.",
+        status.accounts.iter().filter_map(|account| {
+            account
+                .refused_since_ms
+                .map(|since| (account_labels(account), since as f64 / 1000.0))
+        }),
+    );
+    text.family(
+        "account_refusal_last_recheck_timestamp_seconds",
+        MetricKind::Gauge,
+        "When the account's organization refusal was last re-checked, Unix seconds, while the \
+         refusal stands.",
+        status.accounts.iter().filter_map(|account| {
+            account.refused_since_ms?;
+            account
+                .last_recheck_at_ms
+                .map(|at| (account_labels(account), at as f64 / 1000.0))
+        }),
+    );
+    text.family(
+        "account_refusal_rechecks_total",
+        MetricKind::Counter,
+        "Re-checks of accounts their organization refuses since the proxy started, by outcome \
+         (refused, restored, inconclusive).",
+        status.accounts.iter().flat_map(|account| {
+            account.recheck_outcomes.iter().map(move |counted| {
+                let mut labels = account_labels(account);
+                labels.push(("outcome", counted.outcome.clone()));
+                (labels, counted.count as f64)
+            })
+        }),
+    );
+    text.family(
+        "account_refusal_resolved_timestamp_seconds",
+        MetricKind::Gauge,
+        "When an organization refusal of the account ended, Unix seconds, by what ended it \
+         (recheck, verified); kept for 30 days.",
+        status.accounts.iter().filter_map(|account| {
+            let (at, cause) = (account.resolved_at_ms?, account.resolved_by.as_ref()?);
+            let mut labels = account_labels(account);
+            labels.push(("cause", cause.clone()));
+            Some((labels, at as f64 / 1000.0))
         }),
     );
     text.family(
@@ -792,24 +938,90 @@ mod tests {
                 open_connections: 3,
                 attached_shims: 0,
             },
-            accounts: vec![AccountStatus {
-                agent: "claude".to_string(),
-                account: "work".to_string(),
-                state: HealthState::Suspect,
-                failure_class: Some("authentication_error".to_string()),
-                failures: 1,
-                second_channel: None,
-                limited_until_ms: Some(2_000_000_000_000),
-                live_sessions: 2,
-                windows: vec![WindowStatus {
-                    window_kind: "rolling_5h".to_string(),
-                    scope: String::new(),
-                    status: "warning".to_string(),
-                    utilization: Some(0.8),
-                    reset_at_ms: Some(1_900_000_000_500),
-                    observed_at_ms: 1,
-                }],
-            }],
+            accounts: vec![
+                AccountStatus {
+                    agent: "claude".to_string(),
+                    account: "work".to_string(),
+                    state: HealthState::Suspect,
+                    failure_class: Some("authentication_error".to_string()),
+                    failures: 1,
+                    second_channel: None,
+                    limited_until_ms: Some(2_000_000_000_000),
+                    live_sessions: 2,
+                    windows: vec![WindowStatus {
+                        window_kind: "rolling_5h".to_string(),
+                        scope: String::new(),
+                        status: "warning".to_string(),
+                        utilization: Some(0.8),
+                        reset_at_ms: Some(1_900_000_000_500),
+                        observed_at_ms: 1,
+                    }],
+                    health_cause: None,
+                    refused_since_ms: None,
+                    rechecks: 0,
+                    last_recheck_at_ms: None,
+                    last_recheck_outcome: None,
+                    last_recheck_detail: None,
+                    next_recheck_at_ms: None,
+                    resolved_at_ms: None,
+                    resolved_by: None,
+                    recheck_outcomes: Vec::new(),
+                },
+                AccountStatus {
+                    agent: "claude".to_string(),
+                    account: "refused".to_string(),
+                    state: HealthState::Unhealthy,
+                    failure_class: Some("oauth_org_not_allowed".to_string()),
+                    failures: 2,
+                    second_channel: None,
+                    limited_until_ms: None,
+                    live_sessions: 0,
+                    windows: Vec::new(),
+                    health_cause: Some("organization_refused".to_string()),
+                    refused_since_ms: Some(1_800_000_000_250),
+                    rechecks: 3,
+                    last_recheck_at_ms: Some(1_800_003_600_500),
+                    last_recheck_outcome: Some("refused".to_string()),
+                    last_recheck_detail: Some("permission_error".to_string()),
+                    next_recheck_at_ms: Some(1_800_007_200_500),
+                    resolved_at_ms: None,
+                    resolved_by: None,
+                    recheck_outcomes: vec![
+                        RecheckCount {
+                            outcome: "refused".to_string(),
+                            count: 2,
+                        },
+                        RecheckCount {
+                            outcome: "inconclusive".to_string(),
+                            count: 1,
+                        },
+                    ],
+                },
+                AccountStatus {
+                    agent: "claude".to_string(),
+                    account: "resolved".to_string(),
+                    state: HealthState::Healthy,
+                    failure_class: Some("oauth_org_not_allowed".to_string()),
+                    failures: 1,
+                    second_channel: None,
+                    limited_until_ms: None,
+                    live_sessions: 0,
+                    windows: Vec::new(),
+                    health_cause: None,
+                    refused_since_ms: None,
+                    rechecks: 1,
+                    last_recheck_at_ms: Some(1_800_003_600_500),
+                    last_recheck_outcome: Some("restored".to_string()),
+                    last_recheck_detail: Some("200".to_string()),
+                    next_recheck_at_ms: None,
+                    resolved_at_ms: Some(1_800_003_600_500),
+                    resolved_by: Some("recheck".to_string()),
+                    recheck_outcomes: vec![RecheckCount {
+                        outcome: "restored".to_string(),
+                        count: 1,
+                    }],
+                },
+            ],
             switching: SwitchingStatus {
                 attached_shims: 0,
                 not_adopted: Vec::new(),
@@ -870,6 +1082,13 @@ mod tests {
             "ah_llm_proxy_limits_passed_on_total{agent=\"claude\",cause=\"no_permitted_alternate\"} 3",
             "ah_llm_proxy_account_healthy{agent=\"claude\",account=\"work\"} 0",
             "ah_llm_proxy_account_health_state{agent=\"claude\",account=\"work\",state=\"suspect\"} 1",
+            "ah_llm_proxy_account_health_cause{agent=\"claude\",account=\"refused\",cause=\"organization_refused\"} 1",
+            "ah_llm_proxy_account_refused_since_timestamp_seconds{agent=\"claude\",account=\"refused\"} 1800000000.25",
+            "ah_llm_proxy_account_refusal_last_recheck_timestamp_seconds{agent=\"claude\",account=\"refused\"} 1800003600.5",
+            "ah_llm_proxy_account_refusal_rechecks_total{agent=\"claude\",account=\"refused\",outcome=\"refused\"} 2",
+            "ah_llm_proxy_account_refusal_rechecks_total{agent=\"claude\",account=\"refused\",outcome=\"inconclusive\"} 1",
+            "ah_llm_proxy_account_refusal_rechecks_total{agent=\"claude\",account=\"resolved\",outcome=\"restored\"} 1",
+            "ah_llm_proxy_account_refusal_resolved_timestamp_seconds{agent=\"claude\",account=\"resolved\",cause=\"recheck\"} 1800003600.5",
             "ah_llm_proxy_account_limited{agent=\"claude\",account=\"work\"} 1",
             "ah_llm_proxy_account_window_utilization_ratio{agent=\"claude\",account=\"work\",window=\"rolling_5h\",scope=\"\"} 0.8",
             "ah_llm_proxy_account_window_reset_timestamp_seconds{agent=\"claude\",account=\"work\",window=\"rolling_5h\",scope=\"\"} 1900000000.5",

@@ -438,6 +438,21 @@ fn task_ends(text: &str, out: &mut Vec<Signal>) {
     }
 }
 
+/// The ids of the tasks `text` ends (T4): each `<task-notification>` block
+/// with a `<task-id>` and an ending `<status>`, read as the ledger reads them.
+/// A block without a status (a Monitor event) ends nothing.
+pub(crate) fn ended_task_ids(text: &str) -> Vec<String> {
+    let mut signals = Vec::new();
+    task_ends(text, &mut signals);
+    signals
+        .into_iter()
+        .filter_map(|signal| match signal {
+            Signal::TaskEnded { id } => Some(id),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The trimmed text of the first `<name>…</name>` in `text`.
 fn tag<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     let open = format!("<{name}>");

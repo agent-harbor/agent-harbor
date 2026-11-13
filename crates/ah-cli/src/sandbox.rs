@@ -2789,44 +2789,6 @@ impl SandboxRunArgs {
             let mut daemon_chroot_root: Option<PathBuf> = None;
             let mut launcher_chroot_root: Option<PathBuf> = None;
             let mut extra_rw: Vec<PathBuf> = Vec::new();
-            // MACSB-AREQ1 (specs/Sandboxing/Local-Sandboxing-on-macOS.md):
-            // under Approach 2 the launch gets a private temporary directory
-            // in the user's temporary root, removed when the command ends
-            // (the local launcher then runs the command as its stand-in).
-            // The chroot-based Approach 1 keeps its `.ah-tmp-<pid>` in the
-            // workspace, which its chroot mirrors.
-            let mut private_tmp: Option<ah_core::launch_temp_dir::PrivateLaunchTempDir> = None;
-            let sandbox_tmp_dir = if use_approach_2 {
-                let created = ah_core::launch_temp_dir::PrivateLaunchTempDir::create()
-                    .context("failed to create the sandbox's private temporary directory")?;
-                let path = created.path().to_path_buf();
-                private_tmp = Some(created);
-                path
-            } else if is_agentharborfs_interpose {
-                exec_dir.join(format!(".ah-tmp-{}", std::process::id()))
-            } else {
-                process_workdir.join(format!(".ah-tmp-{}", std::process::id()))
-            };
-            if let Err(err) = std::fs::create_dir_all(&sandbox_tmp_dir) {
-                tracing::warn!(
-                    path = %sandbox_tmp_dir.display(),
-                    error = %ErrorChain(&err),
-                    "failed to create macOS sandbox temp directory"
-                );
-            } else {
-                extra_rw.push(sandbox_tmp_dir.clone());
-                if let Ok(canonical_tmp_dir) = sandbox_tmp_dir.canonicalize() {
-                    if canonical_tmp_dir != sandbox_tmp_dir {
-                        extra_rw.push(canonical_tmp_dir);
-                    }
-                }
-                let sandbox_tmp_value = sandbox_tmp_dir.to_string_lossy().into_owned();
-                for key in ah_core::launch_temp_dir::TEMP_DIR_ENV_VARS {
-                    env_vars.retain(|(k, _)| k != key);
-                    env_vars.push((key.to_string(), sandbox_tmp_value.clone()));
-                    std::env::set_var(key, &sandbox_tmp_value);
-                }
-            }
             if is_agentharborfs_interpose {
                 extra_rw.push(exec_dir.clone());
                 if let Ok(canonical_exec_dir) = exec_dir.canonicalize() {
@@ -2981,6 +2943,36 @@ impl SandboxRunArgs {
             if daemon_chroot_root.is_some() {
                 command = rewrite_command_for_chroot(command, tools_dir.as_deref());
             }
+
+            // MACSB-AREQ1 (specs/Sandboxing/Local-Sandboxing-on-macOS.md):
+            // every launch, under either approach, gets a private temporary
+            // directory, removed when the command ends (the local launcher
+            // then runs the command as its stand-in). Decided after the
+            // chroot, because a chroot sees only what its root holds: there
+            // the directory is made inside the launch's own chroot root
+            // (`launch_private_temp_dir`), and the workload is told the path
+            // it has inside the chroot.
+            let launch_tmp = launch_private_temp_dir(daemon_chroot_root.as_deref())
+                .context("failed to create the sandbox's private temporary directory")?;
+            extra_rw.extend(launch_tmp.profile_paths());
+            let daemon_tmp_value =
+                launch_tmp.value_for(daemon_chroot_root.is_some() && macos_daemon_applies_chroot());
+            // This process's own environment is what the local launcher hands
+            // the workload, but this process keeps running on the host's
+            // paths until then (the daemon launch's session socket is made
+            // under its `TMPDIR`), so it holds the host path, and a local
+            // launch that `chroot`s (the CLI running as root) switches it to
+            // the path inside the chroot just before it starts
+            // (`set_temp_dir_env`).
+            let host_tmp_value = launch_tmp.value_for(false);
+            let local_tmp_value = launch_tmp.value_for(launcher_chroot_root.is_some());
+            for key in ah_core::launch_temp_dir::TEMP_DIR_ENV_VARS {
+                // `env_vars` is what the daemon launch hands the workload.
+                env_vars.retain(|(k, _)| k != key);
+                env_vars.push((key.to_string(), daemon_tmp_value.clone()));
+            }
+            set_temp_dir_env(&host_tmp_value);
+            let private_tmp = launch_tmp.dir;
 
             let chroot_env_value = daemon_chroot_root
                 .as_ref()
@@ -3286,17 +3278,14 @@ impl SandboxRunArgs {
                 elapsed_ms = phase_clock.elapsed().as_millis() as u64,
                 "Executing command in sandbox"
             );
-            // A launch that owns a Git worktree must outlive the command to
-            // remove it, so the local launcher runs the command as this
-            // process's stand-in for it, instead of `exec`ing the command
-            // over this process as it does for every other workspace.
-            let owns_git_worktree =
-                crate::agent::launch_worktree::is_launch_owned_git_worktree(&prepared_workspace);
-            // A launch with a private temporary directory removes it after the
-            // command too, so it also runs the command as its stand-in.
-            let outlives_command = owns_git_worktree || private_tmp.is_some();
+            // Every launch has a private temporary directory to remove after
+            // the command (and a launch that owns a Git worktree removes that
+            // too), so the local launcher runs the command as this process's
+            // stand-in instead of `exec`ing it over this process.
+            let outlives_command = true;
             let result = if use_approach_2 {
                 tracing::info!("Approach 2: Using local launcher directly (no daemon needed)");
+                set_temp_dir_env(&local_tmp_value);
                 launch_locally(fallback_launcher_config, outlives_command).await
             } else {
                 // The macOS daemon can occasionally misbehave (e.g., stale EAGAIN on non-blocking sockets)
@@ -3340,6 +3329,7 @@ impl SandboxRunArgs {
                     Ok(()) => Ok(()),
                     Err(err) => {
                         tracing::warn!(error = %ErrorChain(&err), "Daemon launch unavailable; falling back to local launcher");
+                        set_temp_dir_env(&local_tmp_value);
                         launch_locally(fallback_launcher_config, outlives_command).await
                     }
                 }
@@ -3352,7 +3342,7 @@ impl SandboxRunArgs {
                 success = result.is_ok(),
                 "Command execution finished"
             );
-            if let Some(private_tmp) = private_tmp {
+            {
                 let path = private_tmp.path().to_path_buf();
                 if let Err(error) = private_tmp.remove() {
                     tracing::warn!(
@@ -6470,6 +6460,103 @@ fn read_task_message(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{:?}", e)))
 }
 
+/// One `ah sandbox` launch's private temporary directory on macOS
+/// (MACSB-AREQ1, `specs/Sandboxing/Local-Sandboxing-on-macOS.md`), with the
+/// path a workload inside the launch's chroot sees it at, when it is in one.
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+struct LaunchTempDir {
+    /// The directory, removed when the launch ends.
+    dir: ah_core::launch_temp_dir::PrivateLaunchTempDir,
+    /// Its path inside the chroot (approach 1), `/tmp/ah-launch-…`; `None`
+    /// when the launch has no chroot root.
+    inside_chroot: Option<PathBuf>,
+}
+
+#[cfg(target_os = "macos")]
+impl LaunchTempDir {
+    /// The value `TMPDIR`, `TMP` and `TEMP` take for a workload that runs
+    /// inside the chroot (`chrooted`) or on the host's own paths.
+    fn value_for(&self, chrooted: bool) -> String {
+        match (&self.inside_chroot, chrooted) {
+            (Some(inside), true) => inside.to_string_lossy().into_owned(),
+            _ => self.dir.path().to_string_lossy().into_owned(),
+        }
+    }
+
+    /// The paths the Seatbelt profile grants for it: the host path (a launch
+    /// without a chroot, and the local launcher's fallback), and the path
+    /// inside the chroot.
+    fn profile_paths(&self) -> Vec<PathBuf> {
+        std::iter::once(self.dir.path().to_path_buf())
+            .chain(self.inside_chroot.clone())
+            .collect()
+    }
+}
+
+/// Create the launch's private temporary directory (MACSB-AREQ1).
+///
+/// Without a chroot (approach 2, or approach 1 when no chroot root was
+/// prepared) it is in this user's temporary root, as for `ah <agent>`
+/// ([`ah_core::launch_temp_dir::PrivateLaunchTempDir::create`]). With one
+/// (approach 1), a chrooted workload sees only what the chroot root holds, so
+/// it is made in the root's own `tmp/` — a directory of this launch, which no
+/// other launch's chroot contains — and the workload is told its path inside
+/// the chroot, `/tmp/ah-launch-…`. Either way it is a new `0700` directory
+/// owned by this user, which [`LaunchTempDir::dir`] removes.
+#[cfg(target_os = "macos")]
+fn launch_private_temp_dir(chroot_root: Option<&Path>) -> std::io::Result<LaunchTempDir> {
+    use ah_core::launch_temp_dir::PrivateLaunchTempDir;
+    let Some(chroot_root) = chroot_root else {
+        return Ok(LaunchTempDir {
+            dir: PrivateLaunchTempDir::create()?,
+            inside_chroot: None,
+        });
+    };
+    let tmp_root = chroot_root.join("tmp");
+    std::fs::create_dir_all(&tmp_root)?;
+    // `create_in` refuses a `tmp/` this user does not own (or root), so a
+    // staging directory someone else prepared under the shared `/tmp` cannot
+    // hand the workload a directory they control.
+    let dir = PrivateLaunchTempDir::create_in(&tmp_root)?;
+    let root = chroot_root.canonicalize()?;
+    let inside = dir.path().strip_prefix(&root).map_err(|_| {
+        std::io::Error::other(format!(
+            "the private temporary directory {} is not inside the chroot root {}",
+            dir.path().display(),
+            root.display()
+        ))
+    })?;
+    Ok(LaunchTempDir {
+        inside_chroot: Some(Path::new("/").join(inside)),
+        dir,
+    })
+}
+
+/// Point this process's `TMPDIR`, `TMP` and `TEMP` at `value`: the launch's
+/// private temporary directory (MACSB-AREQ1), as the local launcher hands it
+/// to the workload, which inherits this process's environment.
+#[cfg(target_os = "macos")]
+fn set_temp_dir_env(value: &str) {
+    for key in ah_core::launch_temp_dir::TEMP_DIR_ENV_VARS {
+        std::env::set_var(key, value);
+    }
+}
+
+/// Whether the privileged daemon applies the chroot a launch request names:
+/// never under approach 2, and not when `AH_MACOS_DISABLE_CHROOT` turns it
+/// off for debugging. [`build_macos_launch_request`] sends this decision to
+/// the daemon, and the launch tells its workload the temporary directory's
+/// path in the view the daemon will give it.
+#[cfg(target_os = "macos")]
+fn macos_daemon_applies_chroot() -> bool {
+    let approach_2 = std::env::var("AH_MACOS_SANDBOX_APPROACH").map_or(true, |v| v == "2");
+    !approach_2
+        && std::env::var("AH_MACOS_DISABLE_CHROOT")
+            .map(|v| v != "1" && v.to_lowercase() != "true")
+            .unwrap_or(true)
+}
+
 #[cfg(any(test, target_os = "macos"))]
 fn default_macos_chroot_staging_dir() -> PathBuf {
     PathBuf::from("/tmp").join("ah-sandbox-chroot")
@@ -6552,18 +6639,7 @@ fn build_macos_launch_request(
 
     // Approach 2 (Seatbelt without chroot) disables chroot entirely.
     // Also honor AH_MACOS_DISABLE_CHROOT for debugging.
-    let sandbox_approach =
-        std::env::var("AH_MACOS_SANDBOX_APPROACH").unwrap_or_else(|_| "2".to_string());
-    let use_approach_2 = sandbox_approach == "2";
-
-    let apply_chroot = if use_approach_2 {
-        // Approach 2: no chroot, rely on Seatbelt policies for isolation
-        false
-    } else {
-        std::env::var("AH_MACOS_DISABLE_CHROOT")
-            .map(|v| v != "1" && v.to_lowercase() != "true")
-            .unwrap_or(true)
-    };
+    let apply_chroot = macos_daemon_applies_chroot();
 
     // stdio_mode controls how the daemon handles the child process's I/O:
     // - 1: CLI sends 3 stdio FDs (stdin/stdout/stderr) via SCM_RIGHTS
@@ -9132,6 +9208,85 @@ mod tests {
                 "banner {banner:?}"
             );
         }
+    }
+
+    /// MACSB-AREQ1 under the chroot approach of `ah sandbox` (approach 1): the
+    /// launch's private temporary directory is a new `0700` directory of its
+    /// own inside the launch's chroot root, named to the chrooted workload by
+    /// its path inside the chroot (`/tmp/ah-launch-…`) and to a workload on
+    /// the host's paths (the local launcher's fallback) by its host path; the
+    /// profile grants both; two launches never share one; it leaves nothing
+    /// behind. Without a chroot it is in this user's temporary root, as for
+    /// `ah <agent>`. Fails if approach 1 goes back to a directory in the
+    /// workspace (the `.ah-tmp-<pid>` it used before), to one a chroot cannot
+    /// see, or to one that outlives the launch.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_chroot_approach_gets_a_private_temporary_directory_inside_its_chroot() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let scratch = tempfile::tempdir().expect("scratch");
+        let chroot_root = scratch.path().join("sandbox-1");
+        std::fs::create_dir_all(&chroot_root).expect("chroot root");
+        let canonical_root = chroot_root.canonicalize().expect("canonical root");
+
+        let first = launch_private_temp_dir(Some(&chroot_root)).expect("first");
+        let second = launch_private_temp_dir(Some(&chroot_root)).expect("second");
+        let host = first.dir.path().to_path_buf();
+        assert_eq!(
+            host.parent(),
+            Some(canonical_root.join("tmp").as_path()),
+            "in the chroot root's own tmp/: {}",
+            host.display()
+        );
+        let name = host.file_name().and_then(|n| n.to_str()).expect("a name");
+        assert!(
+            name.starts_with(ah_core::launch_temp_dir::PRIVATE_LAUNCH_TEMP_DIR_PREFIX),
+            "{name}"
+        );
+        assert_eq!(
+            std::fs::metadata(&host).expect("metadata").permissions().mode() & 0o777,
+            0o700,
+            "owner-only"
+        );
+        let inside = PathBuf::from("/tmp").join(name);
+        assert_eq!(first.inside_chroot.as_deref(), Some(inside.as_path()));
+        assert_eq!(
+            first.value_for(true),
+            inside.to_string_lossy(),
+            "a chrooted workload is told the path it sees"
+        );
+        assert_eq!(
+            first.value_for(false),
+            host.to_string_lossy(),
+            "a workload on the host's paths is told the host path"
+        );
+        assert_eq!(first.profile_paths(), vec![host.clone(), inside]);
+        assert_ne!(
+            first.dir.path(),
+            second.dir.path(),
+            "each launch has a directory of its own"
+        );
+        std::fs::write(host.join("left-behind"), "x").expect("the workload writes there");
+        first.dir.remove().expect("remove the first");
+        second.dir.remove().expect("remove the second");
+        assert!(!host.exists(), "the directory goes away with the launch");
+
+        let unchrooted = launch_private_temp_dir(None).expect("without a chroot");
+        assert_eq!(unchrooted.inside_chroot, None);
+        assert_eq!(
+            unchrooted.dir.path().parent(),
+            Some(
+                ah_core::launch_temp_dir::user_temp_root()
+                    .expect("user temp root")
+                    .canonicalize()
+                    .expect("canonical")
+                    .as_path()
+            ),
+            "without a chroot, in this user's temporary root"
+        );
+        assert_eq!(unchrooted.value_for(true), unchrooted.value_for(false));
+        unchrooted.dir.remove().expect("remove");
     }
 
     #[test]

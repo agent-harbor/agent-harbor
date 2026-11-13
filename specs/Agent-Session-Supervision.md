@@ -350,8 +350,9 @@ so no adapter invents its own:
    as `--max-token 4096` and a boolean flag such as `--show-token` are not
    credentials and are kept. An `--env NAME=value` keeps `NAME` and drops
    `value`. Secrets stay out of the capsule by being absent: a masked
-   placeholder would fail the validator that guards the ledger. A projection
-   the validator still refuses refuses the launch before anything starts.
+   placeholder would fail the validator that guards the ledger. A launch
+   whose projection the validator still refuses is itself refused before
+   anything starts.
 2. **Prompt.** The task prompt is user content of unbounded size that may
    itself contain secrets. The capsule records its SHA-256
    (`prompt:sha256:<hex>`) in the prompt's place; recovery reads the recorded

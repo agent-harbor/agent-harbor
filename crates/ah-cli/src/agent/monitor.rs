@@ -944,7 +944,7 @@ pub(crate) fn session_database_path() -> Result<PathBuf> {
 /// A reader is not a schema owner: it does not run migrations, and it must
 /// not conjure an empty database that would make a missing queue look like a
 /// quiet one.  A missing file is a diagnosable error naming the path.
-async fn open_session_pool(database: &Path) -> Result<sqlx::SqlitePool> {
+pub(crate) async fn open_session_pool(database: &Path) -> Result<sqlx::SqlitePool> {
     if !database.exists() {
         bail!(
             "no Agent Harbor session database at {}: nothing has recorded a session on \

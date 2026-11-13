@@ -782,6 +782,15 @@ It is attributed to no capture session and to no device. Its outcome:
   the next check runs at the next interval. A check never refreshes the
   stored login beyond what a request on it would.
 
+The proxy looks for checks that fall due every 30 seconds, so a check starts
+at most that late; it goes to the host the proxy routes `api.anthropic.com`
+to, follows no redirect, and ends as `inconclusive` (`timeout`) after 30
+seconds. The refusal is Anthropic's, so the check is its Messages API
+request; an account of another provider that carries the mark has no check
+and is `inconclusive` (`unsupported_provider`). The interval in effect when a
+check is scheduled sets its time: a changed key applies from the next check
+on.
+
 Rationale for ending the mark on a re-check: unlike the profile and usage
 endpoints, an inference answer is the very thing the refusal withheld, so
 it is first-hand evidence that the access is back. The operator decided
@@ -798,12 +807,26 @@ and it applies only to accounts the provider is refusing.
 ([§ Evidence](#evidence-and-ah-credentials-status)) gains `rechecks`
 (count), `last_recheck_at_ms`, `last_recheck_outcome` (`refused`,
 `restored`, `inconclusive`) and `last_recheck_detail` (the provider's error
-code or the HTTP status, never a body); an ended refusal episode gains
-`recovered.cause` `recheck` or `verified`. The record of an ended refusal
-episode is kept **30 days** after it ended (other ended episodes: a day), so
-the operator can see when and how it was resolved. A build that predates
-these fields keeps reading the file (unknown fields are kept, as for an
-unknown cause).
+code or the HTTP status, or why the proxy could not make the check, such as
+`timeout`; never a body); an ended refusal episode gains `recovered.cause`
+`recheck` or `verified`. Two more fields keep the schedule apart from the
+mark: `refused_since_ms`, when the organization first refused the account in
+this episode (the mark's own time, `unhealthy_at_ms`, moves with every later
+refusal, because a verification must postdate the latest one), and
+`next_recheck_at_ms`, when the next re-check is due. The proxy sets the
+second at the mark (one interval later) and after each check (one interval
+after it), so the schedule survives a restart and `ah credentials status`
+shows it without knowing the proxy's configuration; a record without it is
+due one interval after `refused_since_ms`. The record of an ended refusal
+episode is kept **30 days** after it ended (other ended episodes: a day; the
+retention applies when the proxy starts and whenever it reads the records, so
+the status and the metrics never show an expired one), so the operator can
+see when and how it was resolved. A build from before these fields cannot
+read a file holding a `recovered.cause` `recheck` (its `ah credentials
+status` then shows no health at all, as it does for the `organization_refused`
+cause above); builds from this one on read a cause or an outcome they do not
+know, and keep the fields they do not know (on a record and at the top of the
+file) when they rewrite it.
 
 **The operator's note.** `ah credentials note <account> <text>` (on the
 proxy host; `--clear` removes it) stores a short free-text note on the
@@ -819,9 +842,13 @@ metric label.
 - `ah credentials status`: AVAILABLE reads `refused by its organization
 since <time>`; the single-account view adds the re-checks (count, the
   last one's time and outcome, the next one's time) and the note; an
-  episode resolved within 30 days reads `refusal resolved <time> by
-<recheck|verification> after <duration>`.
-- The proxy's `accounts` status document carries the same fields.
+  episode resolved within 30 days keeps its block, which reads `refusal
+resolved <time> by <recheck|verification> after <duration>`.
+- The proxy's `accounts` status document carries the same fields for each
+  account: `health_cause`, `refused_since_ms`, `rechecks`,
+  `last_recheck_at_ms`, `last_recheck_outcome`, `last_recheck_detail`,
+  `next_recheck_at_ms`, `resolved_at_ms`, `resolved_by` and the per-outcome
+  counts of the metric as `recheck_outcomes`; absent while they say nothing.
 - Metrics ([Remote-LLM-Proxy.md § Metrics](Remote-LLM-Proxy.md#metrics)):
   `account_health_cause{agent,account,cause}` (1 for the current unhealthy
   cause), `account_refused_since_timestamp_seconds{agent,account}`,

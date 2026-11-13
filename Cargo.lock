@@ -25,6 +25,7 @@ dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-schema",
  "agentharborfs",
+ "ah-agent-activity",
  "ah-agents",
  "ah-analytics",
  "ah-cli",
