@@ -1254,3 +1254,134 @@ async fn e2e_a_manager_that_does_not_reply_within_the_claim_lifetime_is_cancelle
     let delivered = fixture.delivered_within(&session_id, DUE, &mut log).await;
     assert_eq!(delivered.len(), 1, "the retry delivers: {delivered:?}");
 }
+
+/// `GET /api/v1/manager/status` of a real server started with `config`.
+async fn manager_status(config: ServerConfig) -> serde_json::Value {
+    let harness = RestHarness::start_with_config(Arc::new(TestTaskController::new()), config).await;
+    reqwest::Client::new()
+        .get(format!("{}/api/v1/manager/status", harness.rest_url))
+        .send()
+        .await
+        .expect("GET /api/v1/manager/status")
+        .json()
+        .await
+        .expect("JSON")
+}
+
+fn config_resolving(
+    manager_agent: Result<
+        ah_core::agent_selection::ManagerAgentChoice,
+        ah_rest_server::evaluation_scheduler::ManagerAgentUnresolved,
+    >,
+) -> ServerConfig {
+    ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("valid REST bind addr"),
+        api_key: None,
+        manager_agent: Some(manager_agent),
+        ..ServerConfig::default()
+    }
+}
+
+/// With no Manager, the status says the scheduler does not run and why, as
+/// the server's configuration resolved `manager.agent`: no agent, one
+/// `--agent` does not accept or a configuration that cannot be read, an
+/// agent whose CLI is not installed, or an agent the server starts no
+/// session for.
+///
+/// @tag inbox-prioritization
+/// @spec specs/REST-Service/API.md#manager-status
+#[tokio::test]
+async fn e2e_manager_status_says_why_evaluation_does_not_run() {
+    use ah_core::agent_selection::{ManagerAgentChoice, NoManagerAgent, NoSessionAgent};
+    use ah_domain_types::AgentSoftware;
+    use ah_rest_server::evaluation_scheduler::ManagerAgentUnresolved;
+
+    let cases = [
+        (
+            Err(ManagerAgentUnresolved::NoAgent(
+                NoManagerAgent::NoDefaultAgent(NoSessionAgent::NotConfigured {
+                    available: Vec::new(),
+                }),
+            )),
+            "no_manager_agent",
+            None,
+            "`manager.agent` is not set",
+        ),
+        (
+            Err(ManagerAgentUnresolved::NoAgent(NoManagerAgent::Invalid(
+                NoSessionAgent::Unknown {
+                    value: "cladue".to_string(),
+                },
+            ))),
+            "manager_agent_invalid",
+            None,
+            "cladue",
+        ),
+        (
+            Err(ManagerAgentUnresolved::Unreadable(
+                "invalid [manager] agent in the user configuration layer".to_string(),
+            )),
+            "manager_agent_invalid",
+            None,
+            "invalid [manager] agent",
+        ),
+        (
+            Err(ManagerAgentUnresolved::NoAgent(
+                NoManagerAgent::NotInstalled {
+                    agent: AgentSoftware::Codex,
+                },
+            )),
+            "manager_agent_not_installed",
+            Some("codex"),
+            "not installed on this host",
+        ),
+        (
+            Ok(ManagerAgentChoice {
+                agent: AgentSoftware::Claude,
+                model: None,
+            }),
+            "manager_session_unavailable",
+            Some("claude"),
+            "does not start a Manager session",
+        ),
+    ];
+    for (resolved, code, agent, says) in cases {
+        let status = manager_status(config_resolving(resolved)).await;
+        let evaluation = &status["evaluation"];
+        assert_eq!(evaluation["running"], false, "{code}: {status}");
+        let reason = &evaluation["reason"];
+        assert_eq!(reason["code"], code, "{status}");
+        assert_eq!(reason["agent"].as_str(), agent, "{code}: {status}");
+        let message = reason["message"].as_str().expect("message");
+        assert!(message.contains(says), "{code}: {message}");
+        assert!(
+            message.ends_with("no item is evaluated"),
+            "{code}: {message}"
+        );
+    }
+}
+
+/// With a Manager installed the scheduler runs and the status gives no
+/// reason, whatever the configuration resolved: the twin of
+/// [`e2e_manager_status_says_why_evaluation_does_not_run`] with the Manager
+/// installed.
+///
+/// @tag inbox-prioritization
+/// @spec specs/REST-Service/API.md#manager-status
+#[tokio::test]
+async fn e2e_manager_status_reports_a_running_scheduler() {
+    use ah_core::agent_selection::NoManagerAgent;
+    use ah_domain_types::AgentSoftware;
+    use ah_rest_server::evaluation_scheduler::ManagerAgentUnresolved;
+
+    let config = config_resolving(Err(ManagerAgentUnresolved::NoAgent(
+        NoManagerAgent::NotInstalled {
+            agent: AgentSoftware::Codex,
+        },
+    )));
+    let llm = Arc::new(ScriptedManagerLlm::new());
+    config.manager_evaluation.install(ManagerEvaluationSetup::new(llm));
+    let status = manager_status(config).await;
+    assert_eq!(status["evaluation"]["running"], true, "{status}");
+    assert!(status["evaluation"].get("reason").is_none(), "{status}");
+}

@@ -15,13 +15,11 @@
 //! (specs/LLM-Request-Capture.md "The wrapper's own log").
 //!
 //! Where the wrapper passes stops on to the agent and outlives them (the local
-//! launch and the device relay on Linux, [`run_agent_as_stand_in`]), it ends
-//! the reservation after the agent's exit, into the log file only when it
-//! exits because of a stop ([`exits_because_of_a_stop`]). Where it does not
-//! (both on other Unix platforms, issue
-//! `2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent`),
-//! the stop ends the wrapper at once: [`KeptNoticesOnStop`] writes the notices
-//! first.
+//! launch and the device relay on Linux and macOS, [`run_agent_as_stand_in`]),
+//! it ends the reservation after the agent's exit, into the log file only when
+//! it exits because of a stop ([`exits_because_of_a_stop`]). Where it does not
+//! (both on other Unix platforms), the stop ends the wrapper at once:
+//! [`KeptNoticesOnStop`] writes the notices first.
 
 /// End the wrapper's stderr reservation once the agent has exited: when the
 /// wrapper exits because of a stop (`stopped`), the kept notices go to the
@@ -33,13 +31,13 @@ pub fn end_reservation(reservation: Option<ah_logging::StderrReservation>, stopp
     }
 }
 
-/// The local launch on Linux: run `agent` as this process's stand-in
+/// The local launch on Linux and macOS: run `agent` as this process's stand-in
 /// (`ah_proc_contain::forward_signals::run_as_stand_in`), which passes stops
 /// on to it, then end `reservation` ([`end_reservation`]): into the log file
 /// when this process exits because of a stop ([`exits_because_of_a_stop`]),
 /// else to stderr. Returns the exit code to report for the agent. Blocking,
 /// on a thread that lives until it returns (see `run_as_stand_in`).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn run_agent_as_stand_in(
     agent: &mut std::process::Command,
     reservation: Option<ah_logging::StderrReservation>,
@@ -355,9 +353,10 @@ mod tests {
                 drop(guard);
                 std::process::exit(0);
             }
-            // The local launch on Linux: the stand-in agent is a shell that
-            // stops its parent, this wrapper, which passes the stop on.
-            #[cfg(target_os = "linux")]
+            // The local launch on Linux and macOS: the stand-in agent is a
+            // shell that stops its parent, this wrapper, which passes the
+            // stop on.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             "agent-survives-sigint"
             | "agent-ends-on-sigterm"
             | "agent-killed-after-sigterm"
@@ -472,7 +471,7 @@ mod tests {
     /// passes the `SIGINT` on, the agent handles it and later exits normally,
     /// and the wrapper, which never stopped, writes the kept notices to
     /// stderr after the agent's exit, as without a signal.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_sigint_the_agent_survives_leaves_the_kept_notices_for_stderr() {
         child_if_asked();
@@ -503,7 +502,7 @@ mod tests {
     /// A stop the local launch on Linux passes on and the agent ends on ends
     /// the wrapper too (it exits with `128 + SIGTERM`): the kept notices go
     /// to the log file, not to the terminal being shut down.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_stop_the_agent_ends_on_writes_the_kept_notices_to_the_log_file() {
         child_if_asked();
@@ -525,7 +524,7 @@ mod tests {
     /// A `SIGTERM` the agent traps, exiting 0 on its own, is still a stop:
     /// it is what a session stop or a supervisor sends, so the terminal is
     /// being shut down, and the kept notices go to the log file.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_sigterm_the_agent_traps_writes_the_kept_notices_to_the_log_file() {
         child_if_asked();
@@ -546,7 +545,7 @@ mod tests {
 
     /// A `SIGHUP` the agent survives is still a stop: the terminal hung up,
     /// so stderr is probably gone, and the kept notices go to the log file.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_sighup_the_agent_survives_writes_the_kept_notices_to_the_log_file() {
         child_if_asked();
@@ -592,7 +591,7 @@ mod tests {
     /// survived it and was then killed by `SIGKILL` (a supervisor's
     /// TERM-then-KILL), ends the wrapper with 137, and the kept notices go to
     /// the log file, not to the terminal being shut down.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn an_agent_killed_after_a_sigterm_writes_the_kept_notices_to_the_log_file() {
         child_if_asked();
@@ -616,7 +615,7 @@ mod tests {
     /// then a session stop's `SIGTERM` it ignored and a supervisor's
     /// `SIGKILL`, is the same TERM-then-KILL escalation, and the kept notices
     /// go to the log file, not to the terminal being shut down.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn an_agent_killed_after_a_sigint_then_a_sigterm_writes_the_kept_notices_to_the_log_file() {
         child_if_asked();

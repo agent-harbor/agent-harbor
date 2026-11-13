@@ -1,4 +1,4 @@
-# UX-hunt queue: hand-off (2026-11-08, updated 2026-11-10 twice and 2026-11-12)
+# UX-hunt queue: hand-off (2026-11-08, updated 2026-11-10 twice, 2026-11-12 and 2026-11-13)
 
 State of the UX-hunt queue when its session stopped at its context limit,
 for the session that picks it up. Each item is an open issue under
@@ -127,7 +127,6 @@ restores it into the last column.
 - `issues/2026-11-09-snapshot-indicator-tests-for-codex-tui-cursor-tui-and-goose-record-no-snapshots-on-unchanged-code.org`.
 - `issues/2026-11-08-llm-api-proxy-commands-other-than-the-terminal-sharing-launch-log-to-their-own-stdout.org`.
   The ANSI codes in file logs stay as they are, by decision.
-- `issues/2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent.org`.
 - `issues/2026-10-21-on-macos-a-stop-signal-to-ah-agent-start-does-not-reach-the-agent.org`.
   Now narrowed to `ah agent start`.
 
@@ -315,3 +314,73 @@ Files\Agent Harbor\Agent Harbor.exe`, and the code looks for
 - **`fleet-campaign send` to agent-upgrades failed all session** with "a
   dialog or menu is open on agent-upgrades"; reports were left in the
   session's own pane.
+
+Eighth session (ux-hunt9, on m1, 2026-11-12 to 2026-11-13):
+
+| Item                                                                                            | Commits on `agents`                         |
+| ----------------------------------------------------------------------------------------------- | ------------------------------------------- |
+| #686: `ah ask` finds `Agent Harbor.app` / `Agent Harbor\Agent Harbor.exe` (product name pinned) | 42fb9c3076 (fix), f55fd1ac6a (docs)         |
+| ah-agents failed clippy on macOS (`unused_mut` off Linux), refusing every macOS push            | 5a3067785f                                  |
+| macOS capture wrapper passes stops on; `forward_signals` ported to macOS (watchdog)             | 346db36834 (fix), 52e7e5ef88 (issue closed) |
+| Darwin's siginfo for a tty Ctrl-C and hangup measured (2026-10-24 issue)                        | 7b70acaf96                                  |
+
+- **#686** is commented on GitHub, not closed (the manager decides when).
+  Once a deployed pin carries 42fb9c3076, the `~/Applications/AgentHarbor.app`
+  trampoline in m4's dotfiles (`ai-agents.nix`) can go.
+- **Next: the 2026-10-21 issue (`ah agent start` on macOS).** Its code is
+  written but not committed or compiled (m1 cannot build `ah-cli`, below).
+  It is the patch `~/ah-cli-stops.patch` on m1 (sha256 `498cd746…`), made
+  against 346db36834 (`git apply` it there). The change:
+  - captures `AH_TREE_SIGNAL_SENDER` before the env scrub
+    (`launch_tree_signal_sender`);
+  - names it to the capture wrapper only
+    (`name_tree_signal_sender_to_capture_wrapper`);
+  - runs both stand-in sites on macOS through `run_as_stand_in_under`;
+  - makes `launch_wait.rs` read the sender through the same accessor. Before,
+    it read it after the scrub, so it never saw it.
+
+  Tests: two unit tests in `start_tests.rs`, and
+  `crates/ah-cli/tests/agent_start_stops.rs`. That file drives an interactive
+  `ah agent start` with capture forced on: a SIGTERM to `ah` reaches the
+  agent once, and a SIGKILL takes the wrapper and the agent. It needs `just
+test-rust-package ah-cli -E 'binary(agent_start_stops) |
+test(tree_signal_sender)'`: the full recipe, since the test needs
+  `llm-api-proxy` and the shim next to `ah`. Nobody has run it yet. The
+  interactive launch with stdin null is an assumption to confirm. Then a red
+  run on the old code, a review, and closing the 2026-10-21 issue. Until it
+  lands, `specs/LLM-Request-Capture.md` already says "On Linux and macOS each
+  of them" for `ah agent start` too.
+
+- **m1 cannot build `ah-cli`** within a 15 GB target: `cargo check -p
+ah-cli --tests` alone passed 15.9 GB. Build it on a Linux host or a Mac
+  with room. `llm-api-proxy` and `ah-proc-contain` fit (about 14 GB with
+  both).
+- **Darwin signal facts** (measured, recorded in the 2026-10-24 issue):
+  - a `kill(2)`, a tty Ctrl-C and a tty hangup all arrive with `si_code`
+    0 and `si_pid` set;
+  - a hangup goes to the session leader alone while it lives.
+
+  So on macOS only the supervisor's stop can be told apart, by its pid.
+  `kill -INT <launcher pid>` with the command in the launcher's group is
+  read as a Ctrl-C and not passed on (spec'd trade-off).
+
+- **The watchdog's known limits** (reviewer, not fixed):
+  - it holds copies of the launcher's file descriptors until the command
+    exits. Closing them all risks EXC_GUARD on macOS;
+  - the handshake's `pre_exec` stays on the caller's `Command`, so do not
+    re-spawn one;
+  - some test doc comments in `terminal_reservation.rs` still describe
+    Linux's SIGINT forwarding.
+- **Pushing from a macOS host:**
+  - the dev shell's repro 0.2.17 refuses a divergent record store after
+    the long clippy (issue db2b65744f). Push with the workaround in that
+    issue: reset `.repro/records` `--keep` to `origin/latest` when its
+    local-only commits are only this workspace's own lock records, then
+    `repro ws lock`, then push. The scratchpad script did that in a loop;
+  - a new `repro branch` workspace has no git hooks and no `.repro/records`.
+    Run `nix develop -c bash scripts/install-git-hooks.sh`, `repro hooks
+ensure --vcs`, and clone the record store;
+  - `repro branch --unstable` fails in `~/ah/dev` on m1: the shared clones
+    cache has stale commit-graphs for third-party codex, goose and cline,
+    and the cline checkout's remote is named `cline`. Use `repro branch
+<path> --unpublished=declared` from HEAD instead.

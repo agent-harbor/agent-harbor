@@ -301,7 +301,9 @@ fn runtime_root_from_env(legacy_fallback: &str) -> Option<PathBuf> {
 /// that cannot be used is reported, naming the key, and the defaults apply:
 /// a typo in an ordering preference must not keep the daemon from starting.
 pub(super) fn configured_inbox_settings() -> ah_rest_server::inbox::InboxSettings {
-    let resolved = match crate::config::load_config(None, None, None) {
+    // The host's own layers: the daemon's inbox orders every repository's
+    // sessions, so the directory it was started in decides nothing.
+    let resolved = match crate::config::load_host_config() {
         Ok(config) => config.resolved_json,
         Err(err) => {
             warn!(error = %format!("{err:#}"), "could not load configuration; [inbox] ordering uses its defaults");
@@ -317,6 +319,92 @@ pub(super) fn configured_inbox_settings() -> ah_rest_server::inbox::InboxSetting
         warn!(%error, "[inbox] ordering uses its defaults");
         ah_rest_server::inbox::InboxSettings::default()
     })
+}
+
+/// The daemon's Manager settings (`specs/Configuration.md` → `[manager]`
+/// Section), read from the host's own layers: the daemon serves every
+/// repository on the host, so the directory it was started in decides
+/// nothing ([`crate::config::load_host_config`]).
+pub(super) fn configured_manager() -> (
+    Result<
+        ah_core::agent_selection::ManagerAgentChoice,
+        ah_rest_server::evaluation_scheduler::ManagerAgentUnresolved,
+    >,
+    ah_rest_server::inbox_claims::InboxClaims,
+) {
+    manager_from_host_config(
+        crate::config::load_host_config(),
+        &ah_core::agent_selection::agent_cli_is_installed,
+    )
+}
+
+/// [`configured_manager`] over a loaded configuration.
+///
+/// - The Manager agent and model (`manager.agent`, `manager.model`), resolved
+///   against the agents `is_available` reports, or why there is none. The
+///   server reports the reason in `GET /api/v1/manager/status` and logs it;
+///   it starts either way (operator decision, 2026-11-12). A configuration
+///   that did not load, or a layer of it the loader dropped, is reported as
+///   unreadable: the keys it may have set are unknown, so any resolution
+///   from the other layers could name the wrong agent.
+/// - The Managers' claims, lasting `manager.claim-lifetime` (default 10
+///   minutes). A value that is not a duration, or is zero, is logged naming
+///   its layer, and the default applies: like an `[inbox]` preference, it
+///   never keeps the server from starting.
+fn manager_from_host_config(
+    loaded: anyhow::Result<crate::config::ConfigResult>,
+    is_available: &dyn Fn(ah_domain_types::AgentSoftware) -> bool,
+) -> (
+    Result<
+        ah_core::agent_selection::ManagerAgentChoice,
+        ah_rest_server::evaluation_scheduler::ManagerAgentUnresolved,
+    >,
+    ah_rest_server::inbox_claims::InboxClaims,
+) {
+    use ah_rest_server::evaluation_scheduler::ManagerAgentUnresolved;
+    use ah_rest_server::inbox_claims::InboxClaims;
+    let config = match loaded {
+        Ok(config) => config,
+        Err(err) => {
+            let error = format!("{err:#}");
+            warn!(%error, "could not load configuration; manager.claim-lifetime uses its default");
+            return (
+                Err(ManagerAgentUnresolved::Unreadable(error)),
+                InboxClaims::default(),
+            );
+        }
+    };
+    let dropped = config
+        .layer_errors
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ");
+    let agent = if dropped.is_empty() {
+        crate::manager_session_agent::resolve_manager_agent(None, None, &config, is_available)
+            .map_err(|err| ManagerAgentUnresolved::Unreadable(format!("{err:#}")))
+            .and_then(|resolved| resolved.map_err(ManagerAgentUnresolved::NoAgent))
+    } else {
+        Err(ManagerAgentUnresolved::Unreadable(dropped.clone()))
+    };
+    let claims = match crate::manager_session_agent::layered_claim_lifetime(&config.provenance) {
+        Ok(Some(lifetime)) => InboxClaims::with_lifetime(lifetime),
+        Ok(None) => InboxClaims::default(),
+        Err(err) => {
+            warn!(
+                error = %format!("{err:#}"),
+                "manager.claim-lifetime: the 10-minute default applies"
+            );
+            InboxClaims::default()
+        }
+    };
+    if !dropped.is_empty() {
+        warn!(
+            error = %dropped,
+            "a configuration layer did not load; manager.claim-lifetime is read from the others"
+        );
+    }
+    (agent, claims)
 }
 
 pub(super) fn load_daemon_rendezvous_url() -> Option<String> {
@@ -413,4 +501,78 @@ pub(super) fn resolve_webui_shim_path(override_path: Option<&Path>) -> PathBuf {
         return p.to_path_buf();
     }
     default_webui_pid_shim_path()
+}
+
+#[cfg(test)]
+mod manager_config_tests {
+    use super::*;
+    use ah_domain_types::AgentSoftware;
+    use ah_rest_server::evaluation_scheduler::ManagerAgentUnresolved;
+
+    /// [`manager_from_host_config`] over the host's layers, with the user
+    /// layer at a file holding `user` (`$AH_HOME/config.toml`, which outranks
+    /// every other user location) and every agent installed. `#[serial]`: the loader reads the process environment.
+    fn from_user_file(
+        user: &str,
+    ) -> (
+        Result<ah_core::agent_selection::ManagerAgentChoice, ManagerAgentUnresolved>,
+        ah_rest_server::inbox_claims::InboxClaims,
+    ) {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, user).expect("write user layer");
+        for var in [
+            crate::manager_session_agent::MANAGER_AGENT_ENV_VAR,
+            crate::manager_session_agent::MANAGER_MODEL_ENV_VAR,
+            crate::manager_session_agent::MANAGER_CLAIM_LIFETIME_ENV_VAR,
+        ] {
+            unsafe { std::env::remove_var(var) };
+        }
+        unsafe { std::env::set_var("AH_HOME", dir.path()) };
+        manager_from_host_config(crate::config::load_host_config(), &|_| true)
+    }
+
+    /// The daemon reads `manager.agent`, `manager.model` and
+    /// `manager.claim-lifetime` from the host's user layer.
+    ///
+    /// @tag inbox-prioritization
+    /// @spec specs/Configuration.md#manager-section
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_the_daemon_reads_the_manager_from_the_host_layers() {
+        let (agent, claims) = from_user_file(
+            "[manager]\nagent = \"codex\"\nmodel = \"m\"\nclaim-lifetime = \"5m\"\n",
+        );
+        let agent = agent.expect("the agent resolves");
+        assert_eq!(agent.agent, AgentSoftware::Codex);
+        assert_eq!(agent.model.as_deref(), Some("m"));
+        assert_eq!(claims.lifetime(), Duration::from_secs(5 * 60));
+    }
+
+    /// A user layer the loader drops leaves the Manager agent unreadable,
+    /// naming the file, rather than resolving it from the other layers; the
+    /// claims keep their default. The twin of
+    /// [`test_the_daemon_reads_the_manager_from_the_host_layers`] with the
+    /// file broken.
+    ///
+    /// @tag inbox-prioritization
+    /// @spec specs/REST-Service/API.md#manager-status
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_a_dropped_layer_leaves_the_manager_agent_unreadable() {
+        let (agent, claims) = from_user_file(
+            "[manager]\nagent = \"codex\"\nclaim-lifetime = \"5m\"\nthis is not toml\n",
+        );
+        match agent {
+            Err(ManagerAgentUnresolved::Unreadable(error)) => {
+                assert!(error.contains("config.toml"), "{error}");
+            }
+            other => panic!("expected an unreadable configuration, got {other:?}"),
+        }
+        assert_eq!(
+            claims.lifetime(),
+            ah_rest_server::inbox_claims::DEFAULT_CLAIM_LIFETIME
+        );
+    }
 }

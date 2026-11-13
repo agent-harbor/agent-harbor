@@ -4204,26 +4204,35 @@ Response `200 OK`:
     "reason": {
       "code": "manager_agent_not_installed",
       "agent": "codex",
-      "message": "manager.agent names codex, whose CLI is not installed on this host; no item is evaluated"
+      "message": "`manager.agent` names codex, whose CLI is not installed on this host; no item is evaluated"
     }
   }
 }
 ```
 
-☐ `evaluation` (not built yet) says whether the evaluation scheduler runs
+`evaluation` says whether the evaluation scheduler runs
 ([Manager-Agent.md → The evaluation scheduler](../Manager-Agent.md#the-evaluation-scheduler)).
 When it does not, `reason` says why, the same reason the server logs
 (operator decision, 2026-11-12): the operator sees it in the status, not
 only in the log. `reason` is absent while `running` is `true`. `code` is one
 of:
 
-- `no_manager_agent`: neither `manager.agent` nor `manager.model` is set and
-  no `default-agents` entry is installed;
-- ☐ Proposed: `manager_agent_invalid`: `manager.agent` is not a spelling
-  `--agent` accepts (the server already resolves this case separately; the
-  operator's decision does not name it);
+- `no_manager_agent`: `manager.agent` is not set and no `default-agents`
+  entry is installed;
+- `manager_agent_invalid`: `manager.agent` is not a spelling `--agent`
+  accepts (operator decision, 2026-11-12, approving this code). ☐ Proposed,
+  for the operator: also when the `[manager]` configuration cannot be read (a
+  layer does not load, or sets `manager.agent` or `manager.model` to a value
+  of the wrong type);
 - `manager_agent_not_installed`: `manager.agent` names an agent whose CLI is
-  not installed on this host (`agent` names it).
+  not installed on this host (`agent` names it);
+- ☐ Proposed, for the operator: `manager_session_unavailable`: the agent resolves (`agent` names it), but
+  the server starts no Manager session for it, or the server was started
+  without a Manager configuration (the standalone server). Until the
+  Manager session is wired
+  ([Manager-Agent.md → The evaluation scheduler](../Manager-Agent.md#the-evaluation-scheduler),
+  "What it decides with"), this is what a server whose `manager.agent`
+  resolves reports.
 
 `message` is the human-readable text the log carries.
 

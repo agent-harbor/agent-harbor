@@ -1,7 +1,7 @@
 #+TITLE: The PTY resource gate flags the attach-viewer test helper, which nothing classifies
 * Issue
   :PROPERTIES:
-  :status: filed (UX hunt, 2026-11-12; found while running the gate for the Cursor TUI submit fix)
+  :status: resolved (2026-11-13: the helper, its two binaries and daemon_recording are accounted for)
   :recorded: 2026-11-12
   :observed_in: agent-harbor ef6460f5b and origin/agents bbc5d280c, Linux
   :area: crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs (COVERED_PTY_SOURCES), .config/nextest.toml, crates/ah-cli/tests/common/attached_viewer.rs
