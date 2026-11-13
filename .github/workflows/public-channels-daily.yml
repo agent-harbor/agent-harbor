@@ -43,9 +43,13 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          # The checkout credential (GITHUB_TOKEN) is what lets `git ls-remote`
-          # read this internal repository's tags.
-          fetch-tags: true
+          # Keep the checkout credential (the default): `git ls-remote` below
+          # needs it to read this internal repository's tags. The tags are NOT
+          # taken from the checkout, because `fetch-tags: true` does not fetch
+          # them for a run on a branch (observed on run 43507406332, a fresh
+          # runner with no tag: the first run only worked because a reused
+          # workspace still held the tags).
+          fetch-depth: 1
 
       - name: Resolve the tag and probe the channels
         id: probe
@@ -59,7 +63,12 @@ jobs:
           set -uo pipefail
           tag="${INPUT_TAG}"
           if [[ -z "${tag}" ]]; then
-            tag="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
+            # The remote's tags, not the checkout's (see the checkout step).
+            remote_tags="$(git ls-remote --tags --refs origin 'refs/tags/v*')" || {
+              echo "::error::cannot list the release tags of the repository"
+              exit 2
+            }
+            tag="$(printf '%s\n' "${remote_tags}" | sed -n 's|^.*\trefs/tags/||p' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
           fi
           if [[ ! "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::cannot determine the latest release tag (got '${tag}')"

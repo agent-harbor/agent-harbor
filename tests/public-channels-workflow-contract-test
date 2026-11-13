@@ -170,6 +170,8 @@ check("GH_TOKEN: ${{ github.token }}" in daily, "the issue script runs with the 
 for run_block in re.findall(r"        run: \|\n((?:          [^\n]*\n|\n)+)", daily):
     check("${{" not in run_block, "inputs and outputs must reach the shell through env, not interpolation")
 check("fixtures" not in code(daily).lower(), "the daily check always reads the live channels")
+check("git ls-remote --tags" in code(daily) and "git tag --list" not in code(daily) and "fetch-tags" not in code(daily),
+      "the daily check must read the release tags from the remote: actions/checkout's fetch-tags does not fetch them for a branch run, so a fresh runner has none")
 
 print(f"{checks} checks")
 PY
