@@ -4204,7 +4204,7 @@ Response `200 OK`:
     "reason": {
       "code": "manager_agent_not_installed",
       "agent": "codex",
-      "message": "manager.agent names codex, whose CLI is not installed on this host; no item is evaluated"
+      "message": "`manager.agent` names codex, whose CLI is not installed on this host; no item is evaluated"
     }
   }
 }
@@ -4217,8 +4217,8 @@ When it does not, `reason` says why, the same reason the server logs
 only in the log. `reason` is absent while `running` is `true`. `code` is one
 of:
 
-- `no_manager_agent`: neither `manager.agent` nor `manager.model` is set and
-  no `default-agents` entry is installed;
+- `no_manager_agent`: `manager.agent` is not set and no `default-agents`
+  entry is installed;
 - `manager_agent_invalid`: `manager.agent` is not a spelling `--agent`
   accepts (operator decision, 2026-11-12, approving this code). ☐ Proposed,
   for the operator: also when the `[manager]` configuration cannot be read (a

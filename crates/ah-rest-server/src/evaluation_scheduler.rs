@@ -1218,12 +1218,25 @@ pub fn evaluation_status(state: &AppState) -> EvaluationStatus {
 pub fn start_evaluation_scheduler(state: &AppState) -> Option<tokio::task::JoinHandle<()>> {
     let Some(setup) = state.config.manager_evaluation.get() else {
         if let Some(reason) = evaluation_status(state).reason {
-            tracing::warn!(
-                code = %reason.code,
-                agent = reason.agent.as_deref().unwrap_or(""),
-                "the evaluation scheduler does not run: {}",
-                reason.message
-            );
+            // A configuration the operator can fix is a warning; a server
+            // that starts no Manager session for a valid agent is how every
+            // server runs until that session is wired, which no operator can
+            // act on.
+            if reason.code == "manager_session_unavailable" {
+                tracing::info!(
+                    code = %reason.code,
+                    agent = reason.agent.as_deref().unwrap_or(""),
+                    "the evaluation scheduler does not run: {}",
+                    reason.message
+                );
+            } else {
+                tracing::warn!(
+                    code = %reason.code,
+                    agent = reason.agent.as_deref().unwrap_or(""),
+                    "the evaluation scheduler does not run: {}",
+                    reason.message
+                );
+            }
         }
         return None;
     };
