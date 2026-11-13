@@ -480,7 +480,26 @@ agentic` sits inside.
 
 - **Definition**: A directory containing one or more VCS repositories that are managed together. Auto-detected by walking up from the current directory to find the top-most directory that directly contains VCS-root subdirectories. Can be explicitly marked with a `.ah-workspace` file.
 - **Code**: Auto-detection in `ah-core`; configuration in `.ah-workspace/config.toml`.
-- **Notes**: See [Workspaces.md](Workspaces.md). Each workspace on a server has one Manager Agent. Memory and task state are workspace-scoped. The Semantic Index is per-repository; workspace searches fan out to all constituent repo indexes.
+- **Notes**: See [Workspaces.md](Workspaces.md). Each workspace on a server has one Manager Agent. Memory and task state are workspace-scoped. The Semantic Index is per-repository; workspace searches fan out to all constituent repo indexes. A workspace is a named collection of repositories (around which Agent Harbor may create a synthetic workspace holding workspace-level state such as a journal and a shared `AGENTS.md`), or a repository that declares the collection ([Workspace-Repositories.md](Workspace-Repositories.md)). Agent Harbor does not assume a workspace is a Reprobuild workspace.
+
+**Named Starting Point**
+
+- **Definition**: A named definition of a workspace, or a subset of one (including a subset of a monorepo), that Agent Harbor prepares and keeps current, and that sessions start from. It states the source and selection, materializer, build recipe, cache algebra and tracked refs.
+- **Notes**: See [Named-Starting-Points.md](Named-Starting-Points.md). Extends the single-repository starting point of [Session-Starting-Points.md](Session-Starting-Points.md).
+
+**Contraction**
+
+- **Definition**: Deriving a smaller selection of a starting point's repositories for a session, to focus the agents or to admit an agent that is not admissible on the whole starting point. Removes repositories and, where necessary, cache entries. The result is recorded in the session's contraction record.
+- **Notes**: See [Named-Starting-Points.md](Named-Starting-Points.md#contraction-serves-nsp-areq6). Excluded content must not be reachable from the session; the enforcement strength follows [Workspace-Repositories.md](Workspace-Repositories.md) (access boundary on hosted executors, focus aid on developer machines).
+
+**Cache Algebra**
+
+- **Definition**: The abstract contract by which Agent Harbor treats build caches: `produce` per repository or selection, `combine` (only for composable caches), `compatible`, `contract`, and `export`/`import`. A workspace declares composable caches or whole-workspace caches only; Agent Harbor never decides whether two builds are interchangeable.
+- **Notes**: See [Named-Starting-Points.md](Named-Starting-Points.md#cache-algebra-serves-nsp-areq4).
+
+**Cache Backend**
+
+- **Definition**: The component that implements the cache algebra for a workspace (for example an adapter over Reprobuild; the plain default is whole-workspace). Distinct from the cloud, LLM and snapshot "providers".
 
 **Server**
 
