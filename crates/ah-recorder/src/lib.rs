@@ -19,6 +19,9 @@ pub mod agent_shell;
 /// questions of the same files.
 /// @spec specs/Agent-Safety-Prompts.md § "Coverage gaps"
 pub mod claude_code_settings;
+/// A coding session's unified-history conversation transcript, reassembled
+/// from its `.ahr` recording (Sensitive Data Sources SDS12).
+pub mod coding_transcript;
 pub mod command_exec;
 /// The enforcement self-test: whether this session's exec-time veto actually
 /// works, recorded on the session for the auto-accept gate to read.

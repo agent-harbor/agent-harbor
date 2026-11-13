@@ -1294,24 +1294,49 @@ store that the History Sidebar Filters (HSF) and History Backfill Robustness
 
 ** SDS12: Coding sessions in the unified history
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SDS3
 :complexity: medium
 :END:
 
 *** Deliverables
 
-- [ ] Agent Harbor coding sessions (supervised tasks and their =.ahr= recordings) are written to the unified history store as =session_kind = coding=, with title, agent, workspace, timestamps and a searchable transcript extracted from the recording, at session end and by a one-time import of existing recordings.
-- [ ] The WebUI history list and search return coding sessions alongside chats, and opening one shows its task view.
+- [-] Agent Harbor coding sessions (supervised tasks and their =.ahr= recordings) are written to the unified history store as =session_kind = coding=, with title, agent, workspace, timestamps and a searchable transcript extracted from the recording, at session end and by a one-time import of existing recordings. — *Library core done + tested on Linux.* The pure extractor =ah_recorder::coding_transcript= turns a recording into the SDS8 conversation model: it reads the recording's =AgentEvent= records (through the SDS4 =recording_seal::open_recording= dispatch, so a sealed =AHRE= recording and a legacy =AHRC= one are read the same way), renders each text-carrying =SessionEvent= (user input, thought, tool call and result, log, error, file edit — the same reading as the server's =session_index::render_event=) into a =HistoryMessage=, and produces a =ConversationTranscript= whose =source= is =session-history= (the real store discriminator; a coding session carries no account partition, exactly as =ah_local_db::history::classify_index_row= classifies one). Title, agent (the conversation's =platform=), workspace and timestamps come from the caller's =CodingSessionMeta= when known and are otherwise derived from the recording (an embedded session-information frame's agent/cwd, the first user message, the first/last event time). The store-aware half =ah_rest_server::coding_history= writes the transcript into the SDS3 page-encrypted unified store (=Fts5HistoryStore=): =index_coding_session= is the session-end path; =import_recordings= walks =<session_id>/events.ahr= under a recordings directory and imports each once, skip-by-id so a second run adds nothing (idempotency is both the skip and =upsert_transcript='s keying by conversation id). *Outstanding (daemon/recorder live seam, as SDS3/SDS4 deferred their cutovers):* wiring =index_coding_session= into the running daemon's recording finalize/append path and running =import_recordings= once on upgrade.
+- [ ] The WebUI history list and search return coding sessions alongside chats, and opening one shows its task view. — NOT STARTED. No automated WebUI test is runnable on this host; left honestly outstanding (the unified store now holds coding sessions as =session-history= conversations beside =llm-chat-history= chats, which the WebUI sidebar reads once SDS3's live-seam cutover lands).
 
 *** Verification
 
 - test_name: test_coding_session_indexed_at_session_end
-  description: A recorded test session appears in the history store with kind coding and is found by a word from its transcript.
-  status: pending
+  file: crates/ah-rest-server/tests/sds12_coding_history.rs
+  description: A real =.ahr= recording (built with the real =ah_recorder= writer: a user prompt, an agent thought and a tool call) is indexed at session end by the production =coding_history::index_coding_session= into a real SQLCipher =history.sqlite= (=Fts5HistoryStore=); the stored conversation's =source= is =session-history= (not a cosmetic string) with the recorded turns, and it is found by a word from its transcript. A chat (=llm-chat-history=) coexists in the same store: both are searchable, and a =session-history=-filtered search returns the coding session only while a chat-filtered search returns the chat only. Real recorder, real recording file, real keyed store in a temp dir; nothing mocked, no hand-faked rows.
+  status: passing 2026-11-13 (Linux, 2/2 with test_existing_recordings_imported_once via =just test-rust-package-focused ah-rest-server -E 'binary(/sds12_coding_history/)'=)
+  falsifying_mutation: 2026-11-13: forcing =index_coding_session= to store the transcript with =source = "llm-chat-history"= failed it (=left: "llm-chat-history", right: "session-history"=) — the =session-history= discriminator and the source-filtered search are load-bearing. Reverted.
 - test_name: test_existing_recordings_imported_once
-  description: The import of a directory of recordings adds each session once and is idempotent.
-  status: pending
+  file: crates/ah-rest-server/tests/sds12_coding_history.rs
+  description: A directory of three real =.ahr= recordings (plus a stray directory with no =events.ahr=, which is ignored) is imported by the production =coding_history::import_recordings=: the first pass adds each session once (=added: 3, skipped: 0=) and each is a =session-history= conversation found by its own transcript word; the second pass adds nothing and skips every session (=added: 0, skipped: 3=), the store keeps exactly one copy of each (count stays 3) and the ids are unchanged. Real recordings, real keyed store, no mocks.
+  status: passing 2026-11-13 (Linux, 2/2)
+  falsifying_mutation: 2026-11-13: removing the skip-by-id in =import_recordings= failed it: the second import reported =added: 3, skipped: 0= instead of =added: 0, skipped: 3=, so the idempotency is not vacuous. Reverted.
+
+*** Implementation Details
+
+- SDS12 is implemented as library core + tests, like SDS3/SDS4/SDS13: the pure extraction and the store-indexing functions are reusable library code, and the live-daemon seam (finalize/append writing through the unified store, the one-time import on upgrade) and the WebUI are left Outstanding, matching SDS3's deferral of the live =Fts5HistoryStore= cutover.
+- The extractor lives in =ah-recorder= (beside =llm_traffic.rs=, "reassembled from its AHR file") because it needs only the recorder, the conversation model (=ah-domain-types=) and the event contract (=ah-rest-api-contract=) — all already dependencies — and no store. =ah-recorder= re-exports =RecipientKeypair= so the daemon crate names the sealed-recording key without a new =ah-vault-crypto= edge.
+- The store wiring lives in =ah-rest-server= (the daemon that owns both =ah-recorder= and =ah-local-db=, where =session_index.rs= already indexes recordings into the SDS8 store). =ah-local-db= could not host it: =ah-recorder= and =ah-rest-api-contract= are only *dev*-dependencies there (to keep the platform lockfile's resolution of =ah-local-db= unchanged), so production code in =ah-local-db= cannot read a recording. No crate's normal dependency set changed; SDS12 added no external crates.
+- The event → message rendering is deliberately the same reading of the =SessionEvent= variants as the server session index's =render_event=, mapped to the conversation model's =HistoryAuthorRole= (user input → self, thought → llm, tool call/result/log/error/file-edit → bot) instead of the session index's own turn kind.
+- Linux verification, 2026-11-13: =ah-recorder= unit test =coding_transcript::tests::renders_a_coding_transcript_from_a_recording= 1/1; the two SDS12 tests 2/2 (=just test-rust-package-focused ah-rest-server -E 'binary(/sds12_coding_history/)'=). =cargo clippy -p ah-recorder --all-targets= clean of any =coding_transcript= warning. The tests use their own temp =history.sqlite= under =tempfile::tempdir()= and never touch the real daemon database, key store or HOME; the disk gate (>60 GiB) and zero-snapshot checks held around every run. Invented fixtures only (invented session ids, prompts and the =example.invalid= chat account); no key bytes or secrets printed.
+
+*** Key Source Files
+
+- crates/ah-recorder/src/coding_transcript.rs - =CodingSessionMeta=, =extract_coding_transcript= (sealed/legacy via =open_recording=), =collect_session_recordings=; the recording → =session-history= conversation mapping
+- crates/ah-rest-server/src/coding_history.rs - =index_coding_session= (session end), =import_recordings= (idempotent one-time import) into =Fts5HistoryStore=
+- crates/ah-rest-server/tests/sds12_coding_history.rs - the two verification tests, with their negative controls
+
+*** Outstanding Tasks
+
+- [ ] Live daemon seam: call =coding_history::index_coding_session= from the running daemon's recording finalize/append path (beside =session_index::index_session_full=) so a supervised task is written to the unified store at session end, and run =import_recordings= once on upgrade over the recordings directory. Deferred with SDS3's live =Fts5HistoryStore= cutover.
+- [ ] WebUI: surface coding sessions in the history list and search and open one to its task view. No automated WebUI test was runnable on this host; the store side (coding sessions as =session-history= conversations beside chats, both searchable) is done and tested.
+- [ ] macOS and Windows: build and run the SDS12 suites on the fleet; the code is platform-neutral but unproven there.
+- [ ] Carry richer coding-session metadata (model, repository/branch, pull request) from the session row into =CodingSessionMeta=, as =session_index::row_metadata= already gathers for the SDS8 index.
 
 ** SDS13: Per-OS app-binding proof of concept for read keys
 :PROPERTIES:
