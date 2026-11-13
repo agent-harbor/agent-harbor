@@ -1393,27 +1393,37 @@ async fn e2e_manager_status_reports_a_running_scheduler() {
 
 /// A stand-in for the agent's own fork mechanism, behind the server's
 /// [`ManagerSessionHost`] seam: `fork` makes a session in the server's store,
-/// labelled as an evaluation fork, and the "agent" in it replies with the
-/// scripted text and parks for input, as a real fork's turn ends. With no
-/// reply scripted the fork stays silent. Forks and discards are recorded.
+/// labelled as an evaluation fork, and the "agent" in it plays its scripted
+/// [`ForkTurn`]. Forks and discards are recorded.
 ///
 /// It stands in for launching an agent process: what is under test is that
 /// the scheduler evaluates in a fork, reads the reply from the fork's own
 /// timeline, and discards the fork, not an agent's fork mechanism.
+/// What the agent in a scripted fork does with its prompt.
+enum ForkTurn {
+    /// Replies with this text and ends its turn.
+    Reply(String),
+    /// Says this text, then asks a question and parks on it: what it said
+    /// is not a reply, however much it looks like a decision.
+    Question(String),
+    /// Says nothing.
+    Silent,
+}
+
 struct ScriptedForkHost {
     store: std::sync::OnceLock<Arc<dyn ah_rest_server::models::SessionStore>>,
-    reply: Option<String>,
+    turn: ForkTurn,
     forks: std::sync::Mutex<Vec<(String, String)>>,
     discarded: std::sync::Mutex<Vec<String>>,
     forked: tokio::sync::Semaphore,
 }
 
 impl ScriptedForkHost {
-    /// A host whose forks reply `reply`, or stay silent when it is `None`.
-    fn new(reply: Option<String>) -> Self {
+    /// A host whose forks play `turn`.
+    fn new(turn: ForkTurn) -> Self {
         Self {
             store: std::sync::OnceLock::new(),
-            reply,
+            turn,
             forks: std::sync::Mutex::default(),
             discarded: std::sync::Mutex::default(),
             forked: tokio::sync::Semaphore::new(0),
@@ -1421,7 +1431,7 @@ impl ScriptedForkHost {
     }
 
     fn replying(reply: impl Into<String>) -> Self {
-        Self::new(Some(reply.into()))
+        Self::new(ForkTurn::Reply(reply.into()))
     }
 
     fn store(&self) -> anyhow::Result<&Arc<dyn ah_rest_server::models::SessionStore>> {
@@ -1465,22 +1475,39 @@ impl ManagerSessionHost for ScriptedForkHost {
         session.session.status = SessionStatus::Running;
         store.update_session(&fork, &session).await?;
         self.forks.lock().unwrap().push((fork.clone(), prompt.to_string()));
-        if let Some(reply) = &self.reply {
-            let at = millis(Utc::now());
-            store
-                .add_session_event(
-                    &fork,
-                    SessionEvent::log(
-                        ah_rest_api_contract::SessionLogLevel::Info,
-                        reply.clone(),
-                        None,
-                        at,
-                    ),
-                )
-                .await?;
-            store
-                .add_session_event(&fork, SessionEvent::session_awaiting_input("fork-turn", at))
-                .await?;
+        let at = millis(Utc::now());
+        match &self.turn {
+            ForkTurn::Reply(reply) => {
+                let said = SessionEvent::log(
+                    ah_rest_api_contract::SessionLogLevel::Info,
+                    reply.clone(),
+                    None,
+                    at,
+                );
+                store.add_session_event(&fork, said).await?;
+                let parked = SessionEvent::session_awaiting_input("fork-turn", at);
+                store.add_session_event(&fork, parked).await?;
+            }
+            ForkTurn::Question(said) => {
+                let said = SessionEvent::log(
+                    ah_rest_api_contract::SessionLogLevel::Info,
+                    said.clone(),
+                    None,
+                    at,
+                );
+                store.add_session_event(&fork, said).await?;
+                let asked = SessionEvent::agent_question(
+                    "7",
+                    SessionAgentQuestionKind::Confirmation,
+                    "Should I ask the operator?",
+                    &[],
+                    at,
+                );
+                store.add_session_event(&fork, asked).await?;
+                let parked = SessionEvent::session_awaiting_input("7", at);
+                store.add_session_event(&fork, parked).await?;
+            }
+            ForkTurn::Silent => {}
         }
         self.forked.add_permits(1);
         Ok(fork)
@@ -1492,6 +1519,10 @@ impl ManagerSessionHost for ScriptedForkHost {
 
     async fn events(&self, session: &str) -> anyhow::Result<Vec<SessionEvent>> {
         self.store()?.get_session_events(session).await
+    }
+
+    async fn status(&self, session: &str) -> anyhow::Result<Option<SessionStatus>> {
+        Ok(self.store()?.get_session(session).await?.map(|session| session.session.status))
     }
 
     async fn subscribe(
@@ -1593,7 +1624,7 @@ async fn e2e_an_evaluation_runs_in_a_fork_that_is_then_discarded() {
 #[tokio::test]
 async fn e2e_a_fork_cancelled_at_the_claim_lifetime_is_discarded() {
     let mut log = TestLog::new("evaluation-fork-cancelled");
-    let host = Arc::new(ScriptedForkHost::new(None));
+    let host = Arc::new(ScriptedForkHost::new(ForkTurn::Silent));
     let fixture = start_with_fork_host(
         host.clone(),
         InboxClaims::with_lifetime(Duration::from_secs(5 * 60)),
@@ -1624,5 +1655,84 @@ async fn e2e_a_fork_cancelled_at_the_claim_lifetime_is_discarded() {
     assert!(
         delivered.is_empty(),
         "a cancelled evaluation delivers nothing: {delivered:?}"
+    );
+}
+
+/// A fork that parks on a question instead of ending its turn has not
+/// decided: nothing is delivered, and the fork is discarded. The twin of
+/// [`e2e_an_evaluation_runs_in_a_fork_that_is_then_discarded`] with a fork
+/// that asks.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[tokio::test]
+async fn e2e_a_fork_that_parks_on_a_question_has_not_decided() {
+    let mut log = TestLog::new("evaluation-fork-question");
+    let host = Arc::new(ScriptedForkHost::new(ForkTurn::Question(format!(
+        r#"{{"action":"continue","message":"{CONTINUE}"}}"#
+    ))));
+    let fixture = start_with_fork_host(host.clone(), InboxClaims::default()).await;
+    let (session_id, _item) = fixture.ended_turn().await;
+
+    fixture.at(ChronoDuration::minutes(54));
+    tokio::time::timeout(DUE, host.forked.acquire())
+        .await
+        .expect("the Manager is forked at the acting point")
+        .expect("open")
+        .forget();
+    let fork = host.forks()[0].0.clone();
+    assert_eq!(
+        host.discarded_within(1, DUE).await,
+        vec![fork],
+        "the fork is discarded"
+    );
+    let delivered = fixture.delivered_within(&session_id, QUIET, &mut log).await;
+    assert!(
+        delivered.is_empty(),
+        "a fork that asked delivers nothing: {delivered:?}"
+    );
+}
+
+/// A question the Manager's own session raises goes to the operator: it is
+/// listed in the inbox, and the scheduler does not evaluate it. The twin of
+/// [`e2e_an_evaluation_runs_in_a_fork_that_is_then_discarded`] with the
+/// waiting session the canonical Manager session.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-evaluation-scheduler
+#[tokio::test]
+async fn e2e_the_managers_own_question_is_not_evaluated() {
+    let host = Arc::new(ScriptedForkHost::replying(format!(
+        r#"{{"action":"continue","message":"{CONTINUE}"}}"#
+    )));
+    let fixture = start_with_fork_host(host.clone(), InboxClaims::default()).await;
+    let mut request = RestHarness::sample_task_request();
+    request.labels.insert(
+        manager_session::MANAGER_ROLE_LABEL.to_string(),
+        manager_session::CANONICAL_ROLE.to_string(),
+    );
+    let session_id = fixture.running_session_with(request).await;
+    let at = millis(fixture.now);
+    fixture
+        .event(
+            &session_id,
+            SessionEvent::agent_question(
+                "9",
+                SessionAgentQuestionKind::Confirmation,
+                "Start the rolling restart?",
+                &[],
+                at,
+            ),
+        )
+        .await;
+    fixture.event(&session_id, SessionEvent::session_awaiting_input("9", at)).await;
+    let _listed = fixture.item_of(&session_id).await;
+
+    fixture.at(ChronoDuration::hours(3));
+    let forked = tokio::time::timeout(QUIET, host.forked.acquire()).await;
+    assert!(
+        forked.is_err(),
+        "the Manager's own question is not evaluated: {:?}",
+        host.forks()
     );
 }

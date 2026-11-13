@@ -763,6 +763,9 @@ struct ItemContext {
     request_id: Option<String>,
     /// The session's status when the inbox was read.
     status: ah_rest_api_contract::SessionStatus,
+    /// The session's Manager role, when it is one of the Manager's own
+    /// ([`crate::manager_session::MANAGER_ROLE_LABEL`]).
+    manager_role: Option<String>,
 }
 
 /// The inbox ranked at the server clock's now, each item with what the
@@ -872,6 +875,11 @@ async fn ranked_inbox(
                 cache_warmth,
                 request_id: waiting.request_id,
                 status: session.status.clone(),
+                manager_role: session
+                    .task
+                    .labels
+                    .get(crate::manager_session::MANAGER_ROLE_LABEL)
+                    .cloned(),
             },
         );
     }
@@ -1166,6 +1174,10 @@ pub(crate) struct WaitingItem {
     pub status: ah_rest_api_contract::SessionStatus,
     /// The server's estimate, with its stake.
     pub warmth: Option<ah_llm_cost::CacheWarmth>,
+    /// The role of the Manager session that waits
+    /// ([`crate::manager_session::MANAGER_ROLE_LABEL`]); `None` for any
+    /// other session.
+    pub manager_role: Option<String>,
 }
 
 /// The default inbox's items ([`default_inbox_scope`]), in the served order,
@@ -1194,6 +1206,7 @@ pub(crate) async fn default_inbox_items(
             request_id: context.request_id,
             status: context.status,
             warmth: item.candidate.warmth,
+            manager_role: context.manager_role,
         })
         .collect();
     Ok((items, ranked.now))

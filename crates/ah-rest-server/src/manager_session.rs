@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ah_manager_agent::decision::{ManagerLlm, ManagerLlmError, ManagerSituation};
-use ah_rest_api_contract::SessionEvent;
+use ah_rest_api_contract::{SessionEvent, SessionStatus};
 use async_trait::async_trait;
 use tokio::sync::broadcast;
 
@@ -49,12 +49,6 @@ pub fn is_evaluation_fork(labels: &HashMap<String, String>) -> bool {
     labels.get(MANAGER_ROLE_LABEL).map(String::as_str) == Some(EVALUATION_FORK_ROLE)
 }
 
-/// Whether a session with these task labels is one of the Manager's own:
-/// the canonical session or a fork of it.
-pub fn is_manager_session(labels: &HashMap<String, String>) -> bool {
-    labels.contains_key(MANAGER_ROLE_LABEL)
-}
-
 /// Where the Manager's sessions run: the server's sessions in production, a
 /// scripted stand-in in tests.
 #[async_trait]
@@ -64,12 +58,20 @@ pub trait ManagerSessionHost: Send + Sync {
     async fn fork(&self, prompt: &str) -> anyhow::Result<String>;
 
     /// Stop and discard `fork`. Called once for every fork [`Self::fork`]
-    /// returned, whatever the evaluation's outcome; it must not fail
-    /// loudly, as it may run after the evaluation has been cancelled.
+    /// returned, whatever the evaluation's outcome, and for one whose
+    /// [`Self::fork`] completes after the evaluation was cancelled; it must
+    /// not fail loudly, as it may run after the evaluation has ended.
     async fn discard(&self, fork: &str);
 
-    /// `session`'s events so far.
-    async fn events(&self, session: &str) -> anyhow::Result<Vec<SessionEvent>>;
+    /// The events of `fork` from its prompt on. A fork whose agent replays
+    /// its parent's transcript into its own session must leave the replay
+    /// out: the reply is read from these events, and a replayed turn end
+    /// would be taken for the evaluation's.
+    async fn events(&self, fork: &str) -> anyhow::Result<Vec<SessionEvent>>;
+
+    /// `fork`'s stored status, which may end it without a status event in
+    /// its timeline.
+    async fn status(&self, fork: &str) -> anyhow::Result<Option<SessionStatus>>;
 
     /// A live feed of `session`'s new events, when the host has one;
     /// without one the reply is polled for.
@@ -93,8 +95,10 @@ impl SessionForkManagerLlm {
         Self { host }
     }
 
-    /// `fork`'s events once it has parked for input. A fork that ends
-    /// without parking did not reply.
+    /// `fork`'s events once its turn has ended: its reply. A fork that parks
+    /// on a question, a permission prompt or a login, or that ends without
+    /// parking, did not reply; the wait is read as the inbox reads it
+    /// ([`crate::inbox::WaitFold`]).
     async fn reply_of(&self, fork: &str) -> Result<Vec<SessionEvent>, ManagerLlmError> {
         // Subscribe before reading, so an event stored between the read and
         // the wait wakes the wait; the read then sees it.
@@ -105,11 +109,25 @@ impl SessionForkManagerLlm {
                     "could not read the Manager fork {fork}'s events: {error:#}"
                 ))
             })?;
-            if events.iter().any(parks_for_input) {
-                return Ok(events);
+            match crate::inbox::WaitFold::of(&events).waiting().map(|waiting| waiting.kind) {
+                Some(ah_inbox::InboxItemKind::EndedTurn) => return Ok(events),
+                Some(
+                    kind @ (ah_inbox::InboxItemKind::BlockedQuestion
+                    | ah_inbox::InboxItemKind::PermissionGate
+                    | ah_inbox::InboxItemKind::LoginRequest),
+                ) => {
+                    return Err(ManagerLlmError::Provider(format!(
+                        "the Manager fork {fork} waits on {kind:?} instead of deciding"
+                    )));
+                }
+                // Still working, or asking for feedback while it works.
+                Some(ah_inbox::InboxItemKind::AsyncFeedback) | None => {}
             }
+            let stored = self.host.status(fork).await.ok().flatten();
             if let Some(status) = crate::handlers::tasks::latest_session_status(&events)
-                .filter(ah_rest_api_contract::SessionStatus::is_terminal)
+                .into_iter()
+                .chain(stored)
+                .find(SessionStatus::is_terminal)
             {
                 return Err(ManagerLlmError::Provider(format!(
                     "the Manager fork {fork} ended ({status:?}) without replying"
@@ -130,15 +148,6 @@ impl SessionForkManagerLlm {
     }
 }
 
-/// Whether `event` is a session parking for input: the end of a fork's
-/// reply.
-fn parks_for_input(event: &SessionEvent) -> bool {
-    matches!(
-        event,
-        SessionEvent::SessionAwaitingInput(_) | SessionEvent::SessionAwaitingInputKind(_)
-    )
-}
-
 #[async_trait]
 impl ManagerLlm for SessionForkManagerLlm {
     async fn respond(
@@ -146,19 +155,54 @@ impl ManagerLlm for SessionForkManagerLlm {
         _situation: ManagerSituation,
         prompt: &str,
     ) -> Result<String, ManagerLlmError> {
-        let fork = self.host.fork(prompt).await.map_err(|error| {
-            ManagerLlmError::Provider(format!("could not fork the Manager session: {error:#}"))
-        })?;
+        // The fork is made in a task of its own, so an evaluation cancelled
+        // while the fork is being made still discards it once it exists.
+        let host = self.host.clone();
+        let prompt = prompt.to_string();
+        let mut making = PendingFork {
+            host: self.host.clone(),
+            task: Some(tokio::spawn(async move { host.fork(&prompt).await })),
+        };
+        let made = making.task.as_mut().expect("the fork is being made").await;
+        making.task = None;
+        let fork = made
+            .map_err(|error| anyhow::anyhow!("the fork task failed: {error}"))
+            .and_then(|made| made)
+            .map_err(|error| {
+                ManagerLlmError::Provider(format!("could not fork the Manager session: {error:#}"))
+            })?;
         let _discard = ForkGuard {
             host: self.host.clone(),
             fork: Some(fork.clone()),
         };
-        // The fork is a new session, so its timeline holds only this
-        // evaluation: the canonical session's history never holds an
-        // evaluation's reply, since every evaluation runs in a fork that is
-        // discarded.
+        // The host gives the fork's events from its prompt on, so they hold
+        // only this evaluation.
         let events = self.reply_of(&fork).await?;
         Ok(reply_text(&events))
+    }
+}
+
+/// A fork being made. Dropped before it is made, because the evaluation was
+/// cancelled, it lets the making finish and discards the fork it made.
+struct PendingFork {
+    host: Arc<dyn ManagerSessionHost>,
+    task: Option<tokio::task::JoinHandle<anyhow::Result<String>>>,
+}
+
+impl Drop for PendingFork {
+    fn drop(&mut self) {
+        let Some(task) = self.task.take() else {
+            return;
+        };
+        let host = self.host.clone();
+        // Dropped inside the runtime that runs the evaluation; see ForkGuard.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                if let Ok(Ok(fork)) = task.await {
+                    host.discard(&fork).await;
+                }
+            });
+        }
     }
 }
 

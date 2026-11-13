@@ -1714,16 +1714,22 @@ These points the decisions above leave to the implementation:
   ([API.md → Manager Status](REST-Service/API.md#manager-status)).
 - **Evaluating in a fork** (`crates/ah-rest-server/src/manager_session.rs`).
   The scheduler's Manager forks the canonical session with the evaluation's
-  prompt as the fork's first prompt, waits until the fork parks for input,
-  and takes its reply from the fork's own timeline: the text of its agent
-  messages. It discards the fork whatever the outcome: after the reply, when
-  the fork ends without parking (an evaluation that did not decide), and when
-  the evaluation is cancelled at the claim lifetime. The fork's session
-  carries the task label `ah.manager.role = evaluation-fork`, and the
-  canonical session `ah.manager.role = canonical`; an evaluation fork's ended
-  turn is not listed in the inbox (§ The Manager's own waits). Starting the
-  canonical session and making a fork with the agent's own mechanism are
-  not built yet; until they are, no server installs this Manager.
+  prompt as the fork's first prompt, waits until the fork's turn ends, and
+  takes its reply from the fork's own timeline from that prompt on: the text
+  of its agent messages. A fork that parks on a question, a permission prompt
+  or a login instead, or that ends without parking, has not decided. Until
+  the operator rules on keeping a fork that defers with questions (§ The
+  Manager's own waits), such a fork is discarded like any other. The fork is
+  discarded whatever the outcome, also when the evaluation is cancelled at
+  the claim lifetime, including while the fork is still being made. The
+  fork's session carries the task label `ah.manager.role = evaluation-fork`,
+  and the canonical session `ah.manager.role = canonical`. An evaluation
+  fork's ended turn is not listed in the inbox, and the scheduler evaluates
+  no wait of a session with a Manager role: their questions go to the
+  operator, and the canonical session's ended turns wait on the open point
+  above. Starting the canonical session and making a fork with the agent's
+  own mechanism are not built yet; until they are, no server installs this
+  Manager.
 - **Which boundary.** A task's Manager settings (`CreateTaskRequest.manager`:
   its `--auto-answer` set and `--auto-answer-timing`) are stored with its
   session, so they apply after a restart too. A session with no stored set
