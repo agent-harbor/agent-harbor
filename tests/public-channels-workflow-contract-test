@@ -90,10 +90,11 @@ check("write" not in gc, "the gate job has no write permission")
 # It waits for every publishing job: the four that publish, found by what they
 # do, plus the docker manifest.
 PUBLISHING_TOKENS = ("rclone", "wrangler", "just upload-repos", "gh release create", "gh release upload", "-cloudflare.sh",
-                     "HOMEBREW_TAP", "docker manifest")
+                     "HOMEBREW_TAP", "docker manifest", "nixpkgs-package-bump.yml")
 publishing = sorted(n for n, b in rjobs.items() if n != "public-channels-gate"
                     and any(t in code(b) for t in PUBLISHING_TOKENS))
-check(len(publishing) >= 5, f"expected at least five publishing jobs, found {publishing}")
+check(len(publishing) >= 6, f"expected at least six publishing jobs, found {publishing}")
+check("nixpkgs-package-bump" in publishing, "the nixpkgs bump job must be recognised as a publishing job")
 needs = re.findall(r"[a-z0-9-]+", key(g, "needs"))
 for n in publishing:
     check(n in needs, f"the gate must need the publishing job {n} (needs: {needs}); add it to `needs` of public-channels-gate")
@@ -113,7 +114,8 @@ check("success()" not in cond and ".result" not in cond,
 # Nothing waits for the gate and nothing is cancelled because of it.
 for n, b in rjobs.items():
     if n != "public-channels-gate":
-        check("public-channels-gate" not in header(b), f"{n} must not depend on the gate")
+        # code(): the comment that introduces the gate trails the previous job's text.
+        check("public-channels-gate" not in code(header(b)), f"{n} must not depend on the gate")
 check(re.search(r"^concurrency:\n  group: release-.*\n  # [^\n]*\n  cancel-in-progress: true", release, re.M),
       "release.yml's own concurrency (cancel stale runs of a ref) is untouched")
 
@@ -144,10 +146,63 @@ check("scripts/wait-for-public-channels.sh" in run, "the gate runs the retrying 
 check("CHANNEL_FIXTURES_DIR" in run and "GATE_FIXTURES_DIR" in run, "the dry run feeds the probe fixtures")
 check(re.search(r"\^v\[0-9\]\+", run), "the tag is validated")
 
+# ---- release.yml: the nixpkgs package bump job (PRC4) ----------------------------
+check("nixpkgs-package-bump" in rjobs, "release.yml has no nixpkgs-package-bump job")
+nb = header(rjobs["nixpkgs-package-bump"])
+nbc = code(nb)
+check("uses: ./.github/workflows/nixpkgs-package-bump.yml" in nbc, "the bump job calls the reusable workflow")
+check("tag: ${{ inputs.republish_tag || github.ref_name }}" in nbc, "the bump serves the republished tag, else the pushed tag")
+check(re.findall(r"[a-z0-9-]+", key(nb, "needs")) == ["publish"],
+      "the bump needs exactly `publish`: the files it hashes are uploaded to downloads.agent-harbor.com there")
+ncond = key(nb, "if")
+check("!cancelled()" in ncond and "always()" not in ncond, "a cancelled run stays cancelled")
+check("!inputs.dry_run" in ncond, "a dry run publishes nothing: no pull request in the fork")
+check("inputs.republish_tag != ''" in ncond, "a republish repairs a failed bump (it needs only the published files)")
+check("startsWith(github.ref, 'refs/tags/v')" in ncond and "needs.publish.result == 'success'" in ncond,
+      "a tag run bumps only after `publish` succeeded; without it the files may not exist and the gate names the lagging channel")
+check(re.search(r"^    permissions:\n      contents: read\n", nb, re.M) and "write" not in nbc, "the caller job is read-only")
+check("secrets: inherit" in nbc, "the reusable workflow receives the App credentials")
+check(not re.search(r"^    (concurrency|timeout-minutes|runs-on):", nb, re.M), "a caller job holds no concurrency group, timeout or runner")
+for n, b in rjobs.items():
+    if n not in ("nixpkgs-package-bump", "public-channels-gate"):
+        check("nixpkgs-package-bump" not in code(header(b)), f"{n} must not depend on the bump")
+
+nbw = read(".github/workflows/nixpkgs-package-bump.yml")
+nbj = jobs_of(nbw)
+check(list(nbj) == ["nixpkgs-package-bump"], f"the bump workflow has one job, got {list(nbj)}")
+nbh = header(nbj["nixpkgs-package-bump"])
+non = nbw[re.search(r"^on:$", nbw, re.M).start():re.search(r"^permissions:$", nbw, re.M).start()]
+ncall, ndispatch = non.split("  workflow_dispatch:")
+check("workflow_call:" in ncall and "tag:" in ncall and "tag:" in ndispatch, "callable and dispatchable with a tag")
+check("fixtures" not in code(nbw).lower(), "the bump has no fixture route: it always reads the published files")
+check("access_check:" in ndispatch and "access_check" not in ncall,
+      "the access check exists on the dispatch trigger only, so release.yml cannot skip a bump with it")
+check("--verify-access" in code(nbw), "the access check runs the script's --verify-access")
+check(re.search(r"^permissions:\n  contents: read\n", nbw, re.M) and re.search(r"^    permissions:\n      contents: read\n", nbh, re.M),
+      "the job token is read-only at both levels")
+check("write" not in code(nbw).replace("permission-contents: write", "").replace("permission-pull-requests: write", ""),
+      "the only write permissions are the two on the App token")
+check("actions/create-github-app-token@" in nbw, "the fork is written with a CI Token Provider App token")
+check(re.search(r"^          owner: agent-harbor$", nbw, re.M) and re.search(r"^          repositories: nixpkgs$", nbw, re.M),
+      "the App token is limited to the one repository agent-harbor/nixpkgs")
+check(sorted(re.findall(r"^          (permission-[a-z-]+): (\w+)$", nbw, re.M)) ==
+      [("permission-contents", "write"), ("permission-pull-requests", "write")],
+      "the App token asks for exactly contents: write and pull_requests: write")
+check("GH_TOKEN: ${{ steps.app-token.outputs.token }}" in nbw, "the script runs with the App token, not the job token")
+check("CI_TOKEN_PROVIDER_APP_ID" in nbw and "CI_TOKEN_PROVIDER_PRIVATE_KEY" in nbw, "the App's credentials are the repository secrets")
+m = re.search(r"^    timeout-minutes: (\d+)$", nbh, re.M)
+check(m and 30 <= int(m.group(1)) <= 60, "the job has a timeout above the script's check budget and below an hour")
+check(re.search(r"^      group: nixpkgs-package-bump\n      cancel-in-progress: false$", nbh, re.M),
+      "bumps are serialised under their own job-level group and never cancelled midway")
+run = re.search(r"        run: \|\n((?:          [^\n]*\n|\n)+)", nbw).group(1)
+check("${{" not in run, "the tag reaches the shell through env, not interpolation")
+check(re.search(r"^        shell: bash$", nbw, re.M), "shell: bash, so the pipe to tee keeps the script's exit status (-o pipefail)")
+check("scripts/publish-nixpkgs-package-bump.sh" in run and re.search(r"\^v\[0-9\]\+", run), "runs the script, after validating the tag")
+
 # ---- CI runs the tests of the gate -------------------------------------------------
 ci = read(".github/workflows/ci.yml")
 for recipe in ("test-check-public-channels", "test-public-channels-gate", "test-sync-public-channels-issue",
-               "test-public-channels-workflow-contract"):
+               "test-public-channels-workflow-contract", "test-bump-nixpkgs-package"):
     check(re.search(r"^\s+run: just " + recipe + r"$", ci, re.M), f"ci.yml must run `just {recipe}`")
 
 # ---- the daily check -----------------------------------------------------------------

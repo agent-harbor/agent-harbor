@@ -4771,6 +4771,12 @@ test-sync-public-channels-issue:
 test-public-channels-workflow-contract:
     @bash "{{root-dir}}/tests/public-channels-workflow-contract-test"
 
+# Validate the nixpkgs fork package bump: the edit of the real package.nix
+# (idempotent, fails on an unexpected shape) and the pull-request driver
+# (hashes of the published tarballs, checks awaited, merge) against a fake `gh`.
+test-bump-nixpkgs-package:
+    @"{{root-dir}}/tests/bump-nixpkgs-package-test"
+
 # Report the version each public release channel serves (default: latest tag).
 # Probes the live channels anonymously; exits non-zero if any lags or is unreadable.
 [positional-arguments]

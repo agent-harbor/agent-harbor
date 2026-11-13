@@ -2839,6 +2839,38 @@ jobs:
             --artifact-dir dist
 
   # --------------------------------------------------------------------------
+  # Nixpkgs fork package (PKG-AREQ1, channel 10 of specs/Packaging.md)
+  #
+  # Once `publish` has put the tarballs on downloads.agent-harbor.com, a pull
+  # request in agent-harbor/nixpkgs bumps the package's `version` and hashes
+  # (hashed from the published files), its checks are awaited and it is merged.
+  # The work is the reusable workflow nixpkgs-package-bump.yml, which owns the
+  # job's runner, timeout, the narrowed CI Token Provider App token and the
+  # idempotent script; this job holds only a read-only token.
+  #
+  # `republish_tag` runs it too, deliberately: the bump needs nothing but the
+  # published files, and a republish is the way to repair a bump that failed
+  # (a release cannot be tagged twice). It creates no tag and no release, only
+  # a pull request in the fork, and the script refuses to move the package to
+  # an older version, so republishing an old tag cannot roll the package back.
+  # `!cancelled()` as in the gate: a failed `publish` leaves nothing to bump
+  # (the condition then requires its success), a cancelled run stays cancelled.
+  # --------------------------------------------------------------------------
+  nixpkgs-package-bump:
+    name: Nixpkgs fork package follows the release
+    needs: [publish]
+    if: >-
+      ${{ !cancelled() && !inputs.dry_run
+      && (inputs.republish_tag != ''
+      || (startsWith(github.ref, 'refs/tags/v') && needs.publish.result == 'success')) }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/nixpkgs-package-bump.yml
+    with:
+      tag: ${{ inputs.republish_tag || github.ref_name }}
+    secrets: inherit
+
+  # --------------------------------------------------------------------------
   # Public channels gate (PKG-AREQ3, specs/Packaging.md, "Release gate and
   # daily check")
   #
@@ -2852,7 +2884,7 @@ jobs:
   #
   # Adding a publishing job: put it in `needs` below, so the gate waits for it
   # and a channel that job should have updated is judged only afterwards (the
-  # nixpkgs bump job is the next one). The pinning test is
+  # nixpkgs bump job is one: nixpkgs-package-bump). The pinning test is
   # tests/public-channels-workflow-contract-test.
   #
   # `!cancelled()` and not `always()`: the gate runs when a publishing job
@@ -2872,6 +2904,7 @@ jobs:
         stage-homebrew-tap-release-assets,
         generate-install-script,
         create-docker-manifest,
+        nixpkgs-package-bump,
       ]
     if: >-
       ${{ !cancelled() && !inputs.dry_run

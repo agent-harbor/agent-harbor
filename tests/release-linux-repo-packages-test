@@ -223,10 +223,12 @@ assert "inputs.republish_tag == ''" in publish.split("runs-on:")[0], "publish mu
 # function (always()), and an always() job then runs whatever its own
 # conditions allow. So: derive, for every job, whether it is skipped in a
 # republish run, and require that exactly the repository job, the Homebrew
-# staging job and the public-channels gate run (the gate, added by PRC3, checks
-# the channels the republish refreshed: it is read-only and creates nothing,
-# see tests/public-channels-workflow-contract-test). A new job added later
-# without a guard fails here.
+# staging job, the nixpkgs package bump and the public-channels gate run (the
+# gate, added by PRC3, checks the channels the republish refreshed: it is
+# read-only and creates nothing; the bump, added by PRC4, is how a failed bump
+# is repaired and creates only a pull request in the nixpkgs fork, never a tag
+# or release; see tests/public-channels-workflow-contract-test). A new job
+# added later without a guard fails here.
 jobs_text = text[re.search(r"^jobs:$", text, re.M).end():]
 names = re.findall(r"^  ([a-z0-9-]+):$", jobs_text, re.M)
 assert len(names) >= 15, names
@@ -273,12 +275,15 @@ def is_skipped(n):
 
 
 running = sorted(n for n in names if not is_skipped(n))
-assert running == ["build-and-upload-repos", "public-channels-gate", "stage-homebrew-tap-release-assets"], (
+assert running == ["build-and-upload-repos", "nixpkgs-package-bump", "public-channels-gate", "stage-homebrew-tap-release-assets"], (
     f"a republish run would run exactly these jobs: {running}"
 )
 
-# The two jobs that do run can not create or change a release, a tag or a
-# GitHub-side object: read-only token, and no release or tag command.
+# The jobs that do run can not create or change a release, a tag or a
+# GitHub-side object of THIS repository: read-only token, and no release or tag
+# command. (The bump job's only write, a pull request in the nixpkgs fork, is
+# made by its reusable workflow with a separate App token; that workflow is
+# pinned in tests/public-channels-workflow-contract-test.)
 for n in running:
     j = block(r"^  " + re.escape(n) + r":$", r"^  [a-z0-9-]+:$")
     code = "\n".join(l for l in j.splitlines() if not l.lstrip().startswith("#"))
