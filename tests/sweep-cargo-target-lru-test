@@ -138,7 +138,7 @@ darwin_case() {
   chmod +x "$bin/uname"
   fixture_root="$scratch/cargo-target"
   mkdir -p "$fixture_root/0000000000000000/debug"
-  out="$(PATH="$bin:$PATH" "$sweeper" "--root=$fixture_root" --cap=1K --assume-free-gb=0 --min-idle-hours=0 2>&1)"
+  out="$(PATH="$bin:$PATH" "$sweeper" "--root=$fixture_root" --cap=1K --assume-free-gb=0 --min-idle-hours=0 --min-idle-hours-below-floor=0 2>&1)"
   status=$?
   if ((status != 0)); then
     ok=no
@@ -247,9 +247,12 @@ settle_sizes() {
   return 1
 }
 
-# Common knobs: far above a 1 GiB floor, or far below a 100 GiB one.
+# Common knobs: far above a 1 GiB floor, or far below a 100 GiB one. Below
+# the floor these cases also drop the below-floor idle gate (default 1h), so
+# that only "held" and "current" can keep a dir; case 5 and the m1 cases
+# (#692) test the gate itself.
 ABOVE_FLOOR=(--free-floor-gb=1 --assume-free-gb=1000000)
-BELOW_FLOOR=(--free-floor-gb=100 --assume-free-gb=10)
+BELOW_FLOOR=(--free-floor-gb=100 --assume-free-gb=10 --min-idle-hours-below-floor=0)
 
 # ── Case 1: least-recently-used goes first, and only until the cap holds ──
 # Five 1 MiB dirs, a 3.5 MiB cap: the two oldest must go and nothing else.
@@ -482,7 +485,8 @@ grep -q "current" "$workdir/out" || {
 }
 check "current_workspace_dir_is_never_evicted" "$ok" "$detail"
 
-# ── Case 5: the minimum idle age applies above the floor, not below it ────
+# ── Case 5: above the floor --min-idle-hours applies; below it, only the
+# shorter --min-idle-hours-below-floor (default 1h), so a dir 2h old goes ───
 new_root
 make_dir young
 make_dir old
@@ -503,7 +507,7 @@ exists young || {
 }
 check "young_dir_stays_above_the_floor" "$ok" "$detail"
 
-status="$(run_sweep --cap=0 --min-idle-hours=6 "${BELOW_FLOOR[@]}")"
+status="$(run_sweep --cap=0 --min-idle-hours=6 --free-floor-gb=100 --assume-free-gb=10)"
 log "--- case 5b (below floor) exit=$status"
 log "$(cat "$workdir/out")"
 ok="yes"
@@ -1351,6 +1355,304 @@ if command -v lsof >/dev/null 2>&1; then
 else
   check "lsof_backend_keeps_everything_when_it_cannot_see" no "lsof is not on PATH; run this from the dev shell"
 fi
+
+# ── The m1 cases (#692): the floor, active checkouts, below-floor eviction ─
+# m1's dry run (macOS, 39.4 GiB free of a 100 GiB fixed floor) would have
+# evicted ux-hunt9's target: 15.5 GiB, last written 9h earlier, by a session
+# that was alive but had nothing open in the dir at that instant. Three rules
+# answer it (specs/Cargo-Target-Lifetime.md CTL-AREQ1, CTL-AREQ3, CTL-AREQ10):
+# the default floor follows the volume and the disk guard instead of a fixed
+# 100 GiB; a target whose checkout is in use is held; and below the floor a
+# dir written within --min-idle-hours-below-floor still stays.
+
+# Sizes in GiB without writing GiB: the sweep takes a dir's size from its size
+# cache while the dir's last write is unchanged, so seed the cache.
+fake_size() {
+  local id="$1" gib="$2" lw
+  lw="$(bash -c '. "$1"; ah_target_dir_last_write "$2"' _ "$repo_root/scripts/lib/cargo-target-root.sh" "$root/$id")"
+  mkdir -p "$root/.lru-sweep"
+  printf '%s %s %s %s\n' "$id" "$lw" "$((gib * 1048576))" "$(date +%s)" >>"$root/.lru-sweep/sizes"
+}
+
+# ── m1 case 1: the default floor follows the volume and the disk guard ───
+# min(100 GiB, 5% of the volume), but never under the disk guard's floor
+# (scripts/hooks/cargo_disk_guard.py: 42 GiB on macOS, 15 on Linux, or
+# AH_HOOK_MIN_FREE_DISK_GB) plus 10 GiB. Checked against the guard's own
+# Python, so the two cannot drift apart.
+ok=yes
+detail=""
+for spec in "100 Linux" "1000 Darwin" "994 Darwin" "4000 Linux" "250 Linux 60" "3000 Darwin 150" "500 Linux none" "500 Darwin junk"; do
+  read -r vol_gib system guard_env <<<"$spec"
+  got="$(env ${guard_env:+AH_HOOK_MIN_FREE_DISK_GB="$guard_env"} bash -c '. "$1"; ah_cargo_target_default_floor_gb "$2" "$3"' _ \
+    "$repo_root/scripts/lib/cargo-target-root.sh" "$((vol_gib * 1048576))" "$system" 2>&1)"
+  want="$(env ${guard_env:+AH_HOOK_MIN_FREE_DISK_GB="$guard_env"} python3 -c '
+import math, os, sys
+sys.path.insert(0, sys.argv[1])
+import cargo_disk_guard as g
+system, vol_kib = sys.argv[2], int(sys.argv[3])
+try:
+    guard = g.configured_floor_gib(os.environ, system)
+except g.GuardError:
+    guard = None
+if guard is None:
+    guard = g.default_floor_gib(system)
+print(max(guard + 10, min(100, math.ceil(vol_kib * 5 / 100 / 1048576))))
+' "$repo_root/scripts/hooks" "$system" "$((vol_gib * 1048576))")"
+  if [[ "$got" != "$want" ]]; then
+    ok=no
+    detail+="; ${spec}: got \"$got\", want $want"
+  fi
+done
+check "default_floor_follows_the_volume_and_the_disk_guard" "$ok" "${detail#; }"
+
+# The sweep uses it when neither --free-floor-gb nor AH_CARGO_TARGET_FREE_FLOOR_GB
+# is given, and says so; the environment knob (for a scheduled run) beats the
+# default, and --free-floor-gb beats both.
+new_root
+make_dir floor1
+age_dir floor1 1
+vol_kib="$(df -Pk "$root" | awk 'NR == 2 { print $2 }')"
+want_floor="$(bash -c '. "$1"; ah_cargo_target_default_floor_gb "$2"' _ "$repo_root/scripts/lib/cargo-target-root.sh" "$vol_kib")"
+ok=yes
+detail=""
+status="$(run_sweep --dry-run --cap=1T --assume-free-gb=1000000 --max-idle-days=3)"
+log "--- m1 case 1b (default floor) exit=$status"
+log "$(cat "$workdir/out")"
+grep -q "floor=${want_floor}\.0GiB" "$workdir/out" || {
+  ok=no
+  detail+="; without a floor option the banner does not show the computed ${want_floor} GiB: $(grep '^root=' "$workdir/out")"
+}
+status="$(AH_CARGO_TARGET_FREE_FLOOR_GB=7 run_sweep --dry-run --cap=1T --assume-free-gb=1000000 --max-idle-days=3)"
+log "--- m1 case 1c (env floor) exit=$status"
+log "$(cat "$workdir/out")"
+grep -q 'floor=7\.0GiB' "$workdir/out" || {
+  ok=no
+  detail+="; AH_CARGO_TARGET_FREE_FLOOR_GB=7 is not the floor: $(grep '^root=' "$workdir/out")"
+}
+status="$(AH_CARGO_TARGET_FREE_FLOOR_GB=7 run_sweep --dry-run --free-floor-gb=9 --cap=1T --assume-free-gb=1000000 --max-idle-days=3)"
+grep -q 'floor=9\.0GiB' "$workdir/out" || {
+  ok=no
+  detail+="; --free-floor-gb=9 does not beat the environment: $(grep '^root=' "$workdir/out")"
+}
+status="$(AH_CARGO_TARGET_FREE_FLOOR_GB=lots run_sweep --dry-run --cap=1T --assume-free-gb=1000000)"
+[[ "$status" == 2 ]] || {
+  ok=no
+  detail+="; a non-numeric AH_CARGO_TARGET_FREE_FLOOR_GB exits $status, not 2"
+}
+check "floor_is_configurable_and_defaults_to_the_computed_one" "$ok" "${detail#; }"
+
+# ── m1 case 2: below the floor, oldest first, and only until the floor ───
+# Five 2 GiB dirs, 5 GiB short of the floor: the three oldest go (6 GiB), the
+# rest stay. With 9 GiB short, all but the one written within the hour go:
+# below the floor the idle gate shortens to an hour, it does not switch off.
+new_root
+for spec in o1:40 o2:30 o3:20 mid:3 young:0; do
+  make_dir "${spec%:*}"
+  age_dir "${spec%:*}" "${spec#*:}"
+  fake_size "${spec%:*}" 2
+done
+status="$(run_sweep --cap=1T --min-idle-hours=6 --free-floor-gb=10 --assume-free-gb=5)"
+log "--- m1 case 2a (5 GiB short) exit=$status"
+log "$(cat "$workdir/out")"
+ok=yes
+detail=""
+for id in o1 o2 o3; do
+  ! exists "$id" || {
+    ok=no
+    detail+="; $id survived although the floor needed it"
+  }
+done
+for id in mid young; do
+  exists "$id" || {
+    ok=no
+    detail+="; $id was evicted after the floor was already met"
+  }
+done
+check "below_the_floor_only_the_oldest_needed_go" "$ok" "${detail#; }"
+
+new_root
+for spec in o1:40 o2:30 o3:20 mid:3 young:0; do
+  make_dir "${spec%:*}"
+  age_dir "${spec%:*}" "${spec#*:}"
+  fake_size "${spec%:*}" 2
+done
+status="$(run_sweep --cap=1T --min-idle-hours=6 --free-floor-gb=10 --assume-free-gb=1)"
+log "--- m1 case 2b (9 GiB short) exit=$status"
+log "$(cat "$workdir/out")"
+ok=yes
+detail=""
+exists young || {
+  ok=no
+  detail+="; below the floor, a dir written within the hour was evicted"
+}
+! exists mid || {
+  ok=no
+  detail+="; a dir 3h old survived although the floor still needed it"
+}
+grep -q 'BELOW FLOOR: idle gate 1h' "$workdir/out" || {
+  ok=no
+  detail+="; the banner does not say the gate is 1h below the floor"
+}
+check "below_the_floor_a_dir_written_within_the_hour_stays" "$ok" "${detail#; }"
+
+# ── m1 case 3: a checkout with a live process holds its target dirs ──────
+# ux-hunt9's case: a target last written 9h ago, nothing open in it, but a
+# process whose cwd is in the checkout. Both the plain `<id>` dir and a
+# suffixed `<id>-push` sibling are held below the floor; a 9h-old dir of a
+# checkout nobody is in goes. A process parked in a checkout whose target
+# nobody has written for 200h (past --active-checkout-hours) does not hold it:
+# the age rule still applies. Through both holder backends.
+checkout_live_case() {
+  local backend="$1" name="$2" busy idle parked busy_id idle_id parked_id
+  new_root
+  busy="$workdir/checkouts/busy"
+  idle="$workdir/checkouts/idle"
+  parked="$workdir/checkouts/parked"
+  rm -rf "$workdir/checkouts"
+  mkdir -p "$busy/crates/x" "$idle" "$parked"
+  busy_id="$(printf '%s' "$(cd "$busy" && pwd -P)" | sha256sum | cut -c1-16)"
+  idle_id="$(printf '%s' "$(cd "$idle" && pwd -P)" | sha256sum | cut -c1-16)"
+  parked_id="$(printf '%s' "$(cd "$parked" && pwd -P)" | sha256sum | cut -c1-16)"
+  for id in "$busy_id" "$busy_id-push" "$idle_id"; do
+    make_dir "$id"
+    age_dir "$id" 9
+  done
+  make_dir "$parked_id"
+  age_dir "$parked_id" 200
+  (cd "$parked" && exec sleep 300) &
+  holders+=("$!")
+  (cd "$busy/crates/x" && exec sleep 300) &
+  holders+=("$!")
+  sleep 0.2
+  status="$(AH_CARGO_TARGET_HOLDERS="$backend" run_sweep --cap=0 --max-idle-days=3 "${BELOW_FLOOR[@]}")"
+  log "--- m1 case 3 ($backend) exit=$status"
+  log "$(cat "$workdir/out")"
+  ok=yes
+  detail=""
+  exists "$busy_id" || {
+    ok=no
+    detail+="; evicted the target of a checkout a live process is in"
+  }
+  exists "$busy_id-push" || {
+    ok=no
+    detail+="; evicted a suffixed target of a checkout a live process is in"
+  }
+  ! exists "$idle_id" || {
+    ok=no
+    detail+="; the target of a checkout nobody is in survived"
+  }
+  ! exists "$parked_id" || {
+    ok=no
+    detail+="; a process parked in a checkout held a target nobody wrote for 200h"
+  }
+  grep -q "held: checkout .*busy in use: pid ${holders[-1]} (sleep) cwd" "$workdir/out" || {
+    ok=no
+    detail+="; the keep does not name the checkout and the process"
+  }
+  check "$name" "$ok" "${detail#; }"
+  kill_holders
+}
+checkout_live_case proc "a_live_process_in_the_checkout_holds_its_targets"
+if command -v lsof >/dev/null 2>&1; then
+  checkout_live_case lsof "a_live_process_in_the_checkout_holds_its_targets_via_lsof"
+else
+  check "a_live_process_in_the_checkout_holds_its_targets_via_lsof" no "lsof is not on PATH; run this from the dev shell"
+fi
+
+# Knobs are whole numbers bash reads as such: a leading zero (octal to bash,
+# so 08 is an error that silently turned a rule off) or an overflowing value
+# is refused, not misread.
+ok=yes
+detail=""
+for bad in --active-checkout-hours=08 --min-idle-hours-below-floor=09 --free-floor-gb=99999999999999999999; do
+  status="$(run_sweep --dry-run "$bad" --cap=1T --assume-free-gb=1000000)"
+  [[ "$status" == 2 ]] || {
+    ok=no
+    detail+="; $bad exits $status, not 2"
+  }
+done
+check "a_knob_bash_would_misread_is_refused" "$ok" "${detail#; }"
+
+# The lsof cwd listing must be trusted before a missing cwd counts as
+# "nobody is in the checkout": a failing lsof holds everything.
+fake="$workdir/fake-lsof-cwd"
+rm -rf "$fake"
+mkdir -p "$fake"
+printf '#!/bin/sh\nexit 1\n' >"$fake/lsof"
+chmod +x "$fake/lsof"
+out="$(PATH="$fake:$PATH" AH_CARGO_TARGET_HOLDERS=lsof bash -c '. "$1"; ah_process_cwds' _ "$repo_root/scripts/lib/cargo-target-holders.sh")"
+if [[ "$out" == ALL$'\t'* ]]; then
+  check "a_failed_lsof_cwd_listing_holds_everything" yes ""
+else
+  check "a_failed_lsof_cwd_listing_holds_everything" no "ah_process_cwds printed: $out"
+fi
+
+# ── m1 case 4: a checkout git changed recently holds its target ──────────
+# The dev shell records the checkout in its target dir (`.ah-checkout`). A
+# session between commands has no process in the checkout, but its git index,
+# HEAD or reflog moves; within --active-checkout-hours (72) that holds the
+# target. A worktree's `.git` file is followed to its gitdir. A marker that
+# names a checkout of another id, or a checkout whose git is old, holds
+# nothing.
+new_root
+rm -rf "$workdir/checkouts"
+make_checkout() {
+  local name="$1" git_hours="$2" kind="${3:-dir}" path id gitdir
+  path="$workdir/checkouts/$name"
+  mkdir -p "$path"
+  path="$(cd "$path" && pwd -P)"
+  if [[ "$kind" == worktree ]]; then
+    gitdir="$workdir/checkouts/main.git/worktrees/$name"
+    mkdir -p "$gitdir/logs"
+    printf 'gitdir: %s\n' "$gitdir" >"$path/.git"
+  else
+    gitdir="$path/.git"
+    mkdir -p "$gitdir/logs"
+  fi
+  : >"$gitdir/index"
+  : >"$gitdir/HEAD"
+  : >"$gitdir/logs/HEAD"
+  touch -d "@$(($(date +%s) - 300 * 3600))" "$gitdir/index" "$gitdir/HEAD" "$gitdir/logs/HEAD"
+  [[ "$git_hours" == none ]] || touch -d "@$(($(date +%s) - git_hours * 3600))" "$gitdir/logs/HEAD"
+  id="$(printf '%s' "$path" | sha256sum | cut -c1-16)"
+  make_dir "$id"
+  printf '%s\n' "$path" >"$root/$id/.ah-checkout"
+  age_dir "$id" 200
+  printf '%s\n' "$id"
+}
+recent_id="$(make_checkout recent 2)"
+worktree_id="$(make_checkout wt 5 worktree)"
+old_id="$(make_checkout old 100)"
+# A marker that does not hash to its dir's id is not trusted.
+forged_id="$(make_checkout forged none)"
+printf '%s\n' "$workdir/checkouts/recent" >"$root/$forged_id/.ah-checkout"
+age_dir "$forged_id" 200
+status="$(run_sweep --cap=0 --max-idle-days=3 "${ABOVE_FLOOR[@]}")"
+log "--- m1 case 4 (git activity) exit=$status"
+log "$(cat "$workdir/out")"
+ok=yes
+detail=""
+exists "$recent_id" || {
+  ok=no
+  detail+="; evicted the target of a checkout whose git changed 2h ago"
+}
+exists "$worktree_id" || {
+  ok=no
+  detail+="; evicted the target of a worktree whose gitdir changed 5h ago"
+}
+! exists "$old_id" || {
+  ok=no
+  detail+="; the target of a checkout whose git is 100h old survived"
+}
+! exists "$forged_id" || {
+  ok=no
+  detail+="; a marker naming another checkout kept its dir"
+}
+grep -q "held: checkout .*recent changed 2h ago (git)" "$workdir/out" || {
+  ok=no
+  detail+="; the keep does not name the checkout and its git change"
+}
+check "recent_git_activity_in_the_checkout_holds_its_target" "$ok" "${detail#; }"
 
 # ── Result ────────────────────────────────────────────────────────────────
 if ((failures == 0)); then

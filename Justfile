@@ -9314,11 +9314,12 @@ sweep-cargo-target *args:
 # Keep the shared Cargo target root under its size cap and /home above its
 # free-space floor by evicting whole per-workspace target dirs, least recently
 # built first. Never touches a dir a live process holds (cwd, exe, fd, mmap,
-# argv, CARGO_TARGET_DIR, or a flock on `.cargo-lock`) or this shell's own.
+# argv, CARGO_TARGET_DIR, or a flock on `.cargo-lock`), a dir whose checkout is
+# in use (a process in it, or a git change within 72h), or this shell's own.
 # The dev shell already runs it detached on entry, at most hourly; this recipe
 # runs it in the foreground. Start with `--dry-run`, which writes nothing.
-# Defaults: cap 40% of the volume, floor 100 GiB, 6h minimum idle above the
-# floor. See scripts/sweep-cargo-target-lru.sh --help and
+# Defaults: cap 40% of the volume; floor 5% of the volume up to 100 GiB, at
+# least the disk guard's + 10 GiB; minimum idle 6h above the floor, 1h below. See scripts/sweep-cargo-target-lru.sh --help and
 # docs/contributors/Cargo-Target-Disk-Policy.md § 6.
 [doc('Evict least-recently-built whole target dirs to keep the cargo-target root under its cap (see --help)')]
 sweep-cargo-target-lru *args:

@@ -36,8 +36,14 @@
 #      (`ah_target_dir_last_write`, the same set `target_dir_is_idle` reads),
 #      not the dir's own mtime.
 #   4. Evict oldest-first until the root is within --cap AND the volume has
-#      --free-floor-gb free, then stop. Above the floor, a dir written within
-#      --min-idle-hours is also kept; below it, only "held" protects.
+#      its free-space floor, then stop. A dir written within --min-idle-hours
+#      is also kept; below the floor that shortens to
+#      --min-idle-hours-below-floor (1h), it does not switch off. The floor is
+#      --free-floor-gb, else AH_CARGO_TARGET_FREE_FLOOR_GB, else 5% of the
+#      volume capped at 100 GiB but at least the disk guard's floor + 10 GiB
+#      (ah_cargo_target_default_floor_gb). A fixed 100 GiB floor with no gate
+#      below it would have emptied m1's root (#692: 39.4 GiB free, every
+#      unheld dir past 6h planned, an active session's 9h-old one among them).
 #   5. Age (--max-idle-days=N, CTL-AREQ6): independently of the cap and the
 #      floor, also evict every dir whose last write is N or more days old. The
 #      cap and the floor are relative to the volume, so on a large one a dead
@@ -59,7 +65,21 @@
 #   * CARGO_TARGET_DIR or CARGO_BUILD_TARGET_DIR in its environment names it;
 #   * its argv names a path inside it;
 # or when a `.cargo-lock` in it is flock-held (tested with a non-blocking flock
-# that is released at once), or a mount point lies below it. The detector, and
+# that is released at once), or a mount point lies below it; or when the
+# checkout it belongs to is in use (CTL-AREQ10):
+#   * some live process's cwd is in the checkout and the dir was written
+#     within --active-checkout-hours: each cwd and every dir above it is
+#     hashed with ah_workspace_id and matched to `<id>` and `<id>-*`, so an
+#     agent session that is alive but has nothing open in its target dir holds
+#     it (m1's ux-hunt9, #692). The time limit is what keeps a leaked process
+#     (19-day-old `podman pause` processes parked in a checkout were seen)
+#     from holding a dead dir forever;
+#   * the checkout's git index, HEAD or reflog changed within
+#     --active-checkout-hours (72), the checkout found through the
+#     `.ah-checkout` file the dev shell writes into its target dir
+#     (ah_target_dir_checkout): a session between two commands has no process
+#     there, but it commits, checks out and stages.
+# The detector, and
 # how it treats a process whose /proc it cannot read, is shared with the
 # in-target pruning: scripts/lib/cargo-target-holders.sh.
 #
@@ -111,8 +131,10 @@ self="$script_dir/$(basename "${BASH_SOURCE[0]}")"
 
 cap_spec=""
 cap_percent=40
-free_floor_gb=100
+free_floor_gb=""
 min_idle_hours=6
+min_idle_hours_below_floor=1
+active_checkout_hours=72
 max_idle_days=""
 report_file=""
 min_interval_minutes=""
@@ -154,10 +176,20 @@ Usage: scripts/sweep-cargo-target-lru.sh [options]
                         (binary units; a bare number is GiB). Overrides
                         --cap-percent.
   --cap-percent=N       Cap as a percentage of the root's volume (default 40).
-  --free-floor-gb=N     Keep at least N GiB free on the volume (default 100).
-                        Below it, --min-idle-hours stops applying.
+  --free-floor-gb=N     Keep at least N GiB free on the volume. Default:
+                        AH_CARGO_TARGET_FREE_FLOOR_GB if set, else 5% of the
+                        volume up to 100 GiB, but at least the disk guard's
+                        floor + 10 GiB (52 GiB on macOS, 25 on Linux).
   --min-idle-hours=N    Above the floor, keep dirs written within N hours
                         (default 6).
+  --min-idle-hours-below-floor=N
+                        Below the floor, keep dirs written within N hours
+                        (default 1; 0 lets only held and current dirs stay).
+  --active-checkout-hours=N
+                        Hold a dir whose checkout's git index, HEAD or reflog
+                        changed within N hours, or one written within N
+                        hours whose checkout some live process is in (default
+                        72; 0 turns both checkout rules off).
   --max-idle-days=N     Also evict every dir last written N or more days ago,
                         whatever the cap and the floor (default: off; the
                         dev shell and scripts/prune-cargo-target-root.sh
@@ -197,6 +229,8 @@ for arg in "$@"; do
   --cap-percent=*) cap_percent="${arg#*=}" ;;
   --free-floor-gb=*) free_floor_gb="${arg#*=}" ;;
   --min-idle-hours=*) min_idle_hours="${arg#*=}" ;;
+  --min-idle-hours-below-floor=*) min_idle_hours_below_floor="${arg#*=}" ;;
+  --active-checkout-hours=*) active_checkout_hours="${arg#*=}" ;;
   --max-idle-days=*) max_idle_days="${arg#*=}" ;;
   --report=*) report_file="${arg#*=}" ;;
   --min-interval-minutes=*) min_interval_minutes="${arg#*=}" ;;
@@ -222,14 +256,24 @@ done
 
 require_whole() {
   local name="$1" value="$2"
-  if [[ ! "$value" =~ ^[0-9]+$ ]]; then
-    echo "ERROR: $name must be a whole number; got \"$value\"" >&2
+  # No leading zero (bash would read it as octal) and at most 9 digits (more
+  # would overflow the arithmetic below).
+  if [[ ! "$value" =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
+    echo "ERROR: $name must be a whole number under 10^9; got \"$value\"" >&2
     exit 2
   fi
 }
 require_whole --cap-percent "$cap_percent"
-require_whole --free-floor-gb "$free_floor_gb"
+floor_source="--free-floor-gb"
+if [[ -z "$free_floor_gb" && -n "${AH_CARGO_TARGET_FREE_FLOOR_GB:-}" ]]; then
+  free_floor_gb="$AH_CARGO_TARGET_FREE_FLOOR_GB"
+  floor_source="AH_CARGO_TARGET_FREE_FLOOR_GB"
+  require_whole AH_CARGO_TARGET_FREE_FLOOR_GB "$free_floor_gb"
+fi
+[[ -z "$free_floor_gb" ]] || require_whole --free-floor-gb "$free_floor_gb"
 require_whole --min-idle-hours "$min_idle_hours"
+require_whole --min-idle-hours-below-floor "$min_idle_hours_below_floor"
+require_whole --active-checkout-hours "$active_checkout_hours"
 [[ -z "$min_interval_minutes" ]] || require_whole --min-interval-minutes "$min_interval_minutes"
 if [[ -n "$max_idle_days" ]]; then
   require_whole --max-idle-days "$max_idle_days"
@@ -353,6 +397,10 @@ read -r vol_total_kib vol_used_kib vol_free_kib <<<"$(df -Pk "$target_root" | aw
 if [[ -n "$assume_free_gb" ]]; then
   vol_free_kib=$((assume_free_gb * 1024 * 1024))
 fi
+if [[ -z "$free_floor_gb" ]]; then
+  free_floor_gb="$(ah_cargo_target_default_floor_gb "$vol_total_kib")"
+  floor_source="default: 5% of the volume up to 100 GiB, at least the disk guard's + 10"
+fi
 floor_kib=$((free_floor_gb * 1024 * 1024))
 below_floor=0
 ((vol_free_kib < floor_kib)) && below_floor=1
@@ -373,7 +421,8 @@ if ((below_floor)) && [[ -f "$floor_state" ]]; then
     floor_futile="the last below-floor eviction removed ${fe_kib} KiB at $(date -d "@$fe_at" '+%F %T') but free space rose only $(((vol_free_kib - fe_free_kib) / 1024)) MiB since"
   fi
 fi
-# Below the floor and evictions do free space: drop the idle gate and hurry.
+# Below the floor and evictions do free space: shorten the idle gate to
+# --min-idle-hours-below-floor and hurry.
 floor_mode=0
 ((below_floor)) && [[ -z "$floor_futile" ]] && floor_mode=1
 
@@ -453,7 +502,7 @@ for d in "$target_root"/.evicting-*; do
   [[ -d "$d" && ! -L "$d" ]] && leftovers+=("${d##*/}")
 done
 
-echo "root=$target_root free=$(gib "$vol_free_kib") floor=$(gib "$floor_kib") cap=$(gib "$cap_kib")${max_idle_days:+ max idle ${max_idle_days}d}, holders via $(ah_holder_backend)$( ((floor_mode)) && echo ' BELOW FLOOR: idle gate off')"
+echo "root=$target_root free=$(gib "$vol_free_kib") floor=$(gib "$floor_kib") ($floor_source) cap=$(gib "$cap_kib")${max_idle_days:+ max idle ${max_idle_days}d}, holders via $(ah_holder_backend)$( ((floor_mode)) && echo " BELOW FLOOR: idle gate ${min_idle_hours_below_floor}h")"
 if [[ -n "$floor_futile" ]]; then
   echo "BELOW FLOOR, but evicting is not freeing space: $floor_futile."
   echo "  (ZFS snapshots holding the deleted data?) Enforcing the cap and the idle gate only; the floor is retried after $((FLOOR_RETRY_SECONDS / 60)) min."
@@ -518,7 +567,7 @@ echo "root holds $(gib "$total_kib") in ${#ids[@]} dir(s) ($measured measured, $
 # ── Who holds what ────────────────────────────────────────────────────────
 declare -A held_by=()
 hold_all=""
-probes="${AH_CARGO_TARGET_LRU_PROBES:-proc,flock,mount}"
+probes="${AH_CARGO_TARGET_LRU_PROBES:-proc,flock,mount,checkout}"
 
 # Record that PID holds the dir that PATH lies in, if PATH is inside the root.
 note_path() {
@@ -584,12 +633,74 @@ scan_flocks() {
   return 0
 }
 
+# A checkout in use (CTL-AREQ10). The dirs are grouped by the workspace id
+# they are named after (`<id>`, `<id>-*`); each process cwd and every dir above
+# it is hashed once per run (ws_id_of) and looked up there. Only dirs written
+# within --active-checkout-hours take part: a process merely parked in a
+# checkout nobody builds does not hold its dir past the age rule.
+declare -A ws_id_of=() dirs_of_wid=() checkout_git_hold=()
+for id in "${!is_dir[@]}"; do
+  [[ "$id" =~ ^([0-9a-f]{16})(-.*)?$ ]] || continue
+  ((now - ${last_write[$id]:-0} < active_checkout_hours * 3600)) || continue
+  dirs_of_wid[${BASH_REMATCH[1]}]+="$id"$'\n'
+done
+scan_checkout_processes() {
+  local pid cwd path wid id
+  ((${#dirs_of_wid[@]})) || return 0
+  while IFS=$'\t' read -r pid cwd; do
+    [[ -n "$pid" ]] || continue
+    if [[ "$pid" == ALL ]]; then
+      hold_all="$cwd"
+      continue
+    fi
+    path="$cwd"
+    while [[ "$path" == /?* ]]; do
+      wid="${ws_id_of[$path]:-}"
+      if [[ -z "$wid" ]]; then
+        wid="$(ah_workspace_id "$path")"
+        # No hasher: nothing can be matched, so nothing is held this way.
+        [[ -n "$wid" ]] || return 0
+        ws_id_of[$path]="$wid"
+      fi
+      # The caller's own tree is excluded only on a match: with lsof each
+      # check costs a ps per ancestor, and most cwds match nothing.
+      if [[ -n "${dirs_of_wid[$wid]:-}" ]] && ! ah_holder_is_ours "$pid"; then
+        while IFS= read -r id; do
+          [[ -n "$id" && -z "${held_by[$id]:-}" ]] || continue
+          held_by[$id]="checkout $path in use: pid $pid ($(ah_holder_comm "$pid")) cwd"
+        done <<<"${dirs_of_wid[$wid]}"
+      fi
+      path="${path%/*}"
+    done
+  done <<<"$(ah_process_cwds)"
+  return 0
+}
+# Git activity is read once per run: it moves in hours, not seconds.
+if ((active_checkout_hours > 0)); then
+  for id in "${!is_dir[@]}"; do
+    checkout="$(ah_target_dir_checkout "$target_root/$id")" || continue
+    changed="$(ah_checkout_git_changed "$checkout")"
+    if ((changed > 0 && now - changed < active_checkout_hours * 3600)); then
+      checkout_git_hold[$id]="checkout $checkout changed $(((now - changed) / 3600))h ago (git)"
+    fi
+  done
+fi
+scan_checkouts() {
+  local id
+  scan_checkout_processes
+  for id in "${!checkout_git_hold[@]}"; do
+    [[ -n "${held_by[$id]:-}" ]] || held_by[$id]="${checkout_git_hold[$id]}"
+  done
+  return 0
+}
+
 scan_holders() {
   held_by=()
   hold_all=""
   [[ ",$probes," == *,proc,* ]] && scan_processes
   [[ ",$probes," == *,flock,* ]] && scan_flocks
   [[ ",$probes," == *,mount,* ]] && scan_mounts
+  [[ ",$probes," == *,checkout,* ]] && scan_checkouts
   return 0
 }
 
@@ -623,7 +734,10 @@ done
 # ── Plan ──────────────────────────────────────────────────────────────────
 need_cap_kib=$((total_kib > cap_kib ? total_kib - cap_kib : 0))
 need_floor_kib=$((floor_mode ? floor_kib - vol_free_kib : 0))
-min_idle_seconds=$((min_idle_hours * 3600))
+# The idle gate: --min-idle-hours, shortened below the floor.
+gate_hours="$min_idle_hours"
+((floor_mode)) && gate_hours="$min_idle_hours_below_floor"
+min_idle_seconds=$((gate_hours * 3600))
 max_idle_seconds=$((${max_idle_days:-0} * 86400))
 
 planned=()
@@ -653,8 +767,8 @@ while read -r lw id; do
   elif ((planned_kib >= need_cap_kib && planned_kib >= need_floor_kib)); then
     report+=("keep   $line  -- cap and floor already met")
     kept_unneeded=$((kept_unneeded + 1))
-  elif ((!floor_mode)) && ((now - lw < min_idle_seconds)); then
-    report+=("keep   $line  -- written within ${min_idle_hours}h")
+  elif ((now - lw < min_idle_seconds)); then
+    report+=("keep   $line  -- written within ${gate_hours}h")
     kept_recent=$((kept_recent + 1))
   else
     planned+=("$id")
@@ -745,5 +859,5 @@ fi
 
 verb="evicted"
 ((dry_run)) && verb="would evict"
-echo "sweep-cargo-target-lru: $verb $evicted dir(s), $(gib "$evicted_kib")${max_idle_days:+ ($planned_stale idle ${max_idle_days}d or more)}; kept $((${#ids[@]} - evicted)) (held $((kept_held + late_held)), current $kept_current, written within ${min_idle_hours}h $kept_recent, not needed $kept_unneeded)"
+echo "sweep-cargo-target-lru: $verb $evicted dir(s), $(gib "$evicted_kib")${max_idle_days:+ ($planned_stale idle ${max_idle_days}d or more)}; kept $((${#ids[@]} - evicted)) (held $((kept_held + late_held)), current $kept_current, written within ${gate_hours}h $kept_recent, not needed $kept_unneeded)"
 ((blind == 0)) || exit "$AH_EXIT_HOLDERS_UNKNOWN"

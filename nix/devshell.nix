@@ -833,6 +833,19 @@
         export CARGO_TARGET_DIR="''${CARGO_TARGET_DIR:-''${XDG_CACHE_HOME:-$HOME/.cache}/ah/cargo-target/$_ah_ws_id}"
         export CARGO_HOME="''${CARGO_HOME:-''${XDG_CACHE_HOME:-$HOME/.cache}/ah/cargo-home}"
         mkdir -p "$CARGO_TARGET_DIR" "$CARGO_HOME"
+        # Record which checkout this target dir belongs to, so the LRU sweep
+        # can hold it while the checkout's git is in use (CTL-AREQ10): an
+        # agent session between two commands has no process in its target
+        # dir. Only for a dir named after this checkout's id (`<id>`,
+        # `<id>-*`; the sweep checks the hash), and written only when it
+        # changes, since a new file counts as a write to the dir.
+        case "$(basename "$CARGO_TARGET_DIR")" in
+        "$_ah_ws_id" | "$_ah_ws_id"-*)
+          if [[ "$(cat "$CARGO_TARGET_DIR/.ah-checkout" 2>/dev/null)" != "$_ah_repo_root" ]]; then
+            { printf '%s\n' "$_ah_repo_root" >"$CARGO_TARGET_DIR/.ah-checkout"; } 2>/dev/null || true
+          fi
+          ;;
+        esac
 
         # Bound the shared cargo-target root: evict whole target dirs, least
         # recently built first, until the root is under its cap and /home has
