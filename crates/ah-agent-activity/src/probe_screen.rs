@@ -206,6 +206,67 @@ pub fn run_screen_checks(session: &LabSession) -> io::Result<ScreenObservation> 
     Ok(observed)
 }
 
+/// How far the sub-agent check's turn got ([`run_sub_agent_turn`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubAgentTurn {
+    /// The agent never drew its idle prompt: nothing was typed.
+    NeverIdle,
+    /// The prompt was typed and the screen never showed the reply at the idle
+    /// prompt: the turn that launches the sub-agent did not end in time.
+    NoReply,
+    /// The turn ended and the caller's `done` never held in time: no task
+    /// notified.
+    NoNotification,
+    /// The turn ended and `done` held.
+    Ran,
+}
+
+/// Runs one turn for the sub-agent check (Live-Upgrades.md § Versions no
+/// declaration covers, "The sub-agent check"): starts the agent, types
+/// `prompt` at its idle prompt, waits for the screen to show `reply` at the
+/// idle prompt (the turn that launched the sub-agent ended) and then for
+/// `done` (what the caller reads the sub-agent's end from), and quits the
+/// agent, so it writes nothing more while the caller reads its transcripts.
+/// An `Err` is a host that could not run the terminal.
+pub fn run_sub_agent_turn(
+    session: &LabSession,
+    prompt: &str,
+    reply: &str,
+    mut done: impl FnMut() -> io::Result<bool>,
+) -> io::Result<SubAgentTurn> {
+    let terminal = PrivateTmux::start(&session.cwd, &session.env, &session.launch)?;
+    if !wait_for_screen(&terminal, session, |screen| is_idle(session, screen))? {
+        return Ok(SubAgentTurn::NeverIdle);
+    }
+    terminal.send_text(prompt)?;
+    std::thread::sleep(ENTER_DELAY);
+    terminal.send_key("Enter")?;
+    let reached = if !wait_for_screen(&terminal, session, |screen| {
+        screen.contains(reply) && is_idle(session, screen)
+    })? {
+        SubAgentTurn::NoReply
+    } else if !wait_until(session.ready_timeout, &mut done)? {
+        SubAgentTurn::NoNotification
+    } else {
+        SubAgentTurn::Ran
+    };
+    // Whether the agent quits cleanly is the screen checks' business: a quit
+    // that fails here changes nothing in what the turn showed, and the
+    // terminal (and so the agent) ends when it is dropped.
+    if let QuitSteps::Text(text) = &session.quit {
+        let quit = terminal.send_text(text).and_then(|()| {
+            std::thread::sleep(ENTER_DELAY);
+            terminal.send_key("Enter")
+        });
+        if quit.is_ok() {
+            let _ = wait_until(session.ready_timeout, || {
+                Ok(terminal.exit_status()?.is_some())
+            });
+        }
+    }
+    Ok(reached)
+}
+
 /// Types the second prompt into the resumed agent and waits for the mock to log
 /// one request that holds both prompts. An agent that drew the earlier turn
 /// but starts a new conversation sends the second prompt alone.

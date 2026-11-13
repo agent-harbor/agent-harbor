@@ -266,12 +266,31 @@ fn test_session_supervision_registry_covers_agent_software() {
             _ => None,
         };
         if let Ok(entry) = registry.classification(*software, Backend::NativeCli) {
-            if entry.ahr_import != expected {
+            let mode = entry.ahr_import.as_ref().map(|import| import.mode);
+            if mode != expected {
                 fail(format!(
-                    "{software}: ahr_import {:?}, §7.3 says {expected:?}",
-                    entry.ahr_import
+                    "{software}: ahr_import {mode:?}, §7.3 says {expected:?}"
                 ));
             }
+            // No source states a target's context window: a declared one
+            // would be a guess, which the registry never records.
+            if let Some(import) = &entry.ahr_import {
+                if import.context_limit_tokens.value().is_some() {
+                    fail(format!(
+                        "{software}: a context limit is declared without a source"
+                    ));
+                }
+            }
+        }
+    }
+    // Only native CLI entries import an AHR: the other backends resume
+    // through a protocol or a provider, where no writer places history.
+    for entry in registry.entries() {
+        if entry.key.backend != Backend::NativeCli && entry.ahr_import.is_some() {
+            fail(format!(
+                "{}: a non-native entry declares an AHR import",
+                entry.key
+            ));
         }
     }
 
@@ -526,7 +545,8 @@ fn check_live_upgrade(entry: &RecoveryCapability, fail: &mut impl FnMut(String))
     let mut prefix = recipe.program.clone();
     for part in &recipe.argv {
         match part {
-            ah_recovery_capability::ArgPart::Lit { value } => {
+            ah_recovery_capability::ArgPart::Lit { value }
+            | ah_recovery_capability::ArgPart::LauncherMode { value } => {
                 prefix.push(' ');
                 prefix.push_str(value);
             }

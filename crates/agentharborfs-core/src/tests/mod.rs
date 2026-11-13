@@ -499,6 +499,14 @@ use std::path::Path;
 
 /// Create a test core with overlay enabled
 fn test_core_with_overlay(temp_dir: &tempfile::TempDir) -> FsCore {
+    test_core_with_overlay_security(temp_dir, false)
+}
+
+/// Like [`test_core_with_overlay`] but lets a test turn on POSIX permission
+/// enforcement, matching `ah-fs-snapshots-daemon::build_fs_config` for a real
+/// branch mount (where `enforce_posix_permissions` is true) — the config under
+/// which the branch-explicit permission-check branch-mismatch bug manifests.
+fn test_core_with_overlay_security(temp_dir: &tempfile::TempDir, enforce_posix: bool) -> FsCore {
     let config = FsConfig {
         case_sensitivity: CaseSensitivity::Sensitive,
         memory: MemoryPolicy {
@@ -523,7 +531,10 @@ fn test_core_with_overlay(temp_dir: &tempfile::TempDir) -> FsCore {
         enable_xattrs: true,
         enable_ads: false,
         track_events: false,
-        security: crate::config::SecurityPolicy::default(),
+        security: crate::config::SecurityPolicy {
+            enforce_posix_permissions: enforce_posix,
+            ..crate::config::SecurityPolicy::default()
+        },
         backstore: BackstoreMode::HostFs {
             root: temp_dir.path().join("backstore"),
             prefer_native_snapshots: false,

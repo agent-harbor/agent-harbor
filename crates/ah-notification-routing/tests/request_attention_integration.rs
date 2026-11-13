@@ -218,3 +218,265 @@ fn public_api_re_exports_compile() {
     _assert_send::<NewNotification>();
     _assert_send::<RouterError>();
 }
+
+// ---------------------------------------------------------------------------
+// `request_human_attention_via_store`: a host sharing the store with the
+// process that serves `/respond` (AQ6, `ah browser` handoffs).
+// ---------------------------------------------------------------------------
+
+/// A second, independent handle on the same database file — what the daemon
+/// serving `/respond` holds while `ah browser` holds the first.
+async fn second_handle(tmp: &TempDir) -> Arc<NotificationStore> {
+    let url = format!("sqlite:{}", tmp.path().join("nr.sqlite").display());
+    Arc::new(NotificationStore::open_at_url(&url).await.expect("second handle"))
+}
+
+#[derive(Default)]
+struct CountingTtl {
+    pauses: std::sync::atomic::AtomicUsize,
+    resumes: std::sync::atomic::AtomicUsize,
+}
+
+impl ah_notification_routing::SessionTtlGuard for CountingTtl {
+    fn pause_idle_reaper(&self) {
+        self.pauses.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn resume_idle_reaper(&self) {
+        self.resumes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn handoff_opts(expires_in_secs: Option<u32>) -> RequestHumanAttentionOpts {
+    RequestHumanAttentionOpts {
+        kind: AttentionKind::Captcha,
+        title: "Solve the challenge".to_string(),
+        expect_response: false,
+        expires_in_secs,
+        ..sample_opts()
+    }
+}
+
+#[tokio::test]
+async fn via_store_resolves_with_a_response_recorded_by_another_handle() {
+    let (router, _store, tmp) = fresh_router_with_webui_inbox().await;
+    let daemon = second_handle(&tmp).await;
+    let ttl = CountingTtl::default();
+    let recipient = NotificationRecipient::User("user-1".to_string());
+    let (id_tx, id_rx) = tokio::sync::oneshot::channel();
+
+    let responder = {
+        let daemon = daemon.clone();
+        tokio::spawn(async move {
+            let id: uuid::Uuid = id_rx.await.expect("published id");
+            ah_notification_routing::record_response(
+                &daemon,
+                &SinkRegistry::new(),
+                "tenant-A",
+                id,
+                ah_notification_routing::ResponsePayload::Selection {
+                    choice_id: "done".to_string(),
+                },
+                None,
+            )
+            .await
+            .expect("record response")
+            .expect("open notification");
+            id
+        })
+    };
+
+    let resolved = ah_notification_routing::request_human_attention_via_store(
+        &router,
+        recipient,
+        handoff_opts(Some(30)),
+        Some(&ttl),
+        std::time::Duration::from_millis(20),
+        move |notification| {
+            let _ = id_tx.send(notification.id);
+        },
+    )
+    .await
+    .expect("resolved");
+    let id = responder.await.expect("responder");
+    assert_eq!(resolved.notification.id, id);
+    assert_eq!(
+        resolved.response,
+        ah_notification_routing::ResponsePayload::Selection {
+            choice_id: "done".to_string()
+        }
+    );
+    // Published as response-required even though the script wants no payload.
+    assert!(resolved.notification.expect_response);
+    assert_eq!(
+        resolved.notification.payload.extras["visual_handoff_url"],
+        "https://host.example/screencast/integ"
+    );
+    assert_eq!(ttl.pauses.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(ttl.resumes.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn via_store_times_out_and_expires_the_row() {
+    let (router, store, _tmp) = fresh_router_with_webui_inbox().await;
+    let ttl = CountingTtl::default();
+    let (id_tx, id_rx) = std::sync::mpsc::channel();
+    let started = std::time::Instant::now();
+    let err = ah_notification_routing::request_human_attention_via_store(
+        &router,
+        NotificationRecipient::User("user-1".to_string()),
+        handoff_opts(Some(1)),
+        Some(&ttl),
+        std::time::Duration::from_millis(20),
+        move |notification| {
+            let _ = id_tx.send(notification.id);
+        },
+    )
+    .await
+    .expect_err("no response");
+    assert!(matches!(err, RouterError::Timeout(_)), "got {err:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    let id = id_rx.recv().expect("published");
+    let row = store.get_notification("tenant-A", id).await.unwrap().unwrap();
+    assert_eq!(row.state, NotificationState::Expired);
+    assert_eq!(ttl.resumes.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn via_store_reports_a_retracted_request_as_cancelled() {
+    let (router, _store, tmp) = fresh_router_with_webui_inbox().await;
+    let daemon = second_handle(&tmp).await;
+    let (id_tx, id_rx) = tokio::sync::oneshot::channel();
+    let retractor = tokio::spawn(async move {
+        let id: uuid::Uuid = id_rx.await.expect("published id");
+        assert!(daemon.retract_if_open("tenant-A", id).await.expect("retract"));
+        // A second retraction, or a late expiry, leaves the row alone.
+        assert!(!daemon.retract_if_open("tenant-A", id).await.expect("retract"));
+        assert!(!daemon.expire_if_open("tenant-A", id).await.expect("expire"));
+    });
+    let err = ah_notification_routing::request_human_attention_via_store(
+        &router,
+        NotificationRecipient::User("user-1".to_string()),
+        handoff_opts(Some(30)),
+        None,
+        std::time::Duration::from_millis(20),
+        move |notification| {
+            let _ = id_tx.send(notification.id);
+        },
+    )
+    .await
+    .expect_err("retracted");
+    retractor.await.expect("retractor");
+    assert!(
+        matches!(&err, RouterError::Cancelled(reason) if reason == "retracted"),
+        "got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn set_payload_extra_annotates_a_completed_notification() {
+    let (router, store, _tmp) = fresh_router_with_webui_inbox().await;
+    let recipient = NotificationRecipient::User("user-1".to_string());
+    request_human_attention(
+        &router,
+        recipient.clone(),
+        "tenant-A".to_string(),
+        sample_opts(),
+        None,
+    )
+    .await
+    .expect("publish");
+    let rows = store
+        .list_notifications("tenant-A", &recipient, &ListNotificationsFilters::default())
+        .await
+        .unwrap();
+    let id = rows[0].id;
+    assert_eq!(rows[0].state, NotificationState::Completed);
+    store
+        .set_payload_extra(
+            "tenant-A",
+            id,
+            "handoff",
+            serde_json::json!({ "completed": true }),
+        )
+        .await
+        .expect("annotate");
+    store
+        .set_payload_extra("tenant-A", id, "other", serde_json::json!(1))
+        .await
+        .expect("annotate");
+    let row = store.get_notification("tenant-A", id).await.unwrap().unwrap();
+    assert_eq!(row.payload.extras["handoff"]["completed"], true);
+    assert_eq!(row.payload.extras["other"], 1);
+    // The keys the bridge wrote are kept.
+    assert_eq!(row.payload.extras["attention_kind"], "two_factor");
+    assert_eq!(row.payload.title, "Enter the 2FA code");
+    let missing = store
+        .set_payload_extra("tenant-A", uuid::Uuid::now_v7(), "k", serde_json::json!(1))
+        .await;
+    assert!(missing.is_err(), "an unknown notification is an error");
+}
+
+/// A requester that stops waiting withdraws its request with
+/// `retract_open_notification`: the parent is `Retracted`, the inbox
+/// delivery is superseded, and an answer that arrives afterwards (the person
+/// answering a request whose run already ended) is refused — the REST
+/// handler's 409 — instead of turning the withdrawn request `Completed`.
+#[tokio::test]
+async fn a_withdrawn_request_refuses_a_late_answer() {
+    let (router, store, tmp) = fresh_router_with_webui_inbox().await;
+    let daemon = second_handle(&tmp).await;
+    let (id_tx, id_rx) = tokio::sync::oneshot::channel();
+    let waiter = ah_notification_routing::request_human_attention_via_store(
+        &router,
+        NotificationRecipient::User("user-1".to_string()),
+        handoff_opts(Some(60)),
+        None,
+        std::time::Duration::from_millis(20),
+        move |notification| {
+            let _ = id_tx.send(notification.id);
+        },
+    );
+    let withdraw = async {
+        let id: uuid::Uuid = id_rx.await.expect("published id");
+        let registry = SinkRegistry::new();
+        registry.register(Arc::new(WebUiInboxSink::new(store.clone())));
+        assert!(
+            ah_notification_routing::retract_open_notification(&store, &registry, "tenant-A", id)
+                .await
+                .expect("withdraw")
+        );
+        // Withdrawing twice is a no-op.
+        assert!(
+            !ah_notification_routing::retract_open_notification(&store, &registry, "tenant-A", id)
+                .await
+                .expect("withdraw again")
+        );
+        id
+    };
+    let (waited, id) = tokio::join!(waiter, withdraw);
+    assert!(
+        matches!(&waited, Err(RouterError::Cancelled(reason)) if reason == "retracted"),
+        "got {waited:?}"
+    );
+    let deliveries = store.list_deliveries(id).await.expect("deliveries");
+    assert!(!deliveries.is_empty());
+    assert!(
+        deliveries
+            .iter()
+            .all(|d| d.state == ah_notification_routing::DeliveryState::Superseded),
+        "{deliveries:?}"
+    );
+    let late = ah_notification_routing::record_response(
+        &daemon,
+        &SinkRegistry::new(),
+        "tenant-A",
+        id,
+        ah_notification_routing::ResponsePayload::Acknowledge,
+        None,
+    )
+    .await
+    .expect("record_response");
+    assert!(late.is_none(), "a late answer must be refused");
+    let row = daemon.get_notification("tenant-A", id).await.unwrap().unwrap();
+    assert_eq!(row.state, NotificationState::Retracted);
+}

@@ -41,15 +41,21 @@ fn ptrace_scope() -> i32 {
 
 /// Locate a grok launcher: `AH_GROK_BIN`, then `PATH`.
 fn find_grok() -> Option<PathBuf> {
+    use ah_process_output::ReliableOutput;
     std::env::var("AH_GROK_BIN")
         .ok()
         .map(PathBuf::from)
         .filter(|p| p.exists())
         .or_else(|| {
-            Command::new("sh").arg("-c").arg("command -v grok").output().ok().and_then(|o| {
-                let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                (!s.is_empty() && Path::new(&s).exists()).then(|| PathBuf::from(s))
-            })
+            Command::new("sh")
+                .arg("-c")
+                .arg("command -v grok")
+                .reliable_output()
+                .ok()
+                .and_then(|o| {
+                    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    (!s.is_empty() && Path::new(&s).exists()).then(|| PathBuf::from(s))
+                })
         })
 }
 

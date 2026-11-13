@@ -6,6 +6,7 @@
 //! Windows Terminal is Microsoft's modern terminal emulator that supports
 //! tabs and panes through command-line arguments.
 
+use ah_process_output::ReliableOutput;
 use std::process::Command;
 use tracing::{debug, error, info, instrument, warn};
 
@@ -50,7 +51,7 @@ impl WindowsTerminalMultiplexer {
     #[instrument(skip(args))]
     fn run_wt_command(&self, args: &[&str]) -> Result<String, MuxError> {
         debug!("Running wt command with args: {:?}", args);
-        let output = Command::new("wt").args(args).output().map_err(|e| {
+        let output = Command::new("wt").args(args).reliable_output().map_err(|e| {
             error!("Failed to execute wt: {}", e);
             MuxError::Other(format!("Failed to execute wt: {}", e))
         })?;
@@ -269,6 +270,7 @@ impl Multiplexer for WindowsTerminalMultiplexer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
     /// Verifies that version() returns a valid version string when Windows Terminal is available.
     #[test]
     #[serial_test::parallel(env)]
@@ -280,7 +282,7 @@ mod tests {
             let version = mux.version();
 
             // If wt command succeeds, we should get a version
-            if std::process::Command::new("wt").arg("--version").output().is_ok() {
+            if std::process::Command::new("wt").arg("--version").reliable_output().is_ok() {
                 if let Some(v) = version {
                     assert!(!v.is_empty(), "version string should not be empty");
                 }

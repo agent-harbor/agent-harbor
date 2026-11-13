@@ -35,6 +35,7 @@
 //! with a fixture home under the work directory. Nothing touches the
 //! operator's display, session bus or home.
 
+use ah_process_output::ReliableOutput;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -495,7 +496,7 @@ pub fn hardware_video_available(settings: &VideoSettings) -> Result<(), String> 
             "-",
         ])
         .stdin(Stdio::null())
-        .output()
+        .reliable_output()
         .map_err(|e| format!("ffmpeg could not run: {e}"))?;
     if output.status.success() {
         Ok(())

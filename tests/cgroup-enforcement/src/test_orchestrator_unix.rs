@@ -8,6 +8,7 @@
 //! declared here rather than left implicit. The Linux-only *runtime* refusal
 //! in [`run`] is unchanged.
 
+use ah_process_output::ReliableOutput;
 use cgroup_enforcement_tests::{
     OwnedProcessGroup, SAFETY_CEILING_EXIT_CODE, TerminationPolicy, TestLog,
     isolate_irrelevant_instrumentation, parse_unified_cgroup_path, process_cgroup_path,
@@ -1013,7 +1014,7 @@ fn active_ah_scopes() -> Result<BTreeSet<String>, String> {
             "--no-legend",
             "ah-sandbox-*.scope",
         ])
-        .output()
+        .reliable_output()
         .map_err(|error| format!("failed to query transient scopes: {error}"))?;
     if !output.status.success() {
         return Err(format!(

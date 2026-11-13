@@ -68,8 +68,10 @@ import { createIsolatedProfileCopy } from '../profile-copy.js';
 import {
   ManagedProfileNotAuthenticated,
   copyManagedSessionStore,
+  refuseRestrictedProfileForRealChromium,
   resolveManagedProfile,
 } from './managed-profile.js';
+import { profileRootOfManagedChromiumDir } from '../site-modes.js';
 import { voiceLoginCheckFor } from './provider-login.js';
 import { probeProviderPage } from './provider-probe.js';
 import { type TestPagePlayMode, startVoiceTestPage } from './local-test-page/server.js';
@@ -219,7 +221,20 @@ export async function main(argv: string[]): Promise<number> {
       process.stderr.write(`browser-voice-turn: ${(err as Error).message}\n`);
       return err instanceof ManagedProfileNotAuthenticated ? 3 : 2;
     }
-  } else if (profileDir && args.copyProfile) {
+  } else if (profileDir) {
+    // A `--profile-dir` inside an Agent Browser Profile is bound by its
+    // site modes like a `--browser-profile` (managed-profile.ts).
+    const profileRoot = profileRootOfManagedChromiumDir(profileDir);
+    if (profileRoot !== null) {
+      try {
+        refuseRestrictedProfileForRealChromium(profileRoot);
+      } catch (err) {
+        process.stderr.write(`browser-voice-turn: ${(err as Error).message}\n`);
+        return 2;
+      }
+    }
+  }
+  if (!args.browserProfile && profileDir && args.copyProfile) {
     profileCopy = createIsolatedProfileCopy(profileDir, 'ah-voice-profile-');
   }
   const loginCheck = args.service === 'local-test' ? undefined : voiceLoginCheckFor(args.service);

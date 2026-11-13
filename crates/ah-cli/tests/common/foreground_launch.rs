@@ -11,6 +11,7 @@
 
 #![allow(dead_code)]
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -244,7 +245,7 @@ pub fn init_git_repo(path: &Path) {
         let out = Command::new("git")
             .args(args)
             .current_dir(path)
-            .output()
+            .reliable_output()
             .unwrap_or_else(|error| panic!("git {args:?} in {}: {error}", path.display()));
         assert!(
             out.status.success(),
@@ -263,7 +264,7 @@ pub fn init_git_repo(path: &Path) {
 
 /// Run one `tmux` command on the private server and return its stdout.
 pub fn tmux_out(tmux: &PrivateTmux, args: &[&str]) -> String {
-    let out = tmux.command().args(args).output().expect("run tmux");
+    let out = tmux.command().args(args).reliable_output().expect("run tmux");
     assert!(
         out.status.success(),
         "tmux {args:?}: {}",

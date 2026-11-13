@@ -1,0 +1,101 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Daily check of the public release channels (PKG-AREQ3, specs/Packaging.md,
+# "Release gate and daily check"). Probes every channel for the latest release
+# tag and keeps ONE issue open while any of them is not current (the issue is
+# opened, updated when what lags changes, and closed when all are current).
+# This is what catches a channel that lags between releases, when the release
+# gate (public-channels-gate.yml) is not running.
+#
+# The issue logic is scripts/sync-public-channels-issue.sh; the probe loop is
+# scripts/wait-for-public-channels.sh, the engine the release gate uses.
+
+name: Public Channels Daily
+
+on:
+  schedule:
+    # 06:17 UTC every day (off the hour, when scheduled runs queue the most).
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to check (default: the latest vX.Y.Z tag)'
+        type: string
+        default: ''
+
+# One run at a time; a later run waits instead of cancelling an issue update.
+concurrency:
+  group: public-channels-daily
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Probe the channels and sync the issue
+    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # Keep the checkout credential (the default): `git ls-remote` below
+          # needs it to read this internal repository's tags. The tags are NOT
+          # taken from the checkout, because `fetch-tags: true` does not fetch
+          # them for a run on a branch (observed on run 43507406332, a fresh
+          # runner with no tag: the first run only worked because a reused
+          # workspace still held the tags).
+          fetch-depth: 1
+
+      - name: Resolve the tag and probe the channels
+        id: probe
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          # Three looks one minute apart absorb an index that is mid-publish
+          # without turning a normal release into a daily issue.
+          GATE_ATTEMPTS: '3'
+          GATE_INTERVAL: '60'
+        run: |
+          set -uo pipefail
+          tag="${INPUT_TAG}"
+          if [[ -z "${tag}" ]]; then
+            # The remote's tags, not the checkout's (see the checkout step).
+            remote_tags="$(git ls-remote --tags --refs origin 'refs/tags/v*')" || {
+              echo "::error::cannot list the release tags of the repository"
+              exit 2
+            }
+            tag="$(printf '%s\n' "${remote_tags}" | sed -n 's|^.*\trefs/tags/||p' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
+          fi
+          if [[ ! "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::cannot determine the latest release tag (got '${tag}')"
+            exit 2
+          fi
+          report="${RUNNER_TEMP}/public-channels-report.txt"
+          rc=0
+          if command -v zstd >/dev/null 2>&1; then
+            GATE_REPORT_FILE="${report}" ./scripts/wait-for-public-channels.sh "${tag}" || rc=$?
+          else
+            GATE_REPORT_FILE="${report}" nix develop --accept-flake-config -c ./scripts/wait-for-public-channels.sh "${tag}" || rc=$?
+          fi
+          {
+            echo "tag=${tag}"
+            echo "report=${report}"
+            echo "probe_exit=${rc}"
+          } >>"${GITHUB_OUTPUT}"
+          # The step succeeds either way: a lagging channel is reported through
+          # the issue; only the issue step decides whether the run fails.
+
+      - name: Open, update or close the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.probe.outputs.tag }}
+          REPORT: ${{ steps.probe.outputs.report }}
+          PROBE_EXIT: ${{ steps.probe.outputs.probe_exit }}
+        run: |
+          ./scripts/sync-public-channels-issue.sh \
+            --repo "${GITHUB_REPOSITORY}" --tag "${TAG}" \
+            --report "${REPORT}" --probe-exit "${PROBE_EXIT}"

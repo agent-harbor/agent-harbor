@@ -1,0 +1,544 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# cspell:words nixpkgs aarch dgst hashlib
+
+# Test of the nixpkgs package bump (channel 10 of specs/Packaging.md, PKG-AREQ1;
+# "Release gate and daily check"):
+#
+#   scripts/bump-nixpkgs-package.sh          edits version and the two hashes
+#   scripts/publish-nixpkgs-package-bump.sh  hashes the published tarballs, opens
+#                                            the pull request, waits for its
+#                                            checks and merges it
+#
+# The edit script is tested with NO mock, on a real copy of the fork's
+# package.nix at 0.6.16 (tests/fixtures/nixpkgs-package/package-0.6.16.nix,
+# fetched from agent-harbor/nixpkgs branch agent-harbor on 2026-11-13): exactly
+# three lines change, nothing else, it is idempotent, and it fails loudly on
+# every shape it does not understand. The probe's own parser
+# (scripts/lib/public-channels.sh) must read back the version that was written.
+#
+# Justification for the fake `gh` in the driver tests: the driver talks to the
+# GitHub API through the `gh` CLI (its GH variable) and a test must not open
+# pull requests in, or merge into, the real agent-harbor/nixpkgs, nor depend on
+# credentials and the network. The fake is a small stateful stand-in: it keeps
+# the fork's branches (one package.nix each), the pull requests and the check
+# state in a directory, records every call, and can be made to fail on a chosen
+# call. It implements only the calls the script makes, with GitHub's JSON
+# shapes (base64 content wrapped at 76 columns, `total_count: 0` and state
+# `pending` for a commit without statuses), and runs the script's `--jq`
+# programs through the real `jq`. What it cannot show is that GitHub accepts
+# these calls with the App's token and merges the pull request; that is shown
+# by the real run against the fork (milestone PRC4 and the first release after
+# it). The tarballs are small real gzip files at the URL layout of
+# downloads.agent-harbor.com, served through file:// (curl is real); their
+# expected hashes are computed here independently with Python's hashlib.
+#
+# On success the test prints one line; on failure it prints the path and size
+# of the log.
+
+# SC2016: the expectations are single-quoted strings that `expect` evals.
+# SC2034: the variables they read look unused. SC2012: the fake lists files it
+# named itself.
+# shellcheck disable=SC2016,SC2034,SC2012
+set -uo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+bump="${root}/scripts/bump-nixpkgs-package.sh"
+driver="${root}/scripts/publish-nixpkgs-package-bump.sh"
+fixture="${root}/tests/fixtures/nixpkgs-package/package-0.6.16.nix"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log="$(mktemp "${log_dir}/bump-nixpkgs-package.XXXXXX.log")"
+work="$(mktemp -d)"
+trap 'rm -rf "${work:?}"' EXIT
+
+for tool in jq python3 sha256sum tar gzip curl cmp; do
+  command -v "$tool" >/dev/null 2>&1 || {
+    echo "bump_nixpkgs_package: ${tool} is required" >&2
+    exit 2
+  }
+done
+
+failures=0
+checks=0
+fail() {
+  printf 'FAIL %s\n' "$1" >>"$log"
+  failures=$((failures + 1))
+}
+pass() { checks=$((checks + 1)); }
+expect() { # expect DESCRIPTION CONDITION
+  if eval "$2"; then pass; else fail "[$CASE] $1"; fi
+}
+
+H_LINUX='sha256-LLF1tQSG9so6G1DCYBqqGHPVLUVudlZ6Zrgw7EJrEeY='
+H_DARWIN='sha256-m8ndgC5iI6EUrP8t+MAq/qeEBkVFL/qOODbqFFwjy9c='
+old_linux='sha256-Oxz4pJdAOsk5ejPsEvv4aPJj+duLyK5LPV/dPeLO0F0='
+old_darwin='sha256-fZwwzx9kpPTzyM8MwvTZ4Kf0vI5l7KhB3gtUpJFz/mg='
+
+# run_bump ARGS...: run the edit script; sets rc, out (stdout), err (stderr).
+run_bump() {
+  out="$("$bump" "$@" 2>"${work}/err")"
+  rc=$?
+  err="$(cat "${work}/err")"
+}
+fresh() { # fresh FILE: a pristine copy of the real package.nix
+  cp "$fixture" "$1"
+}
+
+# =============================================================================
+# 1. The edit script, on the real file
+# =============================================================================
+CASE="edit"
+fresh "${work}/p.nix"
+chmod 0640 "${work}/p.nix"
+TMPDIR="${work}/tmpdir"
+mkdir -p "$TMPDIR"
+export TMPDIR
+run_bump "${work}/p.nix" 0.6.17 "$H_LINUX" "$H_DARWIN"
+expect 'bumps 0.6.16 to 0.6.17' '[ "$rc" = 0 ] && [ "$out" = "bumped 0.6.16 -> 0.6.17" ]'
+diff "$fixture" "${work}/p.nix" >"${work}/diff" || true
+expect 'exactly three lines change' '[ "$(grep -c "^<" "${work}/diff")" = 3 ] && [ "$(grep -c "^>" "${work}/diff")" = 3 ]'
+expect 'the version line' 'grep -qxF "> version = \"0.6.17\";" <(sed "s/^>   /> /" "${work}/diff")'
+expect 'the x86_64-linux hash, trailing comment kept' 'grep -qF "hash = \"${H_LINUX}\"; # x86_64" "${work}/diff"'
+expect 'the aarch64-darwin hash, trailing comment kept' 'grep -qF "hash = \"${H_DARWIN}\"; # aarch64-darwin" "${work}/diff"'
+expect 'the old hashes are gone' '! grep -qF "$old_linux" "${work}/p.nix" && ! grep -qF "$old_darwin" "${work}/p.nix"'
+expect 'the file mode is kept' '[ "$(stat -c %a "${work}/p.nix" 2>/dev/null || stat -f %Lp "${work}/p.nix")" = 640 ]'
+expect 'no temporary file is left behind' '[ -z "$(ls -A "$TMPDIR")" ]'
+# The URLs are built from `version`, so they must still be templates.
+expect 'the source URLs still follow `version`' 'grep -c "v\${version}/" "${work}/p.nix" | grep -qx 2'
+# The probe reads the version from this file: it must read what was written.
+(
+  # shellcheck source=../scripts/lib/public-channels.sh
+  source "${root}/scripts/lib/public-channels.sh"
+  pc_parse_nix_version "${work}/p.nix" >"${work}/probe-version"
+)
+expect 'the probe parser reads back 0.6.17' '[ "$(cat "${work}/probe-version")" = 0.6.17 ]'
+
+CASE="edit-idempotent"
+sum1="$(cksum <"${work}/p.nix")"
+run_bump "${work}/p.nix" 0.6.17 "$H_LINUX" "$H_DARWIN"
+expect 'a second run reports already 0.6.17' '[ "$rc" = 0 ] && [ "$out" = "already 0.6.17" ]'
+expect 'and changes nothing' '[ "$(cksum <"${work}/p.nix")" = "$sum1" ]'
+run_bump "${work}/p.nix" v0.6.17 "$H_LINUX" "$H_DARWIN"
+expect 'a leading v is accepted' '[ "$rc" = 0 ] && [ "$out" = "already 0.6.17" ]'
+
+CASE="edit-hash-fix"
+run_bump "${work}/p.nix" 0.6.17 "$old_linux" "$H_DARWIN"
+expect 'the same version with a different hash is a change, not "already"' '[ "$rc" = 0 ] && [ "$out" = "bumped 0.6.17 -> 0.6.17" ] && grep -qF "$old_linux" "${work}/p.nix"'
+
+CASE="edit-downgrade"
+fresh "${work}/p.nix"
+run_bump "${work}/p.nix" 0.6.15 "$H_LINUX" "$H_DARWIN"
+expect 'refuses to go back to 0.6.15' '[ "$rc" = 1 ] && grep -q "refusing to downgrade" <<<"$err"'
+expect 'and leaves the file as it was' 'cmp -s "$fixture" "${work}/p.nix"'
+run_bump "${work}/p.nix" 0.6.9 "$H_LINUX" "$H_DARWIN"
+expect 'compares numerically, not as text (0.6.9 is older than 0.6.16)' '[ "$rc" = 1 ]'
+run_bump "${work}/p.nix" 0.10.0 "$H_LINUX" "$H_DARWIN"
+expect 'and 0.10.0 is newer than 0.6.16' '[ "$rc" = 0 ] && [ "$out" = "bumped 0.6.16 -> 0.10.0" ]'
+
+# Shape errors: each mutation of the real file must fail with exit 1, name the
+# problem, and leave the file untouched.
+shape_case() { # shape_case DESCRIPTION SED-EXPRESSION
+  CASE="edit-shape: $1"
+  sed -e "$2" "$fixture" >"${work}/shape.nix"
+  cp "${work}/shape.nix" "${work}/shape.orig"
+  run_bump "${work}/shape.nix" 0.6.17 "$H_LINUX" "$H_DARWIN"
+  expect 'exit 1' '[ "$rc" = 1 ]'
+  expect 'says the shape is unexpected' 'grep -q "unexpected package.nix shape" <<<"$err"'
+  expect 'prints no success line' '[ -z "$out" ]'
+  expect 'leaves the file untouched' 'cmp -s "${work}/shape.nix" "${work}/shape.orig"'
+}
+shape_case 'no version line' 's/^  version = /  vsn = /'
+shape_case 'a second version line' 's/^  sources = {$/  version = "0.0.0";\n  sources = {/'
+shape_case 'version indented deeper' 's/^  version = /      version = /'
+shape_case 'no darwin block' 's/^    aarch64-darwin = {$/    aarch64-macos = {/'
+shape_case 'no linux block' 's/^    x86_64-linux = {$/    x86_64-linuz = {/'
+shape_case 'darwin block without a hash' '/aarch64-darwin$/d'
+shape_case 'linux block with a second hash' 's/^      sourceRoot = "agent-harbor-portable-x86_64-linux";$/      hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";\n&/'
+shape_case 'hash is not sha256' 's/^      hash = "sha256-Oxz4/      hash = "sha512-Oxz4/'
+
+# Usage errors: exit 2.
+usage_case() { # usage_case DESCRIPTION ARGS...
+  CASE="edit-usage: $1"
+  shift
+  fresh "${work}/u.nix"
+  run_bump "$@"
+  expect 'exit 2' '[ "$rc" = 2 ]'
+  expect 'prints a usage message' 'grep -q "^# *Usage\|Usage:" <<<"$err" || grep -q "scripts/bump-nixpkgs-package.sh" <<<"$err"'
+}
+usage_case 'no arguments'
+usage_case 'three arguments' "${work}/u.nix" 0.6.17 "$H_LINUX"
+usage_case 'a two-part version' "${work}/u.nix" 0.6 "$H_LINUX" "$H_DARWIN"
+usage_case 'a version with a suffix' "${work}/u.nix" 0.6.17-rc1 "$H_LINUX" "$H_DARWIN"
+usage_case 'a hash that is not SRI' "${work}/u.nix" 0.6.17 deadbeef "$H_DARWIN"
+usage_case 'a truncated SRI' "${work}/u.nix" 0.6.17 "$H_LINUX" "${H_DARWIN%?}"
+usage_case 'a missing file' "${work}/nope.nix" 0.6.17 "$H_LINUX" "$H_DARWIN"
+CASE="edit-usage-unchanged"
+expect 'a refused call leaves the file untouched' 'cmp -s "$fixture" "${work}/u.nix"'
+
+# =============================================================================
+# 2. The driver, with a fake gh and real tarballs
+# =============================================================================
+# Published tarballs, laid out as downloads.agent-harbor.com lays them out.
+pub="${work}/published"
+make_release() { # make_release VERSION: both tarballs, with content unique to the version
+  local v="$1" t="${work}/tar-$1"
+  mkdir -p "${t}/agent-harbor-portable-x86_64-linux/bin" "${t}/ah-macos-arm64" \
+    "${pub}/linux/v${v}" "${pub}/macos/v${v}"
+  printf 'linux ah %s\n' "$v" >"${t}/agent-harbor-portable-x86_64-linux/bin/ah"
+  printf 'macos ah %s\n' "$v" >"${t}/ah-macos-arm64/ah"
+  tar -C "$t" -czf "${pub}/linux/v${v}/agent-harbor-portable-${v}-x86_64-linux.tar.gz" agent-harbor-portable-x86_64-linux
+  tar -C "$t" -czf "${pub}/macos/v${v}/ah-macos-arm64.tar.gz" ah-macos-arm64
+}
+make_release 0.6.17
+make_release 0.6.15
+# The expected SRI, computed independently of the script under test.
+sri_expected() { # sri_expected FILE
+  python3 -I - "$1" <<'PY'
+import base64, hashlib, sys
+with open(sys.argv[1], "rb") as f:
+    print("sha256-" + base64.b64encode(hashlib.sha256(f.read()).digest()).decode())
+PY
+}
+E_LINUX="$(sri_expected "${pub}/linux/v0.6.17/agent-harbor-portable-0.6.17-x86_64-linux.tar.gz")"
+E_DARWIN="$(sri_expected "${pub}/macos/v0.6.17/ah-macos-arm64.tar.gz")"
+
+# --- the fake gh -------------------------------------------------------------
+# State directory $FAKE_GH_DIR: calls (one line per call), branches/<name>
+# (the package.nix of each branch; `/` in a name is `__`), prs/<n> (head, base,
+# state), polls (how many check-run looks so far). FAKE_GH_FAIL is a space
+# separated list of calls that fail with exit 1: `PUT`, `POST`, `PATCH`, `DELETE`
+# (api methods), `checks` (the check-run read) or `pr-merge`, `pr-create`. FAKE_GH_CHECKS is a `;` separated list,
+# one entry per look at the check runs (the last repeats): `-` for none,
+# otherwise space separated `status:conclusion` runs.
+cat >"${work}/gh" <<'FAKE'
+#!/usr/bin/env bash
+set -uo pipefail
+d="${FAKE_GH_DIR:?}"
+echo "$*" >>"${d}/calls"
+enc() { printf '%s' "${1//\//__}"; }
+failing() { [[ " ${FAKE_GH_FAIL:-} " == *" $1 "* ]]; }
+jq_out() { # jq_out JSON EXPR
+  if [ -n "$2" ]; then printf '%s' "$1" | jq -r "$2"; else printf '%s\n' "$1"; fi
+}
+blob() { sha1sum "$1" | cut -d' ' -f1; }
+
+cmd="$1"; shift
+if [ "$cmd" = api ]; then
+  method=GET ep="" jqx=""
+  declare -A f=()
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+    -X) method="$2"; shift 2 ;;
+    -f | -F) f["${2%%=*}"]="${2#*=}"; shift 2 ;;
+    --jq) jqx="$2"; shift 2 ;;
+    *) ep="$1"; shift ;;
+    esac
+  done
+  failing "$method" && exit 1
+  case "$method $ep" in
+  "GET repos/"*"/contents/"*"?ref="*)
+    br="${ep##*\?ref=}"; file="${d}/branches/$(enc "$br")"
+    [ -f "$file" ] || { echo '{"message":"Not Found"}' >&2; exit 1; }
+    json="$(jq -n --rawfile c <(base64 <"$file") --arg s "$(blob "$file")" '{content:$c, sha:$s}')"
+    jq_out "$json" "$jqx" ;;
+  "GET repos/"*"/git/ref/heads/"*)
+    br="${ep##*/git/ref/heads/}"; file="${d}/branches/$(enc "$br")"
+    [ -f "$file" ] || exit 1
+    jq_out "$(jq -n --arg s "$(blob "$file" | sed 's/^/c0ffee/;s/^\(.\{40\}\).*/\1/')" '{object:{sha:$s}}')" "$jqx" ;;
+  "POST repos/"*"/git/refs")
+    br="${f[ref]#refs/heads/}"; file="${d}/branches/$(enc "$br")"
+    [ -e "$file" ] && exit 1
+    cp "${d}/branches/$(enc "${FAKE_BASE:?}")" "$file" ;;
+  "DELETE repos/"*"/git/refs/heads/"*)
+    br="${ep##*/git/refs/heads/}"
+    rm -f "${d}/branches/$(enc "$br")" ;;
+  "PATCH repos/"*"/git/refs/heads/"*)
+    br="${ep##*/git/refs/heads/}"
+    cp "${d}/branches/$(enc "${FAKE_BASE:?}")" "${d}/branches/$(enc "$br")" ;;
+  "PUT repos/"*"/contents/"*)
+    br="${f[branch]}"; file="${d}/branches/$(enc "$br")"
+    [ "${f[sha]}" = "$(blob "$file")" ] || { echo '{"message":"sha does not match"}' >&2; exit 1; }
+    printf '%s' "${f[content]}" | base64 -d >"$file"
+    jq_out "$(jq -n --arg s "$(blob "$file")" '{commit:{sha:$s}}')" "$jqx" ;;
+  "GET repos/"*"/commits/"*"/check-runs")
+    failing checks && exit 1
+    n=$(($(cat "${d}/polls" 2>/dev/null || echo 0) + 1)); echo "$n" >"${d}/polls"
+    IFS=';' read -ra seq <<<"${FAKE_GH_CHECKS:--}"
+    i=$((n - 1)); [ "$i" -lt "${#seq[@]}" ] || i=$((${#seq[@]} - 1))
+    runs='[]'
+    if [ "${seq[$i]}" != "-" ]; then
+      runs="$(for r in ${seq[$i]}; do jq -n --arg s "${r%%:*}" --arg c "${r#*:}" '{status:$s, conclusion:(if $c == "" then null else $c end)}'; done | jq -s .)"
+    fi
+    jq_out "$(jq -n --argjson r "$runs" '{total_count:($r|length), check_runs:$r}')" "$jqx" ;;
+  "GET repos/"*"/commits/"*"/status")
+    jq_out '{"state":"pending","total_count":0,"statuses":[]}' "$jqx" ;;
+  *) echo "fake gh: unhandled: $method $ep" >&2; exit 99 ;;
+  esac
+  exit $?
+fi
+
+if [ "$cmd" = pr ]; then
+  sub="$1"; shift
+  head="" base="" merge=""
+  pr=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+    -R) shift 2 ;;
+    --head) head="$2"; shift 2 ;;
+    --base) base="$2"; shift 2 ;;
+    --state | --json | --jq | --title | --body) shift 2 ;;
+    --merge | --delete-branch) merge="$merge $1"; shift ;;
+    *) pr="$1"; shift ;;
+    esac
+  done
+  case "$sub" in
+  list)
+    out='[]'
+    for p in "${d}"/prs/*; do
+      [ -f "$p" ] || continue
+      # shellcheck disable=SC1090
+      . "$p"
+      if [ "$PR_HEAD" = "$head" ] && [ "$PR_STATE" = open ]; then
+        out="$(jq -n --arg n "$(basename "$p")" '[{number:($n|tonumber)}]')"
+      fi
+    done
+    # The script passes `--jq '.[0].number // empty'`.
+    printf '%s' "$out" | jq -r '.[0].number // empty' ;;
+  create)
+    failing pr-create && exit 1
+    n=$(($(ls "${d}/prs" 2>/dev/null | wc -l) + 1))
+    printf 'PR_HEAD=%s\nPR_BASE=%s\nPR_STATE=open\n' "$head" "$base" >"${d}/prs/${n}"
+    echo "https://github.com/agent-harbor/nixpkgs/pull/${n}" ;;
+  merge)
+    failing pr-merge && exit 1
+    # shellcheck disable=SC1090
+    . "${d}/prs/${pr}"
+    cp "${d}/branches/$(enc "$PR_HEAD")" "${d}/branches/$(enc "$PR_BASE")"
+    sed -i 's/PR_STATE=open/PR_STATE=merged/' "${d}/prs/${pr}"
+    case "$merge" in *--delete-branch*) rm -f "${d}/branches/$(enc "$PR_HEAD")" ;; esac ;;
+  *) echo "fake gh: unhandled pr $sub" >&2; exit 99 ;;
+  esac
+  exit $?
+fi
+echo "fake gh: unhandled $cmd" >&2
+exit 99
+FAKE
+chmod +x "${work}/gh"
+cat >"${work}/sleep" <<'FAKE'
+#!/usr/bin/env bash
+echo "$1" >>"${FAKE_GH_DIR:?}/sleeps"
+FAKE
+chmod +x "${work}/sleep"
+
+# new_world [BASE-FILE]: a fresh fake fork whose agent-harbor branch holds the
+# real package.nix (or BASE-FILE).
+new_world() {
+  export FAKE_GH_DIR="${work}/world"
+  rm -rf "${FAKE_GH_DIR:?}"
+  mkdir -p "${FAKE_GH_DIR}/branches" "${FAKE_GH_DIR}/prs"
+  cp "${1:-$fixture}" "${FAKE_GH_DIR}/branches/agent-harbor"
+  export FAKE_BASE=agent-harbor
+  unset FAKE_GH_FAIL FAKE_GH_CHECKS
+}
+# run_driver ARGS...: sets rc, out, err; BUMP_* keep it fast. `timeout` turns a
+# wait loop that never ends (the checks timeout broken) into a failed check, not
+# a hung test.
+run_driver() {
+  out="$(GH="${work}/gh" DOWNLOADS_BASE="file://${DL_BASE:-$pub}" BUMP_SLEEP="${work}/sleep" \
+    BUMP_CHECKS_INTERVAL="${BUMP_CHECKS_INTERVAL:-30}" BUMP_CHECKS_GRACE="${BUMP_CHECKS_GRACE:-90}" \
+    BUMP_CHECKS_TIMEOUT="${BUMP_CHECKS_TIMEOUT:-300}" timeout 120 "$driver" "$@" 2>"${work}/err")"
+  rc=$?
+  err="$(cat "${work}/err")"
+  {
+    printf '=== [%s] driver %s -> rc=%s\n--- stdout\n%s\n--- stderr\n%s\n--- gh calls\n' "$CASE" "$*" "$rc" "$out" "$err"
+    cat "${FAKE_GH_DIR}/calls" 2>/dev/null
+  } >>"$log"
+}
+calls() { cat "${FAKE_GH_DIR}/calls" 2>/dev/null; }
+sleep_total() { sleeps | awk '{ n += $1 } END { print n + 0 }'; }
+sleeps() { cat "${FAKE_GH_DIR}/sleeps" 2>/dev/null; }
+base_file() { echo "${FAKE_GH_DIR}/branches/agent-harbor"; }
+writes() { calls | grep -cE '^api -X (POST|PUT|PATCH)|^pr (create|merge)' || true; }
+
+CASE="driver-happy"
+new_world
+run_driver v0.6.17
+expect 'exit 0 and says it merged' '[ "$rc" = 0 ] && [[ "$out" == "merged #1: agent-harbor now serves 0.6.17" ]]'
+expect 'the base branch carries the new version' 'grep -qx "  version = \"0.6.17\";" "$(base_file)"'
+expect 'x86_64-linux hash is that of the published file (independent hashlib)' 'grep -qF "hash = \"${E_LINUX}\"; # x86_64" "$(base_file)"'
+expect 'aarch64-darwin hash is that of the published file' 'grep -qF "hash = \"${E_DARWIN}\"; # aarch64-darwin" "$(base_file)"'
+expect 'only the three values changed' '[ "$(diff "$fixture" "$(base_file)" | grep -c "^>")" = 3 ]'
+expect 'merged as a merge commit' 'calls | grep -qE "^pr merge 1 .*--merge"'
+expect 'never squash, rebase or admin' '! calls | grep -qE -- "--squash|--rebase|--admin"'
+expect 'the pull request targets the base branch from a bump branch' 'calls | grep -q "pr create .*--base agent-harbor --head bump/agent-harbor-0.6.17"'
+expect 'the bump branch is deleted with the merge' '[ ! -e "${FAKE_GH_DIR}/branches/bump__agent-harbor-0.6.17" ]'
+expect 'the bump branch name does not match the fork ruleset pattern *-agent-harbor' '[[ "bump/agent-harbor-0.6.17" != *-agent-harbor ]]'
+expect 'every pull-request call names the repository' '! calls | grep -E "^pr " | grep -qv -- "-R agent-harbor/nixpkgs"'
+expect 'no check appeared, so it waited the grace period before merging' '[ "$(sleep_total)" -ge 90 ]'
+expect 'the temporary directory of the run is removed' '[ -z "$(ls -A "$TMPDIR")" ]'
+
+CASE="driver-idempotent"
+writes_before="$(writes)"
+run_driver 0.6.17
+expect 'a second run right after the merge reports already 0.6.17' '[ "$rc" = 0 ] && [ "$out" = "already 0.6.17" ]'
+expect 'and makes no further write call' '[ "$(writes)" = "$writes_before" ]'
+
+CASE="driver-idempotent-no-writes"
+# A world already at 0.6.17: built by bumping the fixture with the edit script.
+cp "$fixture" "${work}/at-0.6.17.nix"
+"$bump" "${work}/at-0.6.17.nix" 0.6.17 "$E_LINUX" "$E_DARWIN" >/dev/null
+new_world "${work}/at-0.6.17.nix"
+run_driver 0.6.17
+expect 'exit 0, already 0.6.17' '[ "$rc" = 0 ] && [ "$out" = "already 0.6.17" ]'
+expect 'no branch, commit, pull request or merge' '[ "$(writes)" = 0 ]'
+expect 'only reads' '! calls | grep -qE "^api -X|^pr "'
+
+CASE="driver-checks-pending-then-green"
+new_world
+FAKE_GH_CHECKS='queued:;in_progress:;completed:success'
+export FAKE_GH_CHECKS
+run_driver 0.6.17
+expect 'merges once the checks are green' '[ "$rc" = 0 ] && [[ "$out" == merged* ]]'
+expect 'it waited between looks' '[ "$(sleeps | wc -l)" = 2 ]'
+expect 'and did not wait out the no-check grace period' '[ "$(sleep_total)" = 60 ]'
+expect 'merged after the last look' 'calls | grep -q "^pr merge"'
+
+CASE="driver-check-failed"
+new_world
+FAKE_GH_CHECKS='in_progress:;completed:failure'
+export FAKE_GH_CHECKS
+run_driver 0.6.17
+expect 'exit 1 naming the failed check' '[ "$rc" = 1 ] && grep -q "a check of the pull request failed" <<<"$err"'
+expect 'the pull request is not merged' '! calls | grep -q "^pr merge"'
+expect 'the base branch is unchanged' 'cmp -s "$fixture" "$(base_file)"'
+expect 'the pull request stays open' 'grep -q PR_STATE=open "${FAKE_GH_DIR}/prs/1"'
+
+CASE="driver-check-cancelled"
+new_world
+FAKE_GH_CHECKS='completed:cancelled'
+export FAKE_GH_CHECKS
+run_driver 0.6.17
+expect 'a cancelled check is not green' '[ "$rc" = 1 ] && ! calls | grep -q "^pr merge"'
+
+CASE="driver-checks-never-finish"
+new_world
+FAKE_GH_CHECKS='in_progress:'
+export FAKE_GH_CHECKS
+BUMP_CHECKS_TIMEOUT=100 run_driver 0.6.17
+expect 'exit 1 on the timeout' '[ "$rc" = 1 ] && grep -q "did not finish within 100s" <<<"$err"'
+expect 'not merged' '! calls | grep -q "^pr merge"'
+
+CASE="driver-stale-branch"
+new_world
+cp "$fixture" "${FAKE_GH_DIR}/branches/bump__agent-harbor-0.6.17"
+run_driver 0.6.17
+expect 'a branch left by an earlier run is reset and the bump merges' '[ "$rc" = 0 ] && [[ "$out" == merged* ]]'
+expect 'via the reset call' 'calls | grep -q "^api -X PATCH .*force=true"'
+
+CASE="driver-existing-pr"
+new_world
+cp "$fixture" "${FAKE_GH_DIR}/branches/bump__agent-harbor-0.6.17"
+printf 'PR_HEAD=bump/agent-harbor-0.6.17\nPR_BASE=agent-harbor\nPR_STATE=open\n' >"${FAKE_GH_DIR}/prs/1"
+run_driver 0.6.17
+expect 'an open pull request for the branch is reused' '[ "$rc" = 0 ] && [[ "$out" == "merged #1:"* ]] && ! calls | grep -q "^pr create"'
+
+CASE="driver-missing-tarball"
+new_world
+rm -rf "${work:?}/pub-missing"
+cp -r "$pub" "${work}/pub-missing"
+rm "${work}/pub-missing/macos/v0.6.17/ah-macos-arm64.tar.gz"
+DL_BASE="${work}/pub-missing" run_driver 0.6.17
+expect 'exit 1 naming the file that cannot be downloaded' '[ "$rc" = 1 ] && grep -q "cannot download .*ah-macos-arm64.tar.gz" <<<"$err"'
+expect 'nothing was written to the fork' '[ "$(writes)" = 0 ] && cmp -s "$fixture" "$(base_file)"'
+
+CASE="driver-truncated-tarball"
+new_world
+rm -rf "${work:?}/pub-trunc"
+cp -r "$pub" "${work}/pub-trunc"
+head -c 40 "${pub}/linux/v0.6.17/agent-harbor-portable-0.6.17-x86_64-linux.tar.gz" >"${work}/pub-trunc/linux/v0.6.17/agent-harbor-portable-0.6.17-x86_64-linux.tar.gz"
+DL_BASE="${work}/pub-trunc" run_driver 0.6.17
+expect 'exit 1: a damaged download is not hashed' '[ "$rc" = 1 ] && grep -q "not a complete gzip file" <<<"$err"'
+expect 'nothing was written' '[ "$(writes)" = 0 ]'
+
+CASE="driver-downgrade"
+new_world
+run_driver v0.6.15
+expect 'exit 1: an old release must not move the package back' '[ "$rc" = 1 ] && grep -q "refusing to downgrade" <<<"$err"'
+expect 'nothing was written' '[ "$(writes)" = 0 ] && cmp -s "$fixture" "$(base_file)"'
+
+CASE="driver-shape-changed"
+sed 's/^  version = /  vsn = /' "$fixture" >"${work}/reshaped.nix"
+new_world "${work}/reshaped.nix"
+run_driver 0.6.17
+expect 'exit 1 when the fork reshaped the expression' '[ "$rc" = 1 ] && grep -q "unexpected package.nix shape" <<<"$err"'
+expect 'nothing was written' '[ "$(writes)" = 0 ]'
+
+CASE="driver-merge-refused"
+new_world
+FAKE_GH_FAIL=pr-merge
+export FAKE_GH_FAIL
+run_driver 0.6.17
+expect 'exit 1 when GitHub refuses the merge' '[ "$rc" = 1 ] && grep -q "cannot merge pull request #1" <<<"$err"'
+expect 'the base branch is unchanged' 'cmp -s "$fixture" "$(base_file)"'
+
+CASE="driver-commit-refused"
+new_world
+FAKE_GH_FAIL=PUT
+export FAKE_GH_FAIL
+run_driver 0.6.17
+expect 'exit 1 when the commit cannot be made' '[ "$rc" = 1 ] && grep -q "cannot commit" <<<"$err"'
+expect 'no pull request was opened' '! calls | grep -q "^pr create"'
+
+CASE="driver-pr-refused"
+new_world
+FAKE_GH_FAIL=pr-create
+export FAKE_GH_FAIL
+run_driver 0.6.17
+expect 'exit 1 when the pull request cannot be opened' '[ "$rc" = 1 ] && grep -q "cannot open the pull request" <<<"$err"'
+
+CASE="verify-access"
+new_world
+run_driver --verify-access
+expect 'exit 0 and says access ok' '[ "$rc" = 0 ] && [[ "$out" == "access ok:"* ]]'
+expect 'it created and deleted a throwaway branch' 'calls | grep -q "^api -X POST .*ref=refs/heads/bump/access-check-" && calls | grep -q "^api -X DELETE .*refs/heads/bump/access-check-"'
+expect 'no throwaway branch is left' '[ "$(ls "${FAKE_GH_DIR}/branches")" = agent-harbor ]'
+expect 'it read the checks of the base head' 'calls | grep -q "/check-runs" && calls | grep -q "/status"'
+expect 'it never commits, opens or merges a pull request' '! calls | grep -qE "^api -X PUT|^pr (create|merge)"'
+expect 'and the base branch is untouched' 'cmp -s "$fixture" "$(base_file)"'
+new_world
+FAKE_GH_FAIL=checks
+export FAKE_GH_FAIL
+run_driver --verify-access
+expect 'unreadable check runs fail the access check' '[ "$rc" = 1 ] && grep -q "cannot read the check runs" <<<"$err"'
+new_world
+FAKE_GH_FAIL=POST
+export FAKE_GH_FAIL
+run_driver --verify-access
+expect 'a branch that cannot be created fails it, naming contents: write' '[ "$rc" = 1 ] && grep -q "contents: write" <<<"$err"'
+new_world
+FAKE_GH_FAIL=DELETE
+export FAKE_GH_FAIL
+run_driver --verify-access
+expect 'a branch that cannot be deleted fails it loudly' '[ "$rc" = 1 ] && grep -q "delete it by hand" <<<"$err"'
+new_world
+run_driver --verify-access extra
+expect 'extra arguments are a usage error' '[ "$rc" = 2 ]'
+
+CASE="driver-usage"
+new_world
+run_driver
+expect 'no argument is a usage error' '[ "$rc" = 2 ]'
+run_driver 0.6
+expect 'a bad version is a usage error' '[ "$rc" = 2 ]'
+run_driver 0.6.17 extra
+expect 'an extra argument is a usage error' '[ "$rc" = 2 ]'
+expect 'no call was made' '[ -z "$(calls)" ]'
+
+if [ "$failures" -ne 0 ]; then
+  printf 'bump_nixpkgs_package: %s of %s checks FAILED; log: %s (%s bytes)\n' "$failures" "$((checks + failures))" "$log" "$(wc -c <"$log")" >&2
+  grep '^FAIL' "$log" | head -n 20 >&2
+  exit 1
+fi
+printf 'ok: bump-nixpkgs-package (%s checks)\n' "$checks"

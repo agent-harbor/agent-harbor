@@ -27,6 +27,7 @@
 //! 2. Autodetect — well-known cache paths per the Devcontainer-Cache-
 //!    Guidelines.md package-manager patterns table.
 
+use ah_process_output::ReliableOutput;
 use anyhow::Result;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -214,7 +215,7 @@ fn measure_cache_mount(raw: RawCacheEntry) -> CacheMountInfo {
 ///
 /// Returns bytes (the `-k` switch reports kibibytes; we multiply).
 fn du_bytes(path: &std::path::Path) -> Option<u64> {
-    let out = std::process::Command::new("du").arg("-sk").arg(path).output().ok()?;
+    let out = std::process::Command::new("du").arg("-sk").arg(path).reliable_output().ok()?;
     if !out.status.success() {
         return None;
     }

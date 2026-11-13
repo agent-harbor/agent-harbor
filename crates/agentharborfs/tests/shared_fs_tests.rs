@@ -26,6 +26,7 @@
 use agentharborfs::config::{BackstoreSpec, ModeConfig};
 use agentharborfs::modes::{FSKitMode, FuseMode, InterposeMode, WinFspMode};
 use agentharborfs::{AgentHarborFsError, AgentHarborFsMode};
+use ah_process_output::ReliableOutput;
 use ci_skip_tracker::skip_void;
 use rstest::rstest;
 use std::path::{Path, PathBuf};
@@ -200,7 +201,7 @@ fn try_preexisting_mount_at(
     // Verify it's actually mounted (not just an empty directory). Match the
     // parsed mount target exactly so a stale mount whose path merely shares a
     // prefix with this worktree's mount point cannot satisfy the check.
-    let output = std::process::Command::new("mount").output().ok()?;
+    let output = std::process::Command::new("mount").reliable_output().ok()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     if !mount_output_contains_mount_point(&stdout, mount_point) {
         return None;

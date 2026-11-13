@@ -208,6 +208,7 @@ mod tests {
         StartingPointExecutionEnvironmentKind,
     };
     use ah_local_db::RecordLayer4BranchStartingPointArtifactParams;
+    use ah_process_output::ReliableOutput;
     use ah_starting_point::branch_maintenance::{
         BranchMaintenanceOutcome, BranchMaintenancePolicy, RefreshTrigger,
     };
@@ -720,7 +721,7 @@ mod tests {
             .env("GIT_COMMITTER_NAME", "AH Test")
             .env("GIT_COMMITTER_EMAIL", "ah-test@example.invalid")
             .env("GIT_TERMINAL_PROMPT", "0")
-            .output()
+            .reliable_output()
             .with_context(|| log_context(log_path, "failed to spawn git"))?;
         append_log(log_path, &String::from_utf8_lossy(&output.stdout))?;
         append_log(log_path, &String::from_utf8_lossy(&output.stderr))?;

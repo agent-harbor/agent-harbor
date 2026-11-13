@@ -1082,20 +1082,21 @@ workflow orchestration exposes the same choices for the phase loop
    `research → plan → implement → deploy` phase sequence. No agent judgment is
    injected between steps.
 
-2. **`smart` — fixed loop + fork the main Manager to decide** — the same fixed loop,
+2. **`smart` — fixed loop + a Manager spawned to decide** — the same fixed loop,
    but at each decision point (heartbeat, stalled task, implementer question, review
-   merge conflict) the loop **forks the canonical Manager session** (`FM-AREQ25` in
-   [`Manager-Agent.md`](Manager-Agent.md#fork-from-main-manager-execution-manager-journal-discipline-and-stale-resumption);
-   falling back to a cold stateless invocation only if no canonical Manager session is
-   running) to inject judgment: continue / steer / continue-while-asking-async /
+   merge conflict) the loop **spawns a Manager session from the journal** (`FM-AREQ25` in
+   [`Manager-Agent.md`](Manager-Agent.md#spawn-from-journal-execution-manager-journal-discipline-and-stale-resumption);
+   operator decision, 2026-11-13, replacing a fork of a long-lived canonical Manager
+   session) to inject judgment: continue / steer / continue-while-asking-async /
    answer-a-blocked-question / make-a-product-decision / rewind, governed by the
-   self-adjusting autonomy model (`FM-AREQ30`) and autonomy bias. Because the fork
-   inherits the canonical Manager's warm prompt cache (Workspace Index, Manager
-   Behavior Files, and Manager Journal kept current by `ah agent monitor`), each
+   self-adjusting autonomy model (`FM-AREQ30`) and autonomy bias. Because every
+   spawn's seed shares the previous spawn's prefix (Workspace Index, Manager Behavior
+   Files, and Manager Journal, in a fixed order with new entries appended:
+   [`Manager-Agent.md` → The seed](Manager-Agent.md#the-seed-fixed-order-append-only)), each
    `--loop smart` decision sees full workspace context at cached-read cost, reads the
    referenced specs and logs before deciding (`FM-AREQ26`), and writes back at most
    1–2 short Manager Journal entries before exiting. The loop skeleton stays fixed; the
-   Manager fork adds judgment. This corresponds to
+   spawned Manager adds judgment. This corresponds to
    [**Opaque API Mode**](#opaque-api-mode) — the Manager orchestrates by calling
    `ah` commands as black boxes — plus the Manager decision templates in
    `ah-lib/agents/manager/` (`Heartbeat-Decision.md`,

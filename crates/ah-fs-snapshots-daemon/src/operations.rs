@@ -11,6 +11,7 @@ use crate::types::{
     AgentHarborFsInterposeMountRequest, Response, ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
     ZfsExactResourcePolicy, ZfsLeaseRenewalRequest, ZfsResourceIdentity, ZfsResourcePolicy,
 };
+use ah_process_output::ReliableOutput;
 use libc::geteuid;
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -598,13 +599,17 @@ pub async fn handle_status_agentharborfs_interpose(
     Response::agentharborfs_interpose_status(status)
 }
 
-pub async fn handle_unmount_agentharborfs_fuse(manager: &AgentHarborFsFuseManager) -> Response {
+pub async fn handle_unmount_agentharborfs_fuse(
+    manager: &AgentHarborFsFuseManager,
+    mount_point: &[u8],
+) -> Response {
     debug!(
         operation = "handle_unmount_agentharborfs_fuse",
+        mount_point = ?String::from_utf8_lossy(mount_point),
         "Handling FUSE unmount request"
     );
 
-    match manager.unmount().await {
+    match manager.unmount(mount_point).await {
         Ok(()) => {
             debug!(
                 operation = "handle_unmount_agentharborfs_fuse_success",
@@ -619,12 +624,16 @@ pub async fn handle_unmount_agentharborfs_fuse(manager: &AgentHarborFsFuseManage
     }
 }
 
-pub async fn handle_status_agentharborfs_fuse(manager: &AgentHarborFsFuseManager) -> Response {
+pub async fn handle_status_agentharborfs_fuse(
+    manager: &AgentHarborFsFuseManager,
+    mount_point: &[u8],
+) -> Response {
     debug!(
         operation = "handle_status_agentharborfs_fuse",
+        mount_point = ?String::from_utf8_lossy(mount_point),
         "Handling FUSE status request"
     );
-    let status = manager.status().await;
+    let status = manager.status(mount_point).await;
     debug!(operation = "handle_status_agentharborfs_fuse_response", mount_point = ?String::from_utf8_lossy(&status.mount_point), state = ?status.state, "FUSE status request completed");
     Response::agentharborfs_fuse_status(status)
 }
@@ -2048,7 +2057,7 @@ pub async fn handle_zfs_list_snapshot(snapshot_id: String) -> Response {
         ])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .output();
+        .reliable_output();
 
     match output {
         Ok(out) if out.status.success() => {

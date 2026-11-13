@@ -15,6 +15,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -66,7 +67,7 @@ fn agent_start(scratch: &Path, agent: &Path, agent_file: &Path) -> std::process:
         .env_remove("AH_NOTIFICATION_SOCKET")
         .env_remove("IN_AGENT_SHELL")
         .stdin(Stdio::null())
-        .output()
+        .reliable_output()
         .expect("run ah agent start")
 }
 

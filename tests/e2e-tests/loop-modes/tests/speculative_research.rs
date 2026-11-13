@@ -26,6 +26,7 @@
 //! from the loop's output. Only the LLM provider is mocked, by `llm-api-proxy
 //! test-server` loaded with `speculative-research.yaml`.
 
+use ah_process_output::ReliableOutput;
 use loop_modes_e2e::{LoopModeTest, Seam};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -86,7 +87,7 @@ fn git_worktrees(workspace: &Path) -> Vec<PathBuf> {
     let output = std::process::Command::new("git")
         .args(["worktree", "list", "--porcelain"])
         .current_dir(workspace)
-        .output()
+        .reliable_output()
         .expect("run git worktree list");
     String::from_utf8_lossy(&output.stdout)
         .lines()

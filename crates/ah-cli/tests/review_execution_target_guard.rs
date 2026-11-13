@@ -23,6 +23,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
@@ -79,7 +80,12 @@ fn append_test_log(path: &Path, message: &str) {
 }
 
 fn run_git(cwd: &Path, args: &[&str]) {
-    let out = Command::new("git").arg("-C").arg(cwd).args(args).output().expect("spawn git");
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args(args)
+        .reliable_output()
+        .expect("spawn git");
     assert!(
         out.status.success(),
         "git {args:?} failed: {}",
@@ -150,7 +156,7 @@ fn run_review(repo: &TempDir, extra: &[&str]) -> ReviewRun {
     ]);
     cmd.arg(&run_dir);
     cmd.args(extra);
-    let output = cmd.output().expect("spawn ah");
+    let output = cmd.reliable_output().expect("spawn ah");
     let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
     combined.push_str(&String::from_utf8_lossy(&output.stderr));
     ReviewRun {

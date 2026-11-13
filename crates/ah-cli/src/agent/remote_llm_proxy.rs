@@ -2345,12 +2345,21 @@ fn wrap_in_relay(
     // specs/LLM-Traffic-Sources.md: the relay reports the session's traffic
     // sources (the proxy's request records, its own tunnel records) to the
     // recorder over the same notification endpoint a capture wrapper uses.
+    // The relay never runs under Seatbelt (decision Q93 refuses remote mode
+    // there), so it is unsandboxed or in the Linux namespace sandbox.
+    let sandbox = if inside_local_sandbox {
+        crate::agent_launchers::WrapperSandbox::LinuxNamespace
+    } else {
+        crate::agent_launchers::WrapperSandbox::None
+    };
     if let Some((socket, sink)) = crate::agent_launchers::request_capture_notification_endpoint(
         &relay.capture_session_id,
-        inside_local_sandbox,
+        sandbox,
     ) {
-        args.push("--notification-socket".into());
-        args.push(socket.into());
+        if let Some(socket) = socket {
+            args.push("--notification-socket".into());
+            args.push(socket.into());
+        }
         if let Some(sink) = sink {
             args.push("--notification-sink".into());
             args.push(sink.into());

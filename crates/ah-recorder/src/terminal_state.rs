@@ -388,6 +388,12 @@ pub struct TerminalState {
     /// read, held back until the next read completes it or shows it is
     /// something else ([`Self::process_data`]).
     alternate_screen_pending: Vec<u8>,
+    /// The gutter the program keeps at the edges of its screen, measured on
+    /// each full redraw (each frame boundary, the screen then holding the
+    /// finished previous frame) and on each resize
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ5; see
+    /// [`crate::screen_gutter`]).
+    gutter: crate::screen_gutter::GutterTracker,
 }
 
 /// Finds a full reset (RIS, `ESC c`) where the parser performs one, across
@@ -609,7 +615,22 @@ impl TerminalState {
             frame_lines_dropped: 0,
             full_reset_scan: FullResetScan::default(),
             alternate_screen_pending: Vec::new(),
+            gutter: crate::screen_gutter::GutterTracker::default(),
         }
+    }
+
+    /// The gutter the program keeps at the edges of its screen, once the same
+    /// value has been measured on two consecutive full redraws or resizes;
+    /// `None` before (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ5).
+    pub fn measured_gutter(&self) -> Option<crate::screen_gutter::Gutter> {
+        self.gutter.applied()
+    }
+
+    /// Measure the gutter of the screen as it stands
+    /// ([`Self::measured_gutter`]).
+    fn measure_gutter(&mut self) {
+        let measured = crate::screen_gutter::measure_screen_gutter(self.parser.screen());
+        self.gutter.observe(measured);
     }
 
     /// Process PTY data through the vt100 parser.
@@ -835,6 +856,7 @@ impl TerminalState {
                     {
                         self.capture_frame_to_scrollback();
                     }
+                    self.measure_gutter();
 
                     let segment_end = positions.get(i + 1).copied().unwrap_or(filtered.len());
                     self.parser.process(&filtered[pos..segment_end]);
@@ -846,9 +868,26 @@ impl TerminalState {
             if !positions.is_empty() && !self.is_screen_blank() {
                 self.capture_frame_to_scrollback();
             }
+            self.process_measuring_gutter(filtered, &positions);
+            return;
         }
 
-        self.parser.process(filtered);
+        let positions = find_frame_boundary_positions(filtered);
+        self.process_measuring_gutter(filtered, &positions);
+    }
+
+    /// Feed `data` to the parser, measuring the gutter at each of its frame
+    /// boundaries `positions` (at most one when frames are captured, any
+    /// number for a program whose output scrolls), where the screen holds the
+    /// finished previous frame.
+    fn process_measuring_gutter(&mut self, data: &[u8], positions: &[usize]) {
+        let mut start = 0;
+        for &position in positions {
+            self.parser.process(&data[start..position]);
+            self.measure_gutter();
+            start = position;
+        }
+        self.parser.process(&data[start..]);
     }
 
     /// Set callbacks with a write_reply function for PTY interaction
@@ -1209,6 +1248,9 @@ impl TerminalState {
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.parser.screen_mut().set_size(rows, cols);
         self.enforce_scrollback_cap();
+        // A resize re-measures the gutter (SVSB-AREQ5): the right gutter of a
+        // row that reached the old right edge changes with the width.
+        self.measure_gutter();
     }
 
     /// Get the current number of lines in the terminal (screen height)

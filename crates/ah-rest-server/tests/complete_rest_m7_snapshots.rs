@@ -7,6 +7,7 @@
 // target on unix to keep the Windows workspace build green.
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::{
     collections::HashMap,
     fs::{self, File, metadata},
@@ -215,7 +216,7 @@ fn git_numstat(from: &Path, to: &Path) -> anyhow::Result<(usize, usize, usize)> 
         .arg("--numstat")
         .arg(from)
         .arg(to)
-        .output()?;
+        .reliable_output()?;
 
     assert!(
         output.status.success() || output.status.code() == Some(1),

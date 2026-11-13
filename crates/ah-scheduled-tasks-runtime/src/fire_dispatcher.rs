@@ -278,6 +278,21 @@ pub trait FireDispatcher: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// The fire-time check of a practice-owned task
+    /// (`specs/Scheduled-Tasks.md` § "Planned Changes: Extension-Owned
+    /// Schedules", item 4): whether `task`'s owner — its Extension, in its
+    /// instantiation scope — is still effective. The Runner asks before it
+    /// dispatches any run of an owned task and skips the run
+    /// (`skipped_reason = "OwnerNotEffective"`) when it is not, which closes
+    /// the window between a configuration change and the next
+    /// reconciliation. Never asked for a manual task.
+    ///
+    /// The default answers `true`: a dispatcher with no configuration to
+    /// resolve (the stubs, the HTTP dispatcher) cannot check.
+    async fn owner_is_effective(&self, _task: &ScheduledTask) -> Result<bool, DispatchError> {
+        Ok(true)
+    }
+
     /// Publish a `ScheduledTaskFailed` notification for `run` of `task`,
     /// which failed with `error` (and the structured `failure_reason`, if
     /// any), per Notification Routing (`specs/Scheduled-Tasks.md` §
@@ -783,6 +798,10 @@ mod tests {
             notify_on_failure: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            workspace_uid: None,
+            repository_id: None,
+            owner: None,
+            retired_at: None,
         }
     }
 

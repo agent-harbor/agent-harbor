@@ -1,0 +1,110 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Make the nixpkgs fork's `agent-harbor` package serve a release (channel 10 of
+# specs/Packaging.md, "Public Release Channels"; PKG-AREQ1): downloads the
+# tarballs the release published to downloads.agent-harbor.com, hashes them,
+# opens a pull request in agent-harbor/nixpkgs (base branch `agent-harbor`)
+# that updates `version` and the two hashes, waits for its checks and merges
+# it. The work is scripts/publish-nixpkgs-package-bump.sh, which is idempotent:
+# for a version the package already serves it reports `already <version>` and
+# opens nothing.
+#
+# One definition serves
+#   - release.yml, as a job after `publish` (workflow_call, with
+#     `secrets: inherit`), and also for a `republish_tag` run, which is the
+#     way to repair a bump that failed: it only needs the published files and
+#     creates no tag and no release;
+#   - a manual run (workflow_dispatch) with a version already published, which
+#     is how the job is checked without cutting a release: an already-current
+#     version is a no-op against the real fork. With `access_check` it only
+#     proves the App token's reach (see `--verify-access` in the script).
+#
+# Token: the CI Token Provider GitHub App, narrowed to the one repository and
+# to the two permissions the script uses. `contents: write` creates the bump
+# branch, commits the file and merges; `pull_requests: write` opens the pull
+# request (https://docs.github.com/en/rest/pulls/pulls#create-a-pull-request,
+# https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request). The job's
+# own GITHUB_TOKEN stays read-only: it cannot write to another repository.
+# Inputs of create-github-app-token:
+# https://github.com/actions/create-github-app-token#inputs
+
+name: Nixpkgs Package Bump
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Release tag whose published tarballs the package must serve (for example v0.6.17)'
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag already published to downloads.agent-harbor.com (for example v0.6.17). A version the package already serves is a no-op.'
+        required: true
+        type: string
+      access_check:
+        description: 'Only prove the token can do what a bump needs (read the package and the checks, create and delete a throwaway branch in the fork); no pull request, nothing outlives the run. The tag is then not used.'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  nixpkgs-package-bump:
+    name: Bump the nixpkgs fork's package
+    # Policy switch (ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode
+    # switch"). The job needs only curl, gh, gzip and coreutils.
+    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
+    # The script waits up to 25 minutes for the pull request's checks; this is
+    # the backstop above that and the downloads.
+    timeout-minutes: 40
+    # The job token only reads this repository. Writing to the fork is done with
+    # the App token below.
+    permissions:
+      contents: read
+    # Two bumps must not race on the fork's branch. A job-level group, named
+    # differently from release.yml's workflow-level one, and never cancelling:
+    # a queued bump waits for the running one.
+    concurrency:
+      group: nixpkgs-package-bump
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # No submodules (the default) and no stored credential.
+          persist-credentials: false
+
+      - name: Generate token for the nixpkgs fork
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: agent-harbor
+          repositories: nixpkgs
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Bump the package and merge the pull request
+        # `shell: bash` is `bash -eo pipefail`: the default `bash -e` would let
+        # `tee` hide the script's exit status.
+        shell: bash
+        env:
+          # Inputs reach the shell through env: only, never interpolated.
+          BUMP_TAG: ${{ inputs.tag }}
+          # Exists on the dispatch trigger only; empty when called by release.yml.
+          BUMP_ACCESS_CHECK: ${{ inputs.access_check }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          BUMP_CHECKS_TIMEOUT: '1500'
+        run: |
+          if [[ ! "${BUMP_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::tag must look like v1.2.3, got '${BUMP_TAG}'"
+            exit 2
+          fi
+          if [[ "${BUMP_ACCESS_CHECK}" == "true" ]]; then
+            exec ./scripts/publish-nixpkgs-package-bump.sh --verify-access
+          fi
+          ./scripts/publish-nixpkgs-package-bump.sh "${BUMP_TAG}" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"

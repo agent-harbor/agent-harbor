@@ -60,6 +60,7 @@
 //! seek view or a fork is materialized beside the workspace through capability
 //! handles, never through a link (`materialize`).
 
+use ah_process_output::ReliableOutput;
 use std::collections::HashMap;
 use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
@@ -1907,7 +1908,7 @@ fn hardened_git(policy: &WorkspaceRootPolicy, repo: &Path) -> Result<GitInvocati
                 "--show-toplevel",
             ],
         )
-        .output()
+        .reliable_output()
         .map_err(|err| PullRpcError::internal(format!("git cannot be run here: {err}")))?;
     // A supported git fails here only for a directory that is not (or not
     // usably: corrupt, or refused by `safe.directory`) a repository, where
@@ -2299,6 +2300,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
 
     /// State serving workspaces below `outer`, in this process, with its
     /// snapshot store at `outer/snapshots`.
@@ -2350,6 +2352,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn a_junction_out_of_the_workspace_is_never_followed() {
+        use ah_process_output::ReliableOutput;
         let outer = tempfile::tempdir().expect("outer");
         let workspace = outer.path().join("workspace");
         let elsewhere = outer.path().join("elsewhere");
@@ -2361,7 +2364,7 @@ mod tests {
             .args(["/C", "mklink", "/J"])
             .arg(&junction)
             .arg(&elsewhere)
-            .output()
+            .reliable_output()
             .expect("run mklink");
         assert!(
             made.status.success(),
@@ -3226,11 +3229,12 @@ mod tests {
         std::os::unix::fs::symlink(target, link).expect("dir link");
         #[cfg(windows)]
         {
+            use ah_process_output::ReliableOutput;
             let made = std::process::Command::new("cmd")
                 .args(["/C", "mklink", "/J"])
                 .arg(link)
                 .arg(target)
-                .output()
+                .reliable_output()
                 .expect("run mklink");
             assert!(
                 made.status.success(),
@@ -3566,7 +3570,7 @@ mod tests {
                 "GIT_CONFIG_GLOBAL",
                 ah_rest_server::git_invocation::NULL_DEVICE,
             )
-            .output()
+            .reliable_output()
             .expect("run git");
         assert!(
             output.status.success(),
@@ -4311,7 +4315,7 @@ mod tests {
                 "GIT_CONFIG_GLOBAL",
                 ah_rest_server::git_invocation::NULL_DEVICE,
             )
-            .output()
+            .reliable_output()
             .expect("plain git diff");
         append_log(&log, &format!("plain git diff: {output:?}"));
         assert!(

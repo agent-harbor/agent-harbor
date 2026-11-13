@@ -37,6 +37,7 @@
 
 #![allow(clippy::disallowed_methods)]
 
+use ah_process_output::ReliableWaitWithOutput;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -656,7 +657,7 @@ impl FakeAgent {
             .expect("stdin")
             .write_all(payload.to_string().as_bytes())
             .expect("write the hook payload");
-        let output = child.wait_with_output().expect("wait for the hook");
+        let output = child.reliable_wait_with_output().expect("wait for the hook");
         HookRun {
             status: output.status,
             stdout: String::from_utf8(output.stdout).expect("utf-8 stdout"),

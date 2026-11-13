@@ -1,0 +1,283 @@
+#+TITLE: =ah browser-profiles import-cookies= on macOS copies Chrome's Keychain-encrypted cookie values unchanged and exits 0 when the Keychain cannot prompt (an ssh-started session), leaving a managed profile no managed browser can read
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-12
+  :observed_in: installed =ah= 0.6.17-dev (=/nix/store/0vrfzrsyddm8wj1dvsjz3i69c4lcvb47-agent-harbor-cli-0.6.17=; its binary carries the =Chrome Safe Storage= lookup and the "not Linux v10" warning text) on m4 (macOS 26); code cited from agent-harbor origin/agents @ e9b0bc2fad (the cited files are unchanged since 83a485939f, where the investigation read them). Since v0.6.17 this path has changed only by #681 (=.output()= became =.reliable_output()= in the Keychain lookup), which does not change the behaviour.
+  :area: crates/browser-credentials-migration/src/chromium.rs (=macos_safe_storage_keys=, =decrypt_v10_value_for_host=), crates/browser-credentials-migration/src/lib.rs (=migrate_cookies_decrypted=), crates/ah-cli/src/browser_profiles/commands.rs (=perform_import=)
+  :END:
+
+* Observed
+
+  On 2026-11-12, with the operator at m4's screen ready to click Allow, the
+  m4 VMP manager (this campaign's manager) ran, with the operator's approval
+  (decided 2026-11-04 by Zahary Karadjov; GO 2026-11-12), from a shell inside
+  a tmux server that was started from an ssh login (=tmux new -s ai=, 2026-11-06; its global environment carries
+  =SSH_CONNECTION= and no =SECURITYSESSIONID=; =launchctl managername= prints
+  =Background=):
+
+  #+begin_example
+  ah browser-profiles import-cookies --profile default --from Chrome:Default --services chatgpt --json
+  ah browser-profiles import-cookies --profile default --from Chrome:Default --services gemini --json
+  #+end_example
+
+  Both exited 0:
+
+  | Service | =cookies_written= | =cookies_skipped= | Warning |
+  |---------+-------------------+-------------------+---------|
+  | chatgpt | 44 | 0 | "44 cookie value(s) were not Linux v10/basic-encrypted and were copied unchanged" |
+  | gemini  | 94 | 0 | "94 cookie value(s) were not Linux v10/basic-encrypted and were copied unchanged" |
+
+  Every value read was copied unchanged, and no Keychain prompt appeared on
+  screen. The macOS unified log shows why. Each run spawned four =security=
+  processes, one per Keychain item the resolver tries (16:21:18.847Z,
+  16:21:19.022Z, 16:21:19.233Z and 16:21:19.587Z for ChatGPT; 16:21:30.712Z,
+  16:21:31.040Z, 16:21:31.289Z and 16:21:31.540Z for Gemini). The first two
+  in each run (=Chrome Safe Storage=, =Chromium Safe Storage=) found their
+  item and were refused without any UI:
+
+  #+begin_example
+  security[10521] (Security) SecKeychainItemCopyContent
+  security[10521] [com.apple.securityd:security_exception] CSSM Exception: -2147415840 CSSMERR_CSP_NO_USER_INTERACTION
+  security[10521] [com.apple.securityd:integrity] error while checking integrity, denying access: CSSM Exception: -2147415840 CSSMERR_CSP_NO_USER_INTERACTION
+  #+end_example
+
+  The last two (Brave and Edge) found no item. A process in a non-GUI
+  (ssh/Background) security session cannot raise the Keychain dialog, so
+  securityd denies the read at once.
+
+  The managed profile then reported success. =metadata.json= reads "Imported
+  from Google Chrome/Default", with =sourceBrowserProfile.importedAt=
+  2026-11-12T16:21:31Z, and =ah browser-profiles show default= lists both
+  services as "authenticated", although that only checks that the cookies are
+  present. The store cannot actually be used. The root store
+  (=browsers/chromium/Cookies=) and =Default/Cookies= now hold 157 rows: 137
+  =v10= rows encrypted with the everyday Chrome's Keychain key, and 20
+  plaintext rows last written 2026-11-07. On a copy of the root store,
+  Playwright's Chromium (headless shell 1217, the voice path's browser, which
+  Playwright launches with =--use-mock-keychain=) loaded 0 of the 157 cookies
+  and purged the database on load. A control cookie that Chromium wrote itself
+  reloaded fine. The read-only login probes then gave ChatGPT =challenge=
+  (headless) and =not_authenticated= (headed), and Gemini =consent_required=.
+
+  From the source (origin/agents @ e9b0bc2fad):
+
+  - =chromium.rs:124-170=, =macos_safe_storage_keys=: on macOS it runs
+    =security find-generic-password -w= for the Chrome, Chromium, Brave and
+    Edge items. A non-zero exit is dropped without a trace
+    (=if output.status.success()= at line 153 has no =else=). Nothing records
+    that the Keychain was asked and refused, so the cached key list can be
+    empty.
+  - =chromium.rs:176-233=, =decrypt_v10_value_for_host=: with no Keychain key
+    it goes on to the Linux "peanuts" key (line 220). On macOS that key fails
+    the PKCS#7 padding check for almost every blob, and the function returns
+    =None=. When the padding happens to pass (roughly 1 blob in 256 with a
+    wrong key), that path does not check the =SHA256(host)= prefix it computed
+    (lines 226-233). The function then returns garbage as the "plaintext".
+  - =lib.rs:663-711=, =migrate_cookies_decrypted=: every =None= is counted as
+    "not Linux v10/basic-encrypted", the encrypted blob is written to the
+    target verbatim, and the function returns =Ok=. Its doc comment
+    (=lib.rs:652-662=) still describes the Linux-only design: non-=v10= values
+    are "e.g. =v11= libsecret". On macOS the uncounted case is a =v10= value
+    whose key could not be had, and the warning names it wrongly.
+  - =commands.rs:892-974=, =perform_import=: the Chromium branch calls
+    =migrate_cookies_decrypted= (line 934). It then copies =Default/= to the
+    root store with a plain =migrate_cookies= (line 939). After that it records
+    =sourceBrowserProfile= and the "Imported from …" description,
+    unconditionally. The command has no flag that governs decryption: the
+    =--decrypt= flag belongs to =copy-cookies=.
+
+  The managed-workflow import inside =ah ask= uses the same key resolver but
+  fails closed. =login_acquisition/import.rs:284-360=
+  (=RookieCookieBackend::read_chromium_cookies=) accepts the direct decrypt
+  only =if decrypted_any && all_ok= (line 325). Otherwise it falls back to
+  =rookie::chromium_based= (line 347), which returns an error when it cannot
+  get the key. So the 2026-11-03 =ah ask= import (a process in the GUI
+  session) raised the Keychain prompt, and the 2026-11-12 =import-cookies=
+  (a process in an ssh-started session) silently did not. The difference is
+  the security session the process ran in, not a flag, the profile type
+  (both runs targeted the same Schema v2 =default= profile) or the code path
+  that reached the Keychain.
+
+* Expected
+
+  - =specs/Agent-Browsers/Agent-Browser-Profiles.md=, "Cookie Encryption and
+    the OSCrypt Password Store (Linux)", rule 3: "Cross-store transfer
+    requires re-encoding, not byte-copying. Cookie blobs are
+    encryption-mode-specific; copying them verbatim across mismatched backends
+    fails." Here the target's browsers do not hold the source's key: the voice
+    path's Playwright Chromium uses the mock keychain, and the Electron engine
+    uses its own app's Safe Storage item. Yet the import copied the blobs
+    verbatim and reported success. The section is titled for Linux, and the
+    spec does not state the macOS case (see below). The rule itself, though,
+    is stated for any backend mismatch.
+  - =specs/Browser-Session-Migration.md=, "Decryption at the Source Boundary":
+    the same-machine path is "Direct OS-keystore decryption … with at most a
+    single OS keychain prompt", and the "Core rule" is "Never copy
+    OS-encrypted cookie blobs into the vault … Always decrypt or dump to
+    cleartext on the source machine". Collector B, Path B1, makes the managed
+    profile's =acct/<account>/browser-profile= the sealed object. A later
+    =ah credentials push= of this profile would seal Chrome-Keychain-encrypted
+    blobs into the vault, which the Core rule forbids.
+  - =specs/Agent-Browsers/Agent-Browser-Profiles.md=, "Login Acquisition
+    Workflow": "import verifies the imported session before proceeding and
+    fails closed when the source store is unreadable, permission-gated, or
+    lacks a valid session". =specs/CLI/browser.md=, =ah browser-profiles
+    import-cookies=, exempts this manual utility from the managed pipeline.
+    The only gaps that section documents are Safari and the Full Disk Access
+    handling, not undecryptable values.
+
+  Not specified. Proposed: on macOS, when the Safe Storage key cannot be
+  obtained (Keychain denied, no UI available, item missing),
+  =import-cookies= should write nothing for the affected cookies and exit
+  non-zero. The error should name the reason, for example "the Keychain
+  refused 'Chrome Safe Storage' without a prompt: this process is not in the
+  GUI login session; run the import from a Terminal on the Mac's desktop, or
+  set AH_CHROME_SAFE_STORAGE_PASSWORD". It should not record
+  =sourceBrowserProfile= or the "Imported from" description for that run. A
+  spec change should also state the macOS counterpart of the Linux OSCrypt
+  section. That counterpart would say:
+  - which Keychain item each managed browser decrypts with (Playwright
+    Chromium: the mock keychain; the Electron engine: its own app's Safe
+    Storage item);
+  - that an import into a managed profile must therefore store plaintext
+    (empty =encrypted_value=), as =migrate_cookies_decrypted= intends.
+
+  The spec change needs a human's approval.
+
+* Evidence
+
+  - The import reports (counts and warnings only, no values) are in the m4 VMP
+    manager's scratchpad, =m7-chatgpt.json= and =m7-gemini.json=.
+  - The unified log query, run read-only on m4:
+    =log show --start "2026-11-12 18:21:00" --end "2026-11-12 18:21:40" --predicate 'process == "security"'=
+    (local time, UTC+2).
+  - The session context: =tmux show-environment -g= in the =ai= server;
+    =launchctl managername= = =Background=.
+  - The managed store's metadata (host, =v10=/plaintext, creation and update
+    dates; no values), read from a copy of =~/Library/Application
+    Support/agent-browser-profiles/default/browsers/chromium/Cookies=.
+  - The Playwright load check and the probes, in the m4 VMP manager's
+    scratchpad: =vmp-m7/decrypt/cookie-load-check.txt=, =control.txt= and
+    =vmp-m7/probe/*.json=.
+
+  Not reproduced on purpose. Reproducing it reads the everyday Chrome profile
+  and asks the operator's Keychain.
+
+* Suggested direction
+
+  - =macos_safe_storage_keys=: keep each item's outcome (found, denied with
+    the =security= exit status and stderr, absent) next to the cached keys.
+    Expose that outcome, as =keystore_unlock_count= is exposed now, so a
+    caller can tell "no key" from "not v10".
+  - =migrate_cookies_decrypted=: on macOS, a =v10= blob that no key decrypts
+    is an error and is not copied. That makes it fail closed as
+    =RookieCookieBackend= does. The warning should keep its Linux meaning only
+    for genuine =v11= values.
+  - =decrypt_v10_value_for_host=: on macOS, do not try the Linux "peanuts"
+    key. When a host hash is expected, require the =SHA256(host)= prefix on
+    the peanuts path as well, so that a wrong key that happens to pass the
+    padding check cannot yield garbage.
+  - =perform_import=: record =sourceBrowserProfile= and the description only
+    after a successful import.
+  - A test should simulate the Keychain refusal, with the resolver seam
+    returning "denied", and assert a non-zero exit and an unchanged target
+    store.
+
+* Related
+
+  - issues/2026-11-03-ah-ask-non-interactive-raises-a-keychain-prompt-from-its-session-import-on-macos.org.
+    It is the converse: there a prompt appeared where none was wanted, here
+    none could appear and the failure was silent. Both trace to the same
+    resolver, =chromium.rs= =macos_safe_storage_keys=, which neither controls
+    whether the Keychain may prompt nor reports a refusal. A fix to one should
+    cover both.
+  - issues/2026-10-21-browser-profiles-discover-reports-a-session-for-any-cookie-on-a-provider-domain.org:
+    the same "cookie presence is reported as authenticated" shape, seen here
+    in =ah browser-profiles show=.
+  - milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org, VMP-M7
+    Implementation Details, the 2026-11-12 import entry.
+  - Not filed yet; it needs its own evidence first. The managed root store had
+    a Grok session on 2026-11-03, when it was =authenticated= in the VMP-M7
+    probe, and it now holds no grok.com rows. =import-cookies= cannot have
+    removed them, because its writer deletes only the exact (host, name, path)
+    it re-inserts (=chromium.rs:593=, then an upsert), and these runs were filtered to
+    ChatGPT and Gemini. The store's other files (=DevToolsActivePort=,
+    =Network Persistent State=, =Session Storage=, =TransportSecurity=) and
+    the =last_update_utc= of all 20 plaintext rows date from 2026-11-07
+    12:27Z. That points to a browser session on that day that opened the
+    store directly, and a browser that cannot decrypt rows drops them on load,
+    as Playwright's Chromium did here. Which command ran that session is not
+    known.
+  - Observed on m4 on 2026-11-12 at about 18:37 local (16:37Z): a writer
+    that can open the same managed store. It is a candidate for the
+    2026-11-07 session above. That is not confirmed, and it is also a risk to
+    any re-import.
+    - Two Playwright MCP servers were running, =npm exec
+      @playwright/mcp@latest= as PIDs 7330 (with its =node= child 10430)
+      and 18987. Each is the child of an interactive =claude= session whose
+      working directory is an agent-harbor checkout, so these are other Claude
+      sessions' MCP tools. Both were started with:
+      #+begin_example
+      --browser chromium --executable-path /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir ~/Library/Application Support/agent-browser-profiles/default/browsers/chromium
+      #+end_example
+      That is the managed =default= store that the voice path and =ah ask=
+      use. No browser was running on it at that moment. At 20:04 local, six
+      such MCP servers were running with the same arguments, still with no
+      browser on the store. The oldest of them started on 2026-11-10 at
+      02:40 local, so none of them was running on 2026-11-07.
+    - The configuration comes from this repository, not from the user's
+      dotfiles. =.mcp.json= declares =mcpServers.playwright= as =bash
+      scripts/playwright-mcp-server.sh=. On macOS that script's =find_chrome=
+      prefers the system Google Chrome. Unless =PLAYWRIGHT_USER_DATA_DIR= is
+      set, it passes =--user-data-dir= as
+      =agent-browser-profiles/${AGENT_BROWSER_PROFILE:-default}/browsers/chromium=
+      (since 0533895a3, 2026-04-22; unchanged on origin/agents @ 572fa6b377).
+      So any Claude session started in an agent-harbor checkout can launch
+      Chrome on the managed =default= profile when it uses the Playwright
+      MCP tool. The dotfiles' own wrapper (=bin/ai=, =setup_claude_mcp_config=
+      and =setup_codex_mcp_config_args=) registers =@playwright/mcp@latest=
+      with no profile arguments. The only reference to the store in the
+      dotfiles is the =syncAgentHarborCredentials= activation in
+      =modules/home-manager/programs/ai-agents.nix=, which edits
+      =default/browsers/chromium/Cookies= with =sqlite3= after =ah
+      credentials pull=. Its log on m4
+      (=~/.local/state/agent-harbor/credentials-pull.log=) records no run on
+      2026-11-07: the nearest runs are 2026-11-06 22:04 and 2026-11-08 04:24
+      local.
+    - Which key that Chrome encrypts with is inferred from the code, not
+      measured. In the installed MCP (=@playwright/mcp= 0.0.85 with
+      playwright-core 1.66.0-alpha-2026-11-09, from the npx cache),
+      =createPersistentBrowser= replaces =ignoreDefaultArgs= with
+      =--disable-extensions= alone. Chrome therefore still gets Playwright's
+      default =chromiumSwitches=, which include =--password-store=basic= and
+      =--use-mock-keychain=. So it would use the mock keychain, not the
+      "Chrome Safe Storage" item. Either way it cannot decrypt the 137 rows
+      encrypted with the everyday Chrome's key, or rows that the Electron
+      engine encrypted with its own app's key, and Chromium drops rows it
+      cannot decrypt when it loads the store. A later MCP launch can therefore
+      purge the rows that a re-import has just written, and any rows it then
+      writes are encrypted with its own key. One
+      inference cuts against it being the 2026-11-07 writer: a macOS Chromium
+      that has a key (the mock one included) writes =v10= rows, not the 20
+      plaintext rows that session left.
+    - Expected: Not specified. Proposed: the spec should state whether
+      development tools such as this repository's Playwright MCP may open a
+      managed profile. If they may not, =scripts/playwright-mcp-server.sh=
+      could default to a profile of its own; =AGENT_BROWSER_PROFILE= and
+      =PLAYWRIGHT_USER_DATA_DIR= already select one. That spec change needs a
+      human's approval. =specs/Agent-Browsers/Agent-Browser-Profiles.md= says
+      only that "the same profile name can be referenced by multiple
+      applications" (Scope), that =browsers/= is the "Playwright persistent
+      context userDataDir" (Directory Layout), and that Electron-based
+      automation "MAY use =<profile>/browsers/chromium=" (Directory Layout,
+      Notes). It does not say which processes may launch a browser on a
+      managed profile, or with which macOS keychain.
+    - Evidence: =ps -o pid,ppid,lstart,command= and =lsof -d cwd= for those
+      PIDs on m4; =.mcp.json= and =scripts/playwright-mcp-server.sh= on
+      origin/agents @ 572fa6b377; =chromiumSwitches= and
+      =createPersistentBrowser= in
+      =~/.npm/_npx/9833c18b2d85bc59/node_modules/playwright-core/lib/coreBundle.js=;
+      =grep -rn -e agent-browser-profiles -e playwright/mcp -e user-data-dir=
+      in =~/dotfiles= @ 87a8775.

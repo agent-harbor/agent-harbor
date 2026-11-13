@@ -31,15 +31,36 @@ use tracing::info;
 /// every subprocess trace AHR fusion expects and removes the Node IPC
 /// race entirely.
 fn current_executable_is_node() -> bool {
-    let exe = match std::fs::read_link("/proc/self/exe") {
-        Ok(path) => path,
-        Err(_) => return false,
-    };
-    let name = match exe.file_name().and_then(|n| n.to_str()) {
-        Some(name) => name,
-        None => return false,
-    };
-    is_node_basename(name)
+    current_executable_basename().is_some_and(|name| is_node_basename(&name))
+}
+
+/// Basename of the image this process runs (`/proc/self/exe`).
+fn current_executable_basename() -> Option<String> {
+    let exe = std::fs::read_link("/proc/self/exe").ok()?;
+    exe.file_name()?.to_str().map(str::to_owned)
+}
+
+/// Detect OpenSSH's pre-authentication child, `sshd-auth`.
+///
+/// OpenSSH 10 runs the unauthenticated half of a connection in this image,
+/// which closes every descriptor above 2 and then installs a seccomp filter
+/// that kills the process (SIGSYS) on any syscall it did not list. Anything
+/// the shim does there that is not on that list ends the connection: at
+/// `exit` it reconnected to the recorder (`getppid` to describe the process,
+/// then `socket` and `connect`), and the client saw a reset. The shim cannot
+/// ask whether a filter is installed without a syscall of its own (`prctl`
+/// and `seccomp` are killed too), so it is inert in the image, as in Node,
+/// and keeps propagating: the authenticated session (`sshd-session`) and
+/// the commands it starts are traced as usual.
+fn current_executable_is_seccomp_sandboxed() -> bool {
+    current_executable_basename().is_some_and(|name| is_seccomp_sandboxed_basename(&name))
+}
+
+/// Whether a process-image basename names a seccomp-sandboxed image the shim
+/// must not act in (see [`current_executable_is_seccomp_sandboxed`]). Exact
+/// match: `sshd-session` and `sshd` are not sandboxed this way.
+fn is_seccomp_sandboxed_basename(name: &str) -> bool {
+    name == "sshd-auth"
 }
 
 /// Decide whether a process-image basename names a Node.js runtime.
@@ -67,7 +88,18 @@ fn is_node_basename(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_node_basename;
+    use super::{is_node_basename, is_seccomp_sandboxed_basename};
+
+    #[test]
+    fn recognises_the_openssh_preauth_child_only() {
+        assert!(is_seccomp_sandboxed_basename("sshd-auth"));
+        for name in ["sshd", "sshd-session", "sshd-auth2", "my-sshd-auth", ""] {
+            assert!(
+                !is_seccomp_sandboxed_basename(name),
+                "{name} must not be treated as the sandboxed image"
+            );
+        }
+    }
 
     #[test]
     fn recognises_node_runtimes() {
@@ -133,7 +165,8 @@ fn initialize_shim() {
     stackable_hooks::declare_overridable(&[core::ENV_SOCKET]);
 
     let is_node = current_executable_is_node();
-    let state = if is_node {
+    let is_sandboxed = current_executable_is_seccomp_sandboxed();
+    let state = if is_node || is_sandboxed {
         // The shim deliberately stays inert (state = Disabled) inside Node
         // processes: trace hooks remain installed but every callback
         // short-circuits before touching recorder I/O. See
@@ -161,7 +194,11 @@ fn initialize_shim() {
         disable_auto_propagation();
     }
 
-    if is_node {
+    if is_sandboxed {
+        // No recorder I/O and no self-report: the image's seccomp filter
+        // kills the process on a syscall it did not list.
+        info!("Shim suppressed inside a seccomp-sandboxed image; propagation kept on");
+    } else if is_node {
         // Trace hooks are installed but inert because state is `Disabled`.
         // Do not call `initialize_client`: opening the AF_UNIX socket to
         // the recorder during ctor is one of the operations that races

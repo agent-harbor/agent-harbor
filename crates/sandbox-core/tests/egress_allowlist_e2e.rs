@@ -31,6 +31,7 @@
 
 #![cfg(target_os = "linux")]
 
+use ah_process_output::ReliableOutput;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 use std::os::unix::io::IntoRawFd;
@@ -81,7 +82,7 @@ fn spawn_backend(ip: Ipv4Addr) -> Option<Backend> {
 
 /// Discover distinct non-loopback host IPv4 addresses via `ip -4 -o addr show`.
 fn host_ipv4_addrs() -> Vec<Ipv4Addr> {
-    let out = match StdCommand::new("ip").args(["-4", "-o", "addr", "show"]).output() {
+    let out = match StdCommand::new("ip").args(["-4", "-o", "addr", "show"]).reliable_output() {
         Ok(o) if o.status.success() => o.stdout,
         _ => return Vec::new(),
     };
@@ -132,7 +133,7 @@ fn binary_on_path(name: &str) -> bool {
 /// Resolve `curl`'s absolute path so the sandboxed script does not depend on the
 /// child's `PATH`.
 fn curl_path() -> Option<String> {
-    let out = StdCommand::new("sh").arg("-c").arg("command -v curl").output().ok()?;
+    let out = StdCommand::new("sh").arg("-c").arg("command -v curl").reliable_output().ok()?;
     if !out.status.success() {
         return None;
     }

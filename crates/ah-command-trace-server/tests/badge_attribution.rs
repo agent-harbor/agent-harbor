@@ -15,6 +15,7 @@
 use ah_badge_attribution::{RepoFingerprints, RepoIdentity};
 use ah_command_trace_proto::{CommandChunk, CommandEnd, CommandStart, Request};
 use ah_command_trace_server::BadgeAttributionObserver;
+use ah_process_output::ReliableOutput;
 use ah_rest_api_contract::{BadgeForgeKind, BadgePullRequestState, SessionEvent};
 use std::path::Path;
 use std::process::Command;
@@ -43,7 +44,7 @@ fn git_at(repo: &Path, at: u64, args: &[&str]) -> String {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_AUTHOR_DATE", &date)
         .env("GIT_COMMITTER_DATE", &date)
-        .output()
+        .reliable_output()
         .expect("run git");
     assert!(
         output.status.success(),
@@ -122,16 +123,26 @@ fn traced_git_commit_attributes_only_the_commits_it_created() {
     let created = commit(&repo, 1_700_000_101, "new.txt");
     let job = observer.observe(&end(11, 0, 1_700_000_102)).expect("job at end");
     let events = job.run();
-    // The commit, then its patch id in an event of its own (LU-AREQ7).
+    // The commit, then its patch id and its message digest, each in an
+    // event of its own (LU-AREQ7).
     let [
         SessionEvent::SessionGitCommitAttributed(event),
         SessionEvent::SessionGitCommitPatchId(patch_id),
+        SessionEvent::SessionGitCommitMessageDigest(message_digest),
     ] = events.as_slice()
     else {
-        panic!("expected a commit event and its patch id, got {events:?}");
+        panic!("expected a commit event, its patch id and message digest, got {events:?}");
     };
     assert_eq!(patch_id.commit_sha, event.commit_sha);
     assert_eq!(patch_id.patch_id_sha256.len(), 64);
+    assert_eq!(message_digest.commit_sha, event.commit_sha);
+    assert_eq!(message_digest.repo_fingerprint, event.repo_fingerprint);
+    assert_eq!(
+        message_digest.message_digest_sha256,
+        ah_badge_attribution::commit_message_digest("secret message")
+            .expect("a digest")
+            .as_bytes()
+    );
     assert_eq!(event.session_id, b"ses-trace");
     assert_eq!(String::from_utf8_lossy(&event.commit_sha), created);
     assert_ne!(String::from_utf8_lossy(&event.commit_sha), old);

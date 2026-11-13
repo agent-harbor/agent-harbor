@@ -28,6 +28,7 @@
 //! here, so narrowing only: the working-tree membership file is not the
 //! enrolled revision).
 
+use ah_process_output::ReliableOutput;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -125,7 +126,7 @@ fn origin_url(member: &Path) -> Option<String> {
         .arg("-C")
         .arg(member)
         .args(["config", "--get", "remote.origin.url"])
-        .output()
+        .reliable_output()
         .ok()?;
     let url = String::from_utf8_lossy(&output.stdout).trim().to_string();
     (output.status.success() && !url.is_empty()).then_some(url)

@@ -57,6 +57,7 @@ fn cli_parses_install_and_uninstall_commands() {
         Tier1Mode::Install {
             binary_path: Some(PathBuf::from(binary)),
             appimage: None,
+            extract_base: None,
         },
         "{}",
         log.hint()

@@ -45,6 +45,7 @@ pub mod manage;
 pub mod market;
 pub mod options;
 pub mod org;
+pub mod owned_parts;
 pub mod part_requests;
 mod payload;
 pub mod provenance;

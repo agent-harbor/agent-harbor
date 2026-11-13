@@ -1,0 +1,522 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The spend ledger (`specs/Spend-Circuit-Breakers.md` § "Database Tables";
+//! milestone M2 of `milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org`).
+//!
+//! Backs the tables of migration `20261107000500_spend_ledger`:
+//!
+//! * `spend_ledger_entries`: one row per settled LLM turn, with its six token
+//!   categories and its API-equivalent cost in integer microdollars;
+//! * `spend_window_rollups`: the running totals of every scope the turn falls
+//!   under, over every window, which the pre-turn gate reads
+//!   (`ah_llm_cost::SpendEnforcer`);
+//! * `spend_budget_overrides`: the audit log of approved top-ups (milestone
+//!   M5 writes it; this module does not).
+//!
+//! [`SpendLedgerStore::record_turn`] writes the entry and every rollup in one
+//! transaction, so a reader never sees a turn counted in one scope and not in
+//! another. The entry's insert is guarded by
+//! `ON CONFLICT (session_id, request_id) DO NOTHING`, and the rollups are
+//! updated only when that insert wrote a row: replaying a turn (a proxy
+//! retry, a re-imported recording) changes nothing.
+//!
+//! The cost is computed by the caller with `ah_llm_cost::PriceTable::cost`
+//! (`PriceTable::cost_microdollars`); this crate does not depend on the
+//! pricing crate, because the platform workspace resolves this crate by path
+//! and a new dependency would change that workspace's lock file. The token
+//! categories are those of `ah_llm_cost::UsageBreakdown`, carried as
+//! [`SpendTurnUsage`].
+//!
+//! # Which rows a turn updates
+//!
+//! A turn of session `S` (the branch), task `C` (the campaign, when the
+//! session belongs to one), role `R`, team `D` (the department, when the
+//! session runs for a team) and organization `O` updates, for each of those
+//! scopes:
+//!
+//! * the `daily`, `weekly` and `monthly` rows of the UTC calendar windows
+//!   containing the turn's `recorded_at_ms` (`window_id` `''`,
+//!   `window_start_ms` the window's start);
+//! * the `per_branch` row of branch `S` (`window_id` `S`), and the
+//!   `per_campaign` row of campaign `C` (`window_id` `C`), with
+//!   `window_start_ms` 0. A role's `per_branch` row is therefore the role's
+//!   spend within that branch, and its `per_campaign` row the role's spend
+//!   within that campaign, as a role's `per_branch_usd` and
+//!   `per_campaign_usd` caps mean.
+//!
+//! That is 25 rows for a turn with a campaign and a team, and fewer without
+//! them. Rows are written in key order, so two concurrent turns on
+//! PostgreSQL lock the rows they share in the same order and cannot deadlock.
+//!
+//! `spent_tokens` counts every token category ([`SpendTurnUsage::total`]).
+//! An unpriced turn adds its tokens, no microdollars, and one
+//! `unpriced_requests`.
+
+use ah_domain_types::spend::{SpendScopeKind, SpendTurnUsage, SpendWindowKind};
+use sqlx::{AnyPool, Row};
+
+use crate::dialect::{portable, portable_conn};
+use crate::{Error, Result};
+
+/// The scopes of one turn: who spent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpendTurnScopes {
+    /// The organization (the `org` scope).
+    pub org_id: String,
+    /// The team the session runs for, by the key `[spend.departments.<key>]`
+    /// names (the `department` scope); `None` for a session of no team.
+    pub team_id: Option<String>,
+    /// The task the session belongs to (the `campaign` scope); `None` for a
+    /// session of no task.
+    pub campaign_id: Option<String>,
+    /// The session (the `branch` scope).
+    pub session_id: String,
+    /// The organization role the session runs as (the `role` scope).
+    pub role: String,
+}
+
+/// One settled LLM turn, as the ledger records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpendTurn {
+    /// Who spent.
+    pub scopes: SpendTurnScopes,
+    /// The request's id, unique within its session: with the session id, the
+    /// turn's identity.
+    pub request_id: String,
+    /// The provider that served the turn.
+    pub provider: String,
+    /// The model, as the request named it.
+    pub model: String,
+    /// The subscription or API account that served it, when known.
+    pub credential_account: Option<String>,
+    /// The turn's tokens.
+    pub usage: SpendTurnUsage,
+    /// API-equivalent cost, microdollars (`PriceTable::cost_microdollars`);
+    /// `None` when the model is unpriced.
+    pub cost_microdollars: Option<u64>,
+    /// When the turn settled, Unix milliseconds. Its calendar windows are the
+    /// ones containing this time.
+    pub recorded_at_ms: i64,
+}
+
+/// What [`SpendLedgerStore::record_turn`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpendRecordOutcome {
+    /// The turn was new: its entry and every rollup were written.
+    Recorded {
+        /// The new entry's id.
+        entry_id: String,
+    },
+    /// A turn with the same `(session_id, request_id)` is already recorded;
+    /// nothing was written.
+    AlreadyRecorded,
+}
+
+/// The key of one rollup row (without its organization).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SpendRollupKey {
+    /// The kind of scope.
+    pub scope_kind: SpendScopeKind,
+    /// The scope's id.
+    pub scope_id: String,
+    /// The window.
+    pub window_kind: SpendWindowKind,
+    /// The branch or campaign of a lifecycle window; `''` for a calendar
+    /// window.
+    pub window_id: String,
+    /// The start of a calendar window, Unix milliseconds; 0 for a lifecycle
+    /// window.
+    pub window_start_ms: i64,
+}
+
+/// One rollup row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpendWindowRollup {
+    /// The row's key.
+    pub key: SpendRollupKey,
+    /// Spent USD, microdollars.
+    pub spent_microdollars: u64,
+    /// Spent tokens, every category.
+    pub spent_tokens: u64,
+    /// Turns whose model was unpriced.
+    pub unpriced_requests: u64,
+    /// The highest warning percentage already emitted in this window
+    /// (milestone M3 writes it).
+    pub last_warned_percent: i64,
+    /// When the breaker tripped in this window (milestone M3 writes it).
+    pub breaker_tripped_at_ms: Option<i64>,
+}
+
+/// One stored ledger entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpendLedgerEntry {
+    /// The entry's id (a time-ordered UUIDv7).
+    pub entry_id: String,
+    /// The recorded turn.
+    pub turn: SpendTurn,
+}
+
+impl SpendTurnScopes {
+    /// The `(kind, id)` of every scope of the turn, in [`SpendScopeKind`]
+    /// order; the department and campaign are absent when the turn has none.
+    pub fn scopes(&self) -> Vec<(SpendScopeKind, &str)> {
+        let mut scopes = vec![(SpendScopeKind::Branch, self.session_id.as_str())];
+        if let Some(campaign) = &self.campaign_id {
+            scopes.push((SpendScopeKind::Campaign, campaign.as_str()));
+        }
+        scopes.push((SpendScopeKind::Role, self.role.as_str()));
+        if let Some(team) = &self.team_id {
+            scopes.push((SpendScopeKind::Department, team.as_str()));
+        }
+        scopes.push((SpendScopeKind::Org, self.org_id.as_str()));
+        scopes
+    }
+
+    /// The key of the window of `window_kind` that a turn of these scopes at
+    /// `at_ms` falls in, for scope `scope`; `None` for a `per_campaign`
+    /// window of a turn with no campaign.
+    fn window_key(
+        &self,
+        (scope_kind, scope_id): (SpendScopeKind, &str),
+        window_kind: SpendWindowKind,
+        at_ms: i64,
+    ) -> Option<SpendRollupKey> {
+        let window_id = match window_kind {
+            SpendWindowKind::PerBranch => self.session_id.clone(),
+            SpendWindowKind::PerCampaign => self.campaign_id.clone()?,
+            SpendWindowKind::Daily | SpendWindowKind::Weekly | SpendWindowKind::Monthly => {
+                String::new()
+            }
+        };
+        Some(SpendRollupKey {
+            scope_kind,
+            scope_id: scope_id.to_string(),
+            window_kind,
+            window_id,
+            window_start_ms: window_kind.window_start_ms(at_ms),
+        })
+    }
+
+    /// Every rollup row a turn of these scopes at `at_ms` updates, in key
+    /// order (see the module documentation).
+    pub fn rollup_keys(&self, at_ms: i64) -> Vec<SpendRollupKey> {
+        let mut keys: Vec<SpendRollupKey> = self
+            .scopes()
+            .into_iter()
+            .flat_map(|scope| {
+                SpendWindowKind::ALL
+                    .iter()
+                    .filter_map(move |window| self.window_key(scope, *window, at_ms))
+            })
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    /// Refuse empty identifiers: a scope id of `''` would merge unrelated
+    /// spend into one row.
+    fn validate(&self) -> Result<()> {
+        let required = [
+            ("org_id", self.org_id.as_str()),
+            ("session_id", self.session_id.as_str()),
+            ("role", self.role.as_str()),
+        ];
+        let optional = [
+            ("team_id", self.team_id.as_deref()),
+            ("campaign_id", self.campaign_id.as_deref()),
+        ];
+        let empty = required
+            .into_iter()
+            .chain(optional.into_iter().filter_map(|(name, value)| value.map(|v| (name, v))))
+            .find(|(_, value)| value.is_empty());
+        match empty {
+            Some((name, _)) => Err(Error::generic(format!(
+                "a spend ledger turn needs a non-empty {name}"
+            ))),
+            None => Ok(()),
+        }
+    }
+}
+
+/// A count as the `bigint` column stores it.
+fn column_count(name: &str, value: u64) -> Result<i64> {
+    i64::try_from(value).map_err(|_| {
+        Error::generic(format!(
+            "spend ledger {name} {value} does not fit the column"
+        ))
+    })
+}
+
+/// A stored count back as `u64`; the columns' CHECKs keep them non-negative.
+fn stored_count(row: &sqlx::any::AnyRow, column: &str) -> Result<u64> {
+    let value: i64 = row.try_get(column)?;
+    u64::try_from(value).map_err(|_| {
+        Error::generic(format!(
+            "spend ledger column {column} holds a negative value {value}"
+        ))
+    })
+}
+
+const ROLLUP_COLUMNS: &str = "scope_kind, scope_id, window_kind, window_id, window_start_ms, \
+     spent_microdollars, spent_tokens, unpriced_requests, last_warned_percent, \
+     breaker_tripped_at_ms";
+
+const ENTRY_COLUMNS: &str = "entry_id, org_id, team_id, campaign_id, session_id, role, \
+     request_id, provider, model, credential_account, uncached_input_tokens, cache_read_tokens, \
+     cache_write_5m_tokens, cache_write_1h_tokens, cache_write_default_tokens, output_tokens, \
+     cost_microdollars, recorded_at_ms";
+
+fn rollup_row(row: &sqlx::any::AnyRow) -> Result<SpendWindowRollup> {
+    let scope_kind: String = row.try_get("scope_kind")?;
+    let window_kind: String = row.try_get("window_kind")?;
+    Ok(SpendWindowRollup {
+        key: SpendRollupKey {
+            scope_kind: SpendScopeKind::parse(&scope_kind).ok_or_else(|| {
+                Error::generic(format!("unknown spend scope kind {scope_kind:?}"))
+            })?,
+            scope_id: row.try_get("scope_id")?,
+            window_kind: SpendWindowKind::parse(&window_kind).ok_or_else(|| {
+                Error::generic(format!("unknown spend window kind {window_kind:?}"))
+            })?,
+            window_id: row.try_get("window_id")?,
+            window_start_ms: row.try_get("window_start_ms")?,
+        },
+        spent_microdollars: stored_count(row, "spent_microdollars")?,
+        spent_tokens: stored_count(row, "spent_tokens")?,
+        unpriced_requests: stored_count(row, "unpriced_requests")?,
+        last_warned_percent: row.try_get("last_warned_percent")?,
+        breaker_tripped_at_ms: row.try_get("breaker_tripped_at_ms")?,
+    })
+}
+
+fn entry_row(row: &sqlx::any::AnyRow) -> Result<SpendLedgerEntry> {
+    let cost: Option<i64> = row.try_get("cost_microdollars")?;
+    Ok(SpendLedgerEntry {
+        entry_id: row.try_get("entry_id")?,
+        turn: SpendTurn {
+            scopes: SpendTurnScopes {
+                org_id: row.try_get("org_id")?,
+                team_id: row.try_get("team_id")?,
+                campaign_id: row.try_get("campaign_id")?,
+                session_id: row.try_get("session_id")?,
+                role: row.try_get("role")?,
+            },
+            request_id: row.try_get("request_id")?,
+            provider: row.try_get("provider")?,
+            model: row.try_get("model")?,
+            credential_account: row.try_get("credential_account")?,
+            usage: SpendTurnUsage {
+                uncached_input: stored_count(row, "uncached_input_tokens")?,
+                cache_read: stored_count(row, "cache_read_tokens")?,
+                cache_write_5m: stored_count(row, "cache_write_5m_tokens")?,
+                cache_write_1h: stored_count(row, "cache_write_1h_tokens")?,
+                cache_write_default: stored_count(row, "cache_write_default_tokens")?,
+                output: stored_count(row, "output_tokens")?,
+            },
+            cost_microdollars: cost
+                .map(|value| {
+                    u64::try_from(value).map_err(|_| {
+                        Error::generic(format!("spend ledger cost {value} is negative"))
+                    })
+                })
+                .transpose()?,
+            recorded_at_ms: row.try_get("recorded_at_ms")?,
+        },
+    })
+}
+
+/// Store over the spend ledger tables.
+#[derive(Debug, Clone, Copy)]
+pub struct SpendLedgerStore<'a> {
+    pool: &'a AnyPool,
+}
+
+impl<'a> SpendLedgerStore<'a> {
+    /// A store over `pool`.
+    pub fn new(pool: &'a AnyPool) -> Self {
+        Self { pool }
+    }
+
+    /// Record `turn` and add it to every rollup of its scopes, in one
+    /// transaction. A turn whose `(session_id, request_id)` is already
+    /// recorded writes nothing ([`SpendRecordOutcome::AlreadyRecorded`]),
+    /// whatever its other values.
+    pub async fn record_turn(&self, turn: &SpendTurn) -> Result<SpendRecordOutcome> {
+        turn.scopes.validate()?;
+        if turn.request_id.is_empty() {
+            return Err(Error::generic(
+                "a spend ledger turn needs a non-empty request_id",
+            ));
+        }
+        let usage = &turn.usage;
+        let tokens = usage
+            .total()
+            .ok_or_else(|| Error::generic("the turn's token categories overflow when summed"))?;
+        let tokens = column_count("token total", tokens)?;
+        let cost = turn
+            .cost_microdollars
+            .map(|cost| column_count("cost_microdollars", cost))
+            .transpose()?;
+        let entry_id = uuid::Uuid::now_v7().to_string();
+
+        let mut tx = self.pool.begin().await?;
+        // The entry's insert is the transaction's first statement, so on
+        // SQLite it takes the write lock before anything is read
+        // (`specs/State-Persistence.md`, "A transaction that will write must
+        // write first").
+        let insert = portable_conn(
+            &mut tx,
+            &format!(
+                "INSERT INTO spend_ledger_entries ({ENTRY_COLUMNS}) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT (session_id, request_id) DO NOTHING"
+            ),
+        );
+        let written = sqlx::query(&insert)
+            .bind(entry_id.as_str())
+            .bind(turn.scopes.org_id.as_str())
+            .bind(turn.scopes.team_id.as_deref())
+            .bind(turn.scopes.campaign_id.as_deref())
+            .bind(turn.scopes.session_id.as_str())
+            .bind(turn.scopes.role.as_str())
+            .bind(turn.request_id.as_str())
+            .bind(turn.provider.as_str())
+            .bind(turn.model.as_str())
+            .bind(turn.credential_account.as_deref())
+            .bind(column_count("uncached_input", usage.uncached_input)?)
+            .bind(column_count("cache_read", usage.cache_read)?)
+            .bind(column_count("cache_write_5m", usage.cache_write_5m)?)
+            .bind(column_count("cache_write_1h", usage.cache_write_1h)?)
+            .bind(column_count(
+                "cache_write_default",
+                usage.cache_write_default,
+            )?)
+            .bind(column_count("output", usage.output)?)
+            .bind(cost)
+            .bind(turn.recorded_at_ms)
+            .execute(&mut *tx)
+            .await?;
+        if written.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(SpendRecordOutcome::AlreadyRecorded);
+        }
+
+        let keys = turn.scopes.rollup_keys(turn.recorded_at_ms);
+        let values = vec!["(?, ?, ?, ?, ?, ?, ?, ?, ?)"; keys.len()].join(", ");
+        let upsert = portable_conn(
+            &mut tx,
+            &format!(
+                "INSERT INTO spend_window_rollups \
+                 (org_id, scope_kind, scope_id, window_kind, window_id, window_start_ms, \
+                  spent_microdollars, spent_tokens, unpriced_requests) \
+                 VALUES {values} \
+                 ON CONFLICT (org_id, scope_kind, scope_id, window_kind, window_id, \
+                              window_start_ms) DO UPDATE SET \
+                 spent_microdollars = spend_window_rollups.spent_microdollars \
+                                      + excluded.spent_microdollars, \
+                 spent_tokens = spend_window_rollups.spent_tokens + excluded.spent_tokens, \
+                 unpriced_requests = spend_window_rollups.unpriced_requests \
+                                     + excluded.unpriced_requests"
+            ),
+        );
+        let mut query = sqlx::query(&upsert);
+        for key in &keys {
+            query = query
+                .bind(turn.scopes.org_id.as_str())
+                .bind(key.scope_kind.as_str())
+                .bind(key.scope_id.as_str())
+                .bind(key.window_kind.as_str())
+                .bind(key.window_id.as_str())
+                .bind(key.window_start_ms)
+                .bind(cost.unwrap_or(0))
+                .bind(tokens)
+                .bind(i64::from(cost.is_none()));
+        }
+        query.execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(SpendRecordOutcome::Recorded { entry_id })
+    }
+
+    /// The rollup row of `org_id` at `key`, if any turn has reached it.
+    pub async fn rollup(
+        &self,
+        org_id: &str,
+        key: &SpendRollupKey,
+    ) -> Result<Option<SpendWindowRollup>> {
+        let sql = portable(
+            self.pool,
+            &format!(
+                "SELECT {ROLLUP_COLUMNS} FROM spend_window_rollups \
+                 WHERE org_id = ? AND scope_kind = ? AND scope_id = ? AND window_kind = ? \
+                 AND window_id = ? AND window_start_ms = ?"
+            ),
+        )
+        .await?;
+        let row = sqlx::query(&sql)
+            .bind(org_id)
+            .bind(key.scope_kind.as_str())
+            .bind(key.scope_id.as_str())
+            .bind(key.window_kind.as_str())
+            .bind(key.window_id.as_str())
+            .bind(key.window_start_ms)
+            .fetch_optional(self.pool)
+            .await?;
+        row.as_ref().map(rollup_row).transpose()
+    }
+
+    /// The existing rollup rows that a turn of `scopes` at `at_ms` would
+    /// update ([`SpendTurnScopes::rollup_keys`]), in key order: the
+    /// committed spend the pre-turn gate weighs. A key with no row has spent
+    /// nothing and is absent.
+    pub async fn turn_rollups(
+        &self,
+        scopes: &SpendTurnScopes,
+        at_ms: i64,
+    ) -> Result<Vec<SpendWindowRollup>> {
+        let keys = scopes.rollup_keys(at_ms);
+        let sql = portable(
+            self.pool,
+            &format!(
+                "SELECT {ROLLUP_COLUMNS} FROM spend_window_rollups \
+                 WHERE org_id = ? AND scope_kind = ? AND scope_id = ?"
+            ),
+        )
+        .await?;
+        let mut found = Vec::new();
+        for (scope_kind, scope_id) in scopes.scopes() {
+            let rows = sqlx::query(&sql)
+                .bind(scopes.org_id.as_str())
+                .bind(scope_kind.as_str())
+                .bind(scope_id)
+                .fetch_all(self.pool)
+                .await?;
+            for row in &rows {
+                let rollup = rollup_row(row)?;
+                if keys.binary_search(&rollup.key).is_ok() {
+                    found.push(rollup);
+                }
+            }
+        }
+        found.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(found)
+    }
+
+    /// The entries of one session of `org_id`, oldest first.
+    pub async fn session_entries(
+        &self,
+        org_id: &str,
+        session_id: &str,
+    ) -> Result<Vec<SpendLedgerEntry>> {
+        let sql = portable(
+            self.pool,
+            &format!(
+                "SELECT {ENTRY_COLUMNS} FROM spend_ledger_entries \
+                 WHERE org_id = ? AND session_id = ? ORDER BY recorded_at_ms, entry_id"
+            ),
+        )
+        .await?;
+        let rows = sqlx::query(&sql).bind(org_id).bind(session_id).fetch_all(self.pool).await?;
+        rows.iter().map(entry_row).collect()
+    }
+}

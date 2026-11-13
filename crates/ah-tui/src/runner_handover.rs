@@ -1046,50 +1046,44 @@ pub enum StopEnd {
 
 /// How long the old runner gives the kill to take effect before it reports
 /// what is left.
+#[cfg(unix)] // Used only by the Unix stop paths.
 const KILL_VERIFY: Duration = Duration::from_secs(3);
 
 /// Kill what is left of the new runner's tree and check that it is gone:
 /// the runner's group, then every member seen ([`SuccessorTree`]), repeatedly
 /// until none runs or [`KILL_VERIFY`] has passed.
+#[cfg(unix)] // Called only from the Unix stop paths.
 async fn kill_and_verify(
     group: i32,
     tree: &mut SuccessorTree,
     exited: &mut impl FnMut() -> bool,
 ) -> StopEnd {
-    #[cfg(unix)]
-    {
-        let group_exists = || {
-            // SAFETY: signal 0 only checks that the group can be signalled.
-            unsafe { libc::kill(-group, 0) == 0 }
-        };
-        // Looked at once more while the runner may still be alive: its last
-        // children are found before it is killed.
-        tree.refresh();
-        let started = std::time::Instant::now();
-        loop {
-            if group_exists() {
-                // SAFETY: the process group of the runner this process started.
-                unsafe { libc::kill(-group, libc::SIGKILL) };
-            }
-            tree.kill_all();
-            // The runner's own end is observed (and so reaped, when it is this
-            // process's child) before the group is looked at: an unreaped zombie
-            // keeps its group "existing".
-            let _ = exited();
-            let left = tree.alive();
-            if left.is_empty() && !group_exists() {
-                return StopEnd::Gone;
-            }
-            if started.elapsed() >= KILL_VERIFY {
-                return StopEnd::Survivors(left);
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+    let group_exists = || {
+        // SAFETY: signal 0 only checks that the group can be signalled.
+        unsafe { libc::kill(-group, 0) == 0 }
+    };
+    // Looked at once more while the runner may still be alive: its last
+    // children are found before it is killed.
+    tree.refresh();
+    let started = std::time::Instant::now();
+    loop {
+        if group_exists() {
+            // SAFETY: the process group of the runner this process started.
+            unsafe { libc::kill(-group, libc::SIGKILL) };
         }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (group, tree, exited);
-        StopEnd::Gone
+        tree.kill_all();
+        // The runner's own end is observed (and so reaped, when it is this
+        // process's child) before the group is looked at: an unreaped zombie
+        // keeps its group "existing".
+        let _ = exited();
+        let left = tree.alive();
+        if left.is_empty() && !group_exists() {
+            return StopEnd::Gone;
+        }
+        if started.elapsed() >= KILL_VERIFY {
+            return StopEnd::Survivors(left);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 

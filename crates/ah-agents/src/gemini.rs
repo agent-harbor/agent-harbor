@@ -1574,6 +1574,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn the_exit_race_preload_keeps_the_status_and_never_hangs() {
+        use ah_process_output::ReliableOutput;
         let Ok(node) = which::which("node") else {
             panic!("node is required to exercise the gemini exit-race preload");
         };
@@ -1592,7 +1593,7 @@ mod tests {
                 .arg(&shim)
                 .arg("-e")
                 .arg(script)
-                .output()
+                .reliable_output()
                 .expect("run node under the preload")
                 .status
                 .code()

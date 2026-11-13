@@ -30,6 +30,7 @@
 
 #![allow(clippy::disallowed_methods)] // Tests print diagnostics.
 
+use ah_process_output::ReliableOutput;
 #[path = "common/mock_vault_relay.rs"]
 mod mock_vault_relay;
 #[path = "../../llm-api-proxy/tests/support/rotating_provider.rs"]
@@ -123,7 +124,7 @@ impl Host {
         for (name, value) in env {
             command.env(name, value);
         }
-        let output = command.output().expect("spawn ah");
+        let output = command.reliable_output().expect("spawn ah");
         let result = (
             output.status.success(),
             String::from_utf8_lossy(&output.stdout).to_string(),

@@ -165,7 +165,8 @@ pub(crate) async fn resume_native_here(
         agent_binary(agent).to_string(),
         native_session_id,
         &launch,
-    );
+    )
+    .map_err(|error| refusal(RESUME_SOURCE_UNUSABLE_CODE, format!("{error:#}")))?;
     let workdir = resume_workdir()?;
     let recording = workdir.path().join("continuation.ahr");
     let output_log = workdir.path().join("agent-output.log");

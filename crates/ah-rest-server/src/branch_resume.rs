@@ -97,8 +97,7 @@ pub fn resume_launch_for(session: &Session) -> Result<Option<AgentLaunchConfig>,
             session.id
         )
     })?;
-    let agent_type =
-        crate::resume_machinery::agent_type_for_name(session.agent.agent.software.cli_arg());
+    let agent_type = ah_core::AgentType::for_software(session.agent.agent.software);
     if let AgentRestoreSupport::Stateless { reason } = agent_restore_support(&agent_type) {
         return Err(format!(
             "session {} cannot resume its branch's native session: {reason}",
@@ -281,7 +280,7 @@ mod tests {
             )
         );
         assert_eq!(
-            config.to_cli_args()[..2],
+            config.to_cli_args().unwrap()[..2],
             ["resume".to_string(), "thread".to_string()]
         );
     }

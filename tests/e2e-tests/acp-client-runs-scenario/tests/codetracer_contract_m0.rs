@@ -30,6 +30,7 @@ use acp_client_runs_scenario::{
     RestTaskHarnessBuilder,
     test_harness::{TestEvent, TestHarness, TestState},
 };
+use ah_process_output::ReliableOutput;
 use ah_rest_api_contract::{ListSessionFilesQuery, SessionFileDiffQuery};
 use anyhow::{Context, Result, bail};
 use ci_skip_tracker::skip_if_binary_unavailable;
@@ -73,7 +74,7 @@ fn run_git(repo: &Path, args: &[&str]) -> Result<String> {
     let output = Command::new("git")
         .args(args)
         .current_dir(repo)
-        .output()
+        .reliable_output()
         .with_context(|| format!("run git {}", args.join(" ")))?;
     if !output.status.success() {
         bail!(

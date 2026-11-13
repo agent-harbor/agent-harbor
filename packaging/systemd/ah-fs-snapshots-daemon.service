@@ -23,6 +23,7 @@
 #   ExecStart=
 #   ExecStart=/usr/bin/ah-fs-snapshots-daemon \
 #     --socket-path /run/agentharborfsd/ah-fs-snapshots-daemon \
+#     --idle-exit-after 10min \
 #     --allowed-zfs-dataset tank/home
 #
 # See: https://www.freedesktop.org/software/systemd/man/systemd.service.html
@@ -41,8 +42,14 @@ Wants=zfs.target
 [Service]
 # The daemon accepts the listening socket from systemd and reports readiness
 # with sd_notify.
+#
+# --idle-exit-after is how a package upgrade replaces the daemon without
+# stopping it: after ten minutes with no live work (no client, child process,
+# AgentHarborFS mount host or unconsumed elevation token) it exits cleanly,
+# and the socket starts the newly installed binary on the next connection.
+# See specs/Daemon-Hot-Upgrades.md, "Privileged Snapshot Daemon Replacement".
 Type=notify
-ExecStart=/usr/bin/ah-fs-snapshots-daemon --socket-path /run/agentharborfsd/ah-fs-snapshots-daemon
+ExecStart=/usr/bin/ah-fs-snapshots-daemon --socket-path /run/agentharborfsd/ah-fs-snapshots-daemon --idle-exit-after 10min
 
 # Restart policy: restart on failure but not on clean exit
 Restart=on-failure

@@ -1143,6 +1143,7 @@ export type InboxItemKind =
   | 'ended_turn'
   | 'permission_gate'
   | 'login_request'
+  | 'approval_request'
   | 'async_feedback';
 
 /** Why an inbox item is boosted one level. */
@@ -9530,4 +9531,178 @@ export interface WorkspaceTemplateCatalogResponse {
   extensions: WorkspaceTemplateExtension[];
   /** One line per Extension whose manifest could not be read */
   problems: string[];
+}
+
+/**
+ * Body of `POST /api/v1/workspaces/{id}/template`: the server-side
+ * `ah workspace init --template [--set k=v] [--with c] [--dry-run]`. It names
+ * no path; the workspace is the one addressed in the URL.
+ */
+export interface ApplyWorkspaceTemplateRequest {
+  /** The template Extension name */
+  template: string;
+  /** Option overrides by key; a key must not contain `=` */
+  overrides?: Record<string, string>;
+  /** Connector Extensions to enable, in order */
+  connectors?: string[];
+  /** Compute and return the plan and write nothing */
+  dryRun?: boolean;
+}
+
+/**
+ * Answer of `POST /api/v1/workspaces/{id}/template`: the documents
+ * `ah workspace init --template ... --json` prints (snake_case keys), with
+ * `plan.root` `.` and `plan.configuration.path` `.agents/workspace.toml`.
+ */
+export interface ApplyWorkspaceTemplateResponse {
+  dryRun: boolean;
+  plan: WorkspaceTemplatePlan;
+  /** What the apply did; `null` for a dry run */
+  applied: WorkspaceTemplateApplyReport | null;
+}
+
+/** One managed configuration key of a plan. */
+export interface WorkspaceTemplateKeyChange {
+  key: string;
+  change: 'add' | 'update' | 'unchanged';
+  old?: unknown;
+  new: unknown;
+}
+
+/**
+ * The `WorkspaceTemplatePlan` of `ah workspace init --json`: only the parts a
+ * client reads are typed; the rest is carried as the server sent it.
+ */
+export interface WorkspaceTemplatePlan {
+  root: string;
+  configuration: {
+    path: string;
+    exists: boolean;
+    changes: WorkspaceTemplateKeyChange[];
+  };
+  /** Actionable next steps for what could not be resolved */
+  hints: string[];
+  [key: string]: unknown;
+}
+
+/** The `ApplyReport` of `ah workspace init --json`. */
+export interface WorkspaceTemplateApplyReport {
+  marker_written: boolean;
+  configuration_changed: boolean;
+  directories_created: string[];
+  readmes_created: string[];
+}
+
+// ---------------------------------------------------------------------------
+// Approval requests (specs/Interactive-Login-Requests.md § Approval requests
+// and session capabilities, APR-AREQ1/2/4). These mirror
+// `crates/ah-rest-api-contract/src/approvals.rs`.
+// ---------------------------------------------------------------------------
+
+/** What kind of step an approval request asks a person to approve. */
+export type ApprovalStepKind =
+  | 'message'
+  | 'offer'
+  | 'transfer'
+  | 'payment'
+  | 'contract'
+  | 'captcha';
+
+/** One labelled fact the person needs to judge the step. */
+export interface ApprovalDetail {
+  label: string;
+  value: string;
+}
+
+/** The step's exact content: what will happen if it is approved. */
+export interface ApprovalStep {
+  kind: ApprovalStepKind;
+  /** One line saying what will happen. */
+  summary: string;
+  /** Who it is addressed to or concerns. */
+  counterparty?: string;
+  template?: string;
+  templateFields?: Record<string, string>;
+  renderedFromTemplate?: boolean;
+  /** The exact text of a message; only a step with text can be edited. */
+  text?: string;
+  details?: ApprovalDetail[];
+  site?: string;
+  /** Amount in minor units of `currency`. */
+  amountMinor?: number;
+  currency?: string;
+}
+
+/** One piece of what the agent gathered. */
+export interface ApprovalEvidence {
+  kind: string;
+  label: string;
+  reference?: string;
+  excerpt?: string;
+}
+
+export type ApprovalActorKind = 'person' | 'agent' | 'system';
+
+/** One append-only audit entry of an approval request. */
+export interface ApprovalAuditEntry {
+  at: string;
+  event: string;
+  actor?: string;
+  actorKind: ApprovalActorKind;
+  grant?: string;
+  detail?: string;
+}
+
+/** How a request was answered. */
+export interface ApprovalDecisionRecord {
+  outcome: 'approved' | 'rejected';
+  decidedBy: string;
+  decidedAt: string;
+  approvedText?: string;
+  edited: boolean;
+  reason?: string;
+}
+
+/** A granted step waiting out its cancel window. */
+export interface ApprovalPendingGrant {
+  grantId: string;
+  capability: string;
+  /** When the step runs unless cancelled (ISO 8601). */
+  runsAt: string;
+}
+
+/** An approval request as `GET /api/v1/approval-requests` serves it. */
+export interface ApprovalRequest {
+  id: string;
+  status: LoginStatus;
+  /** The Organizational-Context category a decider must hold. */
+  category: string;
+  step: ApprovalStep;
+  evidence?: ApprovalEvidence[];
+  taskId?: string;
+  sessionId?: string;
+  requestedBy?: string;
+  createdAt: string;
+  completedAt?: string;
+  expiresAt?: string;
+  decision?: ApprovalDecisionRecord;
+  coveredBy?: string;
+  pendingGrant?: ApprovalPendingGrant;
+  audit: ApprovalAuditEntry[];
+  links: { self: string; decision: string; withdraw: string };
+}
+
+/** Response of `GET /api/v1/approval-requests`. */
+export interface ApprovalRequestListResponse {
+  items: ApprovalRequest[];
+  total: number;
+}
+
+/** Body of `POST /api/v1/approval-requests/{id}/decision`. */
+export interface ApprovalDecisionRequest {
+  decision: 'approve' | 'reject';
+  /** The text to send instead of the agent's (edit-and-approve; text steps only). */
+  editedText?: string;
+  /** Required for a rejection. */
+  reason?: string;
 }

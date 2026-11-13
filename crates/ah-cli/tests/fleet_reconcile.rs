@@ -19,6 +19,7 @@
 //! The end-to-end entries (real server, real daemon, real QUIC) live in
 //! `fleet_connect_m2_e2e.rs`.
 
+use ah_process_output::ReliableOutput;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -753,7 +754,7 @@ async fn test_reconcile_and_enroll_install_do_not_tear_registry() -> Result<()> 
                         .arg("--enrollment")
                         .arg("phase1-operator")
                         .args(["--identity-provider", "spiffe"])
-                        .output()
+                        .reliable_output()
                         .map(|_| ())
                         .map_err(|err| err.to_string())
                 })
@@ -816,7 +817,7 @@ async fn test_reconcile_and_enroll_install_do_not_tear_registry() -> Result<()> 
                 .arg("--enrollment")
                 .arg(&operator_for_child)
                 .args(["--identity-provider", "spiffe"])
-                .output()
+                .reliable_output()
         });
 
         let reconcile_summary = reconcile.await.context("join reconcile task")??;

@@ -28,8 +28,12 @@
 //! 3. **the refused key has no effective value** in the report — a refused resolution
 //!    must never fall back to the permissive one (M16 census row `LP04`).
 
+use ah_process_output::ReliableOutput;
 use std::path::Path;
 use std::process::Command;
+
+#[path = "common/user_profile.rs"]
+mod user_profile;
 
 use ah_config_types::credential_storage::{CredentialStorageMode, PLAINTEXT_ACKNOWLEDGED_KEY};
 use ah_config_types::policy_floor::{FloorRefusalKind, SecurityCriticalKey};
@@ -113,13 +117,16 @@ impl Workspace {
         cmd.args(args)
             .env("AH_HOME", &self.ah_home)
             .env("HOME", &self.ah_home)
+            .envs(user_profile::user_profile_env(
+                &self._root.path().join("profile"),
+            ))
             .current_dir(cwd);
         match grant {
             Some(value) => cmd.env(THIRD_PARTY_GRANT_ENV, value),
             None => cmd.env_remove(THIRD_PARTY_GRANT_ENV),
         };
         cmd.env_remove("AH_API_BASE_URL");
-        cmd.output().expect("the ah binary runs")
+        cmd.reliable_output().expect("the ah binary runs")
     }
 }
 

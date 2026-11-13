@@ -1,6 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use ah_process_output::ReliableOutput;
 use std::{
     fs::{self, File, metadata},
     io::Write,
@@ -96,7 +97,7 @@ fn run_ah_stdout(ah_home: &Path, cwd: &Path, args: &[&str]) -> Result<String> {
         .env_remove("AH_REMOTE_SERVER")
         .env_remove("AH_REST_BASE_URL")
         .current_dir(cwd)
-        .output()
+        .reliable_output()
         .with_context(|| format!("run ah {}", args.join(" ")))?;
 
     if !output.status.success() {
@@ -119,7 +120,7 @@ fn run_ah_failure(ah_home: &Path, cwd: &Path, args: &[&str]) -> Result<String> {
         .env_remove("AH_REMOTE_SERVER")
         .env_remove("AH_REST_BASE_URL")
         .current_dir(cwd)
-        .output()
+        .reliable_output()
         .with_context(|| format!("run ah {}", args.join(" ")))?;
 
     if output.status.success() {

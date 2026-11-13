@@ -1,7 +1,7 @@
 ---
 title: Milestone Files Specification
 status: Draft
-last_updated: 2026-10-21
+last_updated: 2026-11-05
 ---
 
 # Milestone Files Specification
@@ -786,38 +786,66 @@ Each of the four is one milestone subsection:
       approval: approved 2026-10-21 by operator (feedback fb-81c2)
 ```
 
-| Field      | Required | Meaning                                                                                                                                                           |
-| ---------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `spec`     | Yes      | Path of one changed spec file, from the repository root                                                                                                           |
-| `sections` | No       | `;`-separated headings the change touches                                                                                                                         |
-| `summary`  | Yes      | What changes in the specified behaviour, in one or two sentences — not what was edited. "Renames section X" is an acceptable summary only for an editorial change |
-| `commits`  | Yes      | The commits that carry the change, space-separated short SHAs                                                                                                     |
-| `approval` | Yes      | `pending`; `approved <date> by <who> (feedback <id>)`; or `editorial` for a change that alters no specified behaviour (typos, links, a moved paragraph)           |
+| Field      | Required | Meaning                                                                                                                                                                                                    |
+| ---------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `spec`     | Yes      | Path of one changed spec file, from the repository root                                                                                                                                                    |
+| `sections` | No       | `;`-separated headings the change touches                                                                                                                                                                  |
+| `summary`  | Yes      | What changes in the specified behaviour, in one or two sentences — not what was edited. "Renames section X" is an acceptable summary only for an editorial change                                          |
+| `commits`  | Yes      | The commits that carry the change, space-separated short SHAs                                                                                                                                              |
+| `approval` | Yes      | `pending`; `approved <date> by <who> (feedback <id>)` or `approved <date> by <who> (relayed by <relay>)`; or `editorial` for a change that alters no specified behaviour (typos, links, a moved paragraph) |
 
-The value grammar is the Verification entries' (raw to end-of-line). A spec file
+The value grammar is the Verification entries' (raw to end-of-line). Keep brackets,
+Org markup, embedded colons and quotes in the stored values. For approval
+classification only, strip exactly one paired outer ASCII single or double quote,
+as for Verification pointers. A spec file
 changed in several commits of one milestone has one entry listing all of them; a
 spec changed by two milestones has an entry in each.
 
 **Approval.** A spec change the operator has not approved is not done.
-`approval: pending` is how a milestone says so, and the agent asks for the approval
-with an async feedback request that names the entry — it reaches the operator
-through the ordinary [inbox](../specs/Inbox-Prioritization.md). The response's
-feedback id is what `approved` cites, so the claim can be checked. Under
-`[milestones] spec-approval = "required"` (the default) the completion gate refuses
-a milestone with a `pending` entry; `"advisory"` reports it and closes.
+`approval: pending` records this state; it is valid during planning and active
+implementation and is not a structural lint failure. An async feedback request
+names the entry and its response supplies `(feedback <id>)`. An approval given
+outside that channel records its genuine relay as `(relayed by <relay>)`; do not
+invent a feedback id. The date is exactly ten ASCII characters in `YYYY-MM-DD`
+form — a four-digit unsigned year, two-digit month and day — naming a real
+calendar day (`+2026-11-04`, `20261-11-04` and `2026-02-30` are malformed);
+`who`, `id` and `relay` are non-empty. For example, a relayed operator decision can read
+`approved 2026-11-04 by operator (relayed by fm-mgr)`.
+
+`[milestones] spec-approval = "required"` is the default, including when the
+section is absent. `"advisory"` is the only other value. Unknown keys, modes and
+malformed configuration values are rejected through ordinary configuration
+validation; the existing `complexity-tiers` mapping is independent of this policy.
+
+The per-entry completion gate checks **every** entry of the target milestone.
+Every list entry in each matching direct `Spec Changes` subsection, including
+headings with a suffix, is a record. Fields come from record paragraphs; nested
+source/example blocks and nested lists cannot grant approval. Unstructured list
+entries cannot imply approval. Each entry requires `spec`, `summary`, `commits`
+and `approval`; missing fields,
+duplicate fields and unknown or malformed approvals fail in either mode. An
+`approved` or `editorial` entry passes. A `pending` entry refuses completion in
+required mode; advisory mode reports each pending entry and permits completion.
+`ah milestone complete` and `ah review milestone` use this same gate, including
+for a target already recorded as completed. `ah milestone check` applies it to
+completed milestones only. Pending entries in other planned or in-progress
+milestones do not block the target. An M0/FM0 checkbox is never an approval gate.
 
 ### What the gates enforce
 
-`ah milestone check` and `ah milestone complete` take `--diff-base <REV>`, the
+The proposed diff-based extension gives `ah milestone check` and
+`ah milestone complete` a `--diff-base <REV>` option naming the
 commit the milestone's work started from (loops pass the one recorded with
 `milestone_started`; [Task-Orchestration-SDK.md → appendMilestoneEntry](../specs/Task-Orchestration-SDK.md#appendmilestoneentry)).
-With it, the completion gate adds these rules, each a deterministic comparison of
+The per-entry approval gate above does not depend on `--diff-base`. The remaining
+diff-based review-record rules are proposed. With it, the completion gate adds
+these rules, each a deterministic comparison of
 the file with `git diff <REV>..HEAD`:
 
 1. Every changed file under the project's spec roots (default `specs/`) has a
    `*** Spec Changes` entry in this milestone, and every entry names a changed file.
 2. Every entry's `commits` are in `<REV>..HEAD` and touch its `spec`.
-3. No entry is `pending` when `spec-approval = "required"`.
+3. The per-entry approval gate above is satisfied.
 4. Every test file the diff adds is the `file` of at least one Verification entry of
    this milestone.
 5. Every source file the diff adds outside the spec roots and test directories is
@@ -826,7 +854,7 @@ the file with `git diff <REV>..HEAD`:
    the spec roots.
 
 A failing rule names the file and the rule, so the agent can fix the record in one
-step. Without `--diff-base` the gate checks the structure only, as before. The
+step. Without `--diff-base` structural and per-entry completion checks still apply. The
 [milestone review prompts](../ah-lib/workflows/milestone-execution/review.md) also ask each
 reviewer to check that the record says what the diff does — the part no
 comparison can check: a summary that misstates a spec change is a blocking finding.
@@ -1080,7 +1108,8 @@ The `ah milestone create` command generates a new `.milestones.org` file with th
 Milestone closure goes through the **`ah milestone complete <id>`** gate rather
 than an agent hand-editing `:status:`. The command is _check-then-close_: it runs
 `ah lint` plus the `ah milestone check` gates (structural integrity, all
-deliverables marked `[x]`, and verification criteria satisfied) and **only if all
+deliverables marked `[x]`, verification criteria satisfied, and per-entry spec
+approval satisfied) and **only if all
 gates pass** flips the milestone's `:status:` to `completed`. If any gate fails it
 exits non-zero, prints the failing gate, and leaves `:status:` unchanged.
 

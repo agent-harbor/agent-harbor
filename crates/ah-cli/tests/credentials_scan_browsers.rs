@@ -32,6 +32,7 @@
 
 #![allow(clippy::disallowed_methods)] // the failure path prints the log file path and size
 
+use ah_process_output::ReliableOutput;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -222,7 +223,7 @@ fn e2e_credentials_scan_browsers_json_reports_profiles_and_sessions() {
             "--browser-home",
         ])
         .arg(fixture.path())
-        .output()
+        .reliable_output()
         .expect("run ah");
     let _log = FailureLog::write("json", &output);
     assert!(output.status.success(), "ah failed: {:?}", output.status);
@@ -271,7 +272,7 @@ fn e2e_credentials_scan_browsers_table_uses_env_override() {
     let output = ah(decoy.path())
         .env("AH_PERSONAL_BROWSER_HOME", fixture.path())
         .args(["credentials", "scan", "--browsers"])
-        .output()
+        .reliable_output()
         .expect("run ah");
     let _log = FailureLog::write("table", &output);
     assert!(output.status.success(), "ah failed: {:?}", output.status);
@@ -326,7 +327,7 @@ fn e2e_credentials_scan_flag_wins_over_env_and_errors_are_reported() {
             "--browser-home",
         ])
         .arg(empty.path())
-        .output()
+        .reliable_output()
         .expect("run ah");
     let _log = FailureLog::write("precedence", &output);
     assert!(output.status.success());
@@ -337,13 +338,16 @@ fn e2e_credentials_scan_flag_wins_over_env_and_errors_are_reported() {
     let missing = ah(decoy.path())
         .args(["credentials", "scan", "--browsers", "--browser-home"])
         .arg(fixture.path().join("does-not-exist"))
-        .output()
+        .reliable_output()
         .expect("run ah");
     let _log = FailureLog::write("missing-home", &missing);
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("does not exist"));
 
-    let no_source = ah(decoy.path()).args(["credentials", "scan"]).output().expect("run ah");
+    let no_source = ah(decoy.path())
+        .args(["credentials", "scan"])
+        .reliable_output()
+        .expect("run ah");
     let _log = FailureLog::write("no-source", &no_source);
     assert!(!no_source.status.success());
     assert!(String::from_utf8_lossy(&no_source.stderr).contains("pass --browsers"));

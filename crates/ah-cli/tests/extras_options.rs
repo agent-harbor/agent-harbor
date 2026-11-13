@@ -16,6 +16,7 @@
 //!   plaintext secret never lands in the config or the database — and
 //!   `--resolve` materializes it through the vault to the real credential value.
 
+use ah_process_output::ReliableOutput;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -72,7 +73,7 @@ fn run(ah_home: &Path, args: &[&str]) -> (bool, String, String) {
         .env("AH_HOME", ah_home)
         .env("AH_VAULT_PASSPHRASE", VAULT_PASSPHRASE)
         .args(args)
-        .output()
+        .reliable_output()
         .expect("run ah binary");
     (
         output.status.success(),
@@ -322,7 +323,7 @@ fn verify_cli_options_land_in_the_database_launches_read() {
             "--scope",
             "org",
         ])
-        .output()
+        .reliable_output()
         .expect("run ah binary");
     assert!(
         output.status.success(),
@@ -356,7 +357,7 @@ fn verify_cli_options_land_in_the_database_launches_read() {
             "--scope",
             "org",
         ])
-        .output()
+        .reliable_output()
         .expect("run ah binary");
     assert!(
         output.status.success(),

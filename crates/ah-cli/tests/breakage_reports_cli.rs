@@ -35,6 +35,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 #[path = "../../ah-breakage-report/tests/client_common/mod.rs"]
 mod client_common;
 #[path = "common/failure_log.rs"]
@@ -118,7 +119,7 @@ impl Namespace {
             .env_remove("ALL_PROXY")
             .env("RUST_LOG", "debug")
             .args(args);
-        let output = tokio::task::spawn_blocking(move || command.output())
+        let output = tokio::task::spawn_blocking(move || command.reliable_output())
             .await
             .expect("join")
             .expect("run ah");

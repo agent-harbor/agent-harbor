@@ -12,7 +12,10 @@ repository.workspace = true
 
 [features]
 default = []
-utoipa = ["dep:utoipa"]
+# `SpendPolicyConfig` derives `ToSchema` over the spend modes, which
+# `ah-domain-types::spend` defines; their own `ToSchema` derive is behind that
+# crate's `utoipa` feature.
+utoipa = ["dep:utoipa", "ah-domain-types/utoipa"]
 
 [dependencies]
 ah-domain-types = { workspace = true }

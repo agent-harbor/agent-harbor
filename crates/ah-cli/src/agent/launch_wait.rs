@@ -20,8 +20,8 @@
 //! * **Before the agent runs.** The launch handles its stop signals from the
 //!   moment before it registers the row ([`PendingStopSignals`]): one that
 //!   arrives before the agent is spawned (while the agent's `--version` is
-//!   probed, say) settles the row `stopped` and ends the launch by that signal,
-//!   as it would have ended the launch under `exec`.
+//!   probed, say) settles the row as that signal reads (below) and ends the
+//!   launch by that signal, as it would have ended the launch under `exec`.
 //! * **Exit status.** The launch ends the way its agent ended: with the
 //!   agent's exit code, or by the signal that killed the agent, a
 //!   core-dumping one included, without a core dump of its own
@@ -29,11 +29,14 @@
 //! * **Lifetime.** On Linux the agent dies with the launch
 //!   (`PR_SET_PDEATHSIG`, [`die_with_launch`]), as it did when it *was* the
 //!   launch.
-//! * **The row.** A `SIGTERM` or `SIGHUP` ends the run as `stopped`, settled
+//! * **The row.** A `SIGTERM` or `SIGHUP` ends the run as `interrupted` (a
+//!   reboot, a logout or a lost terminal, which nobody decided; an operator's
+//!   stop the daemon wrote to the row before it signalled is kept), settled
 //!   within [`StopGrace::settle`] whether or not the agent has exited by then
 //!   (whoever sent it may follow up with `SIGKILL`); a `SIGINT` ends it as
 //!   `stopped` only if the agent then exits unsuccessfully, since an agent may
-//!   treat Ctrl-C as "cancel the turn" and carry on.
+//!   treat Ctrl-C as "cancel the turn" and carry on
+//!   (`specs/Session-Activity-States.md` § How an execution ends, decision 1).
 //!
 //! The contract is specified under `ah agent start` in
 //! `specs/CLI/server.md` ("Signals and exit status").
@@ -63,11 +66,11 @@ mod libc {
 /// settles the row, and before it kills the agent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StopGrace {
-    /// Until the row is settled `stopped` even though the agent still runs:
-    /// short, because whoever signalled the launch may follow up with
-    /// `SIGKILL` soon — the recorder's PTY supervisor gives the tree it
-    /// retires two seconds — and a launch killed before it settles leaves the
-    /// row to the daemon's startup sweep.
+    /// Until the row is settled even though the agent still runs: short,
+    /// because whoever signalled the launch may follow up with `SIGKILL`
+    /// soon — the recorder's PTY supervisor gives the tree it retires two
+    /// seconds — and a launch killed before it settles leaves the row to the
+    /// daemon's startup sweep.
     pub(crate) settle: Duration,
     /// Until the agent, still running after the stop signal, is killed.
     pub(crate) exit: Duration,
@@ -244,10 +247,9 @@ fn pairs_with_sigcont(received: ReceivedSignal, launch_leads_session: bool) -> b
 #[derive(Debug)]
 pub(crate) struct WaitedAgent {
     pub(crate) status: ExitStatus,
-    /// The signal that ended the run as `stopped` (or, for a `SIGHUP`,
-    /// `interrupted`): a `SIGTERM` or `SIGHUP` the launch received, or a
-    /// `SIGINT` its agent then exited unsuccessfully on. `None` when the run
-    /// ended on its own.
+    /// The signal that ended the run as `interrupted` (a `SIGTERM` or
+    /// `SIGHUP` the launch received) or `stopped` (a `SIGINT` its agent then
+    /// exited unsuccessfully on). `None` when the run ended on its own.
     pub(crate) stop_signal: Option<libc::c_int>,
     /// Whether the session row was already settled while the agent was being
     /// waited for.
@@ -300,26 +302,24 @@ impl WaitedAgent {
 }
 
 /// How a run nobody told to stop ended, for its session row: `completed` for
-/// a successful status, `interrupted` for a death by a signal (one this launch
-/// did not send: the OOM killer's `SIGKILL`, a `SIGSEGV`), and `failed` for
-/// any other exit code. The recorder reads the same death the same way
-/// (`ah_tui::record`'s `terminal_status_for_exit`;
-/// `specs/Session-Activity-States.md` § A stop or a lost execution does not
-/// end a session, NI-OD5). Windows has no signal death, so there every
-/// unsuccessful status is `failed`.
+/// a successful status, and otherwise `interrupted`, a lost execution that
+/// stays resumable: a death by a signal this launch did not send (the OOM
+/// killer's `SIGKILL`, a `SIGSEGV`; `specs/Session-Activity-States.md` § A stop
+/// or a lost execution does not end a session, NI-OD5) and a non-zero exit
+/// code alike. Such a code is a crash, not the `failed` outcome: the code
+/// alone cannot tell a crash from a deliberate error exit, and an outcome
+/// would end the session's turn-end wait (§ How an execution ends,
+/// decision 2). The recorder reads the same ends the same way
+/// (`ah_tui::record`'s `terminal_status_for_exit`). A failure the launch
+/// observes itself (its run returns an error before or instead of an agent's
+/// exit) is settled `failed` elsewhere (`AdoptedSessionRow::settle`).
 fn unstopped_run_end(status: ExitStatus) -> crate::session_priority::AdoptedRunEnd {
     use crate::session_priority::AdoptedRunEnd;
     if status.success() {
-        return AdoptedRunEnd::Succeeded;
+        AdoptedRunEnd::Succeeded
+    } else {
+        AdoptedRunEnd::Interrupted
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt as _;
-        if status.signal().is_some() {
-            return AdoptedRunEnd::Interrupted;
-        }
-    }
-    AdoptedRunEnd::Failed
 }
 
 /// The exit code `status` stands for (see [`WaitedAgent::exit_code`]).
@@ -470,11 +470,13 @@ pub(crate) struct RerunOutcome {
 }
 
 impl RerunOutcome {
-    /// How the run ended, for its session row: `stopped` when the launch was
-    /// told to stop — except after a `SIGINT` the run then succeeded anyway
-    /// (an agent may treat Ctrl-C as "cancel the turn" and carry on, as
-    /// [`WaitedAgent::end`] reads it too) — and `interrupted` when it lost its
-    /// terminal (`SIGHUP`), else as [`unstopped_run_end`] reads it.
+    /// How the run ended, for its session row: as the stop signal the launch
+    /// received reads ([`crate::session_priority::AdoptedRunEnd::of_stop_signal`]:
+    /// `interrupted` for a `SIGHUP` or `SIGTERM`, `stopped` for a `SIGINT` or
+    /// the sandbox's `SIGQUIT`) — except after a `SIGINT` the run then
+    /// succeeded anyway (an agent may treat Ctrl-C as "cancel the turn" and
+    /// carry on, as [`WaitedAgent::end`] reads it too) — else as
+    /// [`unstopped_run_end`] reads it.
     pub(crate) fn run_end(&self) -> crate::session_priority::AdoptedRunEnd {
         use crate::session_priority::AdoptedRunEnd;
         match self.stop_signal {
@@ -610,7 +612,7 @@ impl<'a> LaunchWait<'a> {
 
     /// Spawn the agent `command`. With an adopted row, a stop signal the
     /// launch has already received ends it instead, with the row settled
-    /// `stopped` ([`stop_before_spawn`]), and the agent is made to die with
+    /// as that signal reads ([`stop_before_spawn`]), and the agent is made to die with
     /// the launch ([`die_with_launch`]).
     pub(crate) async fn spawn(
         &mut self,
@@ -656,8 +658,9 @@ impl<'a> LaunchWait<'a> {
 
 /// A stop signal reached a launch with an adopted row before its agent was
 /// spawned: there is no agent to forward it to, so the run is over. The row
-/// (when `location` names one) is settled `stopped` (`interrupted` for a
-/// hangup, [`crate::session_priority::AdoptedRunEnd::of_stop_signal`]), the
+/// (when `location` names one) is settled as the signal reads (`stopped`
+/// for a `SIGINT`, `interrupted` for a hangup or a `SIGTERM`,
+/// [`crate::session_priority::AdoptedRunEnd::of_stop_signal`]), the
 /// Git worktree the
 /// launch prepared for itself is removed ([`LAUNCH_WORKTREE`]: the process
 /// ends here, so no guard of `AgentStartArgs::run` will), and the launch ends
@@ -851,10 +854,10 @@ async fn remove_launch_worktree_before_dying() {
 /// stop signals the launch receives (`signals`) as the module documentation
 /// describes, from where the launch sits (`position`). `settle_stopped` writes
 /// the row as the stop signal reads
-/// ([`crate::session_priority::AdoptedRunEnd::of_stop_signal`]: `stopped`, or
-/// `interrupted` for a hangup); it runs at most once, [`StopGrace::settle`] after a
-/// `SIGTERM` / `SIGHUP` if the agent still runs then, else as soon as a
-/// stopped agent has exited.
+/// ([`crate::session_priority::AdoptedRunEnd::of_stop_signal`]: `stopped` for
+/// a `SIGINT`, `interrupted` for a hangup or a `SIGTERM`); it runs at most
+/// once, [`StopGrace::settle`] after a `SIGTERM` / `SIGHUP` if the agent
+/// still runs then, else as soon as a stopped agent has exited.
 ///
 /// Every signal is considered for forwarding as it arrives, a repeated one
 /// too: under `exec` the agent would have received each of them.
@@ -1022,7 +1025,7 @@ impl PendingStopSignals {
 
     /// Act on the stop signals from now on, until the launch takes them over
     /// to spawn its agent ([`AdoptedStopSignals::take`]): a stop signal before
-    /// then settles the row at `row` `stopped` ([`stop_before_spawn`]) and ends
+    /// then settles the row at `row` as it reads ([`stop_before_spawn`]) and ends
     /// the launch by that signal. With no row (its registration failed) the
     /// launch just ends by the signal, as it would have without this handling.
     /// Either way a launch that re-runs itself takes the handling over first
@@ -1250,7 +1253,10 @@ impl StopSignalListener {
         let (writer, mut reader) = record_channel()?;
         let writer = std::sync::Arc::new(writer);
         let launcher = std::process::id() as libc::pid_t;
-        let tree_sender = ah_proc_contain::walk::tree_signal_sender().unwrap_or(0);
+        // Read through the launch, which keeps it past the scrub of its
+        // environment (`AH_TREE_SIGNAL_SENDER` is gone by the time a launch
+        // with an adopted row prepares its wait).
+        let tree_sender = crate::agent::start::launch_tree_signal_sender().unwrap_or(0);
         let mut actions = Vec::with_capacity(STOP_SIGNALS.len());
         let unregister = |actions: Vec<signal_hook_registry::SigId>| {
             for id in actions {

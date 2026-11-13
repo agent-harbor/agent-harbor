@@ -293,7 +293,8 @@ pub enum DormantEnd {
     /// `stopped`.
     Stopped,
     /// The run's execution was lost without anyone deciding it (the launch
-    /// lost its terminal): `interrupted`.
+    /// lost its terminal, or received a `SIGTERM`: a reboot or a logout):
+    /// `interrupted`.
     Interrupted,
 }
 
@@ -1709,6 +1710,10 @@ pub fn session_status_for(outcome: TerminalOutcome) -> &'static str {
         TerminalOutcome::Succeeded => "completed",
         TerminalOutcome::Failed => "failed",
         TerminalOutcome::Cancelled => "cancelled",
+        // The dormant ends, which `from_status` reads back as themselves
+        // (decision 3).
+        TerminalOutcome::Stopped => "stopped",
+        TerminalOutcome::Interrupted => "interrupted",
     }
 }
 
@@ -1921,6 +1926,7 @@ pub const DETACHED_CHILD_GRACE: Duration = Duration::from_millis(250);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
 
     /// Set in the child [`a_complaint_to_a_hung_up_terminal_does_not_panic`]
     /// re-runs itself as, whose stderr is the hung-up terminal.
@@ -1966,7 +1972,7 @@ mod tests {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::from(pty.slave))
-            .output()
+            .reliable_output()
             .expect("the child runs");
         let stdout = String::from_utf8_lossy(&child.stdout);
         assert!(child.status.success(), "{}: {stdout}", child.status);
@@ -2046,7 +2052,7 @@ mod tests {
                 .arg("-C")
                 .arg(repo)
                 .args(args)
-                .output()
+                .reliable_output()
                 .unwrap();
             assert!(
                 output.status.success(),
@@ -2208,6 +2214,8 @@ mod tests {
             TerminalOutcome::Succeeded,
             TerminalOutcome::Failed,
             TerminalOutcome::Cancelled,
+            TerminalOutcome::Stopped,
+            TerminalOutcome::Interrupted,
         ] {
             let status = session_status_for(outcome);
             assert_eq!(
@@ -2230,7 +2238,7 @@ mod tests {
             .arg("-C")
             .arg(&workspace)
             .args(["init", "-q"])
-            .output()
+            .reliable_output()
             .unwrap();
         std::fs::write(&log, format!("{output:?}")).unwrap();
         assert!(output.status.success(), "{}", log.display());
@@ -2304,7 +2312,7 @@ mod tests {
                     .arg(&repo)
                     .args(["-c", "user.email=test@example.org", "-c", "user.name=Test"])
                     .args(args)
-                    .output()
+                    .reliable_output()
                     .unwrap();
                 assert!(output.status.success(), "git {args:?}: {output:?}");
             };
@@ -2394,7 +2402,7 @@ mod tests {
             .arg("-C")
             .arg(workspace.join("repo-00"))
             .args(["show", &format!("{end}:tracked")])
-            .output()
+            .reliable_output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&shown.stdout), "agent work\n");
         let logged = std::fs::read_to_string(&log).unwrap();
@@ -2430,7 +2438,7 @@ mod tests {
                     .arg(&repo)
                     .args(["-c", "user.email=test@example.org", "-c", "user.name=Test"])
                     .args(args)
-                    .output()
+                    .reliable_output()
                     .unwrap();
                 assert!(output.status.success(), "git {args:?}: {output:?}");
             };
@@ -2494,7 +2502,7 @@ mod tests {
                 "show",
                 &format!("{}:tracked", first["end"].as_str().unwrap()),
             ])
-            .output()
+            .reliable_output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&shown.stdout), "agent work\n");
         let status = store.get(&id).await.unwrap().unwrap().status;
@@ -2531,7 +2539,7 @@ mod tests {
                 .arg(&workspace)
                 .args(["-c", "user.email=test@example.org", "-c", "user.name=Test"])
                 .args(args)
-                .output()
+                .reliable_output()
                 .unwrap();
             assert!(output.status.success(), "git {args:?}: {output:?}");
         };
@@ -2592,7 +2600,7 @@ mod tests {
             .arg("-C")
             .arg(&workspace)
             .args(["show", &format!("{end}:tracked-1")])
-            .output()
+            .reliable_output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&shown.stdout), "agent work\n");
     }

@@ -109,3 +109,14 @@
   - specs/Browser-Automation/README.md § "Why Electron (not standalone
     Playwright/Chromium)"; specs/Credential-Automation.md (automation posture);
     specs/Email-Login-Link-Forwarding.md (strips =--enable-automation=).
+
+* Decision (operator, 2026-11-12)
+
+  Decided in specs/Browser-Automation/Browser-Command.md BRW-AREQ3: browser
+  automation removes automation tells and keeps each profile's fingerprint
+  stable (no spoofing or rotation beyond Electron); a CAPTCHA goes to a
+  pluggable solver provider only when the session holds the captcha
+  capability, otherwise to the person; each site has a mode (agent,
+  read-only, operator-only). Voice-Backend-System.md now defers to it. Left
+  open here: whether the voice prototype keeps =navigator.webdriver= visible,
+  and bringing live-test-utils.ts in line (point 2 above).

@@ -355,6 +355,8 @@ pub(crate) fn exit_now(code: i32) -> ! {
 }
 
 /// See [`TEST_HANG_IN_EXIT_HANDLER_ENV`]. Inert unless it is set to `1`.
+// Off unix the hook below is compiled out, which leaves the early return last.
+#[cfg_attr(not(unix), allow(clippy::needless_return))]
 fn test_hang_in_exit_handler_if_requested() {
     if std::env::var(TEST_HANG_IN_EXIT_HANDLER_ENV).as_deref() != Ok("1") {
         return;

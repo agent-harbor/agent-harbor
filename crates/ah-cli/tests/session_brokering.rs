@@ -18,6 +18,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 #[path = "common/env_snapshot.rs"]
 mod env_snapshot;
 
@@ -245,7 +246,7 @@ impl Fleet {
             .env_remove("AH_REST_BASE_URL")
             .env_remove("AH_API_BASE_URL")
             .stdin(std::process::Stdio::null());
-        let output = tokio::task::spawn_blocking(move || command.output())
+        let output = tokio::task::spawn_blocking(move || command.reliable_output())
             .await
             .expect("join the ah process")
             .expect("run ah");

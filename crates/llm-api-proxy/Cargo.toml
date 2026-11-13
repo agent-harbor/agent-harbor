@@ -10,6 +10,11 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+# TEST-ONLY: the Manager option E measurement stage (src/manager_feed_poc.rs).
+# No shipped binary enables it.
+manager-feed-poc = []
+
 [dependencies]
 # The shared limit-header table and model of the account limits dashboard
 # (passive recording of provider limit headers, `src/account_limits.rs`).
@@ -19,6 +24,7 @@ ah-account-limits = { workspace = true }
 # Default features only (pure: no I/O); the outbox and the sender are the
 # daemon's.
 ah-breakage-report = { workspace = true }
+ah-process-output = { workspace = true }
 
 # Additional utilities
 # Reusable amp RivetKit / thread-actor protocol server core (bootstrap +
@@ -205,7 +211,7 @@ which = { workspace = true }
 # the launcher refuses UNCONDITIONALLY rather than compiling the gate away.
 # The agent the raw MITM launches runs as this process's stand-in: signals
 # addressed to the wrapper reach it, and it dies with the wrapper.
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 ah-proc-contain = { workspace = true }
 # Account Limits AL19: collection mode confines the collected agent's TCP
 # egress to the collection listener with a Landlock ruleset.

@@ -4,6 +4,7 @@
 #![cfg(unix)]
 
 use ah_core::task_manager_wire::TaskManagerMessage;
+use ah_process_output::ReliableOutput;
 use std::process::Command;
 use tempfile::TempDir;
 use tokio::net::UnixListener;
@@ -46,7 +47,7 @@ async fn show_execution_replays_backlog_and_exits_on_close() {
             .arg("exec-1")
             .arg("--session")
             .arg("sess-1");
-        cmd.output()
+        cmd.reliable_output()
     })
     .await
     .expect("spawn blocking join")

@@ -1547,6 +1547,18 @@ pub async fn settle_interrupted_launch_session(
     .await;
 }
 
+/// Write a run's dormant end to its session row, keeping an operator's stop
+/// ([`RowSettlement::decide`] with the run's dormant end).
+///
+/// A row an operator already ended (`stopped`, `cancelled`) is kept as
+/// written. A row that reads `stopping` holds a stop in progress: the daemon
+/// writes it before it signals the launch (`ah session stop` of a detached
+/// launch), and the launch, which cannot tell that `SIGTERM` from a reboot's,
+/// reads it as `interrupted`. That stop is the operator's, so the row is
+/// written `stopped`, whatever dormant end the launch saw
+/// (`specs/Session-Activity-States.md` § How an execution ends, decision 1).
+/// A row this execution already settled `failed` keeps it over an
+/// `interrupted` (decision 2: an observed failure is not read as a crash).
 async fn settle_dormant_launch_session(
     sessions: Option<&crate::run_sessions::RunSessions>,
     session_id: &str,
@@ -1555,13 +1567,115 @@ async fn settle_dormant_launch_session(
     let Some(sessions) = sessions else {
         return;
     };
-    if operator_stopped(Some(sessions)).await {
-        // The stop kept its status; the launch's Git end is still this
-        // handle's to record (`specs/CLI/session.md` § "Launch wait").
-        sessions.finish_launch_baseline(session_id).await;
-        sessions.reconcile_parent_task(session_id).await;
-    } else {
-        sessions.end_run_dormant(end).await;
+    let row = sessions.run_status().await;
+    RowSettlement::decide(row.as_deref(), RecordedEnd::Dormant(end))
+        .apply(sessions, session_id, TerminalOutcome::Cancelled)
+        .await;
+}
+
+/// What a launch's own recorder said of how this execution ended, as its
+/// settlement reads it ([`recorded_end`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum RecordedEnd {
+    /// No dormant end: the recorder reported an outcome, or nothing.
+    #[default]
+    Outcome,
+    /// The recorder ended the run in this dormant status, which the row keeps
+    /// over the launch's outcome.
+    Dormant(crate::run_sessions::DormantEnd),
+    /// The recorder read a crash (`interrupted` from a bare non-zero exit
+    /// code) of an agent the launch observer established never started: a
+    /// failure the launch observed, settled from the launch's own outcome.
+    ObservedFailure,
+}
+
+/// What a launch's settlement does with its session row, decided from the
+/// row's status, read once, and [`RecordedEnd`]. The `session.finished` the
+/// settlement publishes and the report it stores say the same
+/// ([`Self::published`]), so the three cannot disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowSettlement {
+    /// The row holds an operator's stop (`stopped`, `cancelled`, or a
+    /// `stopping` no recorder end followed): kept as written, and published
+    /// as the outcome it carries (`stopped` for a stop, `cancelled` for a
+    /// cancellation).
+    KeepOperatorStop(TerminalOutcome),
+    /// The row holds a failure this execution observed and already wrote
+    /// (an ACP agent's model error the bridge reported): kept as written
+    /// over the recorder's `interrupted`, which only read the non-zero exit
+    /// that failure produced (`specs/Session-Activity-States.md` § How an
+    /// execution ends, decision 2). The row reads `running` from the moment
+    /// this execution registered it, so a `failed` here is this execution's.
+    KeepObservedFailure,
+    /// Write this dormant end.
+    Dormant(crate::run_sessions::DormantEnd),
+    /// Write the launch's own outcome.
+    Outcome,
+}
+
+impl RowSettlement {
+    /// The settlement for a row that reads `row` (`None`: unreadable or
+    /// absent) when the launch's recorder said `recorded`.
+    ///
+    /// A `stopping` row with any recorder end, a dormant one or a crash
+    /// overridden as an observed failure, ends `stopped`: the operator's stop
+    /// in progress is what ended the run (decision 1). Without one, the row
+    /// is left to the stop that wrote it, as before.
+    fn decide(row: Option<&str>, recorded: RecordedEnd) -> Self {
+        use crate::run_sessions::DormantEnd;
+        match (row, recorded) {
+            (Some("cancelled"), _) => Self::KeepOperatorStop(TerminalOutcome::Cancelled),
+            (Some("stopped"), _) | (Some("stopping"), RecordedEnd::Outcome) => {
+                Self::KeepOperatorStop(TerminalOutcome::Stopped)
+            }
+            (Some("stopping"), _) => Self::Dormant(DormantEnd::Stopped),
+            (Some("failed"), RecordedEnd::Dormant(DormantEnd::Interrupted)) => {
+                Self::KeepObservedFailure
+            }
+            (_, RecordedEnd::Dormant(end)) => Self::Dormant(end),
+            (_, RecordedEnd::Outcome | RecordedEnd::ObservedFailure) => Self::Outcome,
+        }
+    }
+
+    /// The outcome `session.finished` and the stored report carry for the
+    /// launch's own `outcome`: the operator's stop or cancellation as the row
+    /// holds it, `stopped` or `interrupted` for a dormant end (no outcome was
+    /// reached, and the session can be resumed:
+    /// `specs/Session-Activity-States.md` § How an execution ends,
+    /// decision 3), `failed` for a kept observed failure (with its cause),
+    /// and the launch's outcome otherwise.
+    fn published(self, outcome: TerminalOutcome) -> TerminalOutcome {
+        use crate::run_sessions::DormantEnd;
+        match self {
+            Self::KeepOperatorStop(kept) => kept,
+            Self::Dormant(DormantEnd::Stopped) => TerminalOutcome::Stopped,
+            Self::Dormant(DormantEnd::Interrupted) => TerminalOutcome::Interrupted,
+            Self::KeepObservedFailure => TerminalOutcome::Failed,
+            Self::Outcome => outcome,
+        }
+    }
+
+    /// Write it to the row of `session_id` (children first), with `outcome`
+    /// for [`Self::Outcome`], and reconcile the run's task.
+    async fn apply(
+        self,
+        sessions: &crate::run_sessions::RunSessions,
+        session_id: &str,
+        outcome: TerminalOutcome,
+    ) {
+        match self {
+            Self::KeepOperatorStop(_) | Self::KeepObservedFailure => {
+                // The row keeps its status; the launch's Git end is still
+                // this handle's to record (`specs/CLI/session.md` § "Launch
+                // wait").
+                sessions.finish_launch_baseline(session_id).await;
+                sessions.reconcile_parent_task(session_id).await;
+            }
+            Self::Dormant(end) => sessions.end_run_dormant(end).await,
+            // Children before parents, enforced inside `finish_run`
+            // (`specs/Task-Resource-Management.md` §6).
+            Self::Outcome => sessions.finish_run(outcome, true).await,
+        }
     }
 }
 
@@ -1575,40 +1689,23 @@ async fn settle_session_row(
     let Some(sessions) = sessions else {
         return;
     };
-    if operator_stopped(Some(sessions)).await {
-        // The stop kept its status; the launch's Git end is still this
-        // handle's to record (`specs/CLI/session.md` § "Launch wait").
-        sessions.finish_launch_baseline(session_id).await;
-        sessions.reconcile_parent_task(session_id).await;
-    } else {
-        // Children before parents, enforced inside `finish_run`
-        // (`specs/Task-Resource-Management.md` §6).
-        sessions.finish_run(outcome, true).await;
-    }
-}
-
-/// Whether an operator already stopped or cancelled the run's session.
-///
-/// `ah session stop` signals the launch's process tree, which then ends with an
-/// error of its own; settling on that error would rewrite the operator's
-/// `stopped` as `failed`.
-///
-/// `interrupted` on the row is deliberately not one: nobody decided it, and
-/// the row alone does not say who wrote it. A daemon writes it for a row it
-/// found `running` with no recorder (its startup reconciliation or its
-/// recorder-disconnect marker, NI-OD5), possibly before this execution, so
-/// the outcome this launch saw replaces it. An `interrupted` (or `stopped`)
-/// that this launch's own recorder emitted is kept by a different route: the
-/// settlement reads the recorder's status itself
-/// ([`LaunchSettlement::settle`]), not this row.
-async fn operator_stopped(sessions: Option<&crate::run_sessions::RunSessions>) -> bool {
-    match sessions {
-        Some(sessions) => matches!(
-            sessions.run_status().await.as_deref(),
-            Some("stopped" | "stopping" | "cancelled")
-        ),
-        None => false,
-    }
+    // An operator's stop is kept ([`RowSettlement::KeepOperatorStop`]):
+    // `ah session stop` signals the launch's process tree, which then ends
+    // with an error of its own, and settling on that error would rewrite the
+    // operator's `stopped` as `failed`.
+    //
+    // `interrupted` on the row is deliberately not one: nobody decided it,
+    // and the row alone does not say who wrote it. A daemon writes it for a
+    // row it found `running` with no recorder (its startup reconciliation or
+    // its recorder-disconnect marker, NI-OD5), possibly before this
+    // execution, so the outcome this launch saw replaces it. An
+    // `interrupted` (or `stopped`) that this launch's own recorder emitted is
+    // kept by a different route: the settlement reads the recorder's status
+    // itself ([`LaunchSettlement::settle`]), not this row.
+    let row = sessions.run_status().await;
+    RowSettlement::decide(row.as_deref(), RecordedEnd::Outcome)
+        .apply(sessions, session_id, outcome)
+        .await;
 }
 
 /// The detached half of [`run_detachable`].
@@ -1905,10 +2002,12 @@ impl LaunchSettlement {
     /// The recorder has written that status to the row (through the daemon)
     /// for this very execution, so when it is `stopped` or `interrupted` the
     /// settlement keeps it instead of writing the launch's `completed` /
-    /// `failed` over it: a pane closed under the agent or an OOM kill is not
-    /// an outcome, and overwriting it would release the session's turn-end
-    /// wait (`specs/Session-Activity-States.md` § A stop or a lost execution
-    /// does not end a session).
+    /// `failed` over it: a pane closed under the agent, an OOM kill or a
+    /// crash's non-zero exit is not an outcome, and overwriting it would
+    /// release the session's turn-end wait (`specs/Session-Activity-States.md`
+    /// § A stop or a lost execution does not end a session, and § How an
+    /// execution ends, decision 2). A recorder whose agent exited non-zero
+    /// returns an error, so the launch's own outcome reads `failed` there.
     #[must_use]
     pub fn recorder_status(&self) -> ah_tui::record::RecorderTerminalStatus {
         self.recorder_status.clone()
@@ -1991,15 +2090,9 @@ impl LaunchSettlement {
             conclusion_truncated,
             background_terminated,
         } = settle_detached_run(result, self.run_dir.as_deref(), self.final_message);
-        let dormant = match self.recorder_status.get() {
-            Some(ah_rest_api_contract::types::SessionStatus::Stopped) => {
-                Some(crate::run_sessions::DormantEnd::Stopped)
-            }
-            Some(ah_rest_api_contract::types::SessionStatus::Interrupted) => {
-                Some(crate::run_sessions::DormantEnd::Interrupted)
-            }
-            _ => None,
-        };
+        let recorded = recorded_end(&self.recorder_status, || {
+            agent_never_started(self.report_store.as_deref(), &self.session_id)
+        });
         publish_terminal_state(
             self.sessions.as_ref(),
             &self.session_id,
@@ -2015,7 +2108,8 @@ impl LaunchSettlement {
                 background_terminated,
                 report_store: self.report_store.as_deref(),
                 report_path: self.report_path.as_deref(),
-                dormant,
+                recorded,
+                crash: self.recorder_status.is_crash(),
             },
         )
         .await;
@@ -2025,9 +2119,56 @@ impl LaunchSettlement {
     }
 }
 
-/// Write a detached launch's terminal state everywhere a caller reads it: the
-/// session row (children first), the stored report, and the notification
-/// channel.
+/// What a launch's settlement keeps from the end its own recorder emitted
+/// for this execution (`recorder`): `stopped` and `interrupted` are dormant
+/// ends kept over the launch's outcome, any other status is not.
+///
+/// A crash's `interrupted` (the recorder read a bare non-zero exit code,
+/// [`ah_tui::record::RecorderTerminalStatus::is_crash`]) is not kept when a
+/// trusted launch observer established that the agent never started
+/// (`never_started`, the report's `agent-not-started` annotation: the agent's
+/// command could not be executed, or the launch returned before it handed
+/// the agent over). The recorder saw only the exit that produced, a non-zero
+/// code no stop explains, and read it as a crash; but nothing ran that could
+/// crash. That is a failure the launch observed itself, which stays `failed`
+/// (`specs/Session-Activity-States.md` § How an execution ends, decision 2),
+/// so the settlement writes the launch's own outcome instead
+/// ([`RecordedEnd::ObservedFailure`]).
+///
+/// An `interrupted` from a lost execution (a `SIGTERM` or `SIGHUP` the
+/// recorder received, a lost launcher, a signal death) is kept even then: a
+/// reboot during startup also leaves the agent unstarted, and it is still a
+/// lost execution (decision 1). A `stopped` is the recorder's stop on request
+/// and is kept either way. `never_started` is read only for a crash.
+fn recorded_end(
+    recorder: &ah_tui::record::RecorderTerminalStatus,
+    never_started: impl FnOnce() -> bool,
+) -> RecordedEnd {
+    use ah_rest_api_contract::types::SessionStatus;
+    match recorder.get() {
+        Some(SessionStatus::Stopped) => {
+            RecordedEnd::Dormant(crate::run_sessions::DormantEnd::Stopped)
+        }
+        Some(SessionStatus::Interrupted) if recorder.is_crash() && never_started() => {
+            RecordedEnd::ObservedFailure
+        }
+        Some(SessionStatus::Interrupted) => {
+            RecordedEnd::Dormant(crate::run_sessions::DormantEnd::Interrupted)
+        }
+        _ => RecordedEnd::Outcome,
+    }
+}
+
+/// Whether `session_id`'s stored report in `report_store` carries the
+/// launch observer's `agent-not-started` annotation
+/// ([`crate::session_settle::observe_agent_not_started`]). A report that
+/// cannot be read says nothing, so the answer is `false`.
+fn agent_never_started(report_store: Option<&Path>, session_id: &str) -> bool {
+    report_store
+        .and_then(|dir| crate::session_report::load_report(dir, session_id).ok())
+        .is_some_and(|report| report.agent_never_started())
+}
+
 /// What a terminal publication knows beyond the outcome.
 #[derive(Default, Clone, Copy)]
 struct TerminalDetail<'a> {
@@ -2044,13 +2185,23 @@ struct TerminalDetail<'a> {
     conclusion_truncated: bool,
     /// Whether the agent said it terminated background work as its turn ended.
     background_terminated: bool,
-    /// The dormant status the launch's own recorder ended the run in, which
-    /// the row keeps over the launch's outcome
+    /// How the launch's own recorder ended the run ([`recorded_end`]): a
+    /// dormant status the row keeps over the launch's outcome
     /// (`specs/Session-Activity-States.md` § A stop or a lost execution does
-    /// not end a session).
-    dormant: Option<crate::run_sessions::DormantEnd>,
+    /// not end a session), or a crash read as the launch's observed failure.
+    recorded: RecordedEnd,
+    /// Whether the launch's recorder read a crash (`interrupted` from a bare
+    /// non-zero exit code, `RecorderTerminalStatus::is_crash`). Only a
+    /// crash's `interrupted` names its cause in `session.finished`; one from
+    /// a `SIGTERM`, a `SIGHUP` or a lost recorder quotes no cause, because
+    /// the error its signalled tree ended with is not one
+    /// (`specs/Sub-Session-Reporting.md`, "The cause of a failure is named").
+    crash: bool,
 }
 
+/// Write a detached launch's terminal state everywhere a caller reads it: the
+/// session row (children first), the stored report, and the notification
+/// channel.
 async fn publish_terminal_state(
     sessions: Option<&crate::run_sessions::RunSessions>,
     session_id: &str,
@@ -2064,14 +2215,17 @@ async fn publish_terminal_state(
     // `ah session stop` signals this very process tree, which then ends with an
     // error of its own, and settling on that error would rewrite the operator's
     // `stopped` as `failed`. The run is reported as cancelled, which is what
-    // happened to it. A run whose recorder ended it dormant (`detail.dormant`)
-    // reached no outcome either.
-    let operator_stopped = operator_stopped(sessions).await;
-    let outcome = if operator_stopped || detail.dormant.is_some() {
-        TerminalOutcome::Cancelled
-    } else {
-        outcome
+    // happened to it. A run whose recorder ended it dormant (`detail.recorded`)
+    // reached no outcome either, and a failure this execution already wrote
+    // to the row is reported as the failure it is. The row is read once, and
+    // what is published and what is written follow from that one reading.
+    let row = match sessions {
+        Some(sessions) => sessions.run_status().await,
+        None => None,
     };
+    let settlement = RowSettlement::decide(row.as_deref(), detail.recorded);
+    let launch_outcome = outcome;
+    let outcome = settlement.published(launch_outcome);
     let finished =
         FinishedRun::session(session_id, unit, outcome, elapsed).with_run_steps(run_steps.to_vec());
     // The row's recorded spawners are the fact that makes this a sub-session,
@@ -2105,6 +2259,13 @@ async fn publish_terminal_state(
                 finished.with_cause(detail.failure)
             }
         };
+    // An interrupted run names its cause only when it crashed: a lost
+    // execution's error is the one its signalled tree ended with.
+    let finished = if outcome == TerminalOutcome::Interrupted && !detail.crash {
+        finished.with_cause(None)
+    } else {
+        finished
+    };
     // `sessions` is `Some` exactly when this launch opened the session database
     // and ran its registration, so it is the honest answer to "does this run
     // have a registration to publish to". A launch that could not open the
@@ -2121,9 +2282,8 @@ async fn publish_terminal_state(
     {
         channel.publish_finished(&finished).await;
     }
-    match detail.dormant {
-        Some(end) => settle_dormant_launch_session(sessions, session_id, end).await,
-        None => settle_session_row(sessions, session_id, outcome).await,
+    if let Some(sessions) = sessions {
+        settlement.apply(sessions, session_id, launch_outcome).await;
     }
 }
 
@@ -3908,6 +4068,348 @@ mod tests {
         assert_eq!(status_and_end(&database, session_id).await.0, "completed");
     }
 
+    /// NI-M7 (2): a failure the launch observed itself stays `failed`, even
+    /// though the recorder around it reads the non-zero exit that failure
+    /// produced as a crash (`interrupted`), and the session row, the stored
+    /// report and the `session.finished` the settlement publishes all say
+    /// the same.
+    ///
+    /// 1. The agent never started: the command supervisor could not execute
+    ///    it, exited `127`, and the launch observer annotated the stored
+    ///    report `agent-not-started`. The settlement writes the launch's
+    ///    `failed`, not the recorder's `interrupted`.
+    /// 2. The row already reads `failed` (the daemon applied an ACP agent's
+    ///    model error the bridge reported): the settlement keeps it, and
+    ///    reports the run `failed` with its cause, not `cancelled`.
+    /// 3. The controls: without either, the recorder's crash is kept
+    ///    (`interrupted`, a crash after the agent started), and a recorder's
+    ///    `stopped` is kept even for an agent that never started.
+    /// 4. The annotation overrides only a crash: an `interrupted` the
+    ///    recorder read from a `SIGTERM` it received (a reboot during the
+    ///    launch's startup, decision 1) stays `interrupted`, although the
+    ///    launch, returning early, annotated the agent as never started.
+    /// 5. An operator's stop in progress (`stopping`, written before the
+    ///    daemon signalled the launch) ends `stopped` whatever the recorder
+    ///    said, a crash of an agent that never started included.
+    ///
+    /// Real SQLite, a real report store and the real notification queue,
+    /// read back through second connections; the launch publishes to a
+    /// parent session's queue, as a sub-session does.
+    ///
+    /// @tag session-lifecycle
+    /// @tag unit
+    /// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_ni_m7_2_an_observed_failure_is_not_settled_as_a_crash() {
+        use ah_notification_routing::{AdmissionAllowlist, AgentEventQueue, NotificationStore};
+        use ah_rest_api_contract::types::SessionStatus;
+        const PARENT: &str = "ni-m7-2-parent";
+        const ERROR: &str = "Process exited with non-zero status: 127";
+        let _env = crate::test_env::EnvSnapshot::take();
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("daemon.sqlite");
+        for name in [
+            crate::session_progress::ENV_NOTIFY_SESSION_ID,
+            crate::session_progress::ENV_SUPERVISOR_SESSION_ID,
+            crate::session_progress::ENV_SUPERVISOR_DAEMON_DB_PATH,
+            crate::session_progress::ENV_TENANT_ID,
+        ] {
+            std::env::remove_var(name);
+        }
+        std::env::set_var("AH_DAEMON_DB_PATH", &path);
+        std::env::set_var(crate::session_progress::ENV_SESSION_ID, PARENT);
+        let reports = directory.path().join("session-reports");
+        std::fs::create_dir_all(&reports).expect("report store");
+
+        #[derive(Debug, Clone, Copy)]
+        enum Recorded {
+            /// `interrupted` from the agent's bare non-zero exit code.
+            Crash,
+            /// `interrupted` from a `SIGTERM` the recorder received.
+            Lost,
+            Stopped,
+        }
+        // (recorded, agent never started, row before, row after, published)
+        let cases = [
+            (
+                Recorded::Crash,
+                true,
+                None,
+                "failed",
+                TerminalOutcome::Failed,
+            ),
+            (
+                Recorded::Crash,
+                false,
+                Some("failed"),
+                "failed",
+                TerminalOutcome::Failed,
+            ),
+            (
+                Recorded::Crash,
+                false,
+                None,
+                "interrupted",
+                TerminalOutcome::Interrupted,
+            ),
+            (
+                Recorded::Stopped,
+                true,
+                None,
+                "stopped",
+                TerminalOutcome::Stopped,
+            ),
+            (
+                Recorded::Lost,
+                true,
+                None,
+                "interrupted",
+                TerminalOutcome::Interrupted,
+            ),
+            (
+                Recorded::Crash,
+                true,
+                Some("stopping"),
+                "stopped",
+                TerminalOutcome::Stopped,
+            ),
+            (
+                Recorded::Lost,
+                true,
+                Some("stopping"),
+                "stopped",
+                TerminalOutcome::Stopped,
+            ),
+            // NI-M7 (3): a kept operator's end is published as the row holds
+            // it, a cancellation as `cancelled` (not resumable) and a stop as
+            // `stopped`, whatever the recorder said.
+            (
+                Recorded::Crash,
+                false,
+                Some("cancelled"),
+                "cancelled",
+                TerminalOutcome::Cancelled,
+            ),
+            (
+                Recorded::Lost,
+                false,
+                Some("stopped"),
+                "stopped",
+                TerminalOutcome::Stopped,
+            ),
+            // A lost execution's `interrupted` quotes no cause.
+            (
+                Recorded::Lost,
+                false,
+                None,
+                "interrupted",
+                TerminalOutcome::Interrupted,
+            ),
+        ];
+        let mut sessions_ids = Vec::new();
+        for (n, (recorded, never_started, row_before, row_after, published)) in
+            cases.into_iter().enumerate()
+        {
+            let session_id = format!("6f1e5b0e-0000-4000-8000-0000000002a{n}");
+            sessions_ids.push(session_id.clone());
+            let (sessions, database) = launch_row(&directory, &session_id).await;
+            crate::session_report::start_report(
+                &reports,
+                &session_id,
+                "claude",
+                "workers",
+                &[],
+                &std::collections::BTreeMap::new(),
+                &[],
+            )
+            .expect("start the launch's report");
+            if never_started {
+                crate::session_settle::observe_agent_not_started(&reports, &session_id);
+            }
+            if let Some(row) = row_before {
+                // The daemon applies the bridge's failure, or writes the
+                // operator's stop before it signals the launch.
+                ah_local_db::SessionStore::new(
+                    database.pool(),
+                    &ah_local_db::TenantContext::default(),
+                )
+                .update_status(
+                    &session_id,
+                    row,
+                    (row != "stopping").then_some("2026-11-12T00:00:00+00:00"),
+                )
+                .await
+                .expect("the daemon's write");
+            }
+            let settlement = LaunchSettlement {
+                session_id: session_id.clone(),
+                unit: "claude",
+                run_dir: None,
+                started: Instant::now(),
+                sessions: Some(sessions),
+                final_message: None,
+                report_store: Some(reports.clone()),
+                report_path: None,
+                recorder_status: ah_tui::record::RecorderTerminalStatus::default(),
+            };
+            match recorded {
+                Recorded::Crash => settlement.recorder_status().record_crash(),
+                Recorded::Lost => settlement.recorder_status().record(SessionStatus::Interrupted),
+                Recorded::Stopped => settlement.recorder_status().record(SessionStatus::Stopped),
+            }
+            // A recorder whose agent exited non-zero returns an error.
+            settlement.settle(&Err(anyhow::anyhow!(ERROR))).await;
+            let case =
+                format!("recorded {recorded:?}, never started {never_started}, row {row_before:?}");
+            assert_eq!(
+                status_and_end(&database, &session_id).await.0,
+                row_after,
+                "{case}"
+            );
+            let report =
+                crate::session_report::load_report(&reports, &session_id).expect("stored report");
+            assert_eq!(
+                report.outcome.as_deref(),
+                Some(published.to_string().as_str()),
+                "the stored report: {case}"
+            );
+            if published == TerminalOutcome::Failed {
+                assert!(
+                    report.failure.as_deref().is_some_and(|failure| failure.contains(ERROR)),
+                    "the report keeps the failure's cause: {case}; {:?}",
+                    report.failure
+                );
+            }
+        }
+
+        // What the parent was told about each, one `session.finished` apiece.
+        let url = format!("sqlite:{}", path.display());
+        let store = NotificationStore::open_at_url(&url).await.expect("notification store");
+        let mut allowlist = AdmissionAllowlist::new();
+        ah_notification_routing::register_m3_producers(&mut allowlist);
+        let queue = AgentEventQueue::new(store.pool().clone(), allowlist);
+        let told = queue
+            .read_from(ah_local_db::DEFAULT_TENANT_ID, PARENT, 0)
+            .await
+            .expect("the parent's queue");
+        for (session_id, (recorded, _, row_before, _, published)) in sessions_ids.iter().zip(cases)
+        {
+            let about: Vec<_> = told
+                .iter()
+                .filter(|event| event.correlation_id.as_deref() == Some(session_id.as_str()))
+                .collect();
+            assert_eq!(about.len(), 1, "{recorded:?} {row_before:?}: {told:#?}");
+            let summary = &about[0].summary;
+            assert!(
+                summary.contains(&format!("{session_id} {published}")),
+                "session.finished says {published}: {summary}"
+            );
+            // A failure names its cause, and so does a crash's `interrupted`
+            // (NI-M7 (3), a usage limit's reset time); a lost execution's,
+            // a stop's and a cancellation's do not.
+            let crashed =
+                published == TerminalOutcome::Interrupted && matches!(recorded, Recorded::Crash);
+            assert_eq!(
+                summary.contains(ERROR),
+                published == TerminalOutcome::Failed || crashed,
+                "only a failure or a crash names its cause: {summary}"
+            );
+            assert_eq!(
+                summary.contains("ah session resume"),
+                matches!(
+                    published,
+                    TerminalOutcome::Stopped | TerminalOutcome::Interrupted
+                ),
+                "a dormant end says it can be resumed: {summary}"
+            );
+        }
+    }
+
+    /// NI-M7 (1): a launch or its recorder reads every `SIGTERM` as a lost
+    /// execution, `interrupted`, so the daemon's own stop of a detached
+    /// launch, which signals the launch with `SIGTERM`, survives only on the
+    /// row: the daemon writes `stopping` there before it signals. A launch's
+    /// `interrupted` (its own, or its recorder's handed over in process)
+    /// that reaches a `stopping` row is written `stopped`; an operator's
+    /// `stopped` or `cancelled` is kept as written. A row still `running`
+    /// takes the `interrupted` (a reboot or a logout).
+    ///
+    /// Real SQLite, read back through a second connection.
+    ///
+    /// @tag session-lifecycle
+    /// @tag unit
+    /// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_ni_m7_1_a_launchs_interrupted_keeps_an_operators_stop() {
+        use ah_rest_api_contract::types::SessionStatus;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let _database_path =
+            RestoredEnv::set("AH_DAEMON_DB_PATH", &directory.path().join("daemon.sqlite"));
+        let ended = "2026-11-12T00:00:00+00:00";
+        for (n, (row, expected)) in [
+            (None, "interrupted"),
+            (Some("stopping"), "stopped"),
+            (Some("stopped"), "stopped"),
+            (Some("cancelled"), "cancelled"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // The unrecorded launch's settlement, and the recorded launch's
+            // with its recorder's `interrupted` handed over in process.
+            for recorded in [false, true] {
+                let session_id = format!(
+                    "6f1e5b0e-0000-4000-8000-0000000007{n}{}",
+                    u8::from(recorded)
+                );
+                let (sessions, database) = launch_row(&directory, &session_id).await;
+                if let Some(row) = row {
+                    // The daemon's stop: `stopping` before it signals the
+                    // launch, `stopped` / `cancelled` after.
+                    ah_local_db::SessionStore::new(
+                        database.pool(),
+                        &ah_local_db::TenantContext::default(),
+                    )
+                    .update_status(&session_id, row, (row != "stopping").then_some(ended))
+                    .await
+                    .expect("the daemon's stop");
+                }
+                if recorded {
+                    let settlement = LaunchSettlement {
+                        session_id: session_id.clone(),
+                        unit: "claude",
+                        run_dir: None,
+                        started: Instant::now(),
+                        sessions: Some(sessions),
+                        final_message: None,
+                        report_store: None,
+                        report_path: None,
+                        recorder_status: ah_tui::record::RecorderTerminalStatus::default(),
+                    };
+                    settlement.recorder_status().record(SessionStatus::Interrupted);
+                    settlement.settle(&Ok(())).await;
+                } else {
+                    settle_interrupted_launch_session(Some(&sessions), &session_id).await;
+                }
+                let (status, ended_at, _) = status_and_end(&database, &session_id).await;
+                assert_eq!(
+                    status, expected,
+                    "a launch's interrupted on a row reading {row:?} (recorded: {recorded})"
+                );
+                assert!(ended_at.is_some(), "the settled row records when it ended");
+                if matches!(row, Some("stopped" | "cancelled")) {
+                    assert_eq!(
+                        ended_at.as_deref(),
+                        Some(ended),
+                        "the operator's {row:?} is kept as written"
+                    );
+                }
+            }
+        }
+    }
+
     /// NI-OD5 (B1): a detached child's body runs its recorder inside
     /// [`run_detachable`], which settles the child's session afterwards. The
     /// recorder finds the settlement's status slot through
@@ -4174,7 +4676,8 @@ mod tests {
                         conclusion: None,
                         conclusion_truncated: false,
                         background_terminated: false,
-                        dormant: None,
+                        recorded: RecordedEnd::Outcome,
+                        crash: false,
                     },
                 )
                 .await;

@@ -26,6 +26,7 @@
 // `fleet_connect_harness` stops the daemon with `libc::kill(SIGTERM)`.
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -423,7 +424,7 @@ async fn e2e_onboard_both_modes_off_still_works() -> Result<()> {
         .args(["config", "get", "multiplexer"])
         .env("HOME", &machine.home)
         .env("AH_HOME", &machine.ah_home)
-        .output()
+        .reliable_output()
         .context("run `ah config get` against the onboarded profile")?;
     assert!(
         output.status.success(),
@@ -495,6 +496,12 @@ fn wizard_on(user: &UserHost, root: &Path) -> tui_testing::TestedTerminalProgram
         .env("AH_BIN", user.shim.to_string_lossy())
         .env("AH_INVOCATION_LOG", user.invocations.to_string_lossy())
         .env("AH_INSECURE_TLS", "1")
+        // As in `UserHost::command`: an inherited `AH_LOG_FILE` (a dev shell
+        // exports the user's own `agent-harbor.log`) would hand the daemon the
+        // wizard auto-starts the user's real log, which a test daemon must
+        // never use (specs/Auto-Daemonization.md § Test-run binding).
+        .env_remove("AH_LOG_FILE")
+        .env_remove("XDG_DATA_HOME")
         .env("PATH", path)
 }
 

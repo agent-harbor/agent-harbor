@@ -19,6 +19,7 @@
 //! (keepalive) succeed trivially, and `sudo -n -- echo hello` runs `echo
 //! hello`.
 
+use ah_process_output::ReliableOutput;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -129,7 +130,7 @@ fn run_shim_sudo(shim: &Shim, fake_sudo: &Path, args: &[&str]) -> std::process::
         .args(args)
         .env("AH_SUDO_SOCKET", &shim.socket_path)
         .env("AH_SUDO_REAL_SUDO", fake_sudo)
-        .output()
+        .reliable_output()
         .expect("shim sudo should execute")
 }
 
@@ -360,7 +361,7 @@ fn e2e_dynamic_request_blocks_until_decision() {
             .args(["touch", &marker_str])
             .env("AH_SUDO_SOCKET", &socket)
             .env("AH_SUDO_REAL_SUDO", &fake)
-            .output()
+            .reliable_output()
             .expect("shim sudo should execute")
     });
 

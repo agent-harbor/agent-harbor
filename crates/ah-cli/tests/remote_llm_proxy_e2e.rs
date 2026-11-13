@@ -71,6 +71,7 @@
 //! from `ah`'s own owner-only token cache only to prove it is absent
 //! elsewhere.
 
+use ah_process_output::ReliableOutput;
 #[path = "common/host_names.rs"]
 mod host_names;
 
@@ -623,7 +624,7 @@ impl Proxy {
             .args(["serve-remote", "rotate-ca", "--state-dir"])
             .arg(&self.state_dir)
             .args(["--public-name", self.public_name])
-            .output()
+            .reliable_output()
             .expect("rotate-ca");
         log.line(format!("rotate-ca: {}", output.status));
         log.check(output.status.success(), "rotate-ca succeeds");
@@ -2070,7 +2071,7 @@ fn sandbox_available() -> Result<(), String> {
         .current_dir(scratch.path())
         .env("AH_CACHE_HOME", scratch.path().join("cache"))
         .env("XDG_CACHE_HOME", scratch.path().join("cache"))
-        .output()
+        .reliable_output()
         .map_err(|error| format!("`ah sandbox` cannot be run: {error}"))?;
     if out.status.success() {
         Ok(())
@@ -3739,7 +3740,7 @@ fn run_container(
             create.args([image, GUEST_PROBE, "--report", GUEST_REPORT]);
         }
     }
-    let created = create.output().expect("create the container");
+    let created = create.reliable_output().expect("create the container");
     if !created.status.success() {
         return (
             125,
@@ -3752,16 +3753,16 @@ fn run_container(
     let started = Command::new("timeout")
         .arg(GUEST_DEADLINE_SECS.to_string())
         .args([runtime, "start", "-a", &guard.name])
-        .output()
+        .reliable_output()
         .expect("run the container");
     let config = Command::new(runtime)
         .args(["inspect", &guard.name])
-        .output()
+        .reliable_output()
         .expect("inspect the container");
     evidence.held.push(("the container's configuration".to_string(), config.stdout));
     let rootfs = Command::new(runtime)
         .args(["export", &guard.name])
-        .output()
+        .reliable_output()
         .expect("export the container");
     evidence.held.push(("the container's filesystem".to_string(), rootfs.stdout));
     evidence.report = std::fs::read_to_string(home.join("probe-report.json"))
@@ -3812,7 +3813,7 @@ fn cpio_entry(archive: &mut Vec<u8>, ino: u32, name: &str, mode: u32, data: &[u8
 /// program interpreter under the path the binary names (the left side of
 /// ldd's interpreter line).
 fn shared_objects(binary: &Path) -> Vec<PathBuf> {
-    let output = Command::new("ldd").arg(binary).output().expect("ldd");
+    let output = Command::new("ldd").arg(binary).reliable_output().expect("ldd");
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .flat_map(|line| {
@@ -3956,7 +3957,7 @@ fn run_qemu(
         .arg("qemu-system-x86_64")
         .args(&args)
         .stdin(Stdio::null())
-        .output()
+        .reliable_output()
         .expect("run qemu");
     let _ = std::fs::remove_file(&initrd);
     let console = String::from_utf8_lossy(&output.stdout).replace('\r', "");
@@ -4089,7 +4090,7 @@ fn qemu_substrate(work: &Path) -> Result<GuestSubstrate, String> {
         let output = Command::new("xz")
             .arg("-dc")
             .arg(&compressed)
-            .output()
+            .reliable_output()
             .map_err(|error| format!("xz cannot be run: {error}"))?;
         if !output.status.success() || output.stdout.is_empty() {
             return Err(format!("no e1000 module at {}", compressed.display()));

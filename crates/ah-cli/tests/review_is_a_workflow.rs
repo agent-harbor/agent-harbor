@@ -83,6 +83,7 @@
 //! tree (`26654a5f3`), it names the `Step` subcommand, the daemonless
 //! hand-off, and the launcher spawns in `review::machinery`.
 
+use ah_process_output::ReliableOutput;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1011,7 +1012,12 @@ fn seed_repository(repo: &Path) {
 
 /// `git -C repo <args>`'s output.
 fn git_output(repo: &Path, args: &[&str]) -> String {
-    let output = Command::new("git").arg("-C").arg(repo).args(args).output().expect("run git");
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .reliable_output()
+        .expect("run git");
     String::from_utf8_lossy(&output.stdout).to_string()
 }
 
@@ -1115,7 +1121,7 @@ fn behavioural_violations(log: &Path) -> Vec<String> {
         .env("AH_CLAUDE_BINARY", &agent)
         .stdin(Stdio::null());
     daemon.configure(&mut command);
-    let output = command.output().expect("run ah review");
+    let output = command.reliable_output().expect("run ah review");
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
     std::fs::write(
@@ -1276,7 +1282,7 @@ fn dry_run_review(repo: &Path, home: &Path, envs: &[(&str, &str)]) -> std::proce
     for (key, value) in envs {
         command.env(key, value);
     }
-    command.output().expect("run ah review")
+    command.reliable_output().expect("run ah review")
 }
 
 /// `ah review` exists to be run over branches other people wrote, so the

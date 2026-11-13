@@ -246,6 +246,38 @@ impl<'a> ManagedLaunchCoordinator<'a> {
         Ok(output)
     }
 
+    /// The production admission sequence of a launch whose only substrate is a
+    /// local process: commit the immutable capsule and pin its payloads
+    /// ([`Self::admit_launch`]), commit the one-shot allocation fence and the
+    /// `allocated` phase ([`Self::authorize_first_allocation`]; a local process
+    /// has no external allocation, so the effect only names the execution and
+    /// the executor), then attest the independently prepared command against
+    /// the committed capsule ([`Self::attest_prepared_launch`]). Every failure
+    /// precedes the spawn, so nothing was started.
+    pub async fn admit_local_launch(
+        &self,
+        admission: NewSessionObligation,
+        resolved_payloads: &[ActivationPayloadIdentity],
+        prepared: &PreparedLaunchAttestation,
+        executor_id: &str,
+    ) -> Result<AttestedManagedLaunch> {
+        let capability = self.admit_launch(admission, resolved_payloads).await?;
+        let executor_id = executor_id.to_string();
+        self.authorize_first_allocation(&capability, |effect_id| async move {
+            Ok((
+                AllocatedStart {
+                    execution_id: effect_id,
+                    executor_id,
+                    vm_id: None,
+                    container_id: None,
+                },
+                (),
+            ))
+        })
+        .await?;
+        self.attest_prepared_launch(capability, prepared).await
+    }
+
     /// Match the final secret-free prepared command to the already committed
     /// capsule. This check is intentionally immediately reusable by adapters
     /// after allocation and immediately before their process-spawn call.

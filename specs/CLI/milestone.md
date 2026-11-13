@@ -55,21 +55,24 @@ OPTIONS
 ah milestone check [FILE] [OPTIONS]
 
 DESCRIPTION
-  Verify milestone file integrity and completion gates. Runs three automated
+  Verify milestone file integrity and completion gates. Runs four automated
   checks in sequence:
   1. Structural lint (delegates to `ah lint`)
   2. Completed milestones have all deliverable checkboxes checked
   3. Verification criteria for completed milestones are met
+  4. Completed milestones satisfy the per-entry specification approval policy
 
   Auto-discovers the milestone file if FILE is omitted (searches for
   *.milestones.org in the repository).
 
 OPTIONS
   --run-tests           Also run tests referenced by verification criteria
-  --diff-base <REV>     ☐ Also check each milestone's review record (Spec
-                        Changes, test files, Key Source Files, Implementation
-                        Details) against `git diff <REV>..HEAD`; see
-                        Milestones-Files.md "What the gates enforce"
+
+                        NOT IMPLEMENTED: `--diff-base <REV>` (compare the
+                        milestone's review record with `git diff <REV>..HEAD`;
+                        see Milestones-Files.md "What the gates enforce"). It
+                        is planned (☐); the per-entry approval gate does not
+                        depend on it.
 
 EXIT CODES
   0   All gates pass
@@ -78,8 +81,13 @@ EXIT CODES
 EXAMPLES
   ah milestone check
   ah milestone check specs/MVP.milestones.org --run-tests
-  ah milestone check milestones/MVP.milestones.org --diff-base 4e1a9c2
 ```
+
+The approval policy comes from the normal layered configuration, including the
+explicit global `--config` file. The per-entry contract in
+[Milestones-Files.md](../../ah-lib/specs/Milestones-Files.md#review-record)
+applies to completed milestones during `check`; pending entries in planned or
+in-progress milestones remain legal.
 
 ### ah milestone complete
 
@@ -90,7 +98,8 @@ DESCRIPTION
   Close a milestone through the enforced integrity + completion gate. This is a
   check-then-close operation: it runs `ah lint` plus the same gates as
   `ah milestone check` (structural integrity, all deliverables `[x]`,
-  verification criteria satisfied) and ONLY if every gate passes does it flip the
+  verification criteria and per-entry specification approval satisfied) and
+  ONLY if every gate passes does it flip the
   milestone's `:status:` to `completed`. If any gate fails it exits non-zero,
   prints the failing gate, and leaves `:status:` unchanged.
 
@@ -109,11 +118,12 @@ DESCRIPTION
 OPTIONS
   --run-tests           Also run tests referenced by verification criteria before
                         closing (recommended in CI / autonomous runs)
-  --diff-base <REV>     ☐ Also require the milestone's review record to match
-                        `git diff <REV>..HEAD`, and refuse a `pending` spec
-                        approval when `[milestones] spec-approval = "required"`.
-                        Every loop passes the base recorded with
-                        `milestone_started`
+
+                        NOT IMPLEMENTED: `--diff-base <REV>` (also require the
+                        milestone's review record to match
+                        `git diff <REV>..HEAD`). It is planned (☐); every loop
+                        will pass the base recorded with `milestone_started`.
+                        Per-entry approval is enforced without it.
 
 EXIT CODES
   0   All gates passed; milestone status set to `completed`
@@ -123,6 +133,11 @@ EXAMPLES
   ah milestone complete M2
   ah milestone complete M2 specs/MVP.milestones.org --run-tests
 ```
+
+Completion checks the target milestone's records, including an already completed
+target. It uses the same layered approval policy as `check` and
+`ah review milestone`; other milestones' pending entries and M0/FM0 checkboxes do
+not approve or block the target's specification changes.
 
 When the gate flips the status it also announces the milestone boundary on the agent
 notification channel: one `workflow.milestone_landed` into the queue of the session that

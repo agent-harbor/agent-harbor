@@ -26,6 +26,7 @@
 //!          Historical SSE stream replays events from AHR → verify replay coverage
 //! ```
 
+use ah_process_output::ReliableOutput;
 use ah_rest_api_contract::{SessionEvent, SessionStatus};
 use ah_rest_server::Server;
 use ah_rest_server::config::ServerConfig;
@@ -1877,7 +1878,7 @@ fn init_git_repo(dir: &Path) -> Result<()> {
     let git_init = std::process::Command::new("git")
         .args(["init", "--initial-branch", "main"])
         .current_dir(dir)
-        .output()
+        .reliable_output()
         .context("Failed to run git init")?;
     anyhow::ensure!(
         git_init.status.success(),
@@ -1888,7 +1889,7 @@ fn init_git_repo(dir: &Path) -> Result<()> {
     let git_add = std::process::Command::new("git")
         .args(["add", "."])
         .current_dir(dir)
-        .output()
+        .reliable_output()
         .context("Failed to run git add")?;
     anyhow::ensure!(
         git_add.status.success(),
@@ -1908,7 +1909,7 @@ fn init_git_repo(dir: &Path) -> Result<()> {
             "Initial workspace from fixture",
         ])
         .current_dir(dir)
-        .output()
+        .reliable_output()
         .context("Failed to run git commit")?;
     anyhow::ensure!(
         git_commit.status.success(),

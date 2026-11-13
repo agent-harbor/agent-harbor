@@ -94,6 +94,7 @@
 //! - cloud-init NoCloud: <https://cloudinit.readthedocs.io/en/latest/reference/datasources/nocloud.html>
 //! - OpenSSH for Windows: <https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh_overview>
 
+use ah_process_output::ReliableOutput;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -460,7 +461,7 @@ impl HyperVOrchestrator {
                 "-C",
                 &format!("ah-vm-{vm_id}"),
             ])
-            .output()
+            .reliable_output()
             .map_err(VmError::Io)?;
 
         if !output.status.success() {
@@ -592,7 +593,7 @@ runcmd:
                 &source_dir.to_string_lossy(),
                 &iso_path.to_string_lossy(),
             ])
-            .output()
+            .reliable_output()
             .map_err(VmError::Io)?;
 
         if !output.status.success() {
@@ -859,7 +860,7 @@ if ($switch) {
                     &format!("{}@{}", config.ssh_user, guest_ip),
                     "exit 0",
                 ])
-                .output();
+                .reliable_output();
 
             match output {
                 Ok(ref o) if o.status.success() => {
@@ -1445,7 +1446,7 @@ impl VmOrchestrator for HyperVOrchestrator {
         ssh_cmd.arg(&remote_command);
 
         let output = ssh_cmd
-            .output()
+            .reliable_output()
             .map_err(|e| VmError::SshFailed(format!("failed to execute SSH command: {e}")))?;
 
         Ok(ExecResult {
@@ -1490,7 +1491,7 @@ impl VmOrchestrator for HyperVOrchestrator {
                 &host_path.to_string_lossy(),
                 &dest,
             ])
-            .output()
+            .reliable_output()
             .map_err(|e| VmError::SshFailed(format!("failed to execute scp: {e}")))?;
 
         if !output.status.success() {
@@ -1539,7 +1540,7 @@ impl VmOrchestrator for HyperVOrchestrator {
                 &src,
                 &host_path.to_string_lossy(),
             ])
-            .output()
+            .reliable_output()
             .map_err(|e| VmError::SshFailed(format!("failed to execute scp: {e}")))?;
 
         if !output.status.success() {
@@ -1675,7 +1676,7 @@ fn hyperv_cmdlets_available() -> bool {
 fn run_powershell(script: &str) -> Result<std::process::Output, VmError> {
     Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .output()
+        .reliable_output()
         .map_err(VmError::Io)
 }
 

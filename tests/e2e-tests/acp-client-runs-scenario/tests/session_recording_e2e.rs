@@ -30,6 +30,7 @@
 //! ```
 
 use acp_client_runs_scenario::test_daemon::ScopedTestDaemonEnvironment;
+use ah_process_output::ReliableOutput;
 use ah_rest_api_contract::{FilterQuery, SessionEvent as ApiSessionEvent};
 use ah_rest_client::RestClient;
 use ah_rest_client::auth::AuthConfig;
@@ -530,12 +531,12 @@ async fn session_recording_full_pipeline() -> Result<()> {
     std::process::Command::new("git")
         .args(["init", "--initial-branch=main"])
         .current_dir(&working_dir)
-        .output()
+        .reliable_output()
         .context("git init failed")?;
     std::process::Command::new("git")
         .args(["commit", "--allow-empty", "-m", "init"])
         .current_dir(&working_dir)
-        .output()
+        .reliable_output()
         .context("git commit failed")?;
 
     tracing::info!("Phase 1: starting server with DB at {}", db_path.display());
@@ -800,12 +801,12 @@ async fn multi_session_recording_and_replay() -> Result<()> {
     std::process::Command::new("git")
         .args(["init", "--initial-branch=main"])
         .current_dir(&working_dir)
-        .output()
+        .reliable_output()
         .context("git init failed")?;
     std::process::Command::new("git")
         .args(["commit", "--allow-empty", "-m", "init"])
         .current_dir(&working_dir)
-        .output()
+        .reliable_output()
         .context("git commit failed")?;
 
     tracing::info!("Phase 1: starting server with DB at {}", db_path.display());

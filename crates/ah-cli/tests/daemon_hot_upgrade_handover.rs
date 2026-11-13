@@ -39,6 +39,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::io::Write as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
@@ -313,7 +314,7 @@ fn run_activation(
         cmd.env(key, value);
     }
     let started = Instant::now();
-    let output = cmd.output().context("running activate-installed-version")?;
+    let output = cmd.reliable_output().context("running activate-installed-version")?;
     let elapsed = started.elapsed();
     std::fs::write(env.root.join(format!("{label}.stdout.log")), &output.stdout)?;
     std::fs::write(env.root.join(format!("{label}.stderr.log")), &output.stderr)?;

@@ -818,6 +818,16 @@ enum Commands {
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
 
+        /// Serve the MITM on this inherited file descriptor, a TCP socket
+        /// already bound to a loopback address and listening, instead of
+        /// binding a listener (`--host` is then unused). The macOS default
+        /// sandbox refuses its workload every `bind(2)`, because Seatbelt
+        /// cannot confine a bind to loopback, so `ah` binds the listener
+        /// outside the profile and hands it down (MACSB-AREQ2,
+        /// specs/Sandboxing/Local-Sandboxing-on-macOS.md). Unix only.
+        #[arg(long = "listen-fd")]
+        listen_fd: Option<i32>,
+
         /// Output directory for CA material, launcher metadata, captures, and child stdout/stderr.
         #[arg(long = "out-dir")]
         out_dir: PathBuf,
@@ -846,6 +856,9 @@ enum Commands {
         /// listener had connected to `--notification-socket`. A launch the
         /// Linux local sandbox runs cannot bind a socket where the recorder
         /// connects (specs/LLM-Request-Capture.md § "The notification sink").
+        /// Given without `--notification-socket`, the launch binds no socket
+        /// at all and delivers only here: the macOS default sandbox refuses a
+        /// sandboxed `bind(2)` (LRC-AREQ6).
         #[arg(long = "notification-sink")]
         notification_sink: Option<PathBuf>,
 
@@ -1522,6 +1535,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::RawTlsMitmLaunch {
             origins,
             host,
+            listen_fd,
             out_dir,
             routes,
             upstream_ca_cert,
@@ -1621,6 +1635,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let exit_code = run_raw_tls_mitm_launch(
                 origins,
                 host,
+                listen_fd,
                 out_dir,
                 routes,
                 upstream_ca_cert,
@@ -3244,6 +3259,7 @@ const NOTIFICATION_SINK_CONNECT_BUDGET: std::time::Duration = std::time::Duratio
 async fn run_raw_tls_mitm_launch(
     origins: Vec<SocketAddr>,
     host: String,
+    listen_fd: Option<i32>,
     out_dir: PathBuf,
     route_args: Vec<String>,
     upstream_ca_cert: Option<PathBuf>,
@@ -3276,6 +3292,11 @@ async fn run_raw_tls_mitm_launch(
     proxy_silence: ProxySilenceArgs,
     command: Vec<String>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
+    // MACSB-AREQ2: adopt the listener `ah` bound outside the macOS sandbox
+    // first, so that nothing this launch opens can be confused with it and
+    // the agent this launch starts never inherits it.
+    let inherited_listener = listen_fd.map(inherited_loopback_listener).transpose()?;
+
     // ---- THE SESSION TRUST CLASS IS RESOLVED FIRST, BEFORE ANY SIDE EFFECT ----
     //
     // TPWI M16 deliverable 2. This used to sit ~150 lines lower, just before the
@@ -3677,12 +3698,28 @@ async fn run_raw_tls_mitm_launch(
     // (`specs/OpenTelemetry-Observability-Export.md` § "W3C Trace Context
     // Propagation Across Process Boundaries").
     let recorder_turn = llm_api_proxy::otel::RecorderTurn::default();
-    let notification_event_tx = if let Some(socket_path) = notification_socket {
-        tracing::info!(
-            "Starting raw MITM launch notification socket at {:?}",
-            socket_path
-        );
-        let mut server = NotificationSocketServer::bind(&socket_path).await?;
+    // A launch handed only `--notification-sink` binds nothing: it is the
+    // capture the macOS default sandbox runs, whose `bind(2)` Seatbelt
+    // refuses, and it delivers only by connecting to the recorder's sink
+    // (specs/LLM-Request-Capture.md, LRC-AREQ6).
+    let notification_server = match (notification_socket, notification_sink.as_deref()) {
+        (Some(socket_path), _) => {
+            tracing::info!(
+                "Starting raw MITM launch notification socket at {:?}",
+                socket_path
+            );
+            Some(NotificationSocketServer::bind(&socket_path).await?)
+        }
+        (None, Some(sink)) => {
+            tracing::info!(
+                sink = %sink.display(),
+                "Raw MITM launch binds no notification socket; delivering to the recorder's sink only"
+            );
+            Some(NotificationSocketServer::sink_only())
+        }
+        (None, None) => None,
+    };
+    let notification_event_tx = if let Some(mut server) = notification_server {
         server.set_recorder_turn(recorder_turn.clone());
         // LLM-Traffic-Sources: this wrapper runs the agent and captures its
         // requests, so it declares the launch's sources, and only it knows
@@ -3871,37 +3908,38 @@ async fn run_raw_tls_mitm_launch(
         .is_none()
         .then(|| out_dir.join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE));
 
-    let proxy = TlsMitmProxy::bind_with_ca(
-        TlsMitmConfig {
-            listen_addr: SocketAddr::new(bind_host, 0),
-            ca_cert_path: ca_cert_path.clone(),
-            // Unused by `bind_with_ca`: the key is passed in memory below.
-            ca_key_path: PathBuf::new(),
-            routes: routes.clone(),
-            upstream_ca_cert_path: upstream_ca_cert,
-            enable_http2,
-            capture_tx: Some(capture_tx.clone()),
-            event_tx: notification_event_tx.clone(),
-            request_shield_runtime,
-            response_rehydrator,
-            telemetry,
-            shield_event_tx: None,
-            pattern_event_tx: None,
-            allowlist: allowlist_handle,
-            plaintext_artifacts,
-            credential_broker,
-            request_record_tee,
-            capture_attribution,
-            account_cache,
-            monitor_bootstrap: monitor_bootstrap.clone(),
-            notification_injector,
-            task_tracker: Some(mitm_connection_tracker.clone()),
-            collection_mode: collection_guard,
-        },
-        &ca_cert_pem,
-        &ca_key_pem,
-    )
-    .await?;
+    let mitm_config = TlsMitmConfig {
+        listen_addr: SocketAddr::new(bind_host, 0),
+        ca_cert_path: ca_cert_path.clone(),
+        // Unused by `bind_with_ca`: the key is passed in memory below.
+        ca_key_path: PathBuf::new(),
+        routes: routes.clone(),
+        upstream_ca_cert_path: upstream_ca_cert,
+        enable_http2,
+        capture_tx: Some(capture_tx.clone()),
+        event_tx: notification_event_tx.clone(),
+        request_shield_runtime,
+        response_rehydrator,
+        telemetry,
+        shield_event_tx: None,
+        pattern_event_tx: None,
+        allowlist: allowlist_handle,
+        plaintext_artifacts,
+        credential_broker,
+        request_record_tee,
+        capture_attribution,
+        account_cache,
+        monitor_bootstrap: monitor_bootstrap.clone(),
+        notification_injector,
+        task_tracker: Some(mitm_connection_tracker.clone()),
+        collection_mode: collection_guard,
+    };
+    let proxy = match inherited_listener {
+        Some(listener) => {
+            TlsMitmProxy::with_listener_and_ca(mitm_config, listener, &ca_cert_pem, &ca_key_pem)?
+        }
+        None => TlsMitmProxy::bind_with_ca(mitm_config, &ca_cert_pem, &ca_key_pem).await?,
+    };
     let proxy = match recorded_note_ledger {
         Some(ledger) => proxy.fold_notes_recorded_in(ledger),
         None => proxy,
@@ -4128,18 +4166,27 @@ async fn run_raw_tls_mitm_launch(
 
     // The launcher waits for this process in the agent's place, so a stop
     // addressed to it must reach the agent, and the agent must not outlive
-    // it. On Linux the agent runs as this process's stand-in: termination
-    // signals are passed on, the agent dies with this process, and the exit
-    // code is the agent's (`ah_proc_contain::forward_signals`).
+    // it. On Linux and macOS the agent runs as this process's stand-in:
+    // termination signals are passed on, the agent dies with this process,
+    // and the exit code is the agent's (`ah_proc_contain::forward_signals`).
+    // The command supervisor's tree-wide stop, which the agent is sent too,
+    // is not passed on: on macOS the launcher names that supervisor in
+    // `AH_TREE_SIGNAL_SENDER`, which this process reads and the agent, whose
+    // own launches run under no such supervisor, does not inherit.
     // The agent draws on the terminal this process shares with it: while it
     // runs, nothing of this process's goes to stderr (its log is a file,
     // `LogDestination`; ah-logging's own notices and a panic's message wait).
     // When this process exits because of a stop received meanwhile, the
     // notices kept until then go to the log file instead; a stop it outlives
     // leaves them for stderr (`llm_api_proxy::terminal_reservation`).
+    // The supervisor this process runs under is not the agent's: it reads
+    // the name, the agent does not inherit it (see
+    // `ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV`).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    child.env_remove(ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV);
     let stderr_reservation = inherit_child_stdio.then(ah_logging::reserve_stderr);
     spawn_test_panic_trigger();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let exit_code = {
         let mut agent = child.into_std();
         tokio::task::spawn_blocking(move || {
@@ -4151,9 +4198,8 @@ async fn run_raw_tls_mitm_launch(
         .await
         .map_err(std::io::Error::other)??
     };
-    // Elsewhere a stop is not passed on and ends this process at once
-    // (issue 2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent).
-    #[cfg(not(target_os = "linux"))]
+    // Elsewhere a stop is not passed on and ends this process at once.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let exit_code = {
         #[cfg(unix)]
         let kept_notices_on_stop =
@@ -4280,6 +4326,93 @@ fn spawn_test_panic_trigger() {}
 #[cfg(debug_assertions)]
 fn test_panic_trigger(var: impl FnOnce(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
     var("AH_LLM_API_PROXY_TEST_PANIC_TRIGGER").map(PathBuf::from)
+}
+
+/// Adopt the inherited descriptor `fd` (`raw-tls-mitm-launch --listen-fd`)
+/// as the MITM's listener: it must be a listening TCP socket bound to a
+/// loopback address, which `ah` bound outside the macOS sandbox
+/// (MACSB-AREQ2, `specs/Sandboxing/Local-Sandboxing-on-macOS.md`). The
+/// descriptor is marked close-on-exec, so the agent this wrapper starts does
+/// not inherit the listener.
+///
+/// # Errors
+///
+/// When `fd` is not such a socket, or on platforms without inheritable
+/// descriptors.
+#[cfg(unix)]
+fn inherited_loopback_listener(fd: i32) -> std::io::Result<tokio::net::TcpListener> {
+    use std::os::fd::FromRawFd as _;
+    let invalid = |why: &str| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("--listen-fd {fd}: {why}"),
+        )
+    };
+    if fd <= 2 {
+        return Err(invalid("not an inherited descriptor"));
+    }
+    // SAFETY: `fcntl` on an arbitrary descriptor number only reads or sets
+    // its flags; an unused number fails with `EBADF`.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let socket_option = |option: libc::c_int| -> std::io::Result<libc::c_int> {
+        let mut value: libc::c_int = 0;
+        let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `value` and `length` are valid for writes of the sizes
+        // passed; a descriptor that is not a socket fails with `ENOTSOCK`.
+        let result = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                option,
+                std::ptr::addr_of_mut!(value).cast(),
+                &mut length,
+            )
+        };
+        if result < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(value)
+        }
+    };
+    if socket_option(libc::SO_TYPE)? != libc::SOCK_STREAM {
+        return Err(invalid("not a stream socket"));
+    }
+    // SAFETY: as above.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is an open stream socket that this process inherited for
+    // this purpose and nothing else in it owns.
+    let listener = unsafe { std::net::TcpListener::from_raw_fd(fd) };
+    // An unbound socket reports the unspecified address and is refused.
+    let address = listener.local_addr()?;
+    if !address.ip().is_loopback() {
+        return Err(invalid(&format!(
+            "bound to {address}, not to a loopback address"
+        )));
+    }
+    // Whether it listens is asked where the platform can answer: macOS
+    // cannot report `SO_ACCEPTCONN` (`ENOPROTOOPT`), and the sandbox there
+    // refuses a `listen(2)` that would make sure. A bound socket that does
+    // not listen fails the MITM's first `accept(2)`, so the agent reaches
+    // nothing either way.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if socket_option(libc::SO_ACCEPTCONN)? == 0 {
+        return Err(invalid("not a listening socket"));
+    }
+    listener.set_nonblocking(true)?;
+    tokio::net::TcpListener::from_std(listener)
+}
+
+#[cfg(not(unix))]
+fn inherited_loopback_listener(fd: i32) -> std::io::Result<tokio::net::TcpListener> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!("--listen-fd {fd}: inherited listeners are supported on Unix only"),
+    ))
 }
 
 fn expand_child_env_templates(
@@ -8174,7 +8307,10 @@ async fn handle_antigravity_stream_generate_content(
     // the session watcher can project nothing from. Serve a synthesized
     // title WITHOUT advancing playback (mirrors the gemini-cli
     // structured-probe short-circuit and the OpenAI session-title bypass).
-    if let Some(title) = antigravity_title_request(&model, &request) {
+    // agy 1.5.5 sends the same probe on the planner model instead, and marks
+    // it in the envelope as `requestType: "checkpoint"`.
+    let checkpoint = body.get("requestType").and_then(|kind| kind.as_str()) == Some("checkpoint");
+    if let Some(title) = antigravity_title_request(&model, checkpoint, &request) {
         let gemini_payload = serde_json::json!({
             "candidates": [{
                 "content": {"role": "model", "parts": [{"text": title}]},
@@ -8220,8 +8356,16 @@ async fn handle_antigravity_stream_generate_content(
 /// catalog), and the title-generator system prompt (verbatim from wire
 /// captures). Returns the synthesized title (first five words of the latest
 /// user text), or `None` when the request is a real turn.
-fn antigravity_title_request(model: &str, request: &serde_json::Value) -> Option<String> {
-    if !model.ends_with("-executor") {
+/// The title agy's title probe should get, when `request` is that probe: no
+/// tools, the title-generator system prompt, and either the `-executor` model
+/// (agy 1.2.3) or an envelope marked `requestType: "checkpoint"` (agy 1.5.5,
+/// which sends it on the planner model).
+fn antigravity_title_request(
+    model: &str,
+    checkpoint: bool,
+    request: &serde_json::Value,
+) -> Option<String> {
+    if !model.ends_with("-executor") && !checkpoint {
         return None;
     }
     let has_tools = request
@@ -11159,6 +11303,7 @@ fn extract_and_broadcast_anthropic_sse_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
     use futures::{SinkExt, StreamExt};
     use std::sync::Arc;
     use tokio::sync::broadcast;
@@ -11197,6 +11342,54 @@ mod tests {
         fn make_writer(&'a self) -> Self::Writer {
             self.clone()
         }
+    }
+
+    /// MACSB-AREQ2: `--listen-fd` adopts only a listening stream socket on a
+    /// loopback address, and marks it close-on-exec so the agent the wrapper
+    /// starts does not inherit the listener.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_inherited_listener_must_be_a_loopback_listening_socket() {
+        use std::os::fd::IntoRawFd as _;
+        // A descriptor without close-on-exec, as `ah` hands it down.
+        let inheritable = |fd: i32| {
+            // SAFETY: `fd` is a descriptor this test owns.
+            let copy = unsafe { libc::dup(fd) };
+            assert!(copy > 2, "dup");
+            copy
+        };
+        let loopback = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = loopback.local_addr().unwrap();
+        let fd = inheritable(loopback.into_raw_fd());
+        let adopted = inherited_loopback_listener(fd).expect("a loopback listener is adopted");
+        assert_eq!(adopted.local_addr().unwrap(), address);
+        // SAFETY: reading the flags of a descriptor the listener owns.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        assert_ne!(flags & libc::FD_CLOEXEC, 0, "marked close-on-exec");
+        let connected = tokio::net::TcpStream::connect(address);
+        let (accepted, connected) = tokio::join!(adopted.accept(), connected);
+        accepted.expect("accepts");
+        connected.expect("connects");
+
+        let wildcard = std::net::TcpListener::bind("0.0.0.0:0").expect("bind wildcard");
+        let error = inherited_loopback_listener(inheritable(wildcard.into_raw_fd()))
+            .expect_err("a wildcard listener is refused");
+        assert!(
+            error.to_string().contains("not to a loopback address"),
+            "{error}"
+        );
+
+        let datagram = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind udp");
+        let error = inherited_loopback_listener(inheritable(datagram.into_raw_fd()))
+            .expect_err("a datagram socket is refused");
+        assert!(error.to_string().contains("not a stream socket"), "{error}");
+
+        let file = tempfile::tempfile().expect("tempfile");
+        assert!(
+            inherited_loopback_listener(inheritable(file.into_raw_fd())).is_err(),
+            "a file is refused"
+        );
+        assert!(inherited_loopback_listener(1).is_err(), "stdout is refused");
     }
 
     /// Account Limits Dashboard AL26 (the review's security finding): a
@@ -12846,7 +13039,7 @@ timeline:
         if let Some(path) = ah_log_file {
             command.env(ah_logging::AH_LOG_FILE_ENV, path);
         }
-        let output = command.output().expect("the child runs");
+        let output = command.reliable_output().expect("the child runs");
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let report = write_unit_test_log(
             "logging-child",
@@ -12932,7 +13125,7 @@ timeline:
             .env(INIT_TRACING_CHILD_LOG, log)
             .env(super::PROXY_LOG_ENV, value)
             .env_remove("RUST_LOG")
-            .output()
+            .reliable_output()
             .expect("the child runs");
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         let log_text = std::fs::read_to_string(log).unwrap_or_default();
@@ -15190,7 +15383,7 @@ timeline:
             &format!("request={title_request}"),
         );
         assert_eq!(
-            antigravity_title_request("agent-harbor-test-executor", &title_request),
+            antigravity_title_request("agent-harbor-test-executor", false, &title_request),
             Some("What is 2+2?".to_string()),
             "title probe must synthesize from the user text; log={}",
             log.display()
@@ -15205,15 +15398,29 @@ timeline:
             "tools": [{"functionDeclarations": [{"name": "run_command"}]}],
         });
         assert_eq!(
-            antigravity_title_request("agent-harbor-test-executor", &with_tools),
+            antigravity_title_request("agent-harbor-test-executor", false, &with_tools),
             None,
             "tooled calls are real turns; log={}",
             log.display()
         );
         assert_eq!(
-            antigravity_title_request("agent-harbor-test", &title_request),
+            antigravity_title_request("agent-harbor-test", false, &title_request),
             None,
             "planner model is a real turn; log={}",
+            log.display()
+        );
+        // agy 1.5.5 sends the probe on the planner model, marked as a
+        // checkpoint request in its envelope.
+        assert_eq!(
+            antigravity_title_request("agent-harbor-test", true, &title_request),
+            Some("What is 2+2?".to_string()),
+            "a checkpoint title probe on the planner model is a title; log={}",
+            log.display()
+        );
+        assert_eq!(
+            antigravity_title_request("agent-harbor-test", true, &with_tools),
+            None,
+            "a checkpoint request with tools is not a title probe; log={}",
             log.display()
         );
         let other_system = serde_json::json!({
@@ -15221,7 +15428,7 @@ timeline:
             "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
         });
         assert_eq!(
-            antigravity_title_request("agent-harbor-test-executor", &other_system),
+            antigravity_title_request("agent-harbor-test-executor", false, &other_system),
             None,
             "non-title prompts fall through; log={}",
             log.display()

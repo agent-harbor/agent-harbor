@@ -19,6 +19,7 @@
 
 #![allow(clippy::disallowed_methods)] // CLI commands intentionally print to stdout
 
+use ah_process_output::ReliableOutput;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::{Read as _, Write as _};
@@ -4253,7 +4254,7 @@ fn run_container_image_shell(image: &str, user: Option<&str>) -> Result<String> 
     let create_args = container_runtime_create_args(&ephemeral_name, image);
     let create_output = std::process::Command::new(&runtime)
         .args(&create_args)
-        .output()
+        .reliable_output()
         .with_context(|| format!("invoke {runtime} {}", create_args.join(" ")))?;
     if !create_output.status.success() {
         bail!(
@@ -4290,7 +4291,7 @@ fn run_container_image_shell(image: &str, user: Option<&str>) -> Result<String> 
 
     let start_output = std::process::Command::new(&runtime)
         .args(["start", vm_id.as_str()])
-        .output()
+        .reliable_output()
         .with_context(|| format!("invoke {runtime} start {vm_id}"))?;
     if !start_output.status.success() {
         bail!(
@@ -5516,7 +5517,7 @@ fn git_stdout(workdir: &Path, args: &[&str]) -> Option<String> {
     std::process::Command::new("git")
         .args(args)
         .current_dir(workdir)
-        .output()
+        .reliable_output()
         .ok()
         .filter(|output| output.status.success())
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
@@ -5914,7 +5915,7 @@ fn verify_git_bundle_contains_commit(bundle_path: &Path, expected_commit: &str) 
         .args(["init", "--bare", "--quiet"])
         .arg(format!("--object-format={object_format}"))
         .arg(empty_repo.path())
-        .output()
+        .reliable_output()
         .context("initialize empty Git bundle verification repo")?;
     if !init.status.success() {
         bail!(
@@ -5927,7 +5928,7 @@ fn verify_git_bundle_contains_commit(bundle_path: &Path, expected_commit: &str) 
         .arg(empty_repo.path())
         .args(["bundle", "verify"])
         .arg(bundle_path)
-        .output()
+        .reliable_output()
         .with_context(|| format!("verify Git bundle {}", bundle_path.display()))?;
     if !verify.status.success() {
         bail!(
@@ -5940,7 +5941,7 @@ fn verify_git_bundle_contains_commit(bundle_path: &Path, expected_commit: &str) 
     let heads = std::process::Command::new("git")
         .args(["bundle", "list-heads"])
         .arg(bundle_path)
-        .output()
+        .reliable_output()
         .with_context(|| format!("list Git bundle heads in {}", bundle_path.display()))?;
     if !heads.status.success() {
         bail!(
@@ -6616,7 +6617,7 @@ fn gitlinks_at_commit(repo_root: &Path, target_ref: &str) -> Result<Vec<(String,
         .arg("-C")
         .arg(repo_root)
         .args(["ls-tree", "-r", "-z", target_ref])
-        .output()
+        .reliable_output()
         .with_context(|| format!("git ls-tree -r -z {target_ref}"))?;
     if !output.status.success() {
         bail!(
@@ -6671,7 +6672,7 @@ fn ensure_starting_point_provider_path_available(
             .arg("-C")
             .arg(repo_root)
             .args(&args)
-            .output()
+            .reliable_output()
             .with_context(|| format!("inspect {label} for reserved path {reserved_path}"))?;
         if !output.status.success() {
             bail!(
@@ -6693,7 +6694,7 @@ fn git_commit_exists(repo_root: &Path, commit: &str) -> Result<bool> {
         .arg("-C")
         .arg(repo_root)
         .args(["cat-file", "-e", &format!("{commit}^{{commit}}")])
-        .output()
+        .reliable_output()
         .with_context(|| format!("git cat-file in {}", repo_root.display()))?;
     Ok(output.status.success())
 }
@@ -7020,6 +7021,8 @@ fn derived_starting_point_stage_env(
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
+    use ah_process_output::ReliableWaitWithOutput;
     use ah_vm::backends::qemu_kvm::QemuKvmOrchestrator;
     use ah_vm::{ExecOptions, VmCreateOptions, VmError, VmOrchestrator};
     use ah_vm_recipe::MockOrchestrator;
@@ -7044,7 +7047,7 @@ mod tests {
             .arg("-C")
             .arg(root)
             .args(args)
-            .output()
+            .reliable_output()
             .unwrap_or_else(|error| panic!("spawn git {args:?} in {}: {error}", root.display()));
         assert!(
             output.status.success(),
@@ -7326,7 +7329,7 @@ tags = ["latest"]
         fn drop(&mut self) {
             let output = std::process::Command::new(&self.runtime_bin)
                 .args(["image", "ls", "--format", "{{.Repository}}:{{.Tag}}"])
-                .output();
+                .reliable_output();
             let Ok(output) = output else {
                 append_m66_log(
                     &self.log_path,
@@ -8685,7 +8688,7 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
                 .expect("mktree stdin")
                 .write_all(format!("160000 commit {gitlink_commit}\t{malicious_path}\0").as_bytes())
                 .expect("write malicious mktree entry");
-            let output = child.wait_with_output().expect("wait for git mktree");
+            let output = child.reliable_wait_with_output().expect("wait for git mktree");
             assert!(
                 output.status.success(),
                 "fixture must prove git mktree accepts {malicious_path:?}: {}",
@@ -9615,7 +9618,7 @@ in
                     &nix_expression,
                 ])
                 .current_dir(&root)
-                .output()
+                .reliable_output()
                 .context("evaluate production Layer-2 budget")?;
             evidence.push_str(&format!(
                 "nix-status={}\nnix-stdout={}\nnix-stderr={}\n",
@@ -9709,7 +9712,7 @@ in
                 .arg("-C")
                 .arg(&root)
                 .args(["rev-parse", "--verify", "HEAD^{commit}"])
-                .output()
+                .reliable_output()
                 .context("resolve production starting-point commit")?;
             evidence.push_str(&format!(
                 "git-status={}\ngit-stdout={}git-stderr={}\n",
@@ -12164,7 +12167,7 @@ optional = false
     /// Whether `runtime_bin` (`docker` or `podman`) can reach its daemon:
     /// `<runtime> info` succeeds. `Err` carries what it printed.
     fn container_runtime_reachable(runtime_bin: &str) -> Result<(), String> {
-        match std::process::Command::new(runtime_bin).arg("info").output() {
+        match std::process::Command::new(runtime_bin).arg("info").reliable_output() {
             Ok(output) if output.status.success() => Ok(()),
             Ok(output) => Err(format!(
                 "`{runtime_bin} info` failed ({}): {}",

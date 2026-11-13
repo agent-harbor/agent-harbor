@@ -6,6 +6,13 @@
 # repository on a temporary release-assets branch. A workflow in that
 # repository publishes the tarballs as GitHub release assets and updates the
 # Homebrew formula and cask using its own GITHUB_TOKEN.
+#
+# macOS is Apple Silicon only (specs/Packaging.md, PKG-AREQ4): the cask is
+# staged for arm64 with one DMG checksum and no Intel branch. The arm64 DMG is
+# required, because the cask is a public channel (PKG-AREQ1) and a release must
+# not silently leave it out: until v0.6.17 this script staged the cask only when
+# an x86_64 DMG hash was also present, which no release has carried since
+# v0.4.0, so the tap never had a cask.
 
 set -euo pipefail
 
@@ -27,7 +34,8 @@ Usage:
 Options:
   --version VERSION      Release version (accepts 1.2.3 or v1.2.3)
   --tarball-dir DIR      Directory containing ah-macos-*.tar.gz (default: dist)
-  --dmg-dir DIR          Directory containing AgentHarbor-*.dmg (default: dist)
+  --dmg-dir DIR          Directory containing AgentHarbor-<version>-arm64.dmg,
+                         required for the cask (default: dist)
   --tap-repo REPO        Homebrew tap remote or local path
                          (default: git@github.com:agent-harbor/homebrew-tap.git)
   --branch-prefix NAME   Prefix for staging branches (default: release-assets)
@@ -97,7 +105,6 @@ BRANCH_NAME="${BRANCH_PREFIX}/${RELEASE_TAG}"
 ARM64_TARBALL="${TARBALL_DIR}/ah-macos-arm64.tar.gz"
 X86_64_TARBALL="${TARBALL_DIR}/ah-macos-x86_64.tar.gz"
 ARM64_DMG="${DMG_DIR}/AgentHarbor-${VERSION}-arm64.dmg"
-X86_64_DMG="${DMG_DIR}/AgentHarbor-${VERSION}-x86_64.dmg"
 CASK_TEMPLATE="${REPO_ROOT}/packaging/homebrew/agent-harbor.rb.cask"
 WORKTREE=""
 SSH_KEY_PATH=""
@@ -168,10 +175,18 @@ setup_ssh() {
 }
 
 # arm64 (Apple Silicon) is required. x86_64 (Intel) is optional: macOS ships
-# arm64-only because ort/ONNX Runtime has no x86_64-apple-darwin prebuilt. When
-# the Intel tarball/DMG are absent we stage an arm64-only cask.
+# arm64-only because ort/ONNX Runtime has no x86_64-apple-darwin prebuilt. The
+# cask is arm64-only regardless: it never reads an Intel DMG.
 if [[ ! -f "$ARM64_TARBALL" ]]; then
   log_error "Missing required arm64 tarball: $ARM64_TARBALL"
+  exit 1
+fi
+if [[ ! -f "$ARM64_DMG" ]]; then
+  log_error "Missing required arm64 DMG for the Homebrew cask: $ARM64_DMG"
+  exit 1
+fi
+if [[ ! -f "$CASK_TEMPLATE" ]]; then
+  log_error "Missing cask template: $CASK_TEMPLATE"
   exit 1
 fi
 
@@ -182,15 +197,8 @@ if [[ -f "$X86_64_TARBALL" ]]; then
   X86_64_SHA="$(compute_sha256 "${X86_64_TARBALL}")"
 fi
 
-# DMG sha256 values (for the Homebrew cask)
-DMG_ARM64_SHA=""
-DMG_X86_64_SHA=""
-if [[ -f "$ARM64_DMG" ]]; then
-  DMG_ARM64_SHA="$(compute_sha256 "${ARM64_DMG}")"
-fi
-if [[ -f "$X86_64_DMG" ]]; then
-  DMG_X86_64_SHA="$(compute_sha256 "${X86_64_DMG}")"
-fi
+# DMG sha256 (for the Homebrew cask)
+DMG_ARM64_SHA="$(compute_sha256 "${ARM64_DMG}")"
 
 if uses_ssh_remote "$TAP_REPO"; then
   setup_ssh
@@ -217,29 +225,27 @@ RELEASE_TAG=${RELEASE_TAG}
 ARM64_SHA256=${ARM64_SHA}
 X86_64_SHA256=${X86_64_SHA}
 DMG_ARM64_SHA256=${DMG_ARM64_SHA}
-DMG_X86_64_SHA256=${DMG_X86_64_SHA}
 EOF
 
-# Stage the Homebrew cask with updated version and sha256 values
-if [[ -f "$CASK_TEMPLATE" ]] && [[ -n "$DMG_ARM64_SHA" ]] && [[ -n "$DMG_X86_64_SHA" ]]; then
-  log_info "Staging Homebrew cask with updated version and checksums"
-  mkdir -p "$WORKTREE/Casks"
-  sed \
-    -e "s/version \"0.0.0\"/version \"${VERSION}\"/" \
-    -e "s/sha256 arm:   \"0\{64\}\"/sha256 arm:   \"${DMG_ARM64_SHA}\"/" \
-    -e "s/intel: \"0\{64\}\"/intel: \"${DMG_X86_64_SHA}\"/" \
-    "$CASK_TEMPLATE" \
-    >"$WORKTREE/Casks/agent-harbor.rb"
-else
-  log_info "Skipping cask staging (DMGs not available)"
+# Stage the Homebrew cask with the release version and the arm64 DMG checksum.
+# The template has a placeholder version and an all-zero checksum; a sed that
+# matched nothing would stage the placeholder, so the result is checked.
+log_info "Staging Homebrew cask (Apple Silicon only) with updated version and checksum"
+mkdir -p "$WORKTREE/Casks"
+sed \
+  -e "s/^\([[:space:]]*version \)\"0\.0\.0\"/\1\"${VERSION}\"/" \
+  -e "s/^\([[:space:]]*sha256 \)\"0\{64\}\"/\1\"${DMG_ARM64_SHA}\"/" \
+  "$CASK_TEMPLATE" \
+  >"$WORKTREE/Casks/agent-harbor.rb"
+if ! grep -q "^[[:space:]]*version \"${VERSION}\"\$" "$WORKTREE/Casks/agent-harbor.rb" ||
+  ! grep -q "^[[:space:]]*sha256 \"${DMG_ARM64_SHA}\"\$" "$WORKTREE/Casks/agent-harbor.rb"; then
+  log_error "The cask template did not take the version and checksum; check packaging/homebrew/agent-harbor.rb.cask"
+  exit 1
 fi
 
 git -C "$WORKTREE" config user.name "github-actions[bot]"
 git -C "$WORKTREE" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-git -C "$WORKTREE" add .release-staging
-if [[ -d "$WORKTREE/Casks" ]]; then
-  git -C "$WORKTREE" add Casks
-fi
+git -C "$WORKTREE" add .release-staging Casks
 git -C "$WORKTREE" commit -F - <<EOF
 chore(release): stage macOS tarballs and cask for ${RELEASE_TAG}
 
@@ -251,12 +257,7 @@ EOF
 log_info "Prepared branch ${BRANCH_NAME}"
 log_info "  tarball arm64 sha256:  ${ARM64_SHA}"
 log_info "  tarball x86_64 sha256: ${X86_64_SHA}"
-if [[ -n "$DMG_ARM64_SHA" ]]; then
-  log_info "  dmg arm64 sha256:  ${DMG_ARM64_SHA}"
-fi
-if [[ -n "$DMG_X86_64_SHA" ]]; then
-  log_info "  dmg x86_64 sha256: ${DMG_X86_64_SHA}"
-fi
+log_info "  dmg arm64 sha256:  ${DMG_ARM64_SHA}"
 
 if [[ "$DRY_RUN" == "true" ]]; then
   log_info "Dry run complete; branch was not pushed"

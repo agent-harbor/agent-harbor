@@ -49,8 +49,10 @@ fi
 assignments=()
 for bin in "${bins[@]}"; do
   # Build-script artifacts carry an `executable` too, so select by file name.
+  # On Windows the name follows a backslash, which cargo's JSON escapes.
   path=$(sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' "$log.json" |
-    grep -E "/${bin}(\\.exe)?\$" | tail -n 1)
+    grep -E "[/\\\\]${bin}(\\.exe)?\$" | tail -n 1)
+  path=${path//\\\\/\\}
   if [[ -z "$path" || ! -x "$path" ]]; then
     echo "ERROR: cargo build reported no executable artifact for $bin." >&2
     echo "       cargo JSON: $log.json ($(wc -c <"$log.json") bytes)" >&2

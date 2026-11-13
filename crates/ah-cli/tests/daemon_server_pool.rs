@@ -13,6 +13,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 #[path = "common/env_snapshot.rs"]
 mod env_snapshot;
 
@@ -253,7 +254,7 @@ async fn servers_status(
         .env_remove("AH_DAEMON_CONTROL_SOCK")
         .env_remove("AH_API_KEY")
         .stdin(std::process::Stdio::null());
-    let output = tokio::task::spawn_blocking(move || command.output())
+    let output = tokio::task::spawn_blocking(move || command.reliable_output())
         .await
         .expect("join the ah process")
         .expect("run ah servers status");

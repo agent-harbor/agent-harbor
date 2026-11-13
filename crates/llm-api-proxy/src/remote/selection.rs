@@ -235,6 +235,11 @@ impl SelectionSettings {
                     settings.health = HealthSettings::from_config(
                         switching.auth_failure_persists_for.map(|window| window.duration()),
                         switching.auth_failure_min_count,
+                    )
+                    .with_recheck_interval(
+                        switching
+                            .organization_refusal_recheck_interval
+                            .map(|every| every.duration()),
                     );
                 }
                 Err(_) => tracing::warn!(

@@ -58,6 +58,7 @@
 //!   ([`SessionMetadata::agent_version`]), else the version of the Codex the
 //!   fork launches, and refuses to write when neither is known.
 
+use crate::session_writer_registry::WriterLoss;
 use ah_core::{
     AgentSessionWriter, AgentType, ObservedEventKind, ObservedEventTimeline, Result as AhResult,
     SessionFileContent, SessionMetadata,
@@ -534,6 +535,18 @@ impl VersionStamp {
 }
 
 impl CodexSessionWriter {
+    /// What this writer loses of the history the model receives
+    /// ([`crate::session_writer_registry::production_writer_fidelity`]): it writes thinking
+    /// only as a display `agent_reasoning` event, which is not sent back to the model (a
+    /// `reasoning` item needs the encrypted content the API issued), and skips the observed
+    /// side effects that map to no rollout item; a terminal command becomes a `Bash` call.
+    pub const HISTORY_LOSSES: &'static [WriterLoss] = &[
+        WriterLoss::Thinking,
+        WriterLoss::FileModification,
+        WriterLoss::SubAgentBoundary,
+        WriterLoss::LlmRequest,
+    ];
+
     /// Create a new Codex session writer.
     ///
     /// # Arguments

@@ -15,6 +15,7 @@ use ah_domain_types::{
 use ah_followerd::{EnrollmentRecord, execute_mock, host_from_config, parse_tag, stub_fence};
 use ah_logging::CliLoggingArgs;
 use ah_mutagen_sync::{MutagenConfig, MutagenProject};
+use ah_process_output::ReliableOutput;
 use ah_ssh_bridge::SshTarget;
 use anyhow::Result;
 use clap::builder::BoolishValueParser;
@@ -332,7 +333,7 @@ fn execute_real_on_host(
         cmd.current_dir(dir);
         cmd.env("AH_FLEET_WORKSPACE_DIR", dir);
     }
-    let result = cmd.output();
+    let result = cmd.reliable_output();
 
     let elapsed = start.elapsed();
 

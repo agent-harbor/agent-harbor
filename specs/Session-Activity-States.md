@@ -184,9 +184,11 @@ outcome would end the session and release its turn end's wait:
   the child's), not the row, and writes a `stopped` or `interrupted` from
   there instead of its outcome, even while the row still reads `running`
   because the daemon has not applied the recorder's status yet. From the
-  row itself it keeps only an operator's stop in progress or done:
-  `stopping`, `stopped` or `cancelled`, which no settlement overwrites,
-  whatever the recorder emitted. An `interrupted` the row holds without
+  row itself it keeps only an operator's stop in progress or done: a
+  `stopped` or `cancelled`, which no settlement overwrites, whatever the
+  recorder emitted, and a `stopping`, which it writes `stopped`
+  ([§ How an execution ends](#how-an-execution-ends-operator-decisions-2026-11-12),
+  decision 1). An `interrupted` the row holds without
   this execution's recorder having emitted it (a daemon's startup mark,
   possibly from before this execution) is not kept: the launch's outcome
   replaces it.
@@ -205,10 +207,32 @@ outcome would end the session and release its turn end's wait:
   `session_resumed`, a local fork its attempt marker, and activation
   appends `running`.
 - The recorder-disconnect marker appends nothing for a session whose row
-  holds an operator's `stopped` or `cancelled`: a status event later than
-  a terminal row's end decides the session view, so a marker would
-  relabel the stop. The marker's only status is `interrupted`, whether the
-  recorder's connection closed cleanly or failed with a read error.
+  holds an operator's `stopped` or `cancelled`, or the `stopping` of one
+  in progress: a status event later than a terminal row's end decides the
+  session view, so a marker would relabel the stop. The marker's only
+  status is `interrupted`, whether the recorder's connection closed
+  cleanly or failed with a read error.
+- The session view does not let a recorded `interrupted` later than the
+  end of a row that holds `stopped` or `cancelled` decide the session's
+  status. A daemon's stop of a launch it signals writes the row before the
+  recorder exits, and the recorder reads that `SIGTERM` as a lost
+  execution ([§ How an execution ends](#how-an-execution-ends-operator-decisions-2026-11-12),
+  decision 1), so its `interrupted` lands after the row's stop. Nor does it
+  let one decide over a row that holds `failed`: a launch that observed its
+  own failure settles the row `failed` and exits non-zero, and the recorder
+  that wraps it reads that exit as a crash (decision 2). A later status of
+  any other kind still decides, as before.
+- A session whose recorder process (`ah agent record --session-id <id>`)
+  still runs reads `running` even when its row or recording says it ended,
+  because a row can be stale while its recorder records on. That does not
+  apply to a `failed` session, nor to an `interrupted` one whose recording
+  holds its agent's exit since its latest start (the `[exit] status=N` or
+  `[pty:exit] code=N` the daemon logs for the exit its recorder reported, or
+  a published `ended` state): that recorder reported its own agent's end and
+  is only tearing down, and reading `running` would hide the crash and its
+  resumable turn end. An `interrupted` with no recorded exit (a daemon's
+  startup mark, the recorder-disconnect marker) is still read `running`
+  while the recorder lives, since that recorder may reconnect.
 
 Both are **dormant** statuses: the execution has ended and the session has
 not. Neither is an outcome. Both stay resumable as `stopped` always was
@@ -388,10 +412,11 @@ that publishes no state at all.
    `SIGTERM` sent to its process, so every `SIGTERM` it receives is read as
    a lost execution. A deliberate stop is still `stopped`, because it never
    depends on that signal alone:
-   - `ah session stop` and `POST /api/v1/sessions/{id}/stop` reach a
-     recorder as a stop over its task-manager connection
-     (`TaskManagerMessage::Signal`), which the recorder reads as a stop
-     request, whatever the signal number;
+   - `ah session stop` and `POST /api/v1/sessions/{id}/stop`, a cancel and
+     a rate-limit park (RAR5) reach a recorder as a stop over its
+     task-manager connection (`TaskManagerMessage::Signal`), sent before the
+     daemon retires or signals the session's process, which the recorder
+     reads as a stop request, whatever the signal number;
    - every other stop the daemon makes (a stop or cancel of a session whose
      launch it signals, `DetachedOwnerStop`) writes `stopping` to the
      session row before it signals anything. A row that reads `stopping` (or
@@ -418,21 +443,74 @@ that publishes no state at all.
    stopped (decision 1) ends its execution `interrupted`, not `failed`, in
    the recorder (both backends), in a launch that runs its agent without a
    recorder, and for a remote agent (decision 4). An exit with code `0` stays
-   `completed`. Because `interrupted` is dormant, an open question and a
+   `completed`. An exit whose code the recorder never saw (its terminal
+   closed first: `agent ended without reporting an exit status`) has no
+   code to read, and stays `failed`. Because `interrupted` is dormant, an open question and a
    turn end both stay waits and inbox items, as for any lost execution. The
-   exit is not lost: the session's `failure_reason` keeps saying `agent exited
-with status N` for such a session
-   ([REST-Service/API.md](REST-Service/API.md), the session's `failure_reason`),
-   and `[exit] status=N` is logged as before. Decision 2 changes only how a
-   bare exit code is read: a `failed` that a launch or recorder emits from a
-   failure it observed itself (a task refused before it started, an ACP
-   agent's model error) stays `failed`.
-   _Why:_ `failed` is an outcome. It ends a turn end's wait, so the
-   operator's inbox item for a session that crashed mid-conversation would
-   vanish, and recovery would not resume it. A crash is not the agent ending
-   its work. Telling a crash from a deliberate error exit by the code alone is
-   not possible, so the code is read as the crash § States names, and a
-   failure that was actually observed keeps its own status.
+   exit is not lost: an `interrupted` session carries a `failure_reason`
+   as a `failed` one does
+   ([REST-Service/API.md](REST-Service/API.md), the session's
+   `failure_reason`). Where the recorder reports the agent's exit status (the
+   native PTY recorder), it reads `agent exited with status N` and
+   `[exit] status=N` is logged as before. The passthrough recorder reports no
+   exit status, so its session records no such error: on a single-user
+   server the session detail reads the reason from the launch's stored
+   report (`ah session report`) instead, and only when that report was
+   finished by the current execution, after its latest start (a resume does
+   not rewrite the report, so an older one is an earlier execution's).
+   Decision 2 changes only how a bare exit code is read: a `failed` that a
+   launch or recorder emits from a failure it observed itself (a task
+   refused before it started, an agent whose command could not be executed,
+   an ACP agent's model error) stays `failed`, and a recorder's
+   `interrupted` that reads the non-zero exit such a failure produced does
+   not replace it:
+   - a launch's settlement keeps a row this execution already settled
+     `failed` over its recorder's `interrupted`, and writes its own outcome
+     instead of the recorder's `interrupted` when the launch observer
+     annotated the stored report `agent-not-started` (the command supervisor
+     could not execute the agent and exited `126` or `127`, or the launch
+     returned before it handed the agent over). That override applies only
+     to an `interrupted` the recorder read from a bare non-zero exit code: an
+     `interrupted` from a `SIGTERM` or `SIGHUP` the recorder received, or
+     from a signal death, is a lost execution (decision 1) even when it
+     landed before the agent started, and is kept. A row that reads
+     `stopping` still ends `stopped` (decision 1), whichever of these the
+     recorder said. The settlement reads the row once, and the
+     `session.finished` it publishes and the report it stores say what the
+     row is left saying: `failed` with its cause for a kept or written
+     failure, `cancelled` for a stop or a dormant end (decision 3 replaces
+     that word);
+   - the session view keeps a row's `failed` over a later recorded
+     `interrupted`, as it keeps an operator's stop (§ A later settlement
+     keeps a dormant status), and a recording's `failed` is not replaced by
+     an `interrupted` that follows it in the same execution. An execution
+     starts, for this rule and for everything the session view reads of
+     "the latest execution" (its `failure_reason`, its agent's recorded
+     exit, the stored report it finished), at a `queued`, `provisioning`,
+     `resuming`, `running` or `paused` status, a `session_resumed` event, or
+     a local resume attempt's marker; `stopping` and `pausing` belong to the
+     execution they end.
+     _Why:_ `failed` is an outcome. It ends a turn end's wait, so the
+     operator's inbox item for a session that crashed mid-conversation would
+     vanish, and recovery would not resume it. A crash is not the agent ending
+     its work. Telling a crash from a deliberate error exit by the code alone is
+     not possible, so the code is read as the crash § States names, and a
+     failure that was actually observed keeps its own status. The observed
+     failure usually ends the launch with a non-zero exit, and the recorder
+     that wraps the launch sees only that exit, so without the two rules above
+     the recorder's reading would relabel the failure as a crash. The reason a
+     passthrough crash shows comes from the stored report because that is the
+     only record of the exit such a session has (amended 2026-11-12 with the
+     NI-M7 (2) review: the decision first said the reason always reads
+     `agent exited with status N`, which only a recorder that reports the
+     exit status records). The override of a crash for an agent that never
+     started is limited to the crash because the annotation is also left by a
+     launch that returns early on a `SIGTERM` (a reboot during startup), and
+     that is a lost execution, not a failure; and one definition of an
+     execution's start replaced four slightly different ones (a `failed`, a
+     reason or an exit of an execution before a resume showed through when
+     the resume recorded no `running`) (both amended 2026-11-13 with the
+     second NI-M7 (2) review).
 
 3. **A parent's `session.finished` carries the sub-session's real status and
    whether it can be resumed**, instead of `cancelled` for a stopped or
@@ -526,6 +604,28 @@ session). Decisions 1 and 2 only make more executions end `interrupted`, so
 they need that hub and nothing newer. Decisions 3 to 6 add optional fields,
 an appended frame and a new reverse-stream request, each of which a peer one
 pin older ignores or answers as unknown without changing what it does today.
+A local daemon one pin older than the recorders and launches it serves (one
+that kept running across an upgrade) does not send the task-manager stop
+before it signals, and its session view lets the recorder's later
+`interrupted` decide over its `stopped` row: until that daemon restarts, a
+stop it makes can read `interrupted`. That reading is resumable, and a
+`stopped` session is resumable as well, so nothing is lost by it.
+A hub one pin older than the recorders it serves clears `failure_reason`
+for every status but `failed`, so it shows no reason for a session a crash
+left `interrupted` (decision 2): the status and the wait are right there,
+and only the explanation is missing. That is a display gap only: the field
+is optional, and decoding the session is unaffected. The same older hub
+also lacks the observed-failure rules of decision 2: it lets a recorder's
+later `interrupted` decide over a `failed` row and over a `failed` the
+recording holds, so a failure that was observed, such as an ACP agent's
+model error or a launch refused before its agent started, shows
+`interrupted` there until the hub is upgraded. That too is display only:
+the origin daemon's own view keeps `failed`, and an upgraded hub applies
+the same rules to what it already holds. The older hub also reads a session whose
+recorder is still tearing down after a crash as `running` until that
+recorder exits (§ A later settlement keeps a dormant status), and takes a
+tool's stderr for a session's `failure_reason`; each settles once the hub
+is upgraded or the recorder is gone.
 
 ### Why "idle" is separate
 
@@ -823,16 +923,44 @@ waiting_on_operator`); a consumer keys on `state` and falls back to
   `state` (coordinated with the hub-session-identity work), so a
   hub that has not replayed the session's events still classifies it.
 - **Live Upgrades.** The checkpoint reads the same tracker. The Claude Code
-  declaration's `sub_agent_report` becomes "the task ledger (transcript)"
-  once a real-agent lab run has measured it (NI-M5; until then the version
-  probe would rightly fail an unmeasured report), and its `sub_agents` class
-  is observable through the ledger once the watcher follows the main transcript (T0). Where the ledger does not run (no session
-  watcher, or another recording of the same agent home and workspace holds
-  the native session lease), the recorder builds no state feed: the class is
-  then fed by Claude Code's `SubagentStart` / `SubagentStop` hooks where the
-  recorder takes them (the passthrough recorder, LU-M5), and is otherwise
-  unobservable and blocks the checkpoint, as OD-19 (c) requires. Never is it
-  read as empty because the ledger's classes were assumed to be known.
+  declaration's `sub_agent_report` is the task ledger (transcript): NI-M5
+  measured it against real Claude Code 2.1.312 on 2026-11-13 (the lab
+  `ni_m5_real_claude_lab`: a background sub-agent, a background command and
+  a Monitor, whose transcript lines have the shapes the scenarios' stand-in
+  writes and replay through the ledger to one task of each class while they
+  run and none once they have notified), and the version probe exercises it
+  with a sub-agent check of its own (Live-Upgrades.md § Versions no
+  declaration covers). Its `sub_agents` class is observable through the
+  ledger once the watcher follows the main transcript (T0).
+- **Every recording runs its own ledger, on its own transcript** (operator
+  decision, 2026-11-12; the mechanism confirmed by the operator on
+  2026-11-13, AHR-Event-Fusion.md rule 3). Concurrent recordings of one agent home and
+  workspace (two host-home launches, the concurrent reviewers of
+  `ah implement --loop rigid`) each follow the transcripts that the agent's
+  session map names for their own agent process, and no other
+  ([AHR-Event-Fusion.md § Native Session Ownership Invariant](AHR-Event-Fusion.md#native-session-ownership-invariant),
+  rule 3), so none is left without a ledger because another one recorded
+  first, and no transcript reaches two ledgers. Which agents that covers:
+  - **Claude Code**, whose live-session registry names each session's
+    process: every recording runs its ledger;
+  - **Codex** on Linux, whose process holds its rollout open: every
+    recording follows its own rollout (Codex has no ledger, and observes tool
+    executions only; § Other agents);
+  - **every other agent**, and Codex elsewhere: no session map. A second
+    concurrent recording of one home and workspace runs without native
+    ingestion, as before, and the classes its transcript would report are
+    unobservable.
+
+  Where the ledger follows no transcript of the recording's own agent (no
+  session watcher; or a transcript it cannot attribute to its agent, such as
+  an agent in a PID namespace this host cannot check while another recording
+  shares its home and workspace), `sub_agents` and every class only the
+  ledger reports are unobservable (T0) and block the checkpoint, as OD-19 (c)
+  requires, and are never read as empty. Claude Code's `SubagentStart` /
+  `SubagentStop` hooks do not stand in for the ledger: the amendment that
+  counted sub-agents through them where the ledger does not run was rejected
+  (operator decision, 2026-11-12), since it worked for one agent only and
+  left the recording that lost the lease without its ledger.
 
 ### Recording summaries are kept as recordings are written
 

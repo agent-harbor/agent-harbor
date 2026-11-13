@@ -14,6 +14,8 @@ use ah_domain_types::ExperimentalFeature;
 use ah_domain_types::task::{TaskExecution, TaskInfo};
 use ah_mux::detection;
 use ah_mux_core::{Multiplexer, WindowOptions};
+use ah_process_output::ReliableOutput;
+use ah_process_output::ReliableWaitWithOutput;
 use ah_repo::VcsRepo;
 use ah_repo_providers::LocalProvider;
 use ah_rest_client::AuthConfig;
@@ -1303,7 +1305,7 @@ impl TuiArgs {
                             "Failed to attach to tmux session"
                         }
                     })?
-                    .wait_with_output()
+                    .reliable_wait_with_output()
                     .with_context(|| {
                         if inside_tmux {
                             "Failed to wait for tmux switch"
@@ -1682,7 +1684,7 @@ controlling TTY is available for tmux.",
 
         let output = ah_mux::tmux::tmux_command()
             .args(["display-message", "-p", "#{session_name}:#{window_index}"])
-            .output()
+            .reliable_output()
             .context("Failed to query current tmux window target")?;
         if !output.status.success() {
             anyhow::bail!("tmux display-message failed while discovering dashboard window");
@@ -1756,7 +1758,7 @@ controlling TTY is available for tmux.",
         // when `show-options -v` is called from that session's context.
         if let Ok(output) = ah_mux::tmux::tmux_command()
             .args(["list-sessions", "-F", "#{session_name}"])
-            .output()
+            .reliable_output()
         {
             let sessions = String::from_utf8_lossy(&output.stdout);
             for session in sessions.lines() {
@@ -1766,7 +1768,7 @@ controlling TTY is available for tmux.",
                 }
                 let _ = ah_mux::tmux::tmux_command()
                     .args(["set-option", "-u", "-t", session, "@ah_dashboard_window"])
-                    .output();
+                    .reliable_output();
             }
         }
 
@@ -1936,7 +1938,7 @@ controlling TTY is available for tmux.",
 
         let output = ah_mux::tmux::tmux_command()
             .args(["show-options", "-s", "terminal-features"])
-            .output()
+            .reliable_output()
             .context("Failed to read tmux terminal-features")?;
         if output.status.success() {
             let current = String::from_utf8_lossy(&output.stdout);
@@ -1990,7 +1992,7 @@ controlling TTY is available for tmux.",
 
         let current = ah_mux::tmux::tmux_command()
             .args(["show-options", "-s", "terminal-features"])
-            .output()
+            .reliable_output()
             .ok()
             .and_then(|o| {
                 if o.status.success() {
@@ -2037,7 +2039,7 @@ controlling TTY is available for tmux.",
                 session_name,
                 "#{session_name}:#{window_index}",
             ])
-            .output()
+            .reliable_output()
             .with_context(|| {
                 format!("Failed to query tmux current window target for session {session_name}")
             })?;
@@ -2093,7 +2095,7 @@ controlling TTY is available for tmux.",
 
         let output = std::process::Command::new("tmux")
             .args(["display-message", "-p", "#{client_termname}"])
-            .output()
+            .reliable_output()
             .ok()?;
         if !output.status.success() {
             return None;
@@ -2126,7 +2128,7 @@ controlling TTY is available for tmux.",
     fn tmux_server_version(target: &str) -> Option<String> {
         let output = ah_mux::tmux::tmux_command()
             .args(["display-message", "-p", "-t", target, "#{version}"])
-            .output()
+            .reliable_output()
             .ok()?;
         if !output.status.success() {
             return None;
@@ -2143,7 +2145,7 @@ controlling TTY is available for tmux.",
     fn tmux_server_pid(target: &str) -> Option<u32> {
         let output = ah_mux::tmux::tmux_command()
             .args(["display-message", "-p", "-t", target, "#{pid}"])
-            .output()
+            .reliable_output()
             .ok()?;
         if !output.status.success() {
             return None;

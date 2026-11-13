@@ -48,6 +48,7 @@
 #![cfg(unix)]
 #![allow(clippy::disallowed_methods)]
 
+use ah_process_output::ReliableOutput;
 #[path = "common/env_snapshot.rs"]
 mod env_snapshot;
 
@@ -328,7 +329,7 @@ for line in sys.stdin:
             });
             command.env("AH_NOTIFY_SESSION_ID", parent);
         }
-        let output = command.output().expect("run the launcher");
+        let output = command.reliable_output().expect("run the launcher");
         self.record("launch", &output);
         assert!(
             output.status.success(),
@@ -397,7 +398,7 @@ for line in sys.stdin:
 
     /// `ah <args>` as a separate process; asserts success and returns stdout.
     fn run(&self, args: &[&str]) -> String {
-        let output = self.ah().args(args).output().expect("run ah");
+        let output = self.ah().args(args).reliable_output().expect("run ah");
         self.record(&args.join(" "), &output);
         assert!(
             output.status.success(),
@@ -757,11 +758,18 @@ fn background_job_annotation(sandbox: bool, no_record: bool) {
 }
 
 /// A session that dies at a provider usage limit says so in its
-/// `session.finished` summary — the limit and its reset time, not only "failed
-/// after 1h32m" — and in its report.
+/// `session.finished` summary — the limit and its reset time, not only
+/// "interrupted after 1h32m" — and in its report. The recorder sees only the
+/// agent's non-zero exit code, which nobody's stop explains, so the execution
+/// ends `interrupted` (`specs/Session-Activity-States.md` § How an execution
+/// ends, decision 2); the parent is told so, that it can be resumed, and the
+/// cause (decision 3, NI-M7 (3)).
+///
+/// @spec specs/Sub-Session-Reporting.md
+/// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
 #[test]
 #[serial_test::parallel(env)]
-fn a_usage_limit_failure_names_its_cause_in_session_finished() {
+fn a_usage_limit_exit_names_its_cause_in_session_finished() {
     let harness = Harness::new("usage-limit-cause");
     harness.fake_agent(
         "codex",
@@ -769,12 +777,18 @@ fn a_usage_limit_failure_names_its_cause_in_session_finished() {
     );
     let id = harness.launch("codex", &["--non-interactive"], Some("parent-session-1"));
     let stored = harness.settled(&id);
-    assert_eq!(stored["outcome"], "failed", "{stored}");
+    assert_eq!(stored["outcome"], "interrupted", "{stored}");
     let expected = format!("usage limit reached: {CODEX_USAGE_LIMIT}");
     assert_eq!(
         stored["failure"].as_str(),
         Some(expected.as_str()),
         "{stored}"
+    );
+    assert!(
+        stored["failure"]
+            .as_str()
+            .is_some_and(|failure| failure.contains("try again at Oct 18th, 2026 6:58 AM")),
+        "the report names the cause and its reset time: {stored}"
     );
     harness.finish_parent();
     let events = harness.run(&["agent", "monitor", "--session", "parent-session-1"]);
@@ -783,9 +797,21 @@ fn a_usage_limit_failure_names_its_cause_in_session_finished() {
         .find(|line| line.contains("session.finished"))
         .unwrap_or_else(|| panic!("no session.finished: {events}"));
     assert!(
+        finished.contains(&format!("{id} interrupted")),
+        "session.finished reports the run interrupted: {finished}"
+    );
+    assert!(
         finished.contains("try again at Oct 18th, 2026 6:58 AM"),
         "session.finished names the cause and its reset time: {finished}"
     );
+    assert!(
+        finished.contains(&format!("ah session resume {id}")),
+        "session.finished says the session can be resumed: {finished}"
+    );
+    let event: serde_json::Value = serde_json::from_str(finished)
+        .unwrap_or_else(|error| panic!("session.finished is not JSON ({error}): {finished}"));
+    assert_eq!(event["status"], "interrupted", "{finished}");
+    assert_eq!(event["resumable"], true, "{finished}");
 }
 
 /// The `outcome:` line reaches `session.finished`'s summary and
@@ -854,6 +880,7 @@ fn the_reported_outcome_is_surfaced_in_session_finished_and_session_list() {
 mod settlement {
     use super::*;
     use ah_cli::detach::{FinalMessageFormat, LaunchSettlement};
+    use ah_process_output::ReliableOutput;
 
     /// The variables a settlement reads, restored on drop.
     struct Environment(Vec<(&'static str, Option<std::ffi::OsString>)>);
@@ -1045,7 +1072,7 @@ mod settlement {
                 .arg(self.dir.path().join("config.toml"))
                 .args(args)
                 .stdin(Stdio::null())
-                .output()
+                .reliable_output()
                 .expect("run ah");
             self.note(&format!(
                 "== ah {args:?}: {}\nstdout:\n{}\nstderr:\n{}",
@@ -1536,7 +1563,7 @@ mod settlement {
             Command::new("git")
                 .args(["rev-parse", "--show-toplevel"])
                 .current_dir(&session.repo)
-                .output()
+                .reliable_output()
                 .expect("git")
                 .stdout,
         )
@@ -1675,8 +1702,11 @@ mod settlement {
         std::fs::write(session.repo.join(".git/info/exclude"), "local-ignored\n").unwrap();
         std::fs::write(session.repo.join("excludes"), "configured-ignored\n").unwrap();
         let git = |args: &[&str]| {
-            let output =
-                Command::new("git").current_dir(&session.repo).args(args).output().unwrap();
+            let output = Command::new("git")
+                .current_dir(&session.repo)
+                .args(args)
+                .reliable_output()
+                .unwrap();
             session.note(&format!("git {args:?}: {output:?}"));
             assert!(output.status.success());
         };
@@ -1716,7 +1746,7 @@ mod settlement {
                 .current_dir(&session.repo)
                 .env("GIT_OPTIONAL_LOCKS", "0")
                 .args(args)
-                .output()
+                .reliable_output()
                 .unwrap();
             session.note(&format!("git {args:?}: {output:?}"));
             assert!(output.status.success());
@@ -1780,7 +1810,7 @@ mod settlement {
             .env("AH_SESSION_ID", &session.id)
             .args(["__ah-supervise-command-tree", "sh", "-c",
                 "setsid sh -c 'trap \"\" HUP TERM; exec sleep 300' </dev/null >/dev/null 2>&1 & sleep 0.2; exit 0"])
-            .output().unwrap();
+            .reliable_output().unwrap();
         session.note(&format!("supervisor: {output:?}"));
         assert!(output.status.success());
         session.settle("claude", None, Ok(())).await;
@@ -1803,7 +1833,7 @@ mod settlement {
             .env("AH_SESSION_ID", &session.id)
             .arg("__ah-supervise-command-tree")
             .arg(session.dir.path().join("missing-agent"))
-            .output()
+            .reliable_output()
             .unwrap();
         session.note(&format!("supervisor: {output:?}"));
         assert_eq!(output.status.code(), Some(127));
@@ -1842,7 +1872,7 @@ mod settlement {
                 "--prompt",
                 "do the task",
             ])
-            .output()
+            .reliable_output()
             .unwrap();
         session.note(&format!("preflight: {output:?}"));
         assert!(!output.status.success());

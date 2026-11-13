@@ -25,6 +25,7 @@
 
 #![allow(dead_code)]
 
+use ah_process_output::ReliableOutput;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -140,7 +141,7 @@ fn host_branch_snapshots() -> Vec<String> {
     let output = Command::new("zfs")
         .args(["list", "-H", "-t", "snapshot", "-o", "name"])
         .stderr(Stdio::piped())
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| panic!("cannot run `zfs list` to guard the host: {error}"));
     assert!(
         output.status.success(),

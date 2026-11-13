@@ -23,6 +23,7 @@
 //! `empty_session_list_note` in `crates/ah-cli/src/session_cmd.rs`; this test
 //! checks the properties that make the note useful at the command boundary.
 
+use ah_process_output::ReliableOutput;
 use std::path::Path;
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
@@ -57,7 +58,7 @@ fn run_ah(daemon: &PrivateDaemon, home: &Path, args: &[&str]) -> Output {
         .args(args)
         .stdin(std::process::Stdio::null());
     let started = Instant::now();
-    let output = command.output().expect("spawn ah");
+    let output = command.reliable_output().expect("spawn ah");
     assert!(
         started.elapsed() < COMMAND_BUDGET,
         "`ah {}` took {:?}",
