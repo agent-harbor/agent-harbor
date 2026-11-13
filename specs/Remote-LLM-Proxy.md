@@ -587,6 +587,21 @@ is `0`; `account_health_state` tells suspect from unhealthy). A family with no
 sample (no server link, no window observed yet) is still described by its
 `# HELP` and `# TYPE` lines.
 
+The RLP-AREQ7 series exist only while they say something. `account_health_cause`
+has one sample, `1`, for the cause of an account's current unhealthy mark
+(`persisted`, `second_channel_confirmed`, `organization_refused`), and none once
+the mark ends, so an alert on `{cause="organization_refused"} == 1` resolves when
+the refusal does. `account_refused_since_timestamp_seconds` and
+`account_refusal_last_recheck_timestamp_seconds` exist while the organization's
+refusal stands (the second once a re-check has run), and
+`account_refusal_resolved_timestamp_seconds` (`cause` is what ended it,
+`recheck` or `verified`) for the 30 days the ended record is kept.
+`account_refusal_rechecks_total` counts since the proxy started, per outcome
+(`refused`, `restored`, `inconclusive`), and starts again at zero with a
+restart, as any counter does; the record's own `rechecks` is the episode's count.
+No label holds free text: an operator's note, the provider's message and the
+HTTP status of a re-check are in the status document and the record only.
+
 ## Decisions
 
 Every decision taken for this specification, with the section that holds its
