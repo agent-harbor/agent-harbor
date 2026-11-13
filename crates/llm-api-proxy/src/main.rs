@@ -8307,7 +8307,10 @@ async fn handle_antigravity_stream_generate_content(
     // the session watcher can project nothing from. Serve a synthesized
     // title WITHOUT advancing playback (mirrors the gemini-cli
     // structured-probe short-circuit and the OpenAI session-title bypass).
-    if let Some(title) = antigravity_title_request(&model, &request) {
+    // agy 1.5.5 sends the same probe on the planner model instead, and marks
+    // it in the envelope as `requestType: "checkpoint"`.
+    let checkpoint = body.get("requestType").and_then(|kind| kind.as_str()) == Some("checkpoint");
+    if let Some(title) = antigravity_title_request(&model, checkpoint, &request) {
         let gemini_payload = serde_json::json!({
             "candidates": [{
                 "content": {"role": "model", "parts": [{"text": title}]},
@@ -8353,8 +8356,16 @@ async fn handle_antigravity_stream_generate_content(
 /// catalog), and the title-generator system prompt (verbatim from wire
 /// captures). Returns the synthesized title (first five words of the latest
 /// user text), or `None` when the request is a real turn.
-fn antigravity_title_request(model: &str, request: &serde_json::Value) -> Option<String> {
-    if !model.ends_with("-executor") {
+/// The title agy's title probe should get, when `request` is that probe: no
+/// tools, the title-generator system prompt, and either the `-executor` model
+/// (agy 1.2.3) or an envelope marked `requestType: "checkpoint"` (agy 1.5.5,
+/// which sends it on the planner model).
+fn antigravity_title_request(
+    model: &str,
+    checkpoint: bool,
+    request: &serde_json::Value,
+) -> Option<String> {
+    if !model.ends_with("-executor") && !checkpoint {
         return None;
     }
     let has_tools = request
@@ -15372,7 +15383,7 @@ timeline:
             &format!("request={title_request}"),
         );
         assert_eq!(
-            antigravity_title_request("agent-harbor-test-executor", &title_request),
+            antigravity_title_request("agent-harbor-test-executor", false, &title_request),
             Some("What is 2+2?".to_string()),
             "title probe must synthesize from the user text; log={}",
             log.display()
@@ -15387,15 +15398,29 @@ timeline:
             "tools": [{"functionDeclarations": [{"name": "run_command"}]}],
         });
         assert_eq!(
-            antigravity_title_request("agent-harbor-test-executor", &with_tools),
+            antigravity_title_request("agent-harbor-test-executor", false, &with_tools),
             None,
             "tooled calls are real turns; log={}",
             log.display()
         );
         assert_eq!(
-            antigravity_title_request("agent-harbor-test", &title_request),
+            antigravity_title_request("agent-harbor-test", false, &title_request),
             None,
             "planner model is a real turn; log={}",
+            log.display()
+        );
+        // agy 1.5.5 sends the probe on the planner model, marked as a
+        // checkpoint request in its envelope.
+        assert_eq!(
+            antigravity_title_request("agent-harbor-test", true, &title_request),
+            Some("What is 2+2?".to_string()),
+            "a checkpoint title probe on the planner model is a title; log={}",
+            log.display()
+        );
+        assert_eq!(
+            antigravity_title_request("agent-harbor-test", true, &with_tools),
+            None,
+            "a checkpoint request with tools is not a title probe; log={}",
             log.display()
         );
         let other_system = serde_json::json!({
@@ -15403,7 +15428,7 @@ timeline:
             "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
         });
         assert_eq!(
-            antigravity_title_request("agent-harbor-test-executor", &other_system),
+            antigravity_title_request("agent-harbor-test-executor", false, &other_system),
             None,
             "non-title prompts fall through; log={}",
             log.display()

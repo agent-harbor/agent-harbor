@@ -20,6 +20,13 @@
 #   taken and answers, so the fork can be shown not to wait for the parent.
 # - `proc_fork_*`, `proc_busy_fork`, `reconstructed_fork`: forks launched as
 #   their own process under their own proxy credential (`test-key-<role>`).
+# - `journal_feed`: a Manager Journal entry fed to a baseline session
+#   (`specs/Manager-Agent.md`, How a Manager Session Is Made, option E). The
+#   reply is the same fixed acknowledgement every time, as the proxy would
+#   script it, so the baseline holds only the journal and fixed replies.
+#   Feeds are sequential within one baseline, so the role's cursor is enough;
+#   a fork's question excludes it, because every fork carries the earlier
+#   feeds in its history.
 name: agent_fork
 server:
   roles:
@@ -52,6 +59,13 @@ server:
       responseDelayMs: 3000
     reconstructed_fork:
       matchApiKey: true
+    journal_feed:
+      promptContains: 'MANAGER-JOURNAL-ENTRY'
+      promptExcludes:
+        - 'FORK-QUESTION'
+        - 'BUSY-FORK'
+        - 'PARENT-EVENT'
+        - 'PARENT-LONG-EVENT'
 timeline:
   - role: main_agent
     userInputs:
@@ -120,3 +134,147 @@ timeline:
       - assistant:
           - relativeTime: 10
             content: 'RECONSTRUCTED-FORK-ANSWER'
+  - role: journal_feed
+    userInputs:
+      - relativeTime: 0
+        input: 'MANAGER-JOURNAL-ENTRY 01'
+  - role: journal_feed
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'JOURNAL-ACK'
+  - role: journal_feed
+    userInputs:
+      - relativeTime: 0
+        input: 'MANAGER-JOURNAL-ENTRY 02'
+  - role: journal_feed
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'JOURNAL-ACK'
+  - role: journal_feed
+    userInputs:
+      - relativeTime: 0
+        input: 'MANAGER-JOURNAL-ENTRY 03'
+  - role: journal_feed
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'JOURNAL-ACK'
+  - role: journal_feed
+    userInputs:
+      - relativeTime: 0
+        input: 'MANAGER-JOURNAL-ENTRY 04'
+  - role: journal_feed
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'JOURNAL-ACK'
+  - role: journal_feed
+    userInputs:
+      - relativeTime: 0
+        input: 'MANAGER-JOURNAL-ENTRY 05'
+  - role: journal_feed
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'JOURNAL-ACK'
+  - role: journal_feed
+    userInputs:
+      - relativeTime: 0
+        input: 'MANAGER-JOURNAL-ENTRY 06'
+  - role: journal_feed
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'JOURNAL-ACK'
+  - role: journal_feed
+    userInputs:
+      - relativeTime: 0
+        input: 'MANAGER-JOURNAL-ENTRY 07'
+  - role: journal_feed
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'JOURNAL-ACK'
+  - role: journal_feed
+    userInputs:
+      - relativeTime: 0
+        input: 'MANAGER-JOURNAL-ENTRY 08'
+  - role: journal_feed
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'JOURNAL-ACK'
+  - role: journal_feed
+    userInputs:
+      - relativeTime: 0
+        input: 'MANAGER-JOURNAL-ENTRY 09'
+  - role: journal_feed
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'JOURNAL-ACK'
+  - role: journal_feed
+    userInputs:
+      - relativeTime: 0
+        input: 'MANAGER-JOURNAL-ENTRY 10'
+  - role: journal_feed
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'JOURNAL-ACK'
+  - role: journal_feed
+    userInputs:
+      - relativeTime: 0
+        input: 'MANAGER-JOURNAL-ENTRY 11'
+  - role: journal_feed
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'JOURNAL-ACK'
+  - role: journal_feed
+    userInputs:
+      - relativeTime: 0
+        input: 'MANAGER-JOURNAL-ENTRY 12'
+  - role: journal_feed
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'JOURNAL-ACK'
+  - role: journal_feed
+    userInputs:
+      - relativeTime: 0
+        input: 'MANAGER-JOURNAL-ENTRY 13'
+  - role: journal_feed
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'JOURNAL-ACK'
+  - role: journal_feed
+    userInputs:
+      - relativeTime: 0
+        input: 'MANAGER-JOURNAL-ENTRY 14'
+  - role: journal_feed
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'JOURNAL-ACK'
+  - role: journal_feed
+    userInputs:
+      - relativeTime: 0
+        input: 'MANAGER-JOURNAL-ENTRY 15'
+  - role: journal_feed
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'JOURNAL-ACK'
+  - role: journal_feed
+    userInputs:
+      - relativeTime: 0
+        input: 'MANAGER-JOURNAL-ENTRY 16'
+  - role: journal_feed
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'JOURNAL-ACK'
