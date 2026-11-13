@@ -74,6 +74,10 @@
 #                           is normalized.
 #   TMPDIR / TEMP / TMP     Exported to the per-run temp root. All three are
 #                           needed on Windows — see the block that sets them.
+#   AH_TEST_LOG_FILE        The log file every `ah` a test starts writes to
+#                           (exported as AH_LOG_FILE; default: `ah-logs/
+#                           agent-harbor.log` in the per-run temp root). An
+#                           inherited AH_LOG_FILE is never kept.
 #   AH_TEST_MIN_FREE_DISK_GB
 #                           Minimum free space, in GiB, required on the volumes
 #                           holding the Cargo target directory and the test temp
@@ -183,7 +187,6 @@ _inherited_daemon_control_sock="${AH_DAEMON_CONTROL_SOCK:-}"
 _inherited_webui_pid_file="${AH_WEBUI_PID_FILE:-}"
 _inherited_socket_dir="${AH_SOCKET_DIR:-}"
 _inherited_chroot_staging="${AH_SANDBOX_CHROOT_STAGING:-}"
-_inherited_log_file="${AH_LOG_FILE:-}"
 
 # ── Ambient Agent Harbor identity the suite must not inherit ─────────────
 # Two classes of `AH_*` variable reach a developer's shell without naming the
@@ -216,8 +219,17 @@ _installed_ah_vars=(
 #    mode, its daemon-spawn hand-off, and the agent binary it pinned
 #    (`AH_CLAUDE_BINARY` naming the real `claude`). A test's `ah` then
 #    reports into the developer's live session, or runs the real agent where
-#    the test expected none to be configured.
+#    the test expected none to be configured. `AH_LOG_FILE` is on this list
+#    too: `ah agent start` hands its own log file to the agent it launches
+#    (specs/Logging-Guidelines.md § "`AH_LOG_FILE` in a helper `ah` starts"),
+#    and that is the developer's real `~/Library/Logs/agent-harbor.log` (or
+#    the platform's equivalent). Kept, it outranked every test's `HOME` and
+#    `AH_HOME`: a test that faked both still started a daemon with
+#    `--log-file ~/Library/Logs/agent-harbor.log`, which
+#    scripts/check-test-daemons.sh then failed the run for. The run's own log
+#    is exported below; `AH_TEST_LOG_FILE` names another.
 _session_ah_vars=(
+  AH_LOG_FILE
   AH_SESSION_ID AH_TENANT_ID AH_AGENT_LAUNCHED_BY AH_RECORDER_IPC_SOCKET
   AH_CMDTRACE_SOCKET AH_CMDTRACE_LOG AH_NOTIFICATION_SOCKET
   AH_NOTIFICATION_SINK_SOCKET AH_ANTI_HALT_TAKEOVER AH_SESSION_FORK_SOCKET
@@ -723,11 +735,12 @@ if [[ -n "${_wt_root:-}" ]]; then
   # `~/.local/share/agent-harbor/` on Linux, `~/Library/Logs/` on macOS. Test
   # runs appended to the developer's real logs that way. Tests that need a
   # log of their own still set `AH_LOG_FILE` on the child.
-  if [[ -z "${AH_LOG_FILE:-}" ||
-    (-n "$_inherited_suite_run_id" && -n "$_inherited_test_tmpdir" &&
-    "$_inherited_log_file" == "$_inherited_test_tmpdir/ah-logs/agent-harbor.log") ]]; then
-    export AH_LOG_FILE="$AH_TEST_TMPDIR/ah-logs/agent-harbor.log"
-  fi
+  #
+  # An inherited `AH_LOG_FILE` is never kept (it is dropped with the session
+  # variables above): in the shell of an agent Agent Harbor launched it is
+  # that session's log, the developer's real one. A run that wants its logs
+  # elsewhere names the file for the suite with `AH_TEST_LOG_FILE`.
+  export AH_LOG_FILE="${AH_TEST_LOG_FILE:-$AH_TEST_TMPDIR/ah-logs/agent-harbor.log}"
   # The per-user cache, data and state roots, which `AH_HOME` does not move
   # either: the VM image cache (`vm-images/index.json`) and build work dirs
   # (`vm-work/`) live under `$XDG_CACHE_HOME/agent-harbor`, and other stores
