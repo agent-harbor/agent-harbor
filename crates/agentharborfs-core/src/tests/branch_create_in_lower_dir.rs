@@ -327,3 +327,61 @@ fn xattr_queries_on_a_lower_only_file_do_not_answer_enoent() {
         "getxattr of a missing attr on a lower-only file is ENODATA (NotFound), not an error"
     );
 }
+
+// Root-cause regression: a branch-explicit metadata change (chmod / chown) on
+// a file that exists only in the overlay's lower layer must copy the file up
+// into the operated branch first, exactly as the non-branch `set_mode` /
+// `set_owner` do via `ensure_overlay_copy_up`. They resolved the path (which
+// succeeds for a lower-only file) and then looked the node up in the branch's
+// node table, where a not-yet-copied-up file has no entry, and returned
+// NotFound -> ENOENT. `chmod +x` / a Windows read-only-attribute change on a
+// pristine workspace file failed with "No such file or directory". The WinFSP
+// adapter serves EVERY op through these branch-explicit entry points, so this
+// is the live chmod/chown path on Windows; on Linux FUSE it is reached through
+// `/branches/<id>/` paths.
+#[test]
+fn set_mode_in_branch_copies_up_a_lower_only_file() {
+    let (temp, core, pid, branch) = overlay();
+    let p = Path::new;
+    assert_ne!(
+        branch,
+        BranchId::DEFAULT,
+        "the file must be changed in a branch the process is not bound to"
+    );
+
+    // `/src/lib.rs` is lower-only (written by `overlay()`, never copied up).
+    core.set_mode_in_branch(branch, &pid, p("/src/lib.rs"), 0o600)
+        .expect("chmod a lower-only file through /branches/<id>/ must copy it up, not ENOENT");
+
+    let attrs = core
+        .getattr_in_branch(branch, &pid, p("/src/lib.rs"))
+        .expect("stat the chmod'd file");
+    assert_eq!(attrs.mode_bits & 0o777, 0o600, "the new mode was applied");
+    // Copy-up, not in-place: the lower layer is untouched.
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("lower/src/lib.rs")).unwrap(),
+        "LOWER",
+        "the lower file content is preserved"
+    );
+}
+
+#[test]
+fn set_owner_in_branch_copies_up_a_lower_only_file() {
+    // Same defect as chmod, in the chown entry point. Root may chown; the
+    // overlay() core does not enforce POSIX permissions.
+    let (_temp, core, pid, branch) = overlay();
+    let p = Path::new;
+    assert_ne!(branch, BranchId::DEFAULT);
+
+    core.set_owner_in_branch(branch, &pid, p("/src/lib.rs"), 1234, 5678)
+        .expect("chown a lower-only file through /branches/<id>/ must copy it up, not ENOENT");
+
+    let attrs = core
+        .getattr_in_branch(branch, &pid, p("/src/lib.rs"))
+        .expect("stat the chown'd file");
+    assert_eq!(
+        (attrs.uid, attrs.gid),
+        (1234, 5678),
+        "the new owner was applied"
+    );
+}
