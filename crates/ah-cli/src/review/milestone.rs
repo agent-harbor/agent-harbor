@@ -15,7 +15,10 @@ use anyhow::Context as _;
 /// This delegates to the same `ah milestone complete` check-then-close logic so
 /// the gate lives in exactly one place; `ah review` is the outer loop's single
 /// close step (implement → review), never a hand-edit of `:status:`.
-pub(crate) async fn review_milestone(args: ReviewMilestoneArgs) -> anyhow::Result<()> {
+pub(crate) async fn review_milestone(
+    args: ReviewMilestoneArgs,
+    config: &crate::config::Config,
+) -> anyhow::Result<()> {
     // A checkout whose `.git` Git cannot open is refused, not resolved to the
     // enclosing repository (`specs/CLI/review.md` § "WHAT A RUN REPORTS ABOUT
     // ITSELF"); a directory outside any repository gates its own milestones.
@@ -34,6 +37,7 @@ pub(crate) async fn review_milestone(args: ReviewMilestoneArgs) -> anyhow::Resul
         args.file.as_deref(),
         &repo_root,
         args.run_tests,
+        &config.milestones().cloned().unwrap_or_default(),
     )
     .await
     .map_err(|e| {

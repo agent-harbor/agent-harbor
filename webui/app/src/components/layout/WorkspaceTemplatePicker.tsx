@@ -136,10 +136,12 @@ export const WorkspaceTemplatePicker = (props: WorkspaceTemplatePickerProps) => 
               <p class="text-sm text-heading" role="status">
                 {state().result?.notice ?? 'Request handled.'}
               </p>
-              <p class="text-xs text-secondary">Apply the template in a checkout with:</p>
-              <pre class="overflow-x-auto rounded bg-surface-hover p-2 font-mono text-xs text-heading">
-                {state().result?.request.command}
-              </pre>
+              <Show when={!state().result?.applied}>
+                <p class="text-xs text-secondary">Apply the template in a checkout with:</p>
+                <pre class="overflow-x-auto rounded bg-surface-hover p-2 font-mono text-xs text-heading">
+                  {state().result?.request.command}
+                </pre>
+              </Show>
               <button
                 type="button"
                 class="rounded bg-brand-primary px-4 py-1.5 text-sm font-medium text-black focus-visible:ring-2 focus-visible:ring-cyan-400"

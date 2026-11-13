@@ -33,6 +33,9 @@ use std::process::{Command, Output};
 
 use tempfile::TempDir;
 
+#[path = "common/user_profile.rs"]
+mod user_profile;
+
 // =============================================================================
 // Test Helpers
 // =============================================================================
@@ -49,6 +52,13 @@ fn run_agent_start(args: &[&str], cwd: Option<&PathBuf>) -> Output {
 
     // Set a short timeout environment to avoid hanging
     cmd.env("AH_AGENT_START_TIMEOUT", "5");
+
+    // The launch's state (the daemon database, `state.db`, its log, Git
+    // worktrees) lives under `AH_HOME` and the per-user profile: this call's
+    // own, never the developer's.
+    let home = TempDir::new().expect("Failed to create AH_HOME directory");
+    cmd.env("AH_HOME", home.path())
+        .envs(user_profile::user_profile_env(&home.path().join("profile")));
 
     cmd.reliable_output().expect("Failed to execute command")
 }

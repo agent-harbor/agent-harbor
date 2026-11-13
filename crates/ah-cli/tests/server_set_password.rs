@@ -16,6 +16,9 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+#[path = "common/user_profile.rs"]
+mod user_profile;
+
 use ah_rest_server::webui_password::{PASSWORD_FILE_NAME, WebuiPasswordStore};
 
 const PASSWORD: &str = "an-invented-webui-password";
@@ -53,6 +56,7 @@ impl Scratch {
         let mut command = Command::new(ah_binary());
         command
             .args(args)
+            .envs(user_profile::user_profile_env(&self.home.join("profile")))
             .env("HOME", &self.home)
             .env("AH_HOME", &self.home)
             .env("AH_DAEMON_DB_PATH", &self.daemon_database)

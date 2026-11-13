@@ -843,13 +843,36 @@ waiting_on_operator`); a consumer keys on `state` and falls back to
   declaration's `sub_agent_report` becomes "the task ledger (transcript)"
   once a real-agent lab run has measured it (NI-M5; until then the version
   probe would rightly fail an unmeasured report), and its `sub_agents` class
-  is observable through the ledger once the watcher follows the main transcript (T0). Where the ledger does not run (no session
-  watcher, or another recording of the same agent home and workspace holds
-  the native session lease), the recorder builds no state feed: the class is
-  then fed by Claude Code's `SubagentStart` / `SubagentStop` hooks where the
-  recorder takes them (the passthrough recorder, LU-M5), and is otherwise
-  unobservable and blocks the checkpoint, as OD-19 (c) requires. Never is it
-  read as empty because the ledger's classes were assumed to be known.
+  is observable through the ledger once the watcher follows the main
+  transcript (T0).
+- **Every recording runs its own ledger, on its own transcript** (operator
+  decision, 2026-11-12). Concurrent recordings of one agent home and
+  workspace (two host-home launches, the concurrent reviewers of
+  `ah implement --loop rigid`) each follow the transcripts that the agent's
+  session map names for their own agent process, and no other
+  ([AHR-Event-Fusion.md § Native Session Ownership Invariant](AHR-Event-Fusion.md#native-session-ownership-invariant),
+  rule 3), so none is left without a ledger because another one recorded
+  first, and no transcript reaches two ledgers. Which agents that covers:
+  - **Claude Code**, whose live-session registry names each session's
+    process: every recording runs its ledger;
+  - **Codex** on Linux, whose process holds its rollout open: every
+    recording follows its own rollout (Codex has no ledger, and observes tool
+    executions only; § Other agents);
+  - **every other agent**, and Codex elsewhere: no session map. A second
+    concurrent recording of one home and workspace runs without native
+    ingestion, as before, and the classes its transcript would report are
+    unobservable.
+
+  Where the ledger follows no transcript of the recording's own agent (no
+  session watcher; or a transcript it cannot attribute to its agent, such as
+  an agent in a PID namespace this host cannot check while another recording
+  shares its home and workspace), `sub_agents` and every class only the
+  ledger reports are unobservable (T0) and block the checkpoint, as OD-19 (c)
+  requires, and are never read as empty. Claude Code's `SubagentStart` /
+  `SubagentStop` hooks do not stand in for the ledger: the amendment that
+  counted sub-agents through them where the ledger does not run was rejected
+  (operator decision, 2026-11-12), since it worked for one agent only and
+  left the recording that lost the lease without its ledger.
 
 ### Recording summaries are kept as recordings are written
 

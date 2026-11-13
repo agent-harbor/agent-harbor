@@ -46,6 +46,8 @@ pub struct ManagerStatusResponse {
     pub online: bool,
     /// Number of channels registered for the current tenant.
     pub channels_count: usize,
+    /// Whether the evaluation scheduler runs, and why not.
+    pub evaluation: crate::evaluation_scheduler::EvaluationStatus,
 }
 
 /// A channel entry returned to the client (credentials masked).
@@ -235,8 +237,9 @@ fn extract_token(channel_type: &str, config: &mut HashMap<String, String>) -> Op
 
 /// `GET /api/v1/manager/status`
 ///
-/// Returns whether the manager agent is online and how many channels are
-/// registered for the current tenant.
+/// Returns whether the manager agent is online, how many channels are
+/// registered for the current tenant, and whether the evaluation scheduler
+/// runs (and why not).
 #[utoipa::path(
     get,
     path = "/api/v1/manager/status",
@@ -256,6 +259,7 @@ pub async fn get_status(
     Ok(Json(ManagerStatusResponse {
         online: true,
         channels_count: channels.len(),
+        evaluation: crate::evaluation_scheduler::evaluation_status(&state),
     }))
 }
 

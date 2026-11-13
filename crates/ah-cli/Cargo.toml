@@ -586,6 +586,7 @@ ah-vm-recipe = { workspace = true }
 ah-voice = { workspace = true, default-features = false }
 ah-workflows = { workspace = true }
 ah-workspace-delta = { workspace = true }
+ah-workspace-template = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1"
 atty = "0.2"

@@ -44,6 +44,7 @@
 #![cfg_attr(not(unix), allow(dead_code))]
 
 use ah_process_output::ReliableOutput;
+#[cfg(unix)]
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;

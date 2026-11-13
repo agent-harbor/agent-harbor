@@ -307,9 +307,8 @@ pub struct ManagerAgentChoice {
 
 /// Why there is no Manager agent.
 ///
-/// Each variant is a fact for the caller to act on. What the server does about
-/// [`NoManagerAgent::NotInstalled`] is not settled by the spec and is not
-/// decided here (see the variant).
+/// Each variant is a fact for the caller to act on: every one means the server
+/// has no Manager.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NoManagerAgent {
     /// `manager.agent` is unset and no `default-agents` entry gives one: the
@@ -321,10 +320,9 @@ pub enum NoManagerAgent {
     Invalid(NoSessionAgent),
     /// `manager.agent` names an agent whose CLI is not installed on this host.
     ///
-    /// The spec does not say what follows (open question (c) of 2026-11-11,
-    /// asked of the operator): log and schedule nothing, refuse to start, or
-    /// fall back to the default agent. The caller must not pick one until it
-    /// is answered.
+    /// No fallback to another agent: there is no Manager, the server logs why
+    /// and reports it in its status, and still starts (operator decision,
+    /// 2026-11-12).
     NotInstalled {
         /// The agent `manager.agent` names.
         agent: AgentSoftware,

@@ -14,14 +14,21 @@
 //! - Error handling for non-git directories and invalid branch names
 
 use ah_process_output::ReliableOutput;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use tempfile::TempDir;
 
+#[path = "common/user_profile.rs"]
+mod user_profile;
+
 /// Helper to run `ah branch create` (the M17 successor) with given arguments.
-fn run_workspace_prepare(args: &[&str], cwd: Option<&PathBuf>) -> Output {
+/// `ah branch create <args>`, with the per-user locations it resolves (the
+/// daemon's default database, `state.db`, its log, Git worktrees and shadows)
+/// inside the test's `profile` directory.
+fn run_workspace_prepare(args: &[&str], cwd: Option<&PathBuf>, profile: &Path) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ah"));
+    cmd.envs(user_profile::user_profile_env(profile));
     cmd.args(["branch", "create"]);
     cmd.args(args);
 
@@ -37,6 +44,7 @@ fn run_ah_with_home(args: &[&str], cwd: Option<&PathBuf>, ah_home: &PathBuf) -> 
     cmd.args(args);
     cmd.env("AH_HOME", ah_home);
     cmd.env("HOME", ah_home);
+    cmd.envs(user_profile::user_profile_env(&ah_home.join("profile")));
     cmd.env_remove("AH_REMOTE_SERVER");
     cmd.env_remove("AH_REST_BASE_URL");
 
@@ -47,7 +55,9 @@ fn run_ah_with_home(args: &[&str], cwd: Option<&PathBuf>, ah_home: &PathBuf) -> 
     cmd.reliable_output().expect("Failed to execute ah command")
 }
 
-fn cleanup_workspace(json: &serde_json::Value) {
+/// Tear down the workspace `json` describes, with the `profile` the command
+/// that made it ran with (its Git worktree lives there).
+fn cleanup_workspace(json: &serde_json::Value, profile: &Path) {
     let Some(cleanup_token) = json.get("cleanup_token").and_then(|v| v.as_str()) else {
         return;
     };
@@ -56,6 +66,7 @@ fn cleanup_workspace(json: &serde_json::Value) {
     };
 
     let output = Command::new(env!("CARGO_BIN_EXE_ah"))
+        .envs(user_profile::user_profile_env(profile))
         .args([
             "agent",
             "workspace",
@@ -161,11 +172,13 @@ fn branch_exists(repo_path: &PathBuf, branch_name: &str) -> bool {
 #[test]
 fn test_workspace_prepare_in_place_mode() {
     let temp_repo = create_temp_git_repo();
+    let profile = TempDir::new().expect("profile");
     let repo_path = temp_repo.path().to_path_buf();
 
     let output = run_workspace_prepare(
         &["--working-copy", "in-place", "--fs-snapshots", "disable"],
         Some(&repo_path),
+        profile.path(),
     );
 
     assert!(output.status.success(), "Command should succeed");
@@ -185,6 +198,7 @@ fn test_workspace_prepare_in_place_mode() {
 #[test]
 fn test_workspace_prepare_in_place_json_output() {
     let temp_repo = create_temp_git_repo();
+    let profile = TempDir::new().expect("profile");
     let repo_path = temp_repo.path().to_path_buf();
 
     let output = run_workspace_prepare(
@@ -196,6 +210,7 @@ fn test_workspace_prepare_in_place_json_output() {
             "--json",
         ],
         Some(&repo_path),
+        profile.path(),
     );
 
     assert!(output.status.success(), "Command should succeed");
@@ -220,6 +235,7 @@ fn test_workspace_prepare_in_place_json_output() {
 #[test]
 fn test_workspace_prepare_from_snapshot_rejects_in_place() {
     let temp_repo = create_temp_git_repo();
+    let profile = TempDir::new().expect("profile");
     let repo_path = temp_repo.path().to_path_buf();
 
     let output = run_workspace_prepare(
@@ -232,6 +248,7 @@ fn test_workspace_prepare_from_snapshot_rejects_in_place() {
             "sp-test",
         ],
         Some(&repo_path),
+        profile.path(),
     );
 
     assert!(
@@ -307,7 +324,7 @@ fn test_workspace_prepare_from_clean_starting_point_restores_persisted_record() 
         "restored workspace should contain tracked repository files"
     );
 
-    cleanup_workspace(&json);
+    cleanup_workspace(&json, &ah_home_path.join("profile"));
 }
 
 // =============================================================================
@@ -318,6 +335,7 @@ fn test_workspace_prepare_from_clean_starting_point_restores_persisted_record() 
 #[test]
 fn test_workspace_prepare_with_task_id_creates_branch() {
     let temp_repo = create_temp_git_repo();
+    let profile = TempDir::new().expect("profile");
     let repo_path = temp_repo.path().to_path_buf();
 
     let task_id = "my-feature-task-123";
@@ -338,6 +356,7 @@ fn test_workspace_prepare_with_task_id_creates_branch() {
             task_id,
         ],
         Some(&repo_path),
+        profile.path(),
     );
 
     assert!(output.status.success(), "Command should succeed");
@@ -360,6 +379,7 @@ fn test_workspace_prepare_with_task_id_creates_branch() {
 #[test]
 fn test_workspace_prepare_task_id_checks_out_existing_branch() {
     let temp_repo = create_temp_git_repo();
+    let profile = TempDir::new().expect("profile");
     let repo_path = temp_repo.path().to_path_buf();
 
     let task_id = "existing-feature-branch";
@@ -394,6 +414,7 @@ fn test_workspace_prepare_task_id_checks_out_existing_branch() {
             task_id,
         ],
         Some(&repo_path),
+        profile.path(),
     );
 
     assert!(output.status.success(), "Command should succeed");
@@ -410,6 +431,7 @@ fn test_workspace_prepare_task_id_checks_out_existing_branch() {
 #[test]
 fn test_workspace_prepare_task_id_in_json_output() {
     let temp_repo = create_temp_git_repo();
+    let profile = TempDir::new().expect("profile");
     let repo_path = temp_repo.path().to_path_buf();
 
     let task_id = "json-task-456";
@@ -425,6 +447,7 @@ fn test_workspace_prepare_task_id_in_json_output() {
             "--json",
         ],
         Some(&repo_path),
+        profile.path(),
     );
 
     assert!(output.status.success(), "Command should succeed");
@@ -449,6 +472,7 @@ fn test_workspace_prepare_task_id_in_json_output() {
 #[test]
 fn test_workspace_prepare_fails_with_task_id_outside_git_repo() {
     let temp_dir = TempDir::new().expect("Failed to create temp directory");
+    let profile = TempDir::new().expect("profile");
     let non_git_path = temp_dir.path().to_path_buf();
 
     // This directory is NOT a git repository
@@ -463,6 +487,7 @@ fn test_workspace_prepare_fails_with_task_id_outside_git_repo() {
             "some-task-id",
         ],
         Some(&non_git_path),
+        profile.path(),
     );
 
     assert!(
@@ -481,6 +506,7 @@ fn test_workspace_prepare_fails_with_task_id_outside_git_repo() {
 #[test]
 fn test_workspace_prepare_in_place_without_task_id_outside_git_succeeds() {
     let temp_dir = TempDir::new().expect("Failed to create temp directory");
+    let profile = TempDir::new().expect("profile");
     let non_git_path = temp_dir.path().to_path_buf();
 
     // This directory is NOT a git repository, but in-place mode without
@@ -489,6 +515,7 @@ fn test_workspace_prepare_in_place_without_task_id_outside_git_succeeds() {
     let output = run_workspace_prepare(
         &["--working-copy", "in-place", "--fs-snapshots", "disable"],
         Some(&non_git_path),
+        profile.path(),
     );
 
     assert!(
@@ -502,6 +529,7 @@ fn test_workspace_prepare_in_place_without_task_id_outside_git_succeeds() {
 #[test]
 fn test_workspace_prepare_invalid_branch_name_rejected() {
     let temp_repo = create_temp_git_repo();
+    let profile = TempDir::new().expect("profile");
     let repo_path = temp_repo.path().to_path_buf();
 
     // Branch names with spaces are invalid in git
@@ -517,6 +545,7 @@ fn test_workspace_prepare_invalid_branch_name_rejected() {
             invalid_task_id,
         ],
         Some(&repo_path),
+        profile.path(),
     );
 
     assert!(
@@ -535,6 +564,7 @@ fn test_workspace_prepare_invalid_branch_name_rejected() {
 #[test]
 fn test_workspace_prepare_branch_name_starting_with_dash() {
     let temp_repo = create_temp_git_repo();
+    let profile = TempDir::new().expect("profile");
     let repo_path = temp_repo.path().to_path_buf();
 
     // Branch names starting with dash can confuse git argument parsing
@@ -550,6 +580,7 @@ fn test_workspace_prepare_branch_name_starting_with_dash() {
             dash_task_id,
         ],
         Some(&repo_path),
+        profile.path(),
     );
 
     // Git may interpret this as a flag, leading to failure
@@ -570,6 +601,7 @@ fn test_workspace_prepare_branch_name_starting_with_dash() {
 #[test]
 fn test_workspace_prepare_valid_branch_name_with_special_chars() {
     let temp_repo = create_temp_git_repo();
+    let profile = TempDir::new().expect("profile");
     let repo_path = temp_repo.path().to_path_buf();
 
     // These characters are valid in git branch names
@@ -585,6 +617,7 @@ fn test_workspace_prepare_valid_branch_name_with_special_chars() {
             valid_task_id,
         ],
         Some(&repo_path),
+        profile.path(),
     );
 
     assert!(
@@ -609,6 +642,7 @@ fn test_workspace_prepare_valid_branch_name_with_special_chars() {
 #[test]
 fn test_workspace_prepare_git_provider_selected() {
     let temp_repo = create_temp_git_repo();
+    let profile = TempDir::new().expect("profile");
     let repo_path = temp_repo.path().to_path_buf();
 
     // Use worktree mode with git provider - this should create an actual worktree
@@ -621,6 +655,7 @@ fn test_workspace_prepare_git_provider_selected() {
             "--json",
         ],
         Some(&repo_path),
+        profile.path(),
     );
 
     // The command may fail if git worktree creation encounters issues,
@@ -639,7 +674,7 @@ fn test_workspace_prepare_git_provider_selected() {
             json.get("cleanup_token").is_some(),
             "Should have a cleanup token"
         );
-        cleanup_workspace(&json);
+        cleanup_workspace(&json, profile.path());
     } else {
         // Git worktree mode may fail in some environments (e.g., shallow clones, bare repos).
         // This is expected behavior - we're just verifying the command handles it gracefully.
@@ -651,9 +686,14 @@ fn test_workspace_prepare_git_provider_selected() {
 #[test]
 fn test_workspace_prepare_worktree_auto_provider_selects_git() {
     let temp_repo = create_temp_git_repo();
+    let profile = TempDir::new().expect("profile");
     let repo_path = temp_repo.path().to_path_buf();
 
-    let output = run_workspace_prepare(&["--working-copy", "worktree", "--json"], Some(&repo_path));
+    let output = run_workspace_prepare(
+        &["--working-copy", "worktree", "--json"],
+        Some(&repo_path),
+        profile.path(),
+    );
 
     assert!(
         output.status.success(),
@@ -675,13 +715,14 @@ fn test_workspace_prepare_worktree_auto_provider_selects_git() {
         "prepared workspace should use worktree mode"
     );
 
-    cleanup_workspace(&json);
+    cleanup_workspace(&json, profile.path());
 }
 
 /// Verifies that --fs-snapshots disable with in-place mode works.
 #[test]
 fn test_workspace_prepare_disable_provider() {
     let temp_repo = create_temp_git_repo();
+    let profile = TempDir::new().expect("profile");
     let repo_path = temp_repo.path().to_path_buf();
 
     let output = run_workspace_prepare(
@@ -693,6 +734,7 @@ fn test_workspace_prepare_disable_provider() {
             "--json",
         ],
         Some(&repo_path),
+        profile.path(),
     );
 
     assert!(output.status.success(), "Command should succeed");
@@ -725,6 +767,7 @@ fn test_workspace_prepare_disable_provider() {
 #[cfg(target_os = "linux")]
 fn test_workspace_prepare_unavailable_provider_interpose_shows_fallback_hints() {
     let temp_repo = create_temp_git_repo();
+    let profile = TempDir::new().expect("profile");
     let repo_path = temp_repo.path().to_path_buf();
 
     // Request agentharborfs-interpose provider which is only available on macOS
@@ -736,6 +779,7 @@ fn test_workspace_prepare_unavailable_provider_interpose_shows_fallback_hints() 
             "agentharborfs-interpose",
         ],
         Some(&repo_path),
+        profile.path(),
     );
 
     // Command should fail since provider is unavailable on Linux
@@ -784,6 +828,7 @@ fn test_workspace_prepare_unavailable_provider_interpose_shows_fallback_hints() 
 #[cfg(target_os = "linux")]
 fn test_workspace_prepare_unavailable_provider_fskit_shows_fallback_hints() {
     let temp_repo = create_temp_git_repo();
+    let profile = TempDir::new().expect("profile");
     let repo_path = temp_repo.path().to_path_buf();
 
     // Request agentharborfs-fskit provider which is only available on macOS
@@ -795,6 +840,7 @@ fn test_workspace_prepare_unavailable_provider_fskit_shows_fallback_hints() {
             "agentharborfs-fskit",
         ],
         Some(&repo_path),
+        profile.path(),
     );
 
     // Command should fail since provider is unavailable on Linux
@@ -838,6 +884,7 @@ fn test_workspace_prepare_unavailable_provider_does_not_hang() {
     use std::time::{Duration, Instant};
 
     let temp_repo = create_temp_git_repo();
+    let profile = TempDir::new().expect("profile");
     let repo_path = temp_repo.path().to_path_buf();
 
     let start = Instant::now();
@@ -851,6 +898,7 @@ fn test_workspace_prepare_unavailable_provider_does_not_hang() {
             "agentharborfs-interpose",
         ],
         Some(&repo_path),
+        profile.path(),
     );
 
     let elapsed = start.elapsed();
@@ -947,5 +995,5 @@ fn a_git_provider_branch_does_not_need_a_repository_boundary() {
     let json: serde_json::Value =
         serde_json::from_slice(&prepare.stdout).expect("workspace prepare JSON");
     assert_eq!(json.get("provider").and_then(|v| v.as_str()), Some("git"));
-    cleanup_workspace(&json);
+    cleanup_workspace(&json, &ah_home_path.join("profile"));
 }
