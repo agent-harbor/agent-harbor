@@ -867,11 +867,10 @@ resolved <time> by <recheck|verification> after <duration>`.
   warning, `for: 5m`), which fires for each account whose
   `account_health_cause{cause="organization_refused"}` is `1` and names
   it, so the operator learns of it without looking, and resolves when the
-  mark ends. No series carries the last re-check's outcome, so the table
-  derives it from `account_refusal_rechecks_total`: the outcome whose
-  counter moved last since the refusal began (after a gap in the scrape the
-  outcomes that reappear together can show together until the next
-  re-check).
+  mark ends. The table's last re-check time and its outcome come from the
+  one series `account_refusal_last_recheck_timestamp_seconds{outcome}`
+  (value: when, label: the outcome), restricted to the accounts currently
+  refused and reduced to one row per account (the latest re-check).
 
 ### Local mode
 
