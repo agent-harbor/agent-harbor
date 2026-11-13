@@ -1,0 +1,79 @@
+#+TITLE: An agent on the host can reach an approval surface through the noVNC proxy and its DevTools port and type the fields the guard refuses
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ b07f7decb
+  :area: crates/ah-rest-server/src/handlers/novnc_proxy.rs, crates/ah-rest-server/src/handlers/approval_surfaces.rs, crates/ah-cli/src/use_cmd/desktop/login_session_cmd.rs
+  :END:
+
+* Observed
+
+  The prepared surface of an approval request (APR-AREQ3) is guarded where
+  Agent Harbor drives it: =POST /api/v1/approval-requests/{id}/surface/actions=
+  never types into a payment, identity or address field, the surface's handle
+  (=GET .../surface=) is refused to an agent's credential, and an SDK token
+  cannot reach the handle or heartbeat routes (=sdk_auth.rs=). Two other ways to
+  the same page are not behind that guard:
+
+  1. The request-scoped =/novnc/{id}/...= proxy authorizes by the tenant id only
+     (=proxy_scoped=: =caller = tenant_ctx.org_id()=). It sits outside the SDK
+     authentication middleware and never learns whether the caller is a person or
+     an agent. The request id is in every response an agent receives. A process
+     of the agent on the same host that sends its request to the daemon's
+     loopback port, on a server whose REST authentication is off (the local
+     default), is the tenant, and drives the page as a person does: it can type a
+     card number.
+  2. =ah desktop login-session --approval-surface= starts the surface's Chromium
+     with =--remote-debugging-port=0 --remote-debugging-address=127.0.0.1=. The
+     DevTools endpoint accepts any local process that connects, and the port is
+     in the user-data directory's =DevToolsActivePort= file and in the request's
+     =login-approval-{id}= registry entry, both readable by the user the agent
+     runs as.
+
+* Expected
+
+  APR-AREQ3 (=specs/Interactive-Login-Requests.md=): without the capability
+  Agent Harbor "does not type into payment, identity or address fields", and the
+  person performs the step. APR-AREQ5: card numbers "never enter the agent's
+  context, transcripts or recordings". An agent that can type through either path
+  has the card number in its hands. Not specified: what separates an agent's
+  process on the host from the person's browser at the proxy.
+
+* Evidence
+
+  Read from the code, not reproduced against a running daemon: =proxy_scoped=
+  and =resolve_scoped_upstream= (=novnc_proxy.rs=) take only the tenant id;
+  =real_chromium_command= (=login_session_cmd.rs=) sets the debugging flags;
+  =crates/ah-rest-server/tests/approval_surfaces.rs= drives the guarded route and
+  checks the agent's SDK-token view, not a direct connection to either port. The
+  same blind spot is recorded for the decision route in
+  =issues/2026-11-12-an-unauthenticated-local-server-cannot-tell-an-agent-from-the-person-on-the-approval-decision-route.org=.
+
+* Suggested direction
+
+  For the proxy, require a person's credential (the daemon's UI session) on
+  =/novnc/{id}/...= of an approval surface, as the decision route should. For the
+  DevTools endpoint, use =--remote-debugging-pipe= with the pipe held by the
+  server's driver instead of a port, which needs the browser to be a child of the
+  process that drives it (today it is a child of =login-session=), or put the
+  surface's browser in a sandbox profile the agent's sandbox cannot see. Either
+  needs a decision on where the driver lives.
+
+* Review note (AQ4 review, 2026-11-13)
+
+  Neither path has a cheap closure inside AQ4. =--remote-debugging-pipe= needs
+  the browser to be a child of the process that drives it, and today the
+  browser belongs to =ah desktop login-session= while the guard lives in the
+  server; a per-surface credential on the proxy needs a person-versus-agent
+  distinction the local server does not have (the same gap as the decision route
+  issue below). AQ4 therefore delivers what APR-AREQ3 and APR-AREQ5 say of Agent
+  Harbor's own behaviour: no action an agent asks of Agent Harbor types into a
+  payment, identity or address field, and the vault fill never returns a detail.
+  It does not make the page unreachable to a hostile process of the agent's own
+  user on the daemon's host. The issue stays open for that.
+
+* Related
+
+  =milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org= (AQ4).

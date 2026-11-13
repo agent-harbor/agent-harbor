@@ -1,0 +1,653 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The prepared surface of an approval request (APR-AREQ3 and APR-AREQ5 of
+//! `specs/Interactive-Login-Requests.md`; milestone AQ4 of
+//! `milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org`).
+//!
+//! An approval request for a step only a person performs may carry a live
+//! browser page prepared up to that step (`ApprovalSurface`). The page is
+//! hosted by the login request's surface provider (`ah desktop login-session
+//! --approval-surface`: a real Chromium under a nested compositor, reached by
+//! the request-scoped `/novnc/{id}/…` proxy), and it is **not recorded**: its
+//! window carries an application identity the screen-activity exclusions never
+//! capture (`ah_screen_activity::exclusions::approval_surface_app_id`).
+//!
+//! Agent Harbor prepares the page; the agent's actions reach it only through
+//! [`post_surface_action`], whose guard (`ah_approval_surface::GuardedSurface`)
+//! navigates, clicks and fills ordinary fields but **never types into a
+//! payment, identity or address field**; every refusal is audited on the
+//! request. The agent has no raw keyboard, no script, no DevTools port and no
+//! noVNC handle ([`get_approval_surface`] is a person's).
+//!
+//! Without the payment capability the person pays on the surface. With a
+//! payment grant that covered the request (`coveredBy`: within the grant's caps
+//! and payees, [`crate::handlers::session_capabilities::reserve_cover`]) the
+//! agent asks for [`SurfaceAction::FillPayment`] and Agent Harbor fills the
+//! payment fields itself from the vault payment method the request names
+//! (`crate::payment_methods`). The details go from the vault into the page's
+//! fields and nowhere else: not into a response, a delivered message, an audit
+//! entry or a log. A payment over the grant's cap, or to another payee, is not
+//! covered, stays a request a person decides, and is never filled by the agent.
+//!
+//! Completion is the person's confirmation (approving the request) or one Agent
+//! Harbor verifies ([`verify_surface_completion`]): the page has reached the
+//! confirmation page the request named, which Agent Harbor reads itself.
+//!
+//! Routes:
+//! - GET  /api/v1/approval-requests/{id}/surface          - a person's handle
+//! - POST /api/v1/approval-requests/{id}/surface/heartbeat - a viewer's liveness
+//! - POST /api/v1/approval-requests/{id}/surface/actions  - the agent's actions
+//! - POST /api/v1/approval-requests/{id}/surface/verify   - verify completion
+
+use ah_approval_surface::completion::url_is_under;
+use ah_approval_surface::{
+    CdpPageDriver, DriverError, FieldClass, GuardedSurface, PaymentAuthority, SurfaceError,
+};
+use ah_domain_types::login_surface::{LoginSurface, LoginSurfaceKind, ViewerContext};
+use ah_local_db::{LoginRequestRecord, LoginRequestStore, LoginStatus as DbStatus, TenantContext};
+use ah_rest_api_contract::{
+    ApprovalActorKind, ApprovalAuditEvent, ApprovalCompletion, ApprovalDecisionRecord,
+    ApprovalDocument, ApprovalOutcome, ApprovalRequest, ApprovalStepKind, ApprovalSurface,
+    LoginSurfaceResponse, LoginSurfaceViewerQuery, SurfaceAction, SurfaceActionResult,
+    SurfaceField,
+};
+use axum::{
+    Extension, Json,
+    extract::{Path, Query, State},
+};
+use tracing::warn;
+
+use crate::error::{ServerError, ServerResult};
+use crate::handlers::approvals::{
+    Caller, approval_document, audit_entry, load_request, now_timestamp, push_audit,
+    release_session, request_response, require_person, resolve_caller, retire_surface, set_field,
+    store_error,
+};
+use crate::middleware::tenant::{AuthenticatedTenantPrincipal, RequestPrincipal};
+use crate::sdk_auth::SdkAuthContext;
+use crate::state::AppState;
+
+/// The document key that records that the vault fill ran for a request (one
+/// fill per request, claimed before anything is typed).
+const FILL_KEY: &str = "surfaceFill";
+
+/// The longest selector echoed into an audit entry or a log.
+const MAX_LOGGED_SELECTOR_CHARS: usize = 120;
+
+fn clipped(selector: &str) -> String {
+    selector.chars().take(MAX_LOGGED_SELECTOR_CHARS).collect()
+}
+
+/// What the surface of a request may be used for now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    /// The request waits for a person: the agent prepares the page.
+    Preparing,
+    /// A payment grant covered the request: the vault fill is allowed.
+    Covered,
+}
+
+/// The surface of `record`, and what it may be used for, or why it may not be.
+fn open_surface(
+    record: &LoginRequestRecord,
+    document: &ApprovalDocument,
+) -> ServerResult<(ApprovalSurface, Access)> {
+    let surface = document.surface.clone().ok_or_else(|| {
+        ServerError::NotFound(format!("Approval request {} carries no surface", record.id))
+    })?;
+    if record.is_pending() {
+        return Ok((surface, Access::Preparing));
+    }
+    let covered_payment = record.status == DbStatus::Completed
+        && document.covered_by.is_some()
+        && document.step.kind == ApprovalStepKind::Payment
+        && surface.payment_method.is_some();
+    if covered_payment {
+        return Ok((surface, Access::Covered));
+    }
+    Err(ServerError::Conflict(format!(
+        "the surface of approval request {} is closed ('{}')",
+        record.id, record.status
+    )))
+}
+
+/// Connect to the browser that hosts request `id`'s surface.
+async fn connect_surface(id: &str) -> ServerResult<CdpPageDriver> {
+    let entry = ah_domain_types::login_surface::load_approval_entry(id).ok_or_else(|| {
+        ServerError::ServiceUnavailable(format!(
+            "the surface of approval request {id} is not ready: its browser has not reported in"
+        ))
+    })?;
+    CdpPageDriver::connect(entry.cdp_port)
+        .await
+        .map_err(|error| ServerError::ServiceUnavailable(error.to_string()))
+}
+
+/// Record a refusal on the request (which stays as it was) and answer `403`.
+async fn refuse_action(
+    state: &AppState,
+    tenant: &TenantContext,
+    record: &LoginRequestRecord,
+    caller: &Caller,
+    what: &str,
+    error: &SurfaceError,
+) -> ServerError {
+    let detail = format!("surface {what}: {error}");
+    let entry = audit_entry(
+        ApprovalAuditEvent::Refused,
+        Some(caller),
+        None,
+        Some(detail.clone()),
+    );
+    let store = LoginRequestStore::new(state.db.as_ref(), tenant);
+    if let Err(failure) = store
+        .update_approval(record.id, |_current, document| {
+            push_audit(document, &entry)?;
+            Ok(None)
+        })
+        .await
+    {
+        warn!(request_id = %record.id, error = %failure, "a surface refusal could not be audited");
+    }
+    tracing::warn!(
+        target: "ah_audit",
+        event = "surface_refused",
+        request_id = %record.id,
+        actor = %caller.id,
+        reason = %error,
+        "an approval surface action was refused"
+    );
+    ServerError::Forbidden(error.to_string())
+}
+
+/// The REST error for a surface error that is not a refusal.
+fn action_error(error: SurfaceError) -> ServerError {
+    match error {
+        SurfaceError::Driver(
+            DriverError::Connect(_) | DriverError::Protocol(_) | DriverError::Timeout,
+        ) => ServerError::ServiceUnavailable(error.to_string()),
+        other => ServerError::BadRequest(other.to_string()),
+    }
+}
+
+fn class_name(class: FieldClass) -> &'static str {
+    match class {
+        FieldClass::Payment(_) => "payment",
+        FieldClass::Identity => "identity",
+        FieldClass::Address => "address",
+        FieldClass::Other => "other",
+    }
+}
+
+// =============================================================================
+// The viewer's handle
+// =============================================================================
+
+/// GET /api/v1/approval-requests/{id}/surface
+///
+/// The handle a **person** opens to complete the step on the prepared page,
+/// chosen by the viewer's environment as a login surface's is
+/// ([`LoginSurface::for_viewer`]): the request-scoped, owner-checked `/novnc/`
+/// path, or a local window. An agent's credential is refused: the handle is
+/// full control of the page, payment fields included.
+pub async fn get_approval_surface(
+    Extension(tenant): Extension<TenantContext>,
+    Extension(principal): Extension<RequestPrincipal>,
+    Extension(tenant_principal): Extension<AuthenticatedTenantPrincipal>,
+    sdk: Option<Extension<SdkAuthContext>>,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(viewer): Query<LoginSurfaceViewerQuery>,
+) -> ServerResult<Json<LoginSurfaceResponse>> {
+    let caller = resolve_caller(&principal, &tenant_principal, sdk.as_ref().map(|s| &s.0));
+    require_person(
+        &caller,
+        "the handle of an approval surface is a person's: an agent's credential cannot open it",
+    )?;
+    let record = load_request(&state, &tenant, &caller, &id).await?;
+    let document = approval_document(&record)?;
+    if document.surface.is_none() {
+        return Err(ServerError::NotFound(format!(
+            "Approval request {id} carries no surface"
+        )));
+    }
+    if !record.is_pending() {
+        return Err(ServerError::Conflict(format!(
+            "the surface of approval request {id} is closed ('{}')",
+            record.status
+        )));
+    }
+    let request_id = record.id.0.to_string();
+    let surface = LoginSurface::for_viewer(
+        &request_id,
+        "approval",
+        ViewerContext {
+            on_ah_host: viewer.on_ah_host,
+            has_local_display: viewer.has_local_display,
+        },
+    );
+    Ok(Json(LoginSurfaceResponse {
+        request_id,
+        kind: match surface.kind {
+            LoginSurfaceKind::LocalDesktop => "local_desktop",
+            LoginSurfaceKind::RemoteView => "remote_view",
+        }
+        .to_string(),
+        handle: surface.handle,
+    }))
+}
+
+/// POST /api/v1/approval-requests/{id}/surface/heartbeat
+///
+/// A viewer's liveness ping while the surface is open, as a login surface has
+/// (`specs/Login-Surface-Lifecycle.md`): the idle reaper keeps the surface
+/// while pings arrive, and a surface that was reaped or died while the request
+/// is still pending is provisioned again. A person's, like the handle.
+pub async fn post_approval_surface_heartbeat(
+    Extension(tenant): Extension<TenantContext>,
+    Extension(principal): Extension<RequestPrincipal>,
+    Extension(tenant_principal): Extension<AuthenticatedTenantPrincipal>,
+    sdk: Option<Extension<SdkAuthContext>>,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ServerResult<axum::http::StatusCode> {
+    let caller = resolve_caller(&principal, &tenant_principal, sdk.as_ref().map(|s| &s.0));
+    require_person(
+        &caller,
+        "the heartbeat of an approval surface is a viewer's: an agent's credential cannot send it",
+    )?;
+    let record = load_request(&state, &tenant, &caller, &id).await?;
+    let document = approval_document(&record)?;
+    let Some(surface) = document.surface else {
+        return Err(ServerError::NotFound(format!(
+            "Approval request {id} carries no surface"
+        )));
+    };
+    if !record.is_pending() {
+        return Ok(axum::http::StatusCode::NO_CONTENT);
+    }
+    let request_id = record.id.0.to_string();
+    crate::handlers::login::touch_surface_heartbeat(&request_id);
+    if !crate::handlers::login::login_session_alive(&request_id) {
+        crate::handlers::login::maybe_auto_provision_approval_surface(
+            &request_id,
+            tenant.org_id().as_str(),
+            &surface.url,
+        );
+    }
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+// =============================================================================
+// The agent's actions
+// =============================================================================
+
+/// POST /api/v1/approval-requests/{id}/surface/actions
+///
+/// One action on the request's surface through the guard. `navigate`, `click`,
+/// `fields` and `type` into an ordinary field work; `type` into a payment,
+/// identity or address field is refused and audited, and so is text that looks
+/// like a card number or an IBAN, and a click that would submit a form holding
+/// such fields (unless the vault fill ran). `fill_payment` fills the payment
+/// fields from the request's vault payment method when a payment grant covered
+/// the request, and returns which roles it filled, never a value.
+pub async fn post_surface_action(
+    Extension(tenant): Extension<TenantContext>,
+    Extension(principal): Extension<RequestPrincipal>,
+    Extension(tenant_principal): Extension<AuthenticatedTenantPrincipal>,
+    sdk: Option<Extension<SdkAuthContext>>,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(action): Json<SurfaceAction>,
+) -> ServerResult<Json<SurfaceActionResult>> {
+    let caller = resolve_caller(&principal, &tenant_principal, sdk.as_ref().map(|s| &s.0));
+    let record = load_request(&state, &tenant, &caller, &id).await?;
+    let document = approval_document(&record)?;
+    let (surface, access) = open_surface(&record, &document)?;
+    let request_id = record.id.0.to_string();
+    // An agent at work keeps the surface warm, as a viewer's heartbeat does.
+    crate::handlers::login::touch_surface_heartbeat(&request_id);
+    let mut guard = GuardedSurface::new(connect_surface(&request_id).await?);
+
+    let mut result = SurfaceActionResult::default();
+    match action {
+        SurfaceAction::Navigate { url } => {
+            // The confirmation page is where the completed step leads; an agent
+            // that could open it would complete the request by itself.
+            if let ApprovalCompletion::PageUrlStartsWith { url: confirmation } = &surface.completion
+            {
+                if url_is_under(&url, confirmation) {
+                    let error = SurfaceError::UnsupportedUrl(
+                        "the confirmation page of this request is reached by the person completing the step"
+                            .to_string(),
+                    );
+                    return Err(refuse_action(
+                        &state, &tenant, &record, &caller, "navigate", &error,
+                    )
+                    .await);
+                }
+            }
+            guard.navigate(&url).await.map_err(action_error)?;
+        }
+        SurfaceAction::Click { selector } => {
+            let submit_allowed = access == Access::Covered && load_fill_claim(&record).is_some();
+            if let Err(error) = guard.click(&selector, submit_allowed).await {
+                return Err(surface_failure(
+                    &state,
+                    &tenant,
+                    &record,
+                    &caller,
+                    &format!("click on '{}'", clipped(&selector)),
+                    error,
+                )
+                .await);
+            }
+        }
+        SurfaceAction::Type { selector, text } => {
+            if let Err(error) = guard.type_text(&selector, &text).await {
+                return Err(surface_failure(
+                    &state,
+                    &tenant,
+                    &record,
+                    &caller,
+                    &format!("type into '{}'", clipped(&selector)),
+                    error,
+                )
+                .await);
+            }
+        }
+        SurfaceAction::Fields => {
+            result.fields = guard
+                .list_fields()
+                .await
+                .map_err(action_error)?
+                .into_iter()
+                .map(|field| SurfaceField {
+                    selector: field.selector,
+                    tag: field.tag,
+                    input_type: field.input_type,
+                    name: field.name,
+                    label: field.label,
+                    class: class_name(field.class).to_string(),
+                    agent_may_type: field.agent_may_type,
+                })
+                .collect();
+        }
+        SurfaceAction::FillPayment => {
+            let report = fill_payment(
+                &state, &tenant, &record, &document, &surface, access, &caller, &mut guard,
+            )
+            .await?;
+            result.filled = report.filled;
+            result.left_for_person = report.left_for_person;
+        }
+    }
+    result.url = guard.url().await.map_err(action_error)?;
+    Ok(Json(result))
+}
+
+/// A refusal is audited and answered `403`; any other failure is a client or
+/// availability error.
+async fn surface_failure(
+    state: &AppState,
+    tenant: &TenantContext,
+    record: &LoginRequestRecord,
+    caller: &Caller,
+    what: &str,
+    error: SurfaceError,
+) -> ServerError {
+    match error {
+        SurfaceError::SensitiveField { .. }
+        | SurfaceError::SensitiveValue { .. }
+        | SurfaceError::SubmitRefused { .. }
+        | SurfaceError::PaymentRefused(_) => {
+            refuse_action(state, tenant, record, caller, what, &error).await
+        }
+        other => action_error(other),
+    }
+}
+
+/// When the vault fill of the request was claimed, if it was.
+fn load_fill_claim(record: &LoginRequestRecord) -> Option<String> {
+    record.approval.as_ref()?.get(FILL_KEY)?.get("at")?.as_str().map(str::to_string)
+}
+
+/// Fill the payment fields of the page from the request's vault payment method.
+#[allow(clippy::too_many_arguments)]
+async fn fill_payment(
+    state: &AppState,
+    tenant: &TenantContext,
+    record: &LoginRequestRecord,
+    document: &ApprovalDocument,
+    surface: &ApprovalSurface,
+    access: Access,
+    caller: &Caller,
+    guard: &mut GuardedSurface<CdpPageDriver>,
+) -> ServerResult<ah_approval_surface::FillReport> {
+    let denied = |why: &str| {
+        SurfaceError::PaymentRefused(ah_approval_surface::PaymentRefusal::NotCovered(
+            why.to_string(),
+        ))
+    };
+    // Only a payment a grant covered is filled by Agent Harbor: within the
+    // grant's caps and payees, by a capability the session holds. Any other
+    // payment, an over-cap one or one to another payee included, is a request a
+    // person decides, and the person pays on the surface.
+    let Some(method_id) = surface.payment_method.as_deref() else {
+        return Err(ServerError::BadRequest(
+            "this request names no payment method to fill from".to_string(),
+        ));
+    };
+    let Some(grant_id) = document.covered_by.as_deref().filter(|_| access == Access::Covered)
+    else {
+        let error =
+            denied("no payment grant covered this request, so a person pays on the surface");
+        return Err(refuse_action(state, tenant, record, caller, "fill payment", &error).await);
+    };
+    let Some(site) = document.step.site.as_deref() else {
+        return Err(ServerError::BadRequest(
+            "a payment request must name its site (step.site)".to_string(),
+        ));
+    };
+    let authority = PaymentAuthority::for_site(site).map_err(ServerError::BadRequest)?;
+    let methods = state.config.payment_methods.clone().ok_or_else(|| {
+        ServerError::ServiceUnavailable(
+            "no payment method store is configured on this server".to_string(),
+        )
+    })?;
+
+    // The vault is unlocked and read off the async threads (key derivation is
+    // slow); the method is zeroized when it is dropped at the end of the fill.
+    let wanted = method_id.to_string();
+    let method = tokio::task::spawn_blocking(move || methods.load(&wanted))
+        .await
+        .map_err(|_| ServerError::ServiceUnavailable("the vault read did not finish".to_string()))?
+        .map_err(ServerError::ServiceUnavailable)?;
+    if let (Some(wanted), Some(held)) = (&document.step.currency, &method.currency) {
+        if !wanted.eq_ignore_ascii_case(held) {
+            let error = denied("the payment method pays in another currency than the request");
+            return Err(refuse_action(state, tenant, record, caller, "fill payment", &error).await);
+        }
+    }
+
+    // One fill per request, claimed before anything is typed (inside the
+    // store's transaction), so two racing calls cannot both fill.
+    let store = LoginRequestStore::new(state.db.as_ref(), tenant);
+    let claim = serde_json::json!({ "at": now_timestamp(), "by": caller.id });
+    store
+        .update_approval(record.id, |_current, stored| {
+            if stored.get(FILL_KEY).is_some_and(|v| !v.is_null()) {
+                return Err(ah_local_db::Error::generic(
+                    "Cannot transition: already filled",
+                ));
+            }
+            set_field(stored, FILL_KEY, &claim)?;
+            Ok(None)
+        })
+        .await
+        .map_err(|error| {
+            if error.to_string().contains("already filled") {
+                ServerError::Conflict(
+                    "the payment of this request was already filled from the vault".to_string(),
+                )
+            } else {
+                store_error(error)
+            }
+        })?;
+
+    match guard.fill_payment(&authority, &method).await {
+        Ok(report) => {
+            // Each payment is audited, on the request and on the grant that
+            // covered it: the method's id and the roles filled, never a value.
+            let detail = format!(
+                "payment fields filled from vault payment method '{method_id}' under grant {grant_id}: {}",
+                report.filled.join(", ")
+            );
+            let entry = audit_entry(
+                ApprovalAuditEvent::Used,
+                Some(caller),
+                Some(grant_id),
+                Some(detail.clone()),
+            );
+            if let Err(error) = store
+                .update_approval(record.id, |_current, stored| {
+                    push_audit(stored, &entry)?;
+                    Ok(None)
+                })
+                .await
+            {
+                warn!(request_id = %record.id, error = %error, "a payment fill could not be audited on the request");
+            }
+            if let Ok(grant) = crate::handlers::approvals::parse_id(grant_id) {
+                let grant_entry = audit_entry(
+                    ApprovalAuditEvent::Used,
+                    Some(caller),
+                    None,
+                    Some(format!("approval request {}: {detail}", record.id)),
+                );
+                if let Err(error) = store
+                    .update_approval(grant, |_current, stored| {
+                        push_audit(stored, &grant_entry)?;
+                        Ok(None)
+                    })
+                    .await
+                {
+                    warn!(grant_id, error = %error, "a payment fill could not be audited on its grant");
+                }
+            }
+            Ok(report)
+        }
+        Err(error) => {
+            // Nothing (or only part) was entered and the fill did not complete:
+            // release the claim so it can be tried again.
+            if let Err(failure) = store
+                .update_approval(record.id, |_current, stored| {
+                    set_field(stored, FILL_KEY, &serde_json::Value::Null)?;
+                    Ok(None)
+                })
+                .await
+            {
+                warn!(request_id = %record.id, error = %failure, "a failed payment fill's claim could not be released");
+            }
+            Err(surface_failure(state, tenant, record, caller, "fill payment", error).await)
+        }
+    }
+}
+
+// =============================================================================
+// Verified completion
+// =============================================================================
+
+/// POST /api/v1/approval-requests/{id}/surface/verify
+///
+/// Complete a request whose completion is `page_url_starts_with` once the
+/// surface's page is at that confirmation page: Agent Harbor reads the page's
+/// address itself (the caller's claim is not asked), approves the request as
+/// the verification and resumes the parked session. A page that is not there
+/// yet is a `409` and the request stays pending.
+pub async fn verify_surface_completion(
+    Extension(tenant): Extension<TenantContext>,
+    Extension(principal): Extension<RequestPrincipal>,
+    Extension(tenant_principal): Extension<AuthenticatedTenantPrincipal>,
+    sdk: Option<Extension<SdkAuthContext>>,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ServerResult<Json<ApprovalRequest>> {
+    let caller = resolve_caller(&principal, &tenant_principal, sdk.as_ref().map(|s| &s.0));
+    let record = load_request(&state, &tenant, &caller, &id).await?;
+    let document = approval_document(&record)?;
+    let surface = document.surface.clone().ok_or_else(|| {
+        ServerError::NotFound(format!("Approval request {id} carries no surface"))
+    })?;
+    let ApprovalCompletion::PageUrlStartsWith { url: confirmation } = &surface.completion else {
+        return Err(ServerError::BadRequest(
+            "this request is completed by a person's confirmation, not by a page Agent Harbor can verify"
+                .to_string(),
+        ));
+    };
+    if !record.is_pending() {
+        return Err(ServerError::Conflict(format!(
+            "Cannot verify approval request in '{}' status",
+            record.status
+        )));
+    }
+    let request_id = record.id.0.to_string();
+    let mut guard = GuardedSurface::new(connect_surface(&request_id).await?);
+    let page = guard.url().await.map_err(action_error)?;
+    if !url_is_under(&page, confirmation) {
+        return Err(ServerError::Conflict(
+            "the surface's page is not at the confirmation page yet".to_string(),
+        ));
+    }
+
+    let decision = ApprovalDecisionRecord {
+        outcome: ApprovalOutcome::Approved,
+        decided_by: "surface-verification".to_string(),
+        decided_at: now_timestamp(),
+        approved_text: None,
+        edited: false,
+        reason: Some("the surface reached the confirmation page".to_string()),
+    };
+    let mut entry = audit_entry(
+        ApprovalAuditEvent::Approved,
+        None,
+        None,
+        Some(format!(
+            "verified: the surface reached the confirmation page {confirmation}"
+        )),
+    );
+    entry.actor_kind = ApprovalActorKind::System;
+    let store = LoginRequestStore::new(state.db.as_ref(), &tenant);
+    let updated = store
+        .update_approval(record.id, |current, stored| {
+            if !current.is_pending() {
+                return Err(ah_local_db::Error::generic(format!(
+                    "Cannot transition login request in '{}' status",
+                    current.status
+                )));
+            }
+            set_field(stored, "decision", &decision)?;
+            set_field(stored, "pendingGrant", &serde_json::Value::Null)?;
+            push_audit(stored, &entry)?;
+            Ok(Some(DbStatus::Completed))
+        })
+        .await
+        .map_err(store_error)?;
+    retire_surface(&updated.id.0.to_string());
+    if let Some(session_id) = updated.session_id.as_deref() {
+        let message = format!(
+            "Approval request {} is complete: the person completed this step on the prepared page and Agent Harbor verified the confirmation page. Do not repeat it: {}",
+            updated.id, document.step.summary
+        );
+        release_session(
+            &state,
+            session_id,
+            document.pending_grant.is_some(),
+            Some(&message),
+            &updated.id.0.to_string(),
+        )
+        .await;
+    }
+    Ok(Json(request_response(&updated)?))
+}

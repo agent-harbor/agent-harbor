@@ -1073,6 +1073,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-approval-surface"
+version = "0.6.17"
+dependencies = [
+ "ah-approval-surface",
+ "async-trait",
+ "futures",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-tungstenite 0.24.0",
+ "tracing",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "ah-auth"
 version = "0.0.1"
 dependencies = [
@@ -3853,6 +3871,7 @@ dependencies = [
  "ah-ampa-manifest",
  "ah-ampa-placement",
  "ah-analytics",
+ "ah-approval-surface",
  "ah-auth",
  "ah-authenticator",
  "ah-badge-attribution",
@@ -3911,6 +3930,7 @@ dependencies = [
  "ah-scenario-format",
  "ah-scheduled-tasks-parser",
  "ah-scheduled-tasks-runtime",
+ "ah-screen-activity",
  "ah-screen-archive",
  "ah-semantic-index",
  "ah-session-supervision",
@@ -22183,6 +22203,7 @@ version = "1.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b97154e67e32c85465826e8bcc1c59429aaaf107c1e4a9e53c8d8ccd5eff88d0"
 dependencies = [
+ "serde",
  "zeroize_derive",
 ]
 
