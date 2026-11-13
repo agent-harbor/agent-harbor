@@ -277,6 +277,11 @@ What the rows show:
   the mock that is the mock's reply model, which changes the request. A pinned model
   is part of what a persistent agent pins anyway (item 6 below).
 
+☐ The Manager's per-event session options are being measured against this
+matrix. That work adds an agy row and rows for a fork taken after the proxy has
+fed the parent scripted turns
+([Manager Agent → How a Manager Session Is Made](../Manager-Agent.md#how-a-manager-session-is-made-candidates-under-evaluation)).
+
 ## What Breaks Prefix Identity
 
 Between a session and a fork or rebuild launched later:

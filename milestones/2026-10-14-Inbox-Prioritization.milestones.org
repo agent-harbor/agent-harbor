@@ -1383,6 +1383,36 @@
 *** Outstanding Tasks
     - A priority change on a relayed item is not relayed to its server (PATCH /api/v1/sessions/{id} on the daemon does not forward fleet sessions).
 
+** M12: Manager fork mechanisms, measured
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: M6
+   :complexity: medium
+   :END:
+
+   Requested by the operator through the agent-upgrades manager, 2026-11-13:
+   document every way of making the Manager's per-event sessions cheap, then
+   measure which ones work. The candidates (A spawn from files, B native
+   fork of a seed session, C session-file reconstruction, D agy over its
+   language-server RPC, E a proxy-driven baseline, F hybrids) are in
+   specs/Manager-Agent.md § How a Manager Session Is Made: Candidates Under
+   Evaluation. No option is chosen; the report recommends one per agent for
+   the ManagerSessionHost seam (crates/ah-rest-server/src/manager_session.rs),
+   and the operator decides. inbox5 owns the lifecycle sections it is
+   rewriting; this milestone adds only its own section.
+
+*** Deliverables
+    - [x] specs/Manager-Agent.md § How a Manager Session Is Made, linked from Persistent-Agents.md § How a fork is made and Prompt-Caching.md § Measured Fork Matrix.
+    - [ ] Prefix PoCs against the scenario mock: an agy row in e2e_agent_fork_reproduces_parent_prefix (and the session-ID claim verified or refuted); rows for E's fork after proxy feeding, per agent with an in-process fork.
+    - [ ] Live runs through the proxy: per option and agent, a handful of Manager-sized events, recording latency to first token, input tokens, and cache-read and cache-write tokens from the proxy's usage feed.
+    - [ ] The matrix rows in Prompt-Caching.md and the report: per option and agent, works or not, prefix match, cache-read share, latency, failure reasons; a recommended mechanism per agent.
+
+*** Verification
+    - test_name: e2e_agent_fork_reproduces_parent_prefix
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/agent_fork.rs
+      description: Real agent binaries against the scenario mock; the new rows assert the measured prefix result. No cache-token assertion against the mock.
+      status: pending
+
 * References
   - docs/research/Prompt-Cache-Lifetimes/README.md - evidence index
   - docs/contributors/Designing-Automated-Tests.md - test layering and mocking rules

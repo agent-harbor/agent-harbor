@@ -1921,6 +1921,241 @@ track-operator-response-latency = true
 track-concurrent-sessions = true
 ```
 
+<a id="how-a-manager-session-is-made-candidates-under-evaluation"></a>
+
+## How a Manager Session Is Made: Candidates Under Evaluation
+
+☐ **Under evaluation; no option is chosen.** The operator decided on
+2026-11-13 that the Manager has no long-lived session. Every event spawns a
+session seeded from the Manager Journal, the seed has a fixed order and is
+only ever appended to, and the rolling restart moves the seed's baseline
+forward in the journal. The decision itself belongs to the sections on the
+Manager's session lifecycle; this section does not restate it. It lists the ways of making such a per-event session **cheap**: started
+quickly, and reading the provider's prompt cache for the seed instead of
+writing it again. The options are measured by the
+[Manager Fork Mechanisms milestone](../milestones/2026-10-14-Inbox-Prioritization.milestones.org)
+(M12), and the mechanism chosen goes behind the server's `ManagerSessionHost`
+seam (`crates/ah-rest-server/src/manager_session.rs`). Until the measurements
+are in, none of these options is a requirement.
+
+### What "cheap" means here
+
+A per-event session is cheap when two things hold:
+
+- **Its first request reproduces the seed's prefix byte for byte.** That means
+  the same tools, the same system prompt, and the same conversation items in
+  the same order, as in [Prompt Caching → Measured Fork
+  Matrix](3rd-Party-Agents/Prompt-Caching.md#measured-fork-matrix). Anything
+  in [What Breaks Prefix
+  Identity](3rd-Party-Agents/Prompt-Caching.md#what-breaks-prefix-identity)
+  that differs between spawns breaks it.
+- **The provider holds a cache entry at a point the request can reach.** On
+  the Anthropic Messages API, an entry exists only where an earlier request
+  placed a `cache_control` breakpoint. A lookup checks earlier block
+  boundaries only about 20 blocks back from the request's own breakpoints
+  ([Prompt Caching → Anthropic Messages
+  API](3rd-Party-Agents/Prompt-Caching.md#anthropic-messages-api)). A matching
+  prefix with no reachable entry is still a full cache write. OpenAI caches
+  any matching prefix of 1,024 tokens or more, with no breakpoints, so on
+  OpenAI only the first condition matters; `prompt_cache_key` is a routing
+  hint on earlier models and separates cache accounting on GPT-5.6 and later
+  ([Prompt Caching → OpenAI](3rd-Party-Agents/Prompt-Caching.md#openai)).
+
+Each option below says what it guarantees about the prefix, what it costs,
+what can go wrong, and which agents can do it. The costs are **start-up**
+(from the event until the session sends its first request) and **tokens**
+(cache writes, cache reads and uncached input per event).
+
+### A. Spawn per event from files
+
+A new agent process starts for every event. Its seed is built from the
+journal files in the fixed order the operator decided: the Workspace Index,
+the Manager Behavior Files, the standing state, then journal entries from the
+baseline point onwards, and finally the event.
+
+- **Prefix.** Only the seed's order is fixed. The agent's own loader and
+  start-up add content before and around the seed: Claude Code's environment
+  entry and **today's date**, Git status, CLAUDE.md or AGENTS.md, skills and
+  tool lists. A session run in a fixed directory without Git, under a pinned
+  agent version, model and tool configuration, keeps all of these fixed
+  except the date. The date changes the prefix at most once a day.
+- **Cache reach.** The seed reaches the agent as one prompt, so it becomes
+  one user message, and the agent places its breakpoint at that message's
+  end. The message grows with every journal entry, so the next spawn's message
+  differs from the previous one before its end, and the previous breakpoint is
+  not a prefix of it. The cache reached is then only the tools and the system
+  prompt. Only the provider can put a breakpoint at the baseline's end, and
+  the agent does not do it. A hybrid (F) where the proxy inserts that
+  breakpoint is how A would reach the journal.
+- **Costs.** The agent's full start-up on every event. Tokens: a write of
+  everything after the system prompt on every event, unless F applies.
+- **Risks.** Start-up time grows with every plugin and MCP server. A loader
+  change in a new agent version moves the prefix silently. Measurement must
+  catch that.
+- **Agents.** Any agent that takes a prompt non-interactively.
+
+### B. A native fork of a seed session
+
+A **seed session** is started once per baseline, from the same files as A,
+and holds the seed as a completed turn. Each event is a native fork of the
+seed session ([Persistent Agents → How a fork is
+made](Persistent-Agents.md#how-a-fork-is-made)):
+
+- **As a process.** Claude Code `--resume <seed> --fork-session
+--no-session-persistence -p`; Codex `codex exec fork --ephemeral <id>`.
+- **In process**, inside the seed's running agent. This is ACP
+  `session/fork` (claude-code-acp, goose, opencode), and the Codex
+  app-server's `thread/fork`.
+
+- **Prefix.** The fork replays the seed's own recorded history, so the
+  loader's additions are the seed's, not new ones. The measured matrix shows
+  which agents reproduce the prefix: Claude Code's process fork, goose,
+  claude-code-acp and opencode do. Codex's durable forks reproduce it but
+  send their own `prompt_cache_key`. Codex's ephemeral forks diverge at
+  `tools` on 0.154.0.
+- **Cache reach.** The seed's own turn wrote the cache at its last message,
+  so every fork reaches it.
+- **Costs.** A process fork pays the agent's start-up and resume on every
+  event. An in-process fork pays neither. Tokens: one write per baseline, then
+  a read of the seed and a write of the event per fork.
+- **Risks.** New journal entries do not reach a running seed session unless
+  they are added to it as turns. Each such turn is a real model turn, which
+  costs tokens and adds the model's own reply to the baseline. An in-process
+  fork lives only as long as its parent's agent process.
+- **Agents.** The matrix rows above.
+
+### C. Session-file reconstruction
+
+Agent Harbor writes the agent's native session file holding the seed, then
+resumes it (`session_forker.rs`; [Persistent Agents → How a fork is
+made](Persistent-Agents.md#how-a-fork-is-made)). The file can hold the
+journal as many turns with fixed replies, at no token cost.
+
+- **Prefix.** It is reproduced only if the written file replays exactly as
+  the agent's own file would. The matrix shows Claude Code 2.1.272 diverging
+  at `messages[0]`: the agent replays the environment attachments it recorded
+  in its own file, and a written file does not have them.
+- **Cache reach.** As in A, unless consecutive spawns resume the same file
+  and the file is appended to between them.
+- **Costs.** A process start-up per event. Tokens: a full write when the
+  prefix diverges.
+- **Risks.** It depends on private session-file formats that change between
+  versions.
+- **Agents.** Claude Code, Gemini CLI and Qwen Code (one session file per
+  session ID). Codex, goose and opencode are never reconstructed.
+
+### D. agy over its language-server RPC
+
+One Antigravity (`agy`) instance runs. Each event is handled by
+`ForkConversation` of the seed conversation, then `SendUserCascadeMessage`,
+then `DeleteCascadeTrajectory` once the answer is read. When the seed used
+sub-agents, `ForkConversation` is refused. The fallback is to ask the seed
+conversation itself and then roll it back with
+`RevertToCascadeStep(conversationOnly)`. An earlier prototype outside Agent
+Harbor used this RPC and recorded about 98% `cacheReadTokens`, in the rewind
+mode, which was its default.
+
+- **Prefix.** Not measured. A forked conversation is reported to bust the cache
+  because some session ID appears early in the request. The rewind fallback
+  keeps the same conversation, so it keeps any such ID.
+- **Costs.** No process start per event. Rewind serializes events on the one
+  conversation.
+- **Risks.** The RPC is private and undocumented
+  ([Antigravity Launcher](Antigravity-Launcher.md)), and it changes with the
+  app's self-updates.
+- **Agents.** agy only.
+
+### E. A proxy-driven baseline
+
+This is the operator's proposal. A **real agent instance stays running as the
+baseline**, and its LLM requests go through Agent Harbor's
+[LLM API Proxy](Active-Proxy.md).
+
+- **Feeding the journal.** When a journal entry arrives, the baseline is given
+  it as a turn, and **the proxy answers that turn itself** with a fixed
+  scripted reply, as a scenario file does. The request never reaches the
+  provider. The baseline's in-memory conversation is thus **crafted** to be
+  exactly the seed, then the journal entries with their fixed replies. No
+  model reasoning or tool use ever enters the baseline, and feeding costs no
+  tokens.
+- **Forking.** For an event, the running baseline is asked to fork **in
+  process**: ACP `session/fork`, the app-server's `thread/fork`, or agy's
+  `ForkConversation`. The fork is copied from memory and skips the agent's
+  loader for session files. Its requests are forwarded to the provider and
+  carry exactly the crafted prefix, so every fork of one baseline shares the
+  same cache.
+- **The rolling restart** starts a new baseline instance from a later point in
+  the journal, and feeds it again at no token cost.
+- **A process-fork variant.** For an agent with no in-process fork, such as
+  Claude Code's CLI, the baseline is fed the same way and persists its
+  session, and each event is a process fork of it, as in B.
+
+- **Prefix.** It is reproduced if the fork's first request carries the
+  scripted turns exactly as the baseline recorded them. That is open question
+  1 below.
+- **Cache reach.** Feed turns never reach the provider, so they write no
+  cache entry. The first fork after a baseline starts writes the whole
+  prefix. Later forks reach that entry only if the feed turns added since the
+  last fork stay within the Anthropic lookback: each fed entry adds at least
+  two blocks, so about ten fed entries without a fork leave the last entry
+  out of reach. A variant closes the gap. The proxy forwards a feed request to
+  the provider with `max_tokens: 1`, so that the provider writes the cache,
+  and discards the provider's output, so the baseline still gets the scripted
+  reply. This costs one cache write of the new entry, and no reasoning.
+- **Costs.** No start-up per event for an in-process fork. Tokens: one write
+  per baseline, then a read of the prefix and a write of the event per fork.
+- **Open questions.**
+  1. Does a fork's first real request reproduce the crafted prefix byte for
+     byte, including the scripted assistant turns? An agent may rewrite a
+     reply it did not get from a real model, for example by dropping or
+     adding thinking blocks, message IDs or usage.
+  2. How does the proxy tell a feed turn, which it answers, from a fork's
+     real turn, which it forwards? One way is a marker that only a feed
+     prompt carries, read from the request's **last** user message, since
+     earlier feed messages are in every fork's request too. Another is
+     per-session routing on what the agent sends to identify the session,
+     because an in-process fork shares its parent's proxy credentials.
+  3. Does the instance stay stable across many fed turns and forks: memory,
+     the agent's own compaction, and its limit on concurrent sessions?
+- **Agents.** Those with an in-process fork: claude-code-acp, goose,
+  opencode, the Codex app-server, and agy if its ACP server or RPC forks.
+  With the process-fork variant, also Claude Code's CLI.
+
+### F. Hybrids
+
+The proxy checks or normalizes the prefix of A's or B's requests. Examples:
+
+- **The proxy places a breakpoint at the baseline's end.** This gives A the
+  cache reach it lacks. The agent's own breakpoints may already use all four
+  slots.
+- **The proxy checks the prefix.** It compares each Manager request's prefix
+  with the previous one and reports the first difference. That reduces a
+  silent cache bust to a recorded event, and turns the matrix's checks into a
+  production monitor.
+- **The proxy normalizes the prefix.** It rewrites known variable content,
+  such as the date entry, to the baseline's value. This changes what the
+  agent sent, so it needs the same care as any request rewrite.
+
+### What is measured
+
+Each option is measured in two ways:
+
+1. **Prefix correctness, against the scenario mock.** Real agent binaries, as
+   in the Measured Fork Matrix, extended with an agy row and with rows for
+   E's fork after proxy feeding. The mock proves only Agent Harbor's
+   mechanism, the prefix its requests carry. It supplies any cache signal
+   itself, so no test there asserts on cache tokens.
+2. **Real cache behaviour, through the live proxy.** The same small set of
+   Manager events is run with each viable option against the real provider.
+   Each spawn or fork records its latency (from spawn or fork to the first
+   token), its total input tokens, and its cache-read and cache-write tokens
+   from the proxy's usage feed.
+
+The report is a table per option and agent: whether it works, whether the
+prefix matches, the share of input read from cache, the latency, and why any
+failure happened. It ends with a recommended `ManagerSessionHost` mechanism
+per agent, for the operator to decide.
+
 ## Comparison with OpenClaw
 
 The OpenClaw project pioneered the idea of AI agents maintaining persistent knowledge through markdown files (`CLAUDE.md`, memory banks). The Manager Agent takes this further:

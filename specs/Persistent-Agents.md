@@ -148,6 +148,11 @@ an empirical question settled by tests against real agent binaries, and recorded
 [Prompt Caching](3rd-Party-Agents/Prompt-Caching.md); the known prefix-breakers are
 listed there.
 
+☐ The Manager's per-event sessions use these mechanisms and others: a fresh
+spawn from the journal, an agy language-server fork, and a running baseline
+whose journal turns the proxy answers itself. They are candidates under
+evaluation in [Manager Agent → How a Manager Session Is Made](Manager-Agent.md#how-a-manager-session-is-made-candidates-under-evaluation).
+
 ### Seeding a session
 
 `ah session new --seed-from <SESSION_ID>`
