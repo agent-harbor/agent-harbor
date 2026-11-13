@@ -173,7 +173,7 @@
 
   | Governing requirement | Implementation milestones |
   |-----------------------+---------------------------|
-  | Agent Session Supervision §1 SS-1 through SS-5 and §2 state model | M0, M1, M3, M4, M5, M6 |
+  | Agent Session Supervision §1 SS-1 through SS-6 and §2 state model | M0, M1, M3, M4, M5, M6 |
   | Agent Session Supervision §3 durable record | M1, M4, M6, M8 |
   | Agent Session Supervision §4 exclusive recovery | M4, M5, M6, M11 |
   | Agent Session Supervision §5 recovery input | M3, M5, M9, M10 |
@@ -473,7 +473,7 @@
     - [x] Persist stable process/substrate identity: execution id, runner manifest, PID plus birth identity where applicable, Unix process group/cgroup or VM/container id, Windows creation time/Job Object identity, daemon boot id, and host boot id.
     - [x] Add write-ahead =planned → allocated → launching → live= start transitions and durable recovery-attempt/instruction records with idempotency keys; allocation, spawn, and acknowledgement failure leaves a reconcilable intent rather than a duplicate launch/message.
     - [x] Add compare-and-swap claim APIs and indexes for startup/periodic selection so local, fleet, and HA supervisors share one exclusivity contract, including completion-versus-recovery races.
-    - [x] Migrate existing sessions conservatively: terminal records remain terminal; non-terminal legacy rows are labelled =legacy_unmanaged= until identity/capability is proven and are never blindly respawned.
+    - [x] Migrate existing sessions conservatively: terminal records (=completed=, =failed=, =cancelled=, =finished=, =reclaimed=) remain terminal; every other legacy row, including the dormant =stopped= and =interrupted= (SS-6), is labelled =legacy_unmanaged= until identity/capability is proven and is never blindly respawned.
     - [x] Persist =SessionContinuationOperation=, authenticated initiator/approval, =TargetExecutionProfile= generation, content-addressed =AhrContinuationCheckpoint=, and source/target =ExecutorSessionAssignment= state with SQLite/PostgreSQL parity; atomically create every fork child/branch/resource intent before allocation and derive all effect ids from one root idempotency key.
 
 *** Verification
@@ -975,6 +975,31 @@
       file: crates/ah-local-db/tests/session_supervision_m1.rs
       description: Migration classifies legacy terminal and non-terminal sessions without launching a replacement for a record that lacks durable identity or recovery capability.
       status: passing 2026-11-12; just test-rust-package ah-local-db (779/779 passed, exit 0)
+
+    - test_name: test_session_supervision_lost_execution_legacy_classification_never_closes
+      file: crates/ah-local-db/tests/session_supervision_m1.rs
+      description: Agent Session Supervision SS-6 and §2.1 (NI-OD5); on real SQLite and PostgreSQL the legacy classifier labels a =stopped= or =interrupted= session =legacy_unmanaged= with no terminal evidence, unclaimable and never an automatic recovery candidate, while =completed=, =failed=, =cancelled=, =finished= and =reclaimed= stay =legacy_terminal=. RED before the fix: the classifier closed both dormant statuses.
+      status: passing 2026-11-13; just test-rust-package ah-local-db (796/796 passed, exit 0)
+
+    - test_name: test_session_supervision_lost_execution_never_closes_obligation
+      file: crates/ah-local-db/tests/session_supervision_m1.rs
+      description: Agent Session Supervision SS-2, SS-6 and §2.1 (NI-OD5); on real SQLite and PostgreSQL with a real activation store, each lost cause (signal crash, non-zero exit no stop explains, vanished recorder, launch that lost its terminal, reboot or logout SIGTERM, daemon restart and host reboot that left the row running) leaves the session =interrupted= and a deliberate stop (including a non-zero exit with a =stopping= stop record) leaves it =stopped=, and in every case the obligation row is unchanged, open, still pinned, unreleasable, and for a lost execution still listed and claimable.
+      status: passing 2026-11-13; just test-rust-package ah-local-db (796/796 passed, exit 0)
+
+    - test_name: test_session_supervision_lost_execution_racing_completion_proof
+      file: crates/ah-local-db/tests/session_supervision_m1.rs
+      description: Agent Session Supervision SS-2, SS-6 and §8; after a lost execution a late proof for the superseded epoch is refused, evidence missing any §8 fact cannot be formed, only the current-epoch proof closes the obligation and then releases the pins, and a concurrent claim and proof resolve to exactly one winner with the obligation closed exactly when the proof won.
+      status: passing 2026-11-13; just test-rust-package ah-local-db (796/796 passed, exit 0)
+
+    - test_name: test_ss6_a_stopped_or_interrupted_session_still_pins_its_starting_point
+      file: crates/ah-local-db/src/models.rs
+      description: Agent Session Supervision SS-6 and §2.1; the in-use predicates for a starting point and an image artifact count a =stopped= or =interrupted= session as holding them and still do not count =completed=, =failed=, =cancelled= or =reclaimed=. RED before the fix: both dormant statuses were missing from the lists.
+      status: passing 2026-11-13; just test-rust-package ah-local-db (796/796 passed, exit 0)
+
+    - test_name: test_ss6_a_stopped_or_interrupted_session_refuses_the_tombstone_claims
+      file: crates/ah-local-db/src/models.rs
+      description: Agent Session Supervision SS-6 and §2.1; the garbage-collection tombstone claim and the ZFS closure deletion claim refuse a starting point a =stopped= or =interrupted= session holds, leave it active, and take it once the session ends with an outcome. RED before the fix; the ZFS leg falsified separately by reverting only its status list.
+      status: passing 2026-11-13; just test-rust-package ah-local-db (796/796 passed, exit 0)
 
     - test_name: test_session_supervision_continuation_store_round_trip
       file: crates/ah-local-db/tests/session_supervision_m1.rs
@@ -3794,7 +3819,15 @@
          - A one-off provider key (explicit =--llm-api-key=, key supplied in the environment) is
            recorded by variable name only and recovery reports a missing credential; the
            retention policy for a one-off key is still open (see the credential bullet below).
-      4. NI-OD5: the ledger already treats =interrupted= as terminal-and-dormant (=session_obligations.rs:2982-2988=); check the rest of the ledger and add the test that a lost execution never closes an obligation.
+      4. NI-OD5 (done 2026-11-13): the whole ledger and supervision library were checked against SS-6. The ledger had one
+         status-to-closure mapping, the legacy classifier (=classify_legacy_sessions=), and it closed =stopped= and
+         =interrupted= rows as =legacy_terminal=; it now labels them =legacy_unmanaged=. The starting-point and
+         image-artifact in-use guards and both tombstone claims in =models.rs= omitted both statuses, so a resumable
+         session could lose its clone's origin; they now count them. Nothing else in =ah-local-db= or
+         =ah-session-supervision= maps a status, exit or observation to terminal proof or a release. Five tests prove it
+         (verification entries =test_session_supervision_lost_execution_*= and =test_ss6_*=). Two defects outside M1 are
+         recorded in =issues/= (the Git worktree a stopped or interrupted session loses at session end and at daemon
+         restart, where Git-Based-Snapshots.md and SS-6 disagree; =SessionStatus::resources_released=).
       5. Gates for the touched crates: =just lint-specs=, =prek=, =just test-rust-package= per crate, and the =ah-session-supervision= TLC suite where =AH_TLA2TOOLS_JAR= is provided.
     - Open M1 requirements, none verified on the current tree (the bullets below):
     - Every launch that runs inside the daemon goes through the library-owned
