@@ -665,9 +665,9 @@ session may be a fresh session given the seed, a native fork of a session alread
 holding it, a reconstructed session, one made through an agent's RPC, or one forked
 from a baseline the LLM proxy holds in memory. Which one is the
 `ManagerSessionHost`'s choice (`crates/ah-rest-server/src/manager_session.rs`), and
-the mechanisms are under evaluation, with their proofs of concept, in this spec's
-section on Manager session mechanisms (being added in parallel; ☐ the link follows
-when it lands). The order and the append-only rule below hold for every mechanism:
+the mechanisms are under evaluation, with their proofs of concept and live results,
+in [How a Manager Session Is Made: Candidates Under
+Evaluation](#how-a-manager-session-is-made-candidates-under-evaluation). The order and the append-only rule below hold for every mechanism:
 they define the prefix each must produce.
 
 ☐ Proposed, for the operator: **the order.**
