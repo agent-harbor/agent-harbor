@@ -19,7 +19,7 @@
 //!   commit rebased or cherry-picked within its repository moves its row to
 //!   the new id instead of adding a second one, and its lines are never
 //!   counted twice. Each row also keeps the private digest of its commit's
-//!   message (migration `20261112000200_telemetry_badge_message_digest`), by
+//!   message (migration `20261113000300_telemetry_badge_message_digest`), by
 //!   which the rollup counts a row without a patch id once with another row
 //!   of its repository ([`ah_domain_types::telemetry_badge::fold_message_duplicates`]).
 //! - [`BadgeUserRollupStore`] — `badge_user_rollups`, the materialized rollup

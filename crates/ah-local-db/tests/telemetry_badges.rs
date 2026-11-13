@@ -4,7 +4,7 @@
 //! Public telemetry badge storage (`specs/Public-Telemetry-Badges.md`;
 //! migrations `20261105000100_telemetry_badges`,
 //! `20261107000400_telemetry_badge_orgs` and
-//! `20261112000200_telemetry_badge_message_digest`): the settings store, the
+//! `20261113000300_telemetry_badge_message_digest`): the settings store, the
 //! per-user deduplication ledger, the materialized rollup, the organization
 //! opt-out, the organization each ledger row is counted under, each row's
 //! message digest (and the message rule read over the stored rows), and the
