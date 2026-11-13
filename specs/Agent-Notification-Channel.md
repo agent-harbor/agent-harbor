@@ -1182,6 +1182,23 @@ after a proxy restart, say — means no bootstrap. A database the proxy cannot
 read cannot prove a monitor, so the proxy assumes none: the bootstrap is at most
 once, and a session with no monitor is the failure this exists to prevent.
 
+**The session resolves.** The bound monitor reads the session's record in the
+bound database inside the session's organization, as every in-session reader
+does (§ "Tenancy" in `crates/ah-cli/src/agent/monitor.rs`), and refuses a
+session it does not find there. So `ah agent start` arms the bootstrap only
+for a session that resolves the same way when the launch is prepared: a
+database that does not exist, or one that holds no such session in that
+organization, declines it (logged), and the session gets the tiers that
+remain. A database the launcher cannot read as a file (an enclosing sandbox
+hides it) proves nothing, and leaves the bootstrap armed. Without this, a
+launch that registered no session row was bootstrapped with a monitor that
+failed at once with "no session … in this organization", which the agent
+reported and re-armed (issue
+`2026-10-22-on-macos-a-default-sandboxed-ah-claude-fails-with-eperm-and-the-event-monitor-cannot-read-its-session`,
+observed before a recorded foreground launch registered its row; a launch that
+registers none, such as a standalone `ah agent start`, is the case that
+remains).
+
 **The bound command.** The synthesized call runs
 `AH_SESSION_ID=<id> <ah> agent monitor --session=<id> --database=<path>`, every
 word shell-quoted. The session and database are resolved by `ah agent start`
