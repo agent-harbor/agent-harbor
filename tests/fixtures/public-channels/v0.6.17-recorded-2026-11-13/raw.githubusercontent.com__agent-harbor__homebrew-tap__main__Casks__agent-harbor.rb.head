@@ -1,0 +1,24 @@
+HTTP/1.1 200 Connection Established
+
+HTTP/2 404 
+strict-transport-security: max-age=31536000
+x-content-type-options: nosniff
+x-frame-options: deny
+x-xss-protection: 1; mode=block
+content-type: text/plain; charset=utf-8
+x-github-edge-region: fra
+accept-ranges: bytes
+date: Thu, 12 Nov 2026 22:09:24 GMT
+via: 1.1 varnish
+x-served-by: cache-sof1510026-SOF
+x-cache: HIT
+x-cache-hits: 1
+x-timer: S1794521365.666835,VS0,VE2
+vary: Authorization,Accept-Encoding
+access-control-allow-origin: *
+cross-origin-resource-policy: cross-origin
+x-fastly-request-id: c186479f1572372827b6a721329ac3168a172f41
+expires: Thu, 12 Nov 2026 22:14:24 GMT
+source-age: 37
+content-length: 14
+
