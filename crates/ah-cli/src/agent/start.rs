@@ -2194,10 +2194,11 @@ struct ProxyCredentialMaterial {
 /// agent at a non-default LLM endpoint. Scanned by [`llm_endpoint_egress_hosts`]
 /// so a provider override (e.g. an OpenRouter account, a self-hosted gateway)
 /// lands on the base egress allowlist accurately, not just the agent default.
-// The egress-firewall helpers below are only consumed from the
-// `#[cfg(target_os = "linux")]` sandbox arm (nftables in-netns filtering).
-// On other platforms nothing calls them.
-#[cfg(target_os = "linux")]
+// The egress helpers below are consumed from the Linux sandbox arm
+// (nftables in-netns filtering, EG3) and the macOS one (the Seatbelt loopback
+// carve-outs and the host-side model egress relay, MACSB-AREQ2). On other
+// platforms nothing calls them.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const LLM_BASE_URL_ENV_NAMES: [&str; 6] = [
     "ANTHROPIC_BASE_URL",
     "OPENAI_BASE_URL",
@@ -2245,31 +2246,45 @@ fn llm_endpoint_egress_hosts(
     agent_software: AgentSoftware,
 ) -> Vec<String> {
     let mut hosts: Vec<String> = Vec::new();
+    for url in llm_endpoint_urls(api_server, launch_env, agent_software) {
+        push_egress_host(&mut hosts, &url);
+    }
+    hosts
+}
 
+/// The base URL(s) of the launched agent's own LLM endpoint, by the source
+/// order [`llm_endpoint_egress_hosts`] documents (EG3): an explicit endpoint
+/// override alone; otherwise every base-URL variable the launch sets that
+/// names a host; otherwise the agent's default provider endpoint. Shared by
+/// the Linux egress firewall (which keeps only the hosts) and the macOS
+/// sandbox (which also needs the ports, MACSB-AREQ2).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn llm_endpoint_urls(
+    api_server: Option<&str>,
+    launch_env: &[(String, String)],
+    agent_software: AgentSoftware,
+) -> Vec<String> {
     // 1. Explicit override is authoritative — it is literally the endpoint the
     // agent is pointed at (the proxy URL in tests, a custom LLM URL in prod).
     if let Some(api) = api_server.map(str::trim).filter(|s| !s.is_empty()) {
-        push_egress_host(&mut hosts, api);
-        return hosts;
+        return vec![api.to_string()];
     }
 
     // 2. No explicit override: honour any base-URL env the launcher injected for
     // a non-default provider before falling back to the agent default.
-    for (key, value) in launch_env {
-        if LLM_BASE_URL_ENV_NAMES.contains(&key.as_str()) && !value.trim().is_empty() {
-            push_egress_host(&mut hosts, value.trim());
-        }
-    }
+    let mut urls: Vec<String> = launch_env
+        .iter()
+        .filter(|(key, _)| LLM_BASE_URL_ENV_NAMES.contains(&key.as_str()))
+        .map(|(_, value)| value.trim())
+        .filter(|value| crate::agent::extras_launch::egress_host_from_url(value).is_some())
+        .map(str::to_string)
+        .collect();
 
     // 3. Fall back to the agent's default provider endpoint.
-    if hosts.is_empty() {
-        push_egress_host(
-            &mut hosts,
-            ProxyProviderKind::default_for_agent(agent_software).base_url(),
-        );
+    if urls.is_empty() {
+        urls.push(ProxyProviderKind::default_for_agent(agent_software).base_url().to_string());
     }
-
-    hosts
+    urls
 }
 
 /// The host loopback ports the launched agent's own LLM endpoint needs.
@@ -2560,7 +2575,7 @@ fn carry_limit_ingest_into_sandbox(
 /// such as an empty-start `--agent claude`, which runs `claude-code-acp`), the
 /// concrete agent is named by the adapter command; mapping it back keeps the
 /// default endpoint correct. An unrecognised adapter keeps `agent_software`.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn egress_agent_software(
     agent_software: AgentSoftware,
     acp_agent_cmd: Option<&str>,
@@ -5165,10 +5180,13 @@ impl AgentStartArgs {
             self.custom_llm_api_capture_backend(agent_software),
             codex_auth,
             // The Linux sandbox arm runs this command (the wrapper) inside the
-            // namespace sandbox, as it does the remote relay above.
-            cfg!(target_os = "linux") && self.sandbox && self.sandbox_type == "local",
+            // namespace sandbox, as it does the remote relay above, and the
+            // macOS one inside the Seatbelt profile.
+            crate::agent_launchers::WrapperSandbox::for_local_launch(
+                self.sandbox && self.sandbox_type == "local",
+            ),
         );
-        let Some((proxy_program, proxy_args, notification_socket)) = wrapped else {
+        let Some((proxy_program, proxy_args, notification_endpoint)) = wrapped else {
             // Fail open: a trusted session still launches, without capture.
             // The agent's `AH_MONITORING_CAPABILITIES` keeps the uncaptured
             // profile `build_agent_config` gave it, and the recorder reports
@@ -5275,7 +5293,7 @@ impl AgentStartArgs {
 
         tracing::info!(
             agent = %agent.name(),
-            notification_socket,
+            notification_endpoint,
             "Executing agent through transparent request-capture wrapper"
         );
 
@@ -9367,7 +9385,7 @@ impl AgentStartArgs {
 
             #[cfg(target_os = "macos")]
             {
-                use ah_macos_launcher::{MmapExecPolicy, launch_in_sandbox};
+                use ah_macos_launcher::MmapExecPolicy;
 
                 // Remote mode: the relay runs in here with the agent, and a
                 // Seatbelt profile without the network has no room for it
@@ -9382,6 +9400,17 @@ impl AgentStartArgs {
                     }
                 }
 
+                // MACSB-AREQ1 (specs/Sandboxing/Local-Sandboxing-on-macOS.md):
+                // the launch's own temporary directory, private to this user
+                // and to this launch, in the user's temporary root whatever
+                // this process's `TMPDIR` is. It is removed when the launch
+                // ends (below, or by its `Drop` if the launch fails before
+                // the agent starts).
+                let private_tmp = ah_core::launch_temp_dir::PrivateLaunchTempDir::create()
+                    .context(
+                        "Failed to create the sandboxed launch's private temporary directory",
+                    )?;
+
                 // Prepare command to get env vars and args
                 let (cmd, capture_wrapped) = self
                     .prepare_agent_command_with_optional_request_capture(
@@ -9391,6 +9420,11 @@ impl AgentStartArgs {
                     )
                     .await?;
 
+                // Resolved before the agent's environment (its managed HOME,
+                // its PATH) replaces this process's, as the executor resolved
+                // the agent.
+                let agent_exec_dirs = crate::sandbox::agent_exec_dirs(agent_software);
+
                 // Apply environment variables to current process so they propagate
                 for (key, val) in cmd.as_std().get_envs() {
                     if let Some(val_str) = val {
@@ -9398,6 +9432,11 @@ impl AgentStartArgs {
                     } else {
                         std::env::remove_var(key);
                     }
+                }
+                // After the command's own environment, so nothing the agent
+                // or a wrapper was given names another temporary directory.
+                for (key, value) in private_tmp.env_vars() {
+                    std::env::set_var(key, value);
                 }
 
                 // Extract program and args
@@ -9411,15 +9450,165 @@ impl AgentStartArgs {
                 // Construct full command vector (program + args)
                 let mut full_cmd = vec![program];
                 full_cmd.extend(args);
-                let unix_socket_allow: Vec<std::path::PathBuf> = Vec::new();
+                // LRC-AREQ6: a capture wrapper in here binds no socket and
+                // only connects to the recorder's notification sink, so the
+                // profile allows connecting to exactly that socket.
+                let mut unix_socket_allow: Vec<std::path::PathBuf> = if capture_wrapped {
+                    std::env::var_os(ah_core::expected_events_client::NOTIFICATION_SINK_ENV)
+                        .filter(|sink| !sink.is_empty())
+                        .map(std::path::PathBuf::from)
+                        .into_iter()
+                        .flat_map(|sink| {
+                            let canonical = sink.canonicalize().ok().filter(|c| *c != sink);
+                            std::iter::once(sink).chain(canonical)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+
+                // M6 (specs/Agent-Notification-Channel.md § "A launched
+                // sub-session and its supervisor", ANC-AREQ1): the
+                // append-only endpoint a sandboxed sub-session reaches its
+                // supervisor through, bound by this process, which stays
+                // outside the profile for as long as the agent runs. As on
+                // Linux, the supervisor's ledger is never named to the agent:
+                // the coordinates that locate it are removed from the
+                // environment the agent inherits (the Linux arm's closed
+                // allowlist drops them), and the agent is given the endpoint
+                // instead, with a connect allowance for exactly its socket.
+                // Bound before the ledger coordinates are removed, because
+                // the supervisor's database is read from them.
+                let supervisor_notify_endpoint = self.bind_supervisor_notify_endpoint(&config);
+                for name in [
+                    crate::session_progress::ENV_SUPERVISOR_DAEMON_DB_PATH,
+                    "AH_HOME",
+                    "AH_DAEMON_DB_PATH",
+                    crate::supervisor_notify::ENV_SUPERVISOR_NOTIFY_SOCKET,
+                ] {
+                    std::env::remove_var(name);
+                }
+                // The launcher hands its own log file to the processes it
+                // starts (`AH_LOG_FILE`), and the capture wrapper passes it
+                // on to the agent. Under the profile that file is not
+                // writable (it may even sit in `AH_HOME` beside the
+                // supervisor's ledger, as a review's `daemon.log` does), and
+                // an `ah` that cannot open its log refuses to run, so `ah
+                // agent issue` inside failed with "opening log lock". The
+                // workload's own Agent Harbor processes log to their standard
+                // location instead, `$HOME/Library/Logs` of the workload's
+                // `HOME`, which the profile grants (`configure_macos_launcher`
+                // and the agent's home below).
+                std::env::remove_var(ah_logging::AH_LOG_FILE_ENV);
+                if let Some(endpoint) = supervisor_notify_endpoint.as_ref() {
+                    let socket = endpoint.socket_path().to_path_buf();
+                    tracing::info!(
+                        socket = %socket.display(),
+                        "macOS sandbox: naming the supervisor notification endpoint to the agent"
+                    );
+                    std::env::set_var(
+                        crate::supervisor_notify::ENV_SUPERVISOR_NOTIFY_SOCKET,
+                        &socket,
+                    );
+                    if let Some(canonical) = socket.canonicalize().ok().filter(|c| *c != socket) {
+                        unix_socket_allow.push(canonical);
+                    }
+                    unix_socket_allow.push(socket);
+                }
+
+                // MACSB-AREQ2 (specs/Sandboxing/Local-Sandboxing-on-macOS.md):
+                // the network-denied profile still lets the workload connect
+                // to the capture wrapper's listener (bound here, below) and
+                // to its model endpoints, and to nothing else. Seatbelt names a remote
+                // host only as `*`, so a loopback endpoint is admitted by its
+                // port and a remote one through the host-side relay, whose
+                // loopback port is admitted instead. A captured agent talks
+                // only to the wrapper's listener; the endpoints are where the
+                // wrapper connects (its routes). An uncaptured agent's are
+                // its own (EG3's source order).
+                let model_endpoint_urls: Vec<String> = if capture_wrapped {
+                    crate::agent_launchers::route_upstreams_in_args(&full_cmd)
+                } else {
+                    let launch_env: Vec<(String, String)> = std::env::vars().collect();
+                    llm_endpoint_urls(
+                        config.api_server.as_deref(),
+                        &launch_env,
+                        egress_agent_software(agent_software, self.acp_agent_cmd.as_deref()),
+                    )
+                };
+                let model_endpoints =
+                    super::model_egress::classify_model_endpoints(&model_endpoint_urls);
+                let mut loopback_tcp_ports = model_endpoints.loopback_ports.clone();
+                // The capture wrapper's MITM listener, bound here, outside
+                // the profile (which admits no bind: Seatbelt cannot confine
+                // one to loopback), and handed to the wrapper on the
+                // descriptor its arguments name. This process holds the
+                // socket from the bind until the agent ends, so the port the
+                // profile names is never free for another process to take.
+                let wrapper_listener = match capture_wrapped
+                    .then(|| crate::agent_launchers::mitm_listen_fd_in_args(&full_cmd))
+                    .flatten()
+                {
+                    Some(fd) => {
+                        let listener =
+                            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                                .context(
+                                    "Failed to bind the capture wrapper's loopback listener",
+                                )?;
+                        loopback_tcp_ports.push(listener.local_addr()?.port());
+                        Some((listener, fd))
+                    }
+                    None => {
+                        if capture_wrapped {
+                            tracing::warn!(
+                                "macOS sandbox: the capture wrapper was given no listener, so \
+                                 the agent will not be able to reach it"
+                            );
+                        }
+                        None
+                    }
+                };
+                let model_egress_relay =
+                    if extras_effective_allow_network || model_endpoints.remote.is_empty() {
+                        None
+                    } else {
+                        let relay = super::model_egress::ModelEgressRelay::start(
+                            model_endpoints.remote.clone(),
+                        )
+                        .context("Failed to start the sandbox's model egress relay")?;
+                        loopback_tcp_ports.push(relay.port());
+                        let existing_no_proxy =
+                            std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")).ok();
+                        for (key, value) in relay.proxy_env(existing_no_proxy.as_deref()) {
+                            std::env::set_var(key, value);
+                        }
+                        // A captured agent talks only to the wrapper: the
+                        // relay is the wrapper's way to its upstreams, and an
+                        // agent that honours the proxy variables would
+                        // otherwise tunnel to its provider past the capture.
+                        if capture_wrapped {
+                            crate::agent_launchers::clear_relay_proxy_env_for_wrapped_agent(
+                                &mut full_cmd,
+                            );
+                        }
+                        Some(relay)
+                    };
+                tracing::info!(
+                    target: "ah::sandbox::network",
+                    endpoints = ?model_endpoint_urls,
+                    loopback_ports = ?loopback_tcp_ports,
+                    relay = ?model_egress_relay.as_ref().map(|relay| relay.proxy_url()),
+                    allow_network = extras_effective_allow_network,
+                    "macOS sandbox: model egress (MACSB-AREQ2)"
+                );
 
                 tracing::debug!(
                     "macOS sandbox: configuring launcher with working_dir = {:?}",
                     config.working_dir
                 );
-                // Extra exec allowlist for development environments (e.g., target/debug/deps).
-                // In production, this should be empty.
-                let extra_exec_allowlist: Vec<std::path::PathBuf> = Vec::new();
+                // The agent behind Agent Harbor's wrappers, and `ah`'s own
+                // directory (`crate::sandbox::agent_exec_dirs`).
+                let extra_exec_allowlist: Vec<std::path::PathBuf> = agent_exec_dirs;
 
                 // SDS7: a directory data source granted read-write is a write
                 // carve-out like `--mount-rw`.
@@ -9447,6 +9636,11 @@ impl AgentStartArgs {
                 for path in &self.directory_exposure.hidden {
                     launcher_config =
                         launcher_config.deny_read(path.to_string_lossy().into_owned());
+                }
+                // MACSB-AREQ2: the loopback carve-outs (ignored when the
+                // network is allowed).
+                for port in loopback_tcp_ports {
+                    launcher_config = launcher_config.allow_loopback_tcp_port(port);
                 }
 
                 // The agent runs against an AH-managed private HOME
@@ -9483,11 +9677,44 @@ impl AgentStartArgs {
                     }
                 }
 
-                // Launch in sandbox
-                launch_in_sandbox(launcher_config).context("Failed to launch agent in sandbox")?;
+                // MACSB-AREQ1: the private temporary directory is the
+                // workload's to write (and to run what it puts there, as
+                // Codex does with its `apply_patch` helper), granted by its
+                // own path rather than by granting this process's `TMPDIR`.
+                let private_tmp_str = private_tmp.path().to_string_lossy().into_owned();
+                launcher_config = launcher_config
+                    .allow_write(private_tmp_str.clone())
+                    .allow_exec(private_tmp_str);
 
-                // This should never return on success
-                unreachable!("launch_in_sandbox should replace the current process")
+                // Run the agent as this process's child rather than in its
+                // place, so the private temporary directory can be removed
+                // once the launch ends (MACSB-AREQ1: "the directory goes away
+                // with the launch"). Exit with the agent's status, as if it
+                // had replaced this process.
+                let inherited_fds: Vec<(std::os::fd::BorrowedFd<'_>, i32)> = wrapper_listener
+                    .as_ref()
+                    .map(|(listener, fd)| (std::os::fd::AsFd::as_fd(listener), *fd))
+                    .into_iter()
+                    .collect();
+                let status = crate::sandbox::run_seatbelt_stand_in(launcher_config, &inherited_fds)
+                    .await
+                    .context("Failed to launch agent in sandbox");
+                drop(inherited_fds);
+                drop(wrapper_listener);
+                // Both live exactly as long as the agent: nothing reaches
+                // the model or the supervisor through this launch after it.
+                drop(model_egress_relay);
+                drop(supervisor_notify_endpoint);
+                let tmp_path = private_tmp.path().to_path_buf();
+                if let Err(error) = private_tmp.remove() {
+                    tracing::warn!(
+                        path = %tmp_path.display(),
+                        %error,
+                        "Failed to remove the sandboxed launch's private temporary directory"
+                    );
+                }
+                let code = crate::sandbox::stand_in_exit_code(status?);
+                std::process::exit(code);
             }
 
             #[cfg(target_os = "linux")]
@@ -15387,8 +15614,9 @@ impl AgentStartArgs {
     /// could not be bound and a supervised launch with no session id of its
     /// own, because in both a confirmation will go unreported and the operator
     /// has to be able to see why. A failure here never fails the launch: the
-    /// agent's work is not the notification.
-    #[cfg(target_os = "linux")]
+    /// agent's work is not the notification. Bound by the Linux and the macOS
+    /// sandbox arms.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn bind_supervisor_notify_endpoint(
         &self,
         config: &AgentLaunchConfig,
