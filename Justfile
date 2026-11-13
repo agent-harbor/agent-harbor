@@ -4693,6 +4693,11 @@ test-release-shell-tools:
 test-collect-windows-artifacts:
     @"{{root-dir}}/tests/collect-windows-artifacts-test"
 
+# Validate that Nix bundler packages never reach the APT/YUM input and that a
+# repository is only built from the release's own package files.
+test-release-linux-repo-packages:
+    @"{{root-dir}}/tests/release-linux-repo-packages-test"
+
 # Validate Windows CLI staging, including a relocated Cargo target directory.
 test-stage-windows-cli:
     @python3 "{{root-dir}}/tests/stage_windows_cli_test.py"
