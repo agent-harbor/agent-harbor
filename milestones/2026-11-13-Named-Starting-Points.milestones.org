@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: WA3 (in the workspace campaign file) is the first prerequisite and is driven by this campaign on home-pc; NSP1 follows it. NSP9 starts at once on xps-nixos. The Reprobuild-side milestones RBC1 to RBC6 (reprobuild-specs, =Cache-Sharing-And-Bundles.milestones.org=) run on xps-nixos (RBC6 on m4) and unblock NSP7 and NSP8.
+  :next_steps: WA3 (in the workspace campaign file) is the first prerequisite and is driven by this campaign on nixos-ci-bare-003; NSP1 follows it. NSP9 starts at once on nixos-ci-bare-001. The Reprobuild-side milestones RBC1 to RBC6 (reprobuild-specs, =Cache-Sharing-And-Bundles.milestones.org=) run on nixos-ci-bare-001 (RBC6 on m3) and unblock NSP7 and NSP8.
   :last_updated: 2026-11-13
   :current_milestone: NSP1
   :executive_summary: Named starting points built from a workspace or a subset of one, prepared and kept current by Agent Harbor from a definition and a declared cache algebra (composable per-repository caches, or whole-workspace only); sessions contract a starting point, caches included, for focus or to admit agents that could not otherwise work in it; image-less targets receive bundles. Local work (real local filesystems, local VMs, containers and cloud-API mocks) comes before real AWS launches.
@@ -29,11 +29,13 @@
 
 | Host | OS | Workspace / Window | Milestone Queue (in order) |
 | --- | --- | --- | --- |
-| =home-pc= | NixOS (ZFS) | =~/ah/nsp-workspaces= (=nsp-workspaces@main-manager=) | =WA3= (workspace campaign file), =NSP1=, =NSP2=, =NSP3=, =NSP4=, =NSP5=, =NSP6= |
-| =xps-nixos= | NixOS | =~/ah/nsp-aws= (=nsp-aws@main-manager=) | =NSP9=, =NSP7= (after =NSP4= and =RBC3=), =NSP10= |
-| =xps-nixos= | NixOS | =~/m/nsp-reprobuild= (=nsp-reprobuild@main-manager=), a second window | =RBC1= to =RBC5= (reprobuild-specs file) |
-| =m4= | macOS (Apple Silicon) | =~/ah/nsp-adapter= (=nsp-adapter@main-manager=) and =~/m/nsp-reprobuild-mac= (=nsp-reprobuild-mac@main-manager=) | =RBC6= (after =RBC2=), then =WA2b= and =NSP8= |
-| manager | any | the manager session | review gates, =NSP11= (external step) |
+| =nixos-ci-bare-003= | NixOS (ZFS) | =~/ah/fixes/nsp-workspaces= (=nsp-workspaces@nsp-mgr=) | =WA3= (workspace campaign file), =NSP1=, =NSP2=, =NSP3=, =NSP4=, =NSP5=, =NSP6= |
+| =nixos-ci-bare-001= | NixOS | =~/ah/fixes/nsp-aws= (=nsp-aws@nsp-mgr=) | =NSP9=, =NSP7= (after =NSP4= and =RBC3=), =NSP10= |
+| =nixos-ci-bare-001= | NixOS | =~/m/fixes/nsp-reprobuild= (=nsp-reprobuild@nsp-mgr=), a second window | =RBC1= to =RBC5= (reprobuild-specs file) |
+| =m3= | macOS (Apple Silicon) | =~/ah/nsp-adapter= (=nsp-adapter@nsp-mgr=) and =~/m/nsp-reprobuild-mac= (=nsp-reprobuild-mac@nsp-mgr=) | =RBC6= (after =RBC2=), then =WA2b= and =NSP8= |
+| manager (=nsp-mgr=) | any | the manager session | review gates, =NSP11= (external step) |
+
+Hosts were chosen on 2026-11-13 from =fleet-campaign load=: =home-pc=, =m4= and most others had no CPU headroom and =xps-nixos= was unreachable; =nixos-ci-bare-003= has ZFS and 1.3 TB free. If a host has no room when its turn comes, the manager reassigns the queue and records it here.
 
 * Milestones
 
