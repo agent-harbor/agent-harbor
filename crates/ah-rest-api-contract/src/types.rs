@@ -7065,6 +7065,62 @@ pub struct SessionGitCommitPatchIdEvent {
     pub timestamp: u64,
 }
 
+/// Badge attribution: the private digest of the message of a commit that a
+/// [`SessionGitCommitAttributedEvent`] attributed, carried by
+/// [`SessionEvent::SessionGitCommitMessageDigest`].
+///
+/// Emitted right after the commit event it refines (and after its
+/// [`SessionGitCommitPatchIdEvent`], when the commit has one), for every
+/// commit whose message is not empty. The per-user ledger uses it to count
+/// once a commit it cannot match by patch id — one recorded before patch ids
+/// existed, a merge, an empty commit — when another form of the same commit
+/// carrying the same message was recorded close in time
+/// (`specs/Public-Telemetry-Badges.md` § "Commit & PR Deduplication
+/// Ledger"). The message itself never leaves the executor; the digest is
+/// private like the fingerprints, because a short or common message can be
+/// confirmed by hashing a guess. A reader that does not know this event
+/// still counts the commit, without that deduplication.
+//
+// A variant of its own for the reason `SessionGitCommitPatchIdEvent` is one:
+// the commit event keeps the layout the previous fleet pin decodes
+// (specs/Live-Upgrades.md LU-AREQ7).
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionGitCommitMessageDigestEvent {
+    /// The session of the commit event this refines. UTF-8 encoded.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub session_id: Vec<u8>,
+    /// The commit event's `repo_fingerprint`.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub repo_fingerprint: Vec<u8>,
+    /// The commit event's `commit_sha`.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub commit_sha: Vec<u8>,
+    /// 64 lowercase hex chars:
+    /// `SHA256("ah-badge-msg-v1:" || canonical message)`, where the canonical
+    /// message is the commit's subject and body with line endings, trailing
+    /// whitespace and surrounding blank lines normalized
+    /// (`ah_badge_attribution::identity::canonical_commit_message`).
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub message_digest_sha256: Vec<u8>,
+    /// The commit event's `timestamp`.
+    pub timestamp: u64,
+}
+
 /// Badge attribution: a pull/merge request a session created, updated or
 /// merged through the forge CLI (`gh pr …`, `glab mr …`).
 #[derive(
@@ -7392,6 +7448,12 @@ pub enum SessionEvent {
     /// ([`UsageTimingFold`]). Appended last so every earlier SSZ union index
     /// is unchanged.
     LlmUsageTiming(SessionLlmUsageTimingEvent),
+    /// Badge attribution: the private message digest of the commit the
+    /// preceding `SessionGitCommitAttributed` named
+    /// (`specs/Public-Telemetry-Badges.md`). Appended last so every earlier
+    /// SSZ union index is unchanged; a reader that does not know it drops it
+    /// and keeps the commit.
+    SessionGitCommitMessageDigest(SessionGitCommitMessageDigestEvent),
 }
 
 /// See [`SessionEvent::LlmUsageTiming`].
@@ -7606,6 +7668,7 @@ impl SessionEvent {
             SessionEvent::LlmUsage(event) => event.timestamp,
             SessionEvent::AgentSessionReport(event) => event.timestamp / 1000,
             SessionEvent::LlmUsageTiming(event) => event.timestamp,
+            SessionEvent::SessionGitCommitMessageDigest(event) => event.timestamp,
         }
     }
 

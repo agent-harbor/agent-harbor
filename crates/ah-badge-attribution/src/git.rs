@@ -10,11 +10,14 @@
 //! user's configuration can redirect what is read. Commands only *read*: no
 //! object or ref is written.
 //!
-//! Only metadata leaves this module: object ids, timestamps and line counts.
-//! Commit messages, author names, branch names and file contents are never
-//! read into a returned value.
+//! Only metadata leaves this module: object ids, timestamps, line counts and
+//! digests. A commit's message is read only to be reduced to its private
+//! digest ([`commit_message_digest`]) and dropped; author names, branch names
+//! and file contents are never read into a returned value.
 
-use crate::identity::{RepoIdentity, canonicalize_remote, is_object_id, patch_id_digest};
+use crate::identity::{
+    RepoIdentity, canonicalize_remote, commit_message_digest, is_object_id, patch_id_digest,
+};
 use crate::paths::{
     INVENTORY_DOC_PATHSPECS, VENDORED_EXCLUDE_PATHSPECS, inventory_doc_exclusions,
     is_commit_doc_path,
@@ -324,6 +327,9 @@ pub struct CommitStats {
     /// The blinded patch id of the commit's change ([`patch_id`]); `None`
     /// for a merge or a commit that changes nothing.
     pub patch_id_sha256: Option<String>,
+    /// The private digest of the commit's message
+    /// ([`commit_message_digest`]); `None` for an empty message.
+    pub message_digest_sha256: Option<String>,
 }
 
 /// Read one commit's metadata and `git diff-tree --numstat` line counts.
@@ -348,14 +354,16 @@ pub fn commit_stats(repo: &Path, sha: &str) -> Result<CommitStats, GitError> {
             "show",
             "-s",
             "--no-show-signature",
-            "--format=%H%x00%P%x00%aI%x00%ct",
+            // The raw message (`%B`, subject and body) last, so the split
+            // below leaves whatever it holds in one field.
+            "--format=%H%x00%P%x00%aI%x00%ct%x00%B",
             sha,
             "--",
         ],
         None,
     )?;
-    let fields: Vec<&str> = header.trim_end_matches('\n').split('\0').collect();
-    let [id, parents, authored_at, committed_at] = fields.as_slice() else {
+    let fields: Vec<&str> = header.splitn(5, '\0').collect();
+    let [id, parents, authored_at, committed_at, message] = fields.as_slice() else {
         return Err(GitError::Parse {
             command: "show".into(),
             detail: format!("{} header fields", fields.len()),
@@ -375,6 +383,7 @@ pub fn commit_stats(repo: &Path, sha: &str) -> Result<CommitStats, GitError> {
         lines_removed: 0,
         doc_lines_delta: 0,
         patch_id_sha256: None,
+        message_digest_sha256: commit_message_digest(message),
     };
     // A merge has no patch of its own (see above): no patch id, so the
     // ledger never matches two merges by an empty change.

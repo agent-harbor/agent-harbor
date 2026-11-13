@@ -18,7 +18,10 @@
 //!   ledger counts it once: by commit id, and by blinded patch id, so a
 //!   commit rebased or cherry-picked within its repository moves its row to
 //!   the new id instead of adding a second one, and its lines are never
-//!   counted twice.
+//!   counted twice. Each row also keeps the private digest of its commit's
+//!   message (migration `20261112000200_telemetry_badge_message_digest`), by
+//!   which the rollup counts a row without a patch id once with another row
+//!   of its repository ([`ah_domain_types::telemetry_badge::fold_message_duplicates`]).
 //! - [`BadgeUserRollupStore`] — `badge_user_rollups`, the materialized rollup
 //!   one 5-minute bucket serves.
 //! - [`BadgeOrgSettingsStore`] — `org_telemetry_badge_settings`, whether an
@@ -409,8 +412,8 @@ pub enum PullRequestLedgerOutcome {
 }
 
 const COMMIT_COLUMNS: &str = "org_id, repo_fingerprint, project_fingerprint, commit_sha, \
-     patch_id_sha256, first_session_id, first_observed_at, last_observed_at, lines_added, \
-     lines_removed, doc_lines_delta";
+     patch_id_sha256, message_digest_sha256, first_session_id, first_observed_at, \
+     last_observed_at, lines_added, lines_removed, doc_lines_delta";
 
 const PULL_REQUEST_COLUMNS: &str = "org_id, repo_fingerprint, forge_kind, pr_number, \
      first_session_id, latest_head_sha, status, forge_verified, opened_at, merged_at";
@@ -470,6 +473,11 @@ impl<'a> BadgeLedgerStore<'a> {
     /// already held by another row of the repository is the same change
     /// counted twice (a commit recorded before patch ids existed, and its
     /// rebase); the two rows merge into one ([`Self::merge_into_patch_holder`]).
+    ///
+    /// A row without a message digest gains the observation's, whichever
+    /// step matched it; a row's digest, once known, is never replaced. The
+    /// digest decides nothing here: the rollup matches rows without a patch
+    /// id by it ([`ah_domain_types::telemetry_badge::fold_message_duplicates`]).
     pub async fn record_commit(
         &self,
         observer: &BadgeObserver<'_>,
@@ -501,6 +509,7 @@ impl<'a> BadgeLedgerStore<'a> {
                               AND holder.patch_id_sha256 = ?
                         ) THEN ?
                         ELSE patch_id_sha256 END,
+                    message_digest_sha256 = COALESCE(message_digest_sha256, ?),
                     org_id = CASE WHEN {not_feeding} THEN ? ELSE org_id END
                 WHERE user_id = ? AND repo_fingerprint = ? AND commit_sha = ?
                 "#
@@ -508,6 +517,7 @@ impl<'a> BadgeLedgerStore<'a> {
             )
             .await?;
             let patch_id = commit.patch_id_sha256.as_deref();
+            let message_digest = commit.message_digest_sha256.as_deref();
             let mut query = sqlx::query(&sql)
                 .bind(observed_at)
                 .bind(observed_at)
@@ -517,7 +527,8 @@ impl<'a> BadgeLedgerStore<'a> {
                 .bind(user_id)
                 .bind(&commit.repo_fingerprint)
                 .bind(patch_id)
-                .bind(patch_id);
+                .bind(patch_id)
+                .bind(message_digest);
             for excluded in observer.exclusions.org_ids() {
                 query = query.bind(excluded);
             }
@@ -562,6 +573,7 @@ impl<'a> BadgeLedgerStore<'a> {
                                                  ELSE first_observed_at END,
                         last_observed_at = CASE WHEN last_observed_at < ? THEN ?
                                                 ELSE last_observed_at END,
+                        message_digest_sha256 = COALESCE(message_digest_sha256, ?),
                         org_id = CASE WHEN {not_feeding} THEN ? ELSE org_id END
                     WHERE user_id = ? AND repo_fingerprint = ? AND patch_id_sha256 = ?
                     "#
@@ -574,7 +586,8 @@ impl<'a> BadgeLedgerStore<'a> {
                     .bind(observed_at)
                     .bind(observed_at)
                     .bind(observed_at)
-                    .bind(observed_at);
+                    .bind(observed_at)
+                    .bind(message_digest);
                 for excluded in observer.exclusions.org_ids() {
                     query = query.bind(excluded);
                 }
@@ -605,8 +618,9 @@ impl<'a> BadgeLedgerStore<'a> {
                 INSERT INTO badge_attributed_commits (
                     user_id, repo_fingerprint, commit_sha, patch_id_sha256,
                     project_fingerprint, first_session_id, first_observed_at,
-                    last_observed_at, lines_added, lines_removed, doc_lines_delta, org_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    last_observed_at, lines_added, lines_removed, doc_lines_delta, org_id,
+                    message_digest_sha256
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT DO NOTHING
                 "#,
             )
@@ -624,6 +638,7 @@ impl<'a> BadgeLedgerStore<'a> {
                 .bind(to_i64(commit.lines_removed, "lines removed")?)
                 .bind(commit.doc_lines_delta)
                 .bind(observer.org_id)
+                .bind(message_digest)
                 .execute(self.pool)
                 .await?;
             if inserted.rows_affected() > 0 {
@@ -665,7 +680,8 @@ impl<'a> BadgeLedgerStore<'a> {
                   WHERE holder.user_id = ? AND holder.repo_fingerprint = ?
                     AND holder.patch_id_sha256 = ?)
             RETURNING first_session_id, first_observed_at, last_observed_at,
-                      lines_added, lines_removed, doc_lines_delta, org_id
+                      lines_added, lines_removed, doc_lines_delta, org_id,
+                      message_digest_sha256
             "#,
         );
         let removed = sqlx::query(&sql)
@@ -687,6 +703,7 @@ impl<'a> BadgeLedgerStore<'a> {
         let lines_removed: i64 = removed.try_get("lines_removed")?;
         let doc_lines_delta: i64 = removed.try_get("doc_lines_delta")?;
         let removed_org: Option<String> = removed.try_get("org_id")?;
+        let removed_digest: Option<String> = removed.try_get("message_digest_sha256")?;
         // Every right-hand side reads the holder's old values.
         let not_feeding = not_feeding_predicate("org_id", observer.exclusions);
         let sql = portable_conn(
@@ -708,7 +725,8 @@ impl<'a> BadgeLedgerStore<'a> {
                 first_observed_at = CASE WHEN first_observed_at > ? THEN ?
                                          ELSE first_observed_at END,
                 last_observed_at = CASE WHEN last_observed_at < ? THEN ?
-                                        ELSE last_observed_at END
+                                        ELSE last_observed_at END,
+                message_digest_sha256 = COALESCE(message_digest_sha256, ?)
             WHERE user_id = ? AND repo_fingerprint = ? AND patch_id_sha256 = ?
             "#
             ),
@@ -736,6 +754,7 @@ impl<'a> BadgeLedgerStore<'a> {
             .bind(first)
             .bind(last)
             .bind(last)
+            .bind(removed_digest.as_deref())
             .bind(observer.user_id)
             .bind(&commit.repo_fingerprint)
             .bind(patch_id)
@@ -915,6 +934,7 @@ impl<'a> BadgeLedgerStore<'a> {
                     project_fingerprint: row.try_get("project_fingerprint")?,
                     commit_sha: row.try_get("commit_sha")?,
                     patch_id_sha256: row.try_get("patch_id_sha256")?,
+                    message_digest_sha256: row.try_get("message_digest_sha256")?,
                     first_session_id: row.try_get("first_session_id")?,
                     first_observed_at: to_u64(row.try_get("first_observed_at")?, "time")?,
                     last_observed_at: to_u64(row.try_get("last_observed_at")?, "time")?,

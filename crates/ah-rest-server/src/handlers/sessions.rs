@@ -1436,6 +1436,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionRepoInventorySample(_) => "session_repo_inventory_sample",
         SessionEvent::SessionDeepResearchCompleted(_) => "session_deep_research_completed",
         SessionEvent::SessionGitCommitPatchId(_) => "session_git_commit_patch_id",
+        SessionEvent::SessionGitCommitMessageDigest(_) => "session_git_commit_message_digest",
         SessionEvent::AgentCacheReport(_) => "agent_cache_report",
         SessionEvent::LlmUsage(_) => "llm_usage",
         SessionEvent::AgentSessionReport(_) => "agent_session_report",
@@ -1631,6 +1632,10 @@ fn event_label(event: &SessionEvent) -> String {
         ),
         SessionEvent::SessionGitCommitPatchId(event) => format!(
             "Commit patch id: {}",
+            String::from_utf8_lossy(&event.commit_sha)
+        ),
+        SessionEvent::SessionGitCommitMessageDigest(event) => format!(
+            "Commit message digest: {}",
             String::from_utf8_lossy(&event.commit_sha)
         ),
         SessionEvent::AgentCacheReport(event) => match (event.warm, event.expires_at) {

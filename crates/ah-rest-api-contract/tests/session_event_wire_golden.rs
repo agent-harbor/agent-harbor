@@ -662,6 +662,16 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
                 timestamp: 1003,
             }),
         ),
+        (
+            "SessionGitCommitMessageDigest",
+            SessionEvent::SessionGitCommitMessageDigest(SessionGitCommitMessageDigestEvent {
+                session_id: b"session_id".to_vec(),
+                repo_fingerprint: b"repo_fingerprint".to_vec(),
+                commit_sha: b"commit_sha".to_vec(),
+                message_digest_sha256: b"message_digest_sha256".to_vec(),
+                timestamp: 1005,
+            }),
+        ),
     ]
 }
 

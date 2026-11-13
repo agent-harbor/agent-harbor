@@ -270,6 +270,10 @@ pub fn session_event_to_notification(
             "[commit patch id] {}",
             bytes_to_string(&evt.commit_sha)
         )),
+        ApiSessionEvent::SessionGitCommitMessageDigest(evt) => agent_chunk(&format!(
+            "[commit message digest] {}",
+            bytes_to_string(&evt.commit_sha)
+        )),
         ApiSessionEvent::AgentCacheReport(evt) => agent_chunk(&format!(
             "[agent cache report] warm={} expires_at={:?}",
             evt.warm, evt.expires_at
@@ -1441,6 +1445,13 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "repo_fingerprint": bytes_to_string(&evt.repo_fingerprint),
             "commit_sha": bytes_to_string(&evt.commit_sha),
             "patch_id_sha256": bytes_to_string(&evt.patch_id_sha256),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::SessionGitCommitMessageDigest(evt) => json!({
+            "type": "session_git_commit_message_digest",
+            "repo_fingerprint": bytes_to_string(&evt.repo_fingerprint),
+            "commit_sha": bytes_to_string(&evt.commit_sha),
+            "message_digest_sha256": bytes_to_string(&evt.message_digest_sha256),
             "timestamp": evt.timestamp,
         }),
         ApiSessionEvent::AgentCacheReport(evt) => json!({
