@@ -2250,6 +2250,14 @@ pub struct AppState {
     /// it exclusively to the validated `ah_worker` credential.
     pub background_db: Arc<Database>,
 
+    /// The public telemetry badge service's own pool on the real-hosted plane
+    /// (`specs/Hosted-Tenant-Isolation.md`, class B): request-login
+    /// connections that assume the badge service role as they open
+    /// (`ah_local_db::connect_badge_service_pool`), the only principal that
+    /// reaches the badge relations. `None` elsewhere, where the badge stores
+    /// run on [`Self::db`]. Read it through [`Self::badge_store_pool`].
+    pub badge_service_pool: Option<sqlx::AnyPool>,
+
     /// Server configuration
     pub config: ServerConfig,
 
@@ -3344,6 +3352,15 @@ pub struct AppState {
     /// `GET /api/v1/sessions/{id}/participants` (`specs/Session-Sharing.md`
     /// § Roster, presence, and authority).
     pub session_presence: Arc<crate::session_presence::SessionPresence>,
+}
+
+impl AppState {
+    /// The pool the badge stores run on: the badge service's own pool on the
+    /// real-hosted plane ([`Self::badge_service_pool`]), else the
+    /// deployment's database.
+    pub fn badge_store_pool(&self) -> &sqlx::AnyPool {
+        self.badge_service_pool.as_ref().unwrap_or_else(|| self.db.pool())
+    }
 }
 
 /// Default branch-maintenance service used when no database is available.
