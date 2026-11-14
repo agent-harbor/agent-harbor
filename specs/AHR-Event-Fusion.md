@@ -367,6 +367,38 @@ For a local launch, native discovery is fail-closed and requires all of:
    against different workspaces, or the same workspace with distinct
    isolated native homes, takes another tuple's lease and is unaffected.
 
+   **Each attribution decision is recorded in the AHR** (operator decision,
+   2026-11-13), so that an audit can tell which native session a recording
+   followed and why. The recording writes a `SessionActivityObservation`
+   named `session.native.attribution` for every main session that rules 1, 2
+   and 4 accept and this rule then follows or leaves out. It writes one per
+   session and verdict, when the verdict is first taken. The payload is:
+
+   ```json
+   {
+     "native_session_id": "2f0c…",
+     "transcript": "/home/u/.claude/projects/-work/2f0c….jsonl",
+     "followed": true,
+     "reason": "own"
+   }
+   ```
+
+   | `reason`         | `followed` | When                                                                                                                                                                                |
+   | ---------------- | ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+   | `own`            | true       | the session map names this recording's agent, or a process it started, and this recording is the tuple's first (the session a Claude Code agent goes on in after `/clear` included) |
+   | `joined`         | true       | the map names this recording's agent, and this recording joined the tuple as a companion                                                                                            |
+   | `unmapped-alone` | true       | no map names a process, and this recording is the tuple's first and alone on it since its launch                                                                                    |
+   | `resumed`        | true       | the session the launch names or continues (rule 4), followed as rule 3 allows                                                                                                       |
+   | `another`        | false      | the map names another process, or a process of another recording's agent nested in this one's                                                                                       |
+   | `unknown`        | false      | no map names a process, and this recording may not follow an unmapped session: it is a companion, or a first recording that a companion has joined                                  |
+
+   A recording that runs without native ingestion because its agent declares
+   no session map and another recording holds its tuple writes one such event
+   with `native_session_id` and `transcript` null, `followed: false` and
+   `reason: "unknown"`. A sub-agent's transcript joins its session by lineage
+   and gets no event of its own. The event is written to the AHR only, as the
+   ledger projection is (Session-Activity-States.md T10).
+
    The leases are Agent Harbor state and are never written into the native
    home: with `--home-isolation host` that home is the caller's own (Agent
    Harbor writes nothing under it; Credentials-Management.md § "Stored
