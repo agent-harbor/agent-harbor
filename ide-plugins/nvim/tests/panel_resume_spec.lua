@@ -94,14 +94,23 @@ end
 
 --- Run `fn` with the REST call and the follow-up refresh stubbed; return the
 --- requests made and the notifications shown.
-local function with_stubbed_rest(fn)
+local stub = { timeouts = {}, refreshes = 0, respond = nil }
+
+local function with_stubbed_rest(fn, respond)
   local requests, notices = {}, {}
+  stub.timeouts, stub.refreshes = {}, 0
   local saved_request, saved_refresh, saved_notify = rest.bytes_request, panel.refresh, vim.notify
-  rest.bytes_request = function(method, url)
+  rest.bytes_request = function(method, url, _, opts)
     table.insert(requests, { method, url })
+    table.insert(stub.timeouts, opts and opts.timeout_ms or false)
+    if respond then
+      return respond()
+    end
     return ""
   end
-  panel.refresh = function() end
+  panel.refresh = function()
+    stub.refreshes = stub.refreshes + 1
+  end
   vim.notify = function(message, level)
     table.insert(notices, { message, level })
   end
@@ -195,6 +204,115 @@ check("resume refuses a non-resumable session", function(log)
   end
   log({ requests = all_requests, notices = all_notices })
   assert_eq(all_requests, {}, "no request for a non-resumable session")
+end)
+
+check("resume picks the newest session whatever the order", function(log)
+  -- Newest first in the list: taking the LAST one as the newest resumes the
+  -- old execution.
+  with_task({
+    { id = "s-new", status = "stopped", started_at = "2026-11-14T12:00:00Z" },
+    { id = "s-old", status = "interrupted", started_at = "2026-11-14T09:00:00Z" },
+  })
+  local requests = with_stubbed_rest(function()
+    return panel.resume_session("task-1")
+  end)
+  log({ requests = requests, status = panel.side_panel_state().focusedStatus })
+  assert_eq(requests, { { "POST", "http://127.0.0.1:9/api/v1/sessions/s-new/resume" } }, "requests")
+  assert_eq(panel.side_panel_state().focusedStatus, "stopped", "focused status")
+end)
+
+check("resume refuses beside a live sibling", function(log)
+  local all = {}
+  for _, live in ipairs({ "resuming", "provisioning", "stopping", "pausing" }) do
+    with_task({
+      { id = "s-stopped", status = "stopped", started_at = "2026-11-14T09:00:00Z" },
+      { id = "s-live", status = live, started_at = "2026-11-14T10:00:00Z" },
+    })
+    local requests, _, result = with_stubbed_rest(function()
+      return panel.resume_session("task-1")
+    end)
+    assert_eq(result, nil, live .. ": no session resumed")
+    assert_eq(panel.side_panel_state().focusedResumable, false, live .. ": not resumable")
+    vim.list_extend(all, requests)
+  end
+  log({ requests = all })
+  assert_eq(all, {}, "no request beside a live sibling")
+end)
+
+check("failed plus stopped shows stopped (resumable)", function(log)
+  -- The failed session is the newer one and listed first.
+  with_task({
+    { id = "s-failed", status = "failed", started_at = "2026-11-14T10:05:00Z" },
+    { id = "s-stopped", status = "stopped", started_at = "2026-11-14T10:00:00Z" },
+  })
+  local row, groups = render_row()
+  local state = panel.side_panel_state()
+  log({ row = row, groups = groups, status = state.focusedStatus })
+  assert_eq(state.focusedStatus, "stopped", "focused status")
+  assert_true(row and row:match("^%* stopped %(resumable%)  "), "row: " .. tostring(row))
+  assert_true(not vim.tbl_contains(groups, "AgentHarborStatusFailed"), "no failure highlight")
+end)
+
+check("resume waits long, and a timeout is requested, not failed", function(log)
+  with_task({ { id = "s-1", status = "stopped" } })
+  local requests, notices, result = with_stubbed_rest(function()
+    return panel.resume_session("task-1")
+  end, function()
+    error("curl byte request failed for http://x/resume: curl: (28) Operation timed out after 90000 milliseconds")
+  end)
+  log({ requests = requests, notices = notices, result = result, timeouts = stub.timeouts })
+  assert_true(type(stub.timeouts[1]) == "number" and stub.timeouts[1] >= 60000, "long timeout")
+  assert_eq(result, "s-1", "resume reported as requested")
+  assert_true(
+    #notices == 1 and notices[1][1]:find("requested; the server has not confirmed yet", 1, true),
+    "timeout message"
+  )
+  assert_eq(stub.refreshes, 1, "refreshed anyway")
+end)
+
+check("a failed resume is a message, not a Lua error", function(log)
+  with_task({ { id = "s-1", status = "stopped" } })
+  local _, notices, result = with_stubbed_rest(function()
+    return panel.resume_session("task-1")
+  end, function()
+    error("curl byte request failed for http://x/resume: HTTP 500")
+  end)
+  log({ notices = notices, result = result })
+  assert_eq(result, nil, "nothing resumed")
+  assert_true(#notices == 1 and notices[1][1]:find("could not resume", 1, true), "failure message")
+  assert_eq(notices[1][2], vim.log.levels.ERROR, "error level")
+end)
+
+check("<CR> on [Resume] resumes, not shares", function(log)
+  with_task({ { id = "s-1", status = "stopped" } })
+  local bufnr = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_set_current_buf(bufnr)
+  panel.state.bufnr = bufnr
+  panel.state.winid = vim.api.nvim_get_current_win()
+  panel.render()
+  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  local resume_row
+  for index, line in ipairs(lines) do
+    if line:find("[Resume]", 1, true) then
+      resume_row = index
+    end
+  end
+  assert_true(resume_row ~= nil, "a [Resume] line is rendered")
+  vim.api.nvim_win_set_cursor(0, { resume_row, 10 })
+  local shared = false
+  local saved_share = panel.share_task
+  panel.share_task = function()
+    shared = true
+  end
+  local requests = with_stubbed_rest(function()
+    panel.select_task_at_cursor()
+  end)
+  panel.share_task = saved_share
+  panel.state.bufnr, panel.state.winid = nil, nil
+  vim.api.nvim_buf_delete(bufnr, { force = true })
+  log({ requests = requests, shared = shared, line = lines[resume_row] })
+  assert_eq(shared, false, "did not share")
+  assert_eq(requests, { { "POST", "http://127.0.0.1:9/api/v1/sessions/s-1/resume" } }, "resumed")
 end)
 
 check("resume is bound in the panel and as a command", function(log)

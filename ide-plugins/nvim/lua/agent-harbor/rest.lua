@@ -624,12 +624,18 @@ function M.checkpoint_session(base_url, session_id, message, opts)
   )
 end
 
+-- How long a resume may take. `POST .../resume` answers only once the session
+-- is forked and launched, far longer than an ordinary request.
+M.resume_timeout_ms = 90000
+
 -- Resume the dormant session `session_id` with `POST
 -- /api/v1/sessions/{id}/resume`, once. It goes through the single-shot
 -- `bytes_request` rather than `json_request`, because the daemon answers with
 -- an empty body, which `json_request` reads as a failed plenary call and sends
--- again through curl: a second resume.
+-- again through curl: a second resume. It waits `M.resume_timeout_ms`;
+-- `M.is_timeout_error` tells a timeout from another failure.
 function M.resume_session(base_url, session_id, opts)
+  opts = vim.tbl_extend("keep", opts or {}, { timeout_ms = M.resume_timeout_ms })
   local body = M.bytes_request(
     "POST",
     M.api_base_url(base_url) .. "/sessions/" .. path_escape(session_id) .. "/resume",
@@ -637,6 +643,13 @@ function M.resume_session(base_url, session_id, opts)
     opts
   )
   return decode_json(body)
+end
+
+-- Whether a request error is a timeout: curl's own (`curl: (28) Operation
+-- timed out ...`, its `--max-time` firing first) or the wait around it.
+function M.is_timeout_error(err)
+  local text = tostring(err or "")
+  return text:find("(28)", 1, true) ~= nil or text:find("timed out", 1, true) ~= nil
 end
 
 function M.create_task(base_url, payload, opts)

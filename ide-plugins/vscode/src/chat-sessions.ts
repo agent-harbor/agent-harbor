@@ -19,18 +19,22 @@ import * as vscode from 'vscode';
 import { createDaemonClient, type AgentHarborDaemonClient } from './daemon-client.js';
 import type { AgentHarborExtensionApi } from './extension.js';
 import {
-  chatStatusKind,
+  CHAT_SESSION_SCHEME,
+  chatStatusFor,
   presentTaskGroup,
   RESUME_COMMAND,
+  resumeOutcomeMessage,
   resumeTaskGroup,
   resumeTarget,
+  taskGroupStatus,
+  taskIdFromCommandTarget,
+  taskIdFromResource,
   type ResumeOutcome,
 } from './session-state.js';
 
 export type SidebarSurface = 'webview' | 'chat-sessions' | 'both';
 
 const CHAT_SESSION_TYPE = 'agent-harbor';
-const CHAT_SESSION_SCHEME = 'agent-harbor-chat';
 const CHAT_PARTICIPANT_ID = 'agent-harbor.agent-harbor-vscode-extension';
 const REFRESH_INTERVAL_MS = 1000;
 const TEST_STATE_COMMAND = 'agentHarbor.test.chatSessions.state';
@@ -133,35 +137,6 @@ function taskResource(taskId: string): vscode.Uri {
   });
 }
 
-function taskIdFromResource(resource: vscode.Uri | undefined): string | undefined {
-  if (
-    resource === undefined ||
-    resource.scheme !== CHAT_SESSION_SCHEME ||
-    resource.authority !== 'task'
-  ) {
-    return undefined;
-  }
-  const encoded = resource.path.replace(/^\/+/, '');
-  return encoded.length > 0 ? decodeURIComponent(encoded) : undefined;
-}
-
-/**
- * The task id a resume command was invoked for: a `ChatSessionItem` (what the
- * extension host passes from the item's menu), its resource URI, or a task id.
- */
-function taskIdFromCommandTarget(target: unknown): string | undefined {
-  if (typeof target === 'string') {
-    return target.length > 0 ? target : undefined;
-  }
-  if (target instanceof vscode.Uri) {
-    return taskIdFromResource(target);
-  }
-  if (isRecord(target) && target['resource'] instanceof vscode.Uri) {
-    return taskIdFromResource(target['resource']);
-  }
-  return undefined;
-}
-
 function labelsFor(session: Session): Record<string, string> {
   const task = (session as Session & { task?: { labels?: Record<string, string> } }).task;
   return {
@@ -244,54 +219,6 @@ function newestAgentHarborFsBranch(
       String(right.id ?? '').localeCompare(String(left.id ?? ''))
     );
   })[0];
-}
-
-function statusPriority(status: string): number {
-  switch (status) {
-    case 'needs_input':
-    case 'blocked':
-    case 'waiting_for_input':
-      return 4;
-    case 'running':
-    case 'in_progress':
-      return 3;
-    case 'queued':
-    case 'pending':
-      return 2;
-    // A lost execution (`interrupted`, NI-OD5) is dormant as a stop is.
-    case 'failed':
-    case 'cancelled':
-    case 'stopped':
-    case 'interrupted':
-    case 'completed':
-      return 1;
-    default:
-      return 0;
-  }
-}
-
-function groupStatus(sessions: Session[]): string {
-  return (
-    [...sessions].sort((left, right) => {
-      return statusPriority(right.status) - statusPriority(left.status);
-    })[0]?.status ?? 'queued'
-  );
-}
-
-function chatStatus(status: string): vscode.ChatSessionStatus | undefined {
-  // `stopped` and `interrupted` map to no status: see `session-state.ts`.
-  switch (chatStatusKind(status)) {
-    case 'completed':
-      return vscode.ChatSessionStatus.Completed;
-    case 'failed':
-      return vscode.ChatSessionStatus.Failed;
-    case 'in_progress':
-      return vscode.ChatSessionStatus.InProgress;
-    case 'needs_input':
-      return vscode.ChatSessionStatus.NeedsInput;
-    default:
-      return undefined;
-  }
 }
 
 function chatStatusName(status: vscode.ChatSessionStatus | undefined): string | undefined {
@@ -755,7 +682,7 @@ export class AgentHarborChatSessionsController implements vscode.Disposable {
       let taskId = taskIdFromCommandTarget(target);
       if (taskId === undefined) {
         const candidates = Array.from(groups.values()).filter(
-          group => resumeTarget(group) !== undefined,
+          group => resumeTarget(group.sessions) !== undefined,
         );
         if (candidates.length === 0) {
           void vscode.window.showInformationMessage('No Agent Harbor session is resumable.');
@@ -787,12 +714,12 @@ export class AgentHarborChatSessionsController implements vscode.Disposable {
       return undefined;
     }
     if (outcome.resumed) {
-      void vscode.window.showInformationMessage(
-        `Agent Harbor is resuming session ${outcome.sessionId}.`,
-      );
+      // Refresh on an unconfirmed resume too: the daemon may well have
+      // started it, and the item should show that when it has.
+      void vscode.window.showInformationMessage(resumeOutcomeMessage(outcome));
       await this.refreshNow();
     } else {
-      void vscode.window.showWarningMessage(outcome.reason);
+      void vscode.window.showWarningMessage(resumeOutcomeMessage(outcome));
     }
     return outcome;
   }
@@ -910,7 +837,7 @@ export class AgentHarborChatSessionsController implements vscode.Disposable {
 
     for (const group of groups.values()) {
       group.sessions.sort((left, right) => createdAtFor(left).localeCompare(createdAtFor(right)));
-      group.status = groupStatus(group.sessions);
+      group.status = taskGroupStatus(group.sessions);
       const ended = group.sessions
         .map(session => endedAtFor(session))
         .filter((value): value is string => value !== undefined)
@@ -940,7 +867,7 @@ export class AgentHarborChatSessionsController implements vscode.Disposable {
     if (presentation.tooltip !== undefined) {
       item.tooltip = presentation.tooltip;
     }
-    const status = chatStatus(group.status);
+    const status = chatStatusFor(group.status, vscode.ChatSessionStatus);
     if (status !== undefined) {
       item.status = status;
     }

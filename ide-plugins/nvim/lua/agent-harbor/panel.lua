@@ -214,11 +214,18 @@ local function is_terminal_status(status)
     or is_settled_status(status)
 end
 
+-- Every status of an execution that has not settled: one still starting,
+-- running, waiting or changing state. A resume beside it would start a second
+-- execution. `SessionStatus` plus the task-level spellings; the VS Code, Emacs
+-- and Vim 9 clients keep the same list.
 local live_statuses = {
-  running = true,
-  provisioning = true,
   queued = true,
   pending = true,
+  provisioning = true,
+  running = true,
+  in_progress = true,
+  pausing = true,
+  paused = true,
   resuming = true,
   stopping = true,
   needs_input = true,
@@ -508,16 +515,85 @@ local function latest_event_status_for_task(id)
   return latest_status
 end
 
+-- A session's start time as an ISO-8601 string, or "" when unknown.
+local function session_start(session)
+  local value = get(session, "started_at") or get(session, "startedAt") or get(session, "created_at")
+    or get(session, "createdAt")
+  return type(value) == "string" and value or ""
+end
+
+-- The sessions newest first: by start time (ISO-8601 strings from one server
+-- compare as text), a session with none counting as oldest, ties broken by
+-- id. The order the daemon lists a task's sessions in means nothing:
+-- `GET /tasks/{id}/sessions` builds it from a hash map.
+local function sessions_newest_first(sessions)
+  local sorted = {}
+  for index, session in ipairs(sessions) do
+    sorted[index] = session
+  end
+  table.sort(sorted, function(left, right)
+    local left_start, right_start = session_start(left), session_start(right)
+    if left_start ~= right_start then
+      return left_start > right_start
+    end
+    return tostring(session_id(left) or "") > tostring(session_id(right) or "")
+  end)
+  return sorted
+end
+
+--- Whether a session can be resumed. An explicit boolean `resumable` field
+--- decides, as the `session.finished` event carries one
+--- (specs/Agent-Notification-Channel.md § Event shape); otherwise exactly the
+--- dormant statuses `stopped` and `interrupted` are resumable, and `failed`,
+--- `cancelled` and `completed` are not.
+function M.is_session_resumable(session)
+  local flag = get(session, "resumable")
+  if type(flag) == "boolean" then
+    return flag
+  end
+  return is_dormant_status(session_status(session))
+end
+
+-- The session of a task that a resume continues: its newest resumable
+-- session, and none while any of its sessions, or the task's latest status
+-- event, is live (resuming beside a running execution would start a second
+-- one).
+local function task_resume_session(task)
+  local id = task_id(task)
+  local sessions = sessions_newest_first(task_sessions_for(id))
+  if is_live_status(id and latest_event_status_for_task(id) or nil) then
+    return nil
+  end
+  for _, session in ipairs(sessions) do
+    if is_live_status(session_status(session)) then
+      return nil
+    end
+  end
+  for _, session in ipairs(sessions) do
+    if M.is_session_resumable(session) then
+      return session
+    end
+  end
+  return nil
+end
+
 local function task_status(task)
   local id = task_id(task)
   local raw = get(task, "status") or "unknown"
+  -- A resumable task shows the status of the session a resume continues, so
+  -- "(resumable)" never stands beside a failure, however its other sessions
+  -- ended. The VS Code, Emacs and Vim 9 clients apply the same rule.
+  local resume_session = task_resume_session(task)
+  if resume_session then
+    return session_status(resume_session)
+  end
   local event_state = id and latest_event_status_for_task(id) or nil
   if is_settled_status(event_state) then
     return event_state
   end
 
   local statuses = {}
-  for _, session in ipairs(task_sessions_for(id)) do
+  for _, session in ipairs(sessions_newest_first(task_sessions_for(id))) do
     table.insert(statuses, session_status(session))
   end
   for _, status in ipairs(statuses) do
@@ -561,40 +637,6 @@ local function task_status(task)
     end
   end
   return raw
-end
-
---- Whether a session can be resumed. An explicit boolean `resumable` field
---- decides, as the `session.finished` event carries one
---- (specs/Agent-Notification-Channel.md § Event shape); otherwise exactly the
---- dormant statuses `stopped` and `interrupted` are resumable, and `failed`,
---- `cancelled` and `completed` are not.
-function M.is_session_resumable(session)
-  local flag = get(session, "resumable")
-  if type(flag) == "boolean" then
-    return flag
-  end
-  return is_dormant_status(session_status(session))
-end
-
--- The session of a task that a resume continues: its newest resumable
--- session, and none while the task or any of its sessions is still live
--- (resuming beside a running execution would start a second one).
-local function task_resume_session(task)
-  local sessions = task_sessions_for(task_id(task))
-  if is_live_status(task_status(task)) then
-    return nil
-  end
-  for _, session in ipairs(sessions) do
-    if is_live_status(session_status(session)) then
-      return nil
-    end
-  end
-  for index = #sessions, 1, -1 do
-    if M.is_session_resumable(sessions[index]) then
-      return sessions[index]
-    end
-  end
-  return nil
 end
 
 -- A task's status word as the panel shows it, marked when resumable.
@@ -1458,11 +1500,11 @@ function M.render()
     if selected_branch_id() then
       add_line(lines, "Branch: " .. selected_branch_id())
     end
-    local actions = "Actions: [Share Task] [Reply] [New Task]"
+    add_line(lines, "Actions: [Share Task] [Reply] [New Task]", { task_id = task_id(task), share_action = true })
+    -- On its own line, with its own action: `<CR>` on the Actions line shares.
     if task_resume_session(task) then
-      actions = actions .. " [Resume]"
+      add_line(lines, "         [Resume]", { task_id = task_id(task), resume_action = true })
     end
-    add_line(lines, actions, { task_id = task_id(task), share_action = true })
   else
     add_line(lines, "Focused: none")
   end
@@ -1881,6 +1923,8 @@ function M.select_task_at_cursor()
   local meta = state.line_map[row]
   if meta and meta.docs_action then
     vim.cmd("AgentHarborDocs")
+  elseif meta and meta.resume_action then
+    M.resume_session(meta.task_id)
   elseif meta and meta.share_action then
     M.share_task(meta.task_id)
   elseif meta and meta.task_id then
@@ -1926,8 +1970,23 @@ function M.resume_session(id)
     return nil
   end
   local sid = session_id(session)
-  rest.resume_session(daemon.endpoint, sid)
-  vim.notify("Agent Harbor is resuming session " .. sid, vim.log.levels.INFO)
+  -- The daemon answers only once the session is forked and launched, so a
+  -- timeout means "not confirmed yet", not "failed": say so and refresh
+  -- anyway, so the panel shows the resume once it lands. Any other failure is
+  -- a message, never a Lua error out of a keymap.
+  local ok, err = pcall(rest.resume_session, daemon.endpoint, sid)
+  if ok then
+    vim.notify("Agent Harbor is resuming session " .. sid, vim.log.levels.INFO)
+  elseif rest.is_timeout_error(err) then
+    vim.notify(
+      ("Agent Harbor: resume of session %s requested; the server has not confirmed yet"):format(sid),
+      vim.log.levels.WARN
+    )
+  else
+    vim.notify(("Agent Harbor could not resume session %s: %s"):format(sid, tostring(err)), vim.log.levels.ERROR)
+    M.refresh()
+    return nil
+  end
   M.refresh()
   return sid
 end

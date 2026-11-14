@@ -52,7 +52,16 @@ for the broader policy on workspace-load-sensitive deadlines."
   :type '(repeat number)
   :group 'agent-harbor-rest)
 
+(defcustom agent-harbor-rest-resume-timeout 90
+  "Timeout in seconds for `POST /sessions/{id}/resume'.
+The daemon answers it only once the session is forked and launched, which
+takes far longer than an ordinary request."
+  :type 'number
+  :group 'agent-harbor-rest)
+
 (define-error 'agent-harbor-rest-error "Agent Harbor REST error")
+(define-error 'agent-harbor-rest-timed-out "Agent Harbor REST request timed out"
+  'agent-harbor-rest-error)
 
 (defun agent-harbor-rest-normalize-url (url)
   "Normalize daemon URL string URL."
@@ -334,7 +343,7 @@ Uses METHOD, BODY, CONTENT-TYPE, and EXTRA-HEADERS."
         (url-proxy-services nil))
     (let ((buffer (url-retrieve-synchronously url t nil agent-harbor-rest-timeout)))
       (unless buffer
-        (signal 'agent-harbor-rest-error (list (format "request timed out for %s" url))))
+        (signal 'agent-harbor-rest-timed-out (list (format "request timed out for %s" url))))
       (unwind-protect
           (with-current-buffer buffer
             (let ((status (bound-and-true-p url-http-response-status)))
@@ -619,10 +628,13 @@ Optional PREFIX, CURSOR, LIMIT, TOKEN, and BASE-URL are passed to the daemon."
 Sends `POST /api/v1/sessions/{id}/resume' once.  It goes through the raw
 request rather than `agent-harbor-rest-json-request', because the daemon
 answers with an empty body, which is not JSON, and because a resume must
-not be retried: a retry after a slow success would ask for a second one."
+not be retried: a retry after a slow success would ask for a second one.
+It waits `agent-harbor-rest-resume-timeout' seconds, and signals
+`agent-harbor-rest-timed-out' when the daemon has not answered by then."
   (let ((url (concat (agent-harbor-rest-api-base-url
                       (agent-harbor-rest--base-url base-url))
-                     "/sessions/" (url-hexify-string session-id) "/resume")))
+                     "/sessions/" (url-hexify-string session-id) "/resume"))
+        (agent-harbor-rest-timeout agent-harbor-rest-resume-timeout))
     (agent-harbor-rest-bytes-request "POST" url)
     t))
 

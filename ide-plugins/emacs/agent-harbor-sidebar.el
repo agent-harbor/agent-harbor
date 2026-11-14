@@ -168,10 +168,17 @@ sibling session's progress."
   (or (equal status "completed")
       (agent-harbor-sidebar--settled-status-p status)))
 
+(defconst agent-harbor-sidebar--live-statuses
+  '("queued" "pending" "provisioning" "running" "in_progress" "pausing"
+    "paused" "resuming" "stopping" "needs_input" "waiting_for_input" "blocked")
+  "Every status of an execution that has not settled.
+One still starting, running, waiting or changing state: a resume beside it
+would start a second execution.  `SessionStatus' plus the task-level
+spellings.  The VS Code, Neovim and Vim 9 clients keep the same list.")
+
 (defun agent-harbor-sidebar--live-status-p (status)
-  "Return non-nil when STATUS names an execution still in progress."
-  (member status '("running" "provisioning" "queued" "pending" "resuming"
-                   "stopping" "needs_input" "waiting_for_input" "blocked")))
+  "Return non-nil when STATUS names an execution that has not settled."
+  (member status agent-harbor-sidebar--live-statuses))
 
 (defun agent-harbor-sidebar--status-face (status)
   "Return the face for the status word STATUS, or nil for a plain one."
@@ -198,12 +205,19 @@ resumable, and `failed', `cancelled' and `completed' are not."
 (defun agent-harbor-sidebar--task-status (task)
   "Return TASK status string."
   (let* ((task-id (agent-harbor-sidebar--task-id task))
-         (sessions (and task-id (agent-harbor-sidebar--task-sessions-for task-id)))
+         (sessions (and task-id (agent-harbor-sidebar--sessions-newest-first
+                                 (agent-harbor-sidebar--task-sessions-for task-id))))
          (session-statuses (mapcar #'agent-harbor-sidebar--session-status sessions))
          (event-status (and task-id
                             (agent-harbor-sidebar--latest-event-status-for-task task-id)))
-         (task-status (or (agent-harbor-sidebar--get "status" task) "unknown")))
+         (task-status (or (agent-harbor-sidebar--get "status" task) "unknown"))
+         (resume-session (agent-harbor-sidebar--task-resume-session task)))
     (cond
+     ;; A resumable task shows the status of the session a resume continues,
+     ;; so `(resumable)' never stands beside a failure, however its other
+     ;; sessions ended.  The VS Code, Neovim and Vim 9 clients apply the same
+     ;; rule.
+     (resume-session (agent-harbor-sidebar--session-status resume-session))
      ((agent-harbor-sidebar--settled-status-p event-status) event-status)
      ((cl-some #'agent-harbor-sidebar--settled-status-p
                session-statuses)
@@ -242,19 +256,42 @@ resumable, and `failed', `cancelled' and `completed' are not."
   "Return SESSION status string."
   (or (agent-harbor-sidebar--get "status" session) "unknown"))
 
+(defun agent-harbor-sidebar--session-start (session)
+  "Return SESSION's start time as an ISO-8601 string, or \"\" when unknown."
+  (let ((value (or (agent-harbor-sidebar--get "started_at" session)
+                   (agent-harbor-sidebar--get "startedAt" session)
+                   (agent-harbor-sidebar--get "created_at" session)
+                   (agent-harbor-sidebar--get "createdAt" session))))
+    (if (stringp value) value "")))
+
+(defun agent-harbor-sidebar--sessions-newest-first (sessions)
+  "Return a copy of SESSIONS ordered newest first.
+By start time (ISO-8601 strings from one server compare as text), a session
+with none counting as oldest, ties broken by id.  The order the daemon lists
+a task's sessions in means nothing: `GET /tasks/{id}/sessions' builds it
+from a hash map."
+  (sort (copy-sequence sessions)
+        (lambda (left right)
+          (let ((left-start (agent-harbor-sidebar--session-start left))
+                (right-start (agent-harbor-sidebar--session-start right)))
+            (if (string= left-start right-start)
+                (string> (or (agent-harbor-sidebar--session-id left) "")
+                         (or (agent-harbor-sidebar--session-id right) ""))
+              (string> left-start right-start))))))
+
 (defun agent-harbor-sidebar--task-resume-session (task)
   "Return the session of TASK that a resume continues, or nil.
-That is its newest resumable session, and none while the task or any of
-its sessions is still live: resuming beside a running execution would
-start a second one."
+That is its newest resumable session, and none while any of its sessions,
+or the latest status event of the task, is live: resuming beside a running
+execution would start a second one."
   (let* ((task-id (agent-harbor-sidebar--task-id task))
-         (sessions (and task-id (agent-harbor-sidebar--task-sessions-for task-id))))
+         (sessions (and task-id (agent-harbor-sidebar--sessions-newest-first
+                                 (agent-harbor-sidebar--task-sessions-for task-id)))))
     (unless (or (agent-harbor-sidebar--live-status-p
-                 (agent-harbor-sidebar--task-status task))
+                 (and task-id (agent-harbor-sidebar--latest-event-status-for-task task-id)))
                 (cl-some #'agent-harbor-sidebar--live-status-p
                          (mapcar #'agent-harbor-sidebar--session-status sessions)))
-      (cl-find-if #'agent-harbor-sidebar--session-resumable-p
-                  (reverse sessions)))))
+      (cl-find-if #'agent-harbor-sidebar--session-resumable-p sessions))))
 
 (defun agent-harbor-sidebar--task-status-text (task)
   "Return TASK's status word, in its status face, marked when resumable."
@@ -1232,7 +1269,13 @@ side-panel render."
                              agent-harbor-action resume-session
                              mouse-face highlight
                              read-only t)))
-    (insert (propertize "\n" 'read-only t))))
+    ;; The newline belongs to the share action, as the whole line did before
+    ;; [Resume] existed, so RET at the end of the line still shares.
+    (insert (propertize "\n"
+                        'agent-harbor-task-id task-id
+                        'agent-harbor-action 'share-task
+                        'mouse-face 'highlight
+                        'read-only t))))
 
 (defun agent-harbor-sidebar--insert-feedback-banner (task-id feedback)
   "Insert pending feedback banner for TASK-ID and FEEDBACK."
@@ -1676,8 +1719,20 @@ specs/Session-Activity-States.md § How an execution ends, decision 5)."
         (user-error "Agent Harbor task %s (%s) is not resumable"
                     task-id (agent-harbor-sidebar--task-status task)))
       (let ((session-id (agent-harbor-sidebar--session-id session)))
-        (agent-harbor-rest-resume-session session-id)
-        (message "Agent Harbor is resuming session %s" session-id)
+        ;; The daemon answers only once the session is forked and launched,
+        ;; so a timeout means "not confirmed yet", not "failed": say so and
+        ;; refresh anyway, so the sidebar shows the resume once it lands.
+        (condition-case err
+            (progn
+              (agent-harbor-rest-resume-session session-id)
+              (message "Agent Harbor is resuming session %s" session-id))
+          (agent-harbor-rest-timed-out
+           (message "Agent Harbor: resume of session %s requested; the server has not confirmed yet"
+                    session-id))
+          (agent-harbor-rest-error
+           (agent-harbor-sidebar-refresh)
+           (user-error "Agent Harbor could not resume session %s: %s"
+                       session-id (error-message-string err))))
         (agent-harbor-sidebar-refresh)
         session-id))))
 

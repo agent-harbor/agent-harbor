@@ -606,7 +606,10 @@ that publishes no state at all.
    resumable exactly when that field says so; without one the status decides.
    A task row stands for several sessions, so a task is resumable when one
    of its sessions is and none of them is still live, and the action resumes
-   the newest resumable one. Emacs and Neovim write the status word as they
+   the newest resumable one, newest by start time and not by the order the
+   server lists the sessions in. Such a task shows that session's status, so
+   `resumable` never stands beside a failure: a task holding a failed and a
+   stopped session shows `Stopped`. Emacs and Neovim write the status word as they
    write every other status, in lower case (`stopped`, `interrupted`), in its
    own face or highlight, followed by `(resumable)` when the action applies;
    `cancelled` keeps VS Code's `Failed` status, since the decision names only
