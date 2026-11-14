@@ -490,6 +490,12 @@ A session `S` can read source `D` only when all three hold:
   entries inside Agent Harbor's directories, not the directories, so the
   daemon socket under `$AH_HOME` stays reachable, and a session's own
   read-write `recordings/<session>/artifacts` carve-out stays writable.
+  With the daemon database hidden, a session's notification readers (its
+  hook, Active Proxy note, own monitor and TUI injection) reach its queue
+  only through the drain endpoints the launcher binds outside the sandbox:
+  `ah agent start`'s sandbox arms and `ah sandbox --session-id` do so on
+  Linux and macOS alike ([Agent-Notification-Channel.md § "Who hosts
+  it"](Agent-Notification-Channel.md)).
 - The local stores of the mail and chat clients the adapters use.
   ✓ Delivered by SDS9 in the same set (`crates/ah-domain-types/src/client_stores.rs`,
   joined in `agent_harbor_sensitive_paths_on_host`), and the exports and
