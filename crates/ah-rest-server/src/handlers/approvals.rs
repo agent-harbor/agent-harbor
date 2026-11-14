@@ -1197,9 +1197,21 @@ pub async fn decide_approval_request(
     if document.surface.is_some() {
         retire_surface(&updated.id.0.to_string());
     }
+    // A reminder on a tracked email thread is the server's own message: it
+    // leaves now when approved, and the session is told so instead of being
+    // told to send it (it would be sent twice).
+    let reminder_note = crate::email_correspondence::reminder_decided(
+        &state,
+        &tenant,
+        &updated,
+        outcome,
+        reason.as_deref(),
+    )
+    .await;
     // Resume the parked session with the decision.
     if let Some(session_id) = updated.session_id.as_deref() {
-        let message = decision_message(&updated, &document, &decision);
+        let message =
+            reminder_note.unwrap_or_else(|| decision_message(&updated, &document, &decision));
         release_session(
             &state,
             session_id,
@@ -1285,15 +1297,31 @@ pub async fn withdraw_approval_request(
         .and_then(|Json(body)| body.reason)
         .map(|reason| reason.trim().to_string())
         .filter(|reason| !reason.is_empty());
+    let updated = withdraw_loaded(&state, &tenant, &caller, &record, reason).await?;
+    Ok(Json(request_response(&updated)?))
+}
+
+/// Withdraw the pending approval request `record` on behalf of `caller`: the
+/// body of [`withdraw_approval_request`], shared with the server paths that
+/// withdraw a request themselves (a reminder a reply made stale). Gives back
+/// the use of a grant whose cancel window it cancels, and releases the parked
+/// session as the route does. Returns the withdrawn record.
+pub(crate) async fn withdraw_loaded(
+    state: &AppState,
+    tenant: &TenantContext,
+    caller: &Caller,
+    record: &LoginRequestRecord,
+    reason: Option<String>,
+) -> ServerResult<LoginRequestRecord> {
     // Cancelling a granted step in its window is its own audit event.
-    let pending = approval_document(&record)?.pending_grant;
+    let pending = approval_document(record)?.pending_grant;
     let event = if pending.is_some() {
         ApprovalAuditEvent::Cancelled
     } else {
         ApprovalAuditEvent::Withdrawn
     };
-    let entry = audit_entry(event, Some(&caller), None, reason);
-    let store = LoginRequestStore::new(state.db.as_ref(), &tenant);
+    let entry = audit_entry(event, Some(caller), None, reason);
+    let store = LoginRequestStore::new(state.db.as_ref(), tenant);
     let updated = store
         .update_approval(record.id, |current, document| {
             if !current.is_pending() {
@@ -1310,8 +1338,8 @@ pub async fn withdraw_approval_request(
         .map_err(store_error)?;
     if let Some(pending) = &pending {
         cancel_use(
-            &state,
-            &tenant,
+            state,
+            tenant,
             &pending.grant_id,
             &updated.id.to_string(),
             "cancelled",
@@ -1332,7 +1360,7 @@ pub async fn withdraw_approval_request(
             )
         });
         release_session(
-            &state,
+            state,
             session_id,
             pending.is_some(),
             message.as_deref(),
@@ -1340,5 +1368,5 @@ pub async fn withdraw_approval_request(
         )
         .await;
     }
-    Ok(Json(request_response(&updated)?))
+    Ok(updated)
 }
