@@ -30,9 +30,14 @@
 //! its own tests); the **agent** is a shell script that draws Claude Code's
 //! idle composer, logs its arguments and the lines it is sent, and exits on
 //! `/exit` (no provider is reachable: the world has no credentials and no
-//! network use); the **native session ledger** line that Claude Code's
-//! session watcher would write is written by the test, because the script
-//! writes no transcript for a watcher to pin. The turn end that Claude's `Stop`
+//! network use); the agent's **transcript** is written by the test, as Claude
+//! Code writes it when a turn starts (its prompt, in a new `<native id>.jsonl`
+//! where the launcher's config directory puts it), because the script writes
+//! none: the recorder's session watcher follows it and lists the native session
+//! in the recording's ledger, and the task ledger's classes are known only
+//! while the watcher follows the agent's main transcript
+//! (`specs/Session-Activity-States.md` T0), so without it no runner reaches a
+//! checkpoint. The turn end that Claude's `Stop`
 //! hook reports is sent to the recorder's hook socket by the test. Everything
 //! under test (both runners, the session socket and control link, the input
 //! gate, the files, the process start) is real.
@@ -63,6 +68,8 @@ use tokio::sync::mpsc;
 
 #[path = "common/attached_viewer.rs"]
 mod attached_viewer;
+#[path = "common/claude_transcript.rs"]
+mod claude_transcript;
 #[path = "common/failure_log.rs"]
 mod failure_log;
 #[path = "common/private_daemon.rs"]
@@ -71,6 +78,7 @@ mod private_daemon;
 mod scratch_home;
 
 use attached_viewer::Viewer;
+use claude_transcript::TranscriptWriter;
 use failure_log::FailureLog;
 use scratch_home::ScratchWorld;
 
@@ -115,6 +123,7 @@ D='{dir}'
 echo "$$" >> "$D/agent.pids"
 {{ echo START; for a in "$@"; do echo "arg:$a"; done; }} >> "$D/agent.log"
 echo "exe:$0" >> "$D/agent.log"
+printf '%s\n%s' "${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}" "$PWD" > "$D/claude-dirs.txt"
 printf '%s' "$AH_RECORDER_IPC_SOCKET" > "$D/ipc.txt"
 resumed=0; prev=""; id=""
 for a in "$@"; do [ "$prev" = "--resume" ] && {{ resumed=1; id="$a"; }}; prev="$a"; done
@@ -696,12 +705,15 @@ struct Started {
     fixture: Fixture,
     _running: Running,
     native: String,
+    /// The agent's transcript of its native session.
+    transcript: PathBuf,
     old_pid: u32,
 }
 
-/// Start the runner of a session, wait for its agent, list the agent's native
-/// session in the recording's ledger (what the session watcher writes) and
-/// wait for the runner's manifest.
+/// Start the runner of a session, wait for its agent, have the agent write its
+/// prompt into its native session's transcript, wait for the recorder's
+/// watcher to follow it (it lists the native session in the recording's
+/// ledger) and wait for the runner's manifest.
 async fn start_session(passthrough: bool, name: &str) -> Started {
     start_session_with(passthrough, name, |_| {}).await
 }
@@ -728,8 +740,7 @@ async fn start_session_with(
         successor_manifests: vec![fixture.manifest(Some(2)), fixture.manifest(Some(3))],
     };
 
-    // The agent starts under the real launch; the native session it created is
-    // the one the recording's ledger lists (what the session watcher writes).
+    // The agent starts under the real launch and names its native session.
     wait_for("the agent to start", PATIENCE, || {
         fixture.agent_log().contains("native:")
     });
@@ -739,22 +750,11 @@ async fn start_session_with(
         first_log.contains(&format!("arg:{PROMPT}")),
         "the launch submits its prompt once"
     );
-    let transcript = fixture
-        .world
-        .path()
-        .join("claude/projects/-work")
-        .join(format!("{native}.jsonl"));
-    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
-    std::fs::write(&transcript, "{\"type\":\"user\"}\n").unwrap();
-    ah_agents::recorded_native_sessions::RecordedNativeSessionsLedger::new(
-        fixture
-            .world
-            .ah_home()
-            .join(ah_agents::recorded_native_sessions::LEDGER_FILE_NAME),
-        SESSION,
-    )
-    .record(&ah_core::AgentType::ClaudeCode, &native, &transcript)
-    .unwrap();
+    // Claude Code writes the prompt of the turn the launch starts into the
+    // native session's transcript, which the recorder's watcher follows.
+    let mut writer = TranscriptWriter::for_session(&fixture.agent_dir, native.clone());
+    writer.agent_writes_its_prompt(fixture.world.ah_home(), PATIENCE);
+    let transcript = writer.path.clone();
 
     wait_for("the old runner's manifest", PATIENCE, || {
         manifest_json(&fixture.manifest(None)).is_some()
@@ -768,6 +768,7 @@ async fn start_session_with(
         fixture,
         _running: running,
         native,
+        transcript,
         old_pid,
     }
 }
@@ -875,6 +876,7 @@ async fn stops_and_resumes(passthrough: bool, name: &str) {
         _running,
         native,
         old_pid,
+        ..
     } = start_session(passthrough, name).await;
     let hooks = Hooks::of(&fixture);
     let follower = Follower::attach(&fixture.session_socket).await;
@@ -1668,12 +1670,7 @@ async fn start_session_behind_a_link(passthrough: bool, name: &str) -> (Started,
         std::os::unix::fs::symlink(&first, &fixture.mock).unwrap();
     })
     .await;
-    let transcript = started
-        .fixture
-        .world
-        .path()
-        .join("claude/projects/-work")
-        .join(format!("{}.jsonl", started.native));
+    let transcript = started.transcript.clone();
     let first = started.fixture.world.path().join("claude-v1");
     // The install: the link moves to the new executable.
     let second = started.fixture.world.path().join("claude-v2");
@@ -1710,6 +1707,7 @@ async fn upgrade_rollback_to_previous_executable(passthrough: bool, name: &str) 
             _running,
             native,
             old_pid,
+            ..
         },
         transcript,
         _first,
@@ -1863,6 +1861,7 @@ async fn a_rollback_that_fails_ends_the_session_interrupted(passthrough: bool, n
             _running,
             native,
             old_pid,
+            ..
         },
         transcript,
         first,
