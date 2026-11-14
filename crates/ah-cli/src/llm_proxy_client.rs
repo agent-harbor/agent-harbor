@@ -338,6 +338,13 @@ pub struct CaptureSessionParams {
     /// (RLP-AREQ6, decision Q35).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub llm_policy: Option<ah_credentials::remote_policy::PortableRepoLlmPolicy>,
+    /// The agent's own conversation id the launch continues, read from the
+    /// operator's passthrough arguments (`--resume <id>`, `codex exec
+    /// resume|fork <id>`): the proxy binds the session to the account that
+    /// served that conversation (decision Q119). Never sent when `None`, so
+    /// a request without it is the one a proxy older than Q119 accepts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continues_native_session: Option<String>,
 }
 
 /// Everything a remote-mode launch needs from the proxy and the server.
