@@ -265,6 +265,16 @@ pub struct LoginSessionArgs {
     /// applies no owner check (single-user local dev).
     #[arg(long)]
     pub owner: Option<String>,
+
+    /// Host the surface of an **approval request** (APR-AREQ3 of
+    /// `specs/Interactive-Login-Requests.md`) instead of a login: a real
+    /// Chromium on `--url`, whose window carries the application identity
+    /// `ah-approval-surface-<request id>` (so no screen capture ever records
+    /// it), and whose loopback DevTools port is written to the request's
+    /// approval-surface registry entry for the server's guarded driver. The
+    /// person completes the step in the window; closing it ends the session.
+    #[arg(long, requires = "url", requires = "request_id")]
+    pub approval_surface: bool,
 }
 
 impl LoginSessionArgs {
@@ -345,6 +355,7 @@ impl LoginSessionArgs {
             LoginSurfaceContext {
                 request_id: self.request_id.clone(),
                 owner: self.owner.clone(),
+                approval_surface: self.approval_surface,
             },
         )
         .await?;
@@ -378,6 +389,9 @@ pub(crate) struct LoginSurfaceContext {
     /// The identity permitted to drive the surface (the request owner). `None`
     /// applies no owner check (single-user local dev).
     pub owner: Option<String>,
+    /// The surface hosts an approval request's prepared page, not a login
+    /// (`--approval-surface`).
+    pub approval_surface: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -528,8 +542,18 @@ pub(crate) async fn run_login_session_with_context(
             println!("same profile the agent drives, so no cookie transfer is needed. This exits");
             println!("automatically once login is detected (Ctrl-C to abort).");
 
-            let outcome =
-                run_visible_login_with_display(profile_dir, target, browser, display_session).await;
+            // An approval request's prepared page: the browser carries the
+            // approval surface's window identity and reports its DevTools port.
+            let approval =
+                surface_ctx.approval_surface.then(|| surface_ctx.request_id.clone()).flatten();
+            let outcome = run_visible_login_with_display(
+                profile_dir,
+                target,
+                browser,
+                display_session,
+                approval,
+            )
+            .await;
 
             // Tear the surface down on the (terminal) end of the login — the
             // surface's lifetime is the request's lifetime, not a clock. This is
@@ -552,7 +576,7 @@ async fn run_visible_login(
 ) -> Result<()> {
     let display_session = crate::display_session::DisplaySession::ensure()
         .context("Failed to ensure a display session for the login browser")?;
-    run_visible_login_with_display(profile_dir, target, browser, display_session).await
+    run_visible_login_with_display(profile_dir, target, browser, display_session, None).await
 }
 
 #[cfg(target_os = "linux")]
@@ -561,6 +585,7 @@ async fn run_visible_login_with_display(
     target: LoginTarget,
     browser: LoginSessionBrowser,
     display_session: crate::display_session::DisplaySession,
+    approval_request: Option<String>,
 ) -> Result<()> {
     match browser {
         LoginSessionBrowser::EmbeddedAutomation => {
@@ -578,7 +603,13 @@ async fn run_visible_login_with_display(
             run_embedded_login_with_display(profile_dir, service, display_session).await
         }
         LoginSessionBrowser::RealChromium => {
-            run_real_chromium_login_with_display(profile_dir, target, display_session).await
+            run_real_chromium_login_with_display(
+                profile_dir,
+                target,
+                display_session,
+                approval_request,
+            )
+            .await
         }
     }
 }
@@ -666,18 +697,36 @@ async fn run_real_chromium_login_with_display(
     profile_dir: std::path::PathBuf,
     target: LoginTarget,
     display_session: crate::display_session::DisplaySession,
+    approval_request: Option<String>,
 ) -> Result<()> {
     let user_data_dir = ensure_managed_chromium_user_data_dir(&profile_dir)?;
 
     let browser_binary = crate::browser_profiles::commands::find_chromium_binary();
-    let mut child = real_chromium_command(&browser_binary, &user_data_dir, &target, &display_session)
-        .spawn()
-        .with_context(|| {
-            format!(
-                "Failed to launch real Chromium login browser (tried '{}'). Ensure a Chromium-family browser is installed.",
-                browser_binary
-            )
-        })?;
+    if approval_request.is_some() {
+        // Chromium writes the port it picked here; a stale file from an earlier
+        // run would name a port nothing listens on.
+        let _ = std::fs::remove_file(user_data_dir.join(DEVTOOLS_ACTIVE_PORT_FILE));
+    }
+    let mut child = real_chromium_command(
+        &browser_binary,
+        &user_data_dir,
+        &target,
+        &display_session,
+        approval_request.as_deref(),
+    )
+    .spawn()
+    .with_context(|| {
+        format!(
+            "Failed to launch real Chromium login browser (tried '{}'). Ensure a Chromium-family browser is installed.",
+            browser_binary
+        )
+    })?;
+    // The surface's DevTools port, for the server's guarded driver, for as long
+    // as the browser runs (removed again when this function returns).
+    let _approval_entry = match &approval_request {
+        Some(request_id) => Some(register_approval_surface(request_id, &user_data_dir).await?),
+        None => None,
+    };
 
     // A custom `--url` has no automation provider to auto-detect login against,
     // so it uses a MANUAL completion signal instead of the provider-verification
@@ -792,12 +841,78 @@ async fn run_manual_url_login_wait(child: &mut tokio::process::Child, url: &Url)
     }
 }
 
+/// The file Chromium writes in its user-data directory with the DevTools port
+/// it picked (first line) when started with `--remote-debugging-port=0`.
+#[cfg(target_os = "linux")]
+const DEVTOOLS_ACTIVE_PORT_FILE: &str = "DevToolsActivePort";
+
+/// How long the browser has to report its DevTools port.
+#[cfg(target_os = "linux")]
+const DEVTOOLS_PORT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The port in a `DevToolsActivePort` file's text: its first line, if a
+/// non-zero port number.
+#[cfg(target_os = "linux")]
+fn parse_devtools_port(text: &str) -> Option<u16> {
+    text.lines().next()?.trim().parse::<u16>().ok().filter(|port| *port != 0)
+}
+
+/// Wait for the browser to report its DevTools port in `user_data_dir`.
+#[cfg(target_os = "linux")]
+async fn wait_for_devtools_port(user_data_dir: &std::path::Path, timeout: Duration) -> Result<u16> {
+    let file = user_data_dir.join(DEVTOOLS_ACTIVE_PORT_FILE);
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Some(port) =
+            std::fs::read_to_string(&file).ok().as_deref().and_then(parse_devtools_port)
+        {
+            return Ok(port);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!("the approval surface's browser did not report its DevTools port in time");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Removes an approval request's registry entry when the surface ends.
+#[cfg(target_os = "linux")]
+struct ApprovalEntryGuard(String);
+
+#[cfg(target_os = "linux")]
+impl Drop for ApprovalEntryGuard {
+    fn drop(&mut self) {
+        if let Some(path) = ah_domain_types::login_surface::approval_entry_path(&self.0) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Record the DevTools port of the approval surface of `request_id`, for the
+/// server's guarded driver (`ah_domain_types::login_surface::ApprovalSurfaceEntry`).
+#[cfg(target_os = "linux")]
+async fn register_approval_surface(
+    request_id: &str,
+    user_data_dir: &std::path::Path,
+) -> Result<ApprovalEntryGuard> {
+    let cdp_port = wait_for_devtools_port(user_data_dir, DEVTOOLS_PORT_TIMEOUT).await?;
+    ah_domain_types::login_surface::store_approval_entry(
+        &ah_domain_types::login_surface::ApprovalSurfaceEntry {
+            request_id: request_id.to_string(),
+            cdp_port,
+        },
+    )
+    .context("cannot record the approval surface's DevTools port")?;
+    Ok(ApprovalEntryGuard(request_id.to_string()))
+}
+
 #[cfg(target_os = "linux")]
 fn real_chromium_command(
     browser_binary: &str,
     user_data_dir: &std::path::Path,
     target: &LoginTarget,
     display_session: &crate::display_session::DisplaySession,
+    approval_request: Option<&str>,
 ) -> Command {
     let mut command = Command::new(browser_binary);
     command
@@ -806,6 +921,19 @@ fn real_chromium_command(
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
         .arg("--new-window");
+    if let Some(request_id) = approval_request {
+        // The window's application identity (X11 WM_CLASS, Wayland app_id): the
+        // screen-activity exclusions recognise it and never capture the page
+        // (APR-AREQ3). The DevTools endpoint is loopback-only, on a port the
+        // browser picks, and is for the server's guarded driver alone.
+        command
+            .arg(format!(
+                "--class={}",
+                ah_screen_activity::exclusions::approval_surface_app_id(request_id)
+            ))
+            .arg("--remote-debugging-address=127.0.0.1")
+            .arg("--remote-debugging-port=0");
+    }
     for flag in display_session.chromium_flags() {
         command.arg(flag);
     }
@@ -1241,6 +1369,7 @@ mod tests {
             let ctx = LoginSurfaceContext {
                 request_id: Some(request_id.to_string()),
                 owner: Some(owner.to_string()),
+                approval_surface: false,
             };
             assert_eq!(ctx.registry_key(), request_id);
             // A standalone (task-less) invocation still gets its OWN isolated,
@@ -1387,6 +1516,7 @@ mod tests {
             user_data_dir,
             &LoginTarget::Service(LoginService::Gemini),
             &display_session,
+            None,
         );
 
         assert_eq!(command.as_std().get_program(), "/usr/bin/chromium");
@@ -1441,6 +1571,7 @@ mod tests {
             user_data_dir,
             &LoginTarget::Url(url.clone()),
             &display_session,
+            None,
         );
 
         let args = command
@@ -1671,5 +1802,97 @@ mod tests {
 
         assert_eq!(take_spawned_login_host_pid(&pid_rx), Some(4242));
         assert_eq!(take_spawned_login_host_pid(&pid_rx), None);
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn approval_surface_window_carries_the_identity_the_capture_exclusions_recognise() {
+        // APR-AREQ3: the approval surface is never recorded. The window's
+        // application identity is what screen capture recognises it by, so the
+        // command that launches the browser must set exactly that identity,
+        // and its DevTools endpoint must be loopback on a browser-chosen port.
+        let display_session =
+            crate::display_session::DisplaySession::for_test_wayland("wayland-test-10");
+        let url = Url::parse("https://shop.example.test/checkout").unwrap();
+        let command = real_chromium_command(
+            "/usr/bin/chromium",
+            std::path::Path::new("/tmp/agent-browser-profiles/default/browsers/chromium"),
+            &LoginTarget::Url(url.clone()),
+            &display_session,
+            Some("4711"),
+        );
+        let args = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let identity = ah_screen_activity::exclusions::approval_surface_app_id("4711");
+        assert!(args.contains(&format!("--class={identity}")), "{args:?}");
+        assert!(
+            args.contains(&"--remote-debugging-address=127.0.0.1".to_string()),
+            "{args:?}"
+        );
+        assert!(
+            args.contains(&"--remote-debugging-port=0".to_string()),
+            "{args:?}"
+        );
+        assert_eq!(args.last().map(String::as_str), Some(url.as_str()));
+        assert!(
+            ah_screen_activity::exclusions::ExclusionPolicy::always_on()
+                .is_approval_surface(&[identity.as_str()])
+        );
+
+        // A login window is not an approval surface: no identity, no endpoint.
+        let login = real_chromium_command(
+            "/usr/bin/chromium",
+            std::path::Path::new("/tmp/agent-browser-profiles/default/browsers/chromium"),
+            &LoginTarget::Url(url),
+            &display_session,
+            None,
+        );
+        let login_args = login
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(
+            !login_args
+                .iter()
+                .any(|a| a.starts_with("--class=") || a.starts_with("--remote-debugging")),
+            "{login_args:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn devtools_port_is_the_first_nonzero_line() {
+        assert_eq!(
+            parse_devtools_port("40123\n/devtools/browser/abc\n"),
+            Some(40123)
+        );
+        for bad in ["", "0\n", "abc\n", "70000\n", "\n40123"] {
+            assert_eq!(parse_devtools_port(bad), None, "{bad:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_browsers_devtools_port_is_awaited_and_a_missing_one_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(DEVTOOLS_ACTIVE_PORT_FILE);
+        let writer = {
+            let file = file.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                std::fs::write(file, "40123\n/devtools/browser/abc\n").unwrap();
+            })
+        };
+        assert_eq!(
+            wait_for_devtools_port(dir.path(), Duration::from_secs(5)).await.unwrap(),
+            40123
+        );
+        writer.await.unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        assert!(wait_for_devtools_port(empty.path(), Duration::from_millis(300)).await.is_err());
     }
 }

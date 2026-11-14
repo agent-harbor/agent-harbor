@@ -7,7 +7,8 @@
 //!
 //! No mocks: the registry is pure data, read here as production code reads
 //! it. The probe outcomes below are values a probe would return, not a fake
-//! probe process; running real probes is a later phase's job.
+//! probe process: the real probe (`ah_agents::recovery_probe`) has its own
+//! tests against real binaries, and this crate cannot depend on it.
 
 mod common;
 
@@ -16,8 +17,9 @@ use std::fs;
 
 use ah_domain_types::{AgentSoftware, AgentSoftwareAliasMatch, AhrImportMode, WakeBehavior};
 use ah_recovery_capability::{
-    Backend, CompletionProofKind, Declared, LiveUpgradeDeclaration, Operation, ProbeOutcome,
-    ProbeSpec, RecoveryCapability, Refusal, TestDisposition, VersionRange, registry,
+    Backend, COMPATIBLE_MIGRATIONS, CompatibleMigration, CompletionProofKind, Declared,
+    LiveUpgradeDeclaration, Operation, ProbeOutcome, ProbeSpec, RecoveryCapability, Refusal,
+    Registry, TestDisposition, VersionRange, registry,
 };
 use common::{TestLog, repository_root};
 
@@ -98,6 +100,14 @@ fn repository_test_names() -> BTreeSet<String> {
         }
     }
     names
+}
+
+/// The wire tag of a refusal (`version_outside_range`).
+fn refusal_tag(refusal: &Refusal) -> String {
+    serde_json::to_value(refusal).expect("refusal json")["refusal"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// The probe output a binary of `version` prints.
@@ -454,10 +464,7 @@ fn test_session_supervision_registry_covers_agent_software() {
         let result = registry.select(name, backend, &outcome);
         let tag = match &result {
             Ok(_) => "selected".to_string(),
-            Err(refusal) => serde_json::to_value(refusal).expect("refusal json")["refusal"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string(),
+            Err(refusal) => refusal_tag(refusal),
         };
         if tag != expected {
             fail(format!(
@@ -478,6 +485,57 @@ fn test_session_supervision_registry_covers_agent_software() {
             }
         }
         Err(refusal) => fail(format!("in-range claude refused: {refusal:?}")),
+    }
+
+    // ---- what is probed: nothing for an entry that can never be selected --
+    for entry in registry.entries() {
+        let key = entry.key.to_string();
+        let plan = registry.probe_plan(entry.key.software, entry.key.backend);
+        let expected = match (&entry.probe, &entry.key.versions) {
+            (ProbeSpec::Undeclared { .. }, _) => "probe_undeclared",
+            (_, VersionRange::Undeclared) => "no_tested_version_range",
+            _ => "planned",
+        };
+        let tag = match &plan {
+            Ok(spec) if *spec == &entry.probe => "planned".to_string(),
+            Ok(spec) => format!("another probe {spec:?}"),
+            Err(refusal) => refusal_tag(refusal),
+        };
+        if tag != expected {
+            fail(format!("{key}: probe plan {tag}, expected {expected}"));
+        }
+        // An entry that is planned is selectable by a probe inside its range,
+        // and one that is not planned refuses every probe the same way.
+        if let VersionRange::Tested { min, .. } = &entry.key.versions {
+            let selected = registry.select_software(
+                entry.key.software,
+                entry.key.backend,
+                &probe(&min.to_string()),
+            );
+            if selected.is_ok() != plan.is_ok() {
+                fail(format!(
+                    "{key}: plan {tag} but selection at min {selected:?}"
+                ));
+            }
+        }
+        // Only a Supported entry with an evidence test promises supervision.
+        let promised = matches!(&entry.disposition,
+            TestDisposition::Supported { evidence_test } if !evidence_test.trim().is_empty());
+        if entry.supervision_promised() != promised {
+            fail(format!(
+                "{key}: supervision_promised disagrees with its disposition"
+            ));
+        }
+    }
+    let mut unnamed = registry
+        .classification(AgentSoftware::Claude, Backend::NativeCli)
+        .expect("claude entry")
+        .clone();
+    unnamed.disposition = TestDisposition::Supported {
+        evidence_test: " ".to_string(),
+    };
+    if unnamed.supervision_promised() {
+        fail("a Supported entry without an evidence test promises supervision".to_string());
     }
 
     // ---- any recipe change changes the digest -----------------------------
@@ -579,4 +637,215 @@ fn check_live_upgrade(entry: &RecoveryCapability, fail: &mut impl FnMut(String))
             "{key}: {file} does not state the recipe's {prefix:?}"
         ));
     }
+}
+
+/// §6 and SS-8: recovery re-resolves a recorded capability revision. The
+/// current revision recovers; a changed one recovers only through a pair the
+/// explicit migration table lists, and pairs are not chained. The table holds
+/// only live statements: every pair migrates to an entry's current revision,
+/// from an older revision of the same key, with a justification.
+#[test]
+fn test_session_supervision_capability_migration_is_explicit() {
+    let log = TestLog::new("test_session_supervision_capability_migration_is_explicit");
+    let registry = registry();
+    let mut failures = Vec::new();
+    let mut fail = |message: String| failures.push(message);
+
+    // ---- the table ---------------------------------------------------------
+    let current: BTreeMap<String, &RecoveryCapability> =
+        registry.entries().iter().map(|entry| (entry.revision_id(), entry)).collect();
+    let mut pairs = BTreeSet::new();
+    for migration in COMPATIBLE_MIGRATIONS {
+        log.line(format!("{} -> {}", migration.from, migration.to));
+        if !pairs.insert((migration.from, migration.to)) {
+            fail(format!("duplicate migration {migration:?}"));
+        }
+        let Some(entry) = current.get(migration.to) else {
+            fail(format!(
+                "migration to {} names no current revision; a recipe change must restate the \
+                 pairs it keeps compatible",
+                migration.to
+            ));
+            continue;
+        };
+        let prefix = format!("{}#r", entry.key);
+        let older = migration
+            .from
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.split_once("+sha256:"))
+            .and_then(|(revision, hex)| Some((revision.parse::<u32>().ok()?, hex)));
+        match older {
+            Some((revision, hex))
+                if revision < entry.revision
+                    && hex.len() == 64
+                    && hex.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) => {}
+            _ => fail(format!(
+                "migration from {} is not an older revision of {}",
+                migration.from, entry.key
+            )),
+        }
+        if migration.from == migration.to || migration.justification.trim().len() < 40 {
+            fail(format!("migration {migration:?} is not a justified change"));
+        }
+        // A listed pair is admitted, with a probe inside the range.
+        if let VersionRange::Tested { min, .. } = &entry.key.versions {
+            match registry.select_for_recovery(
+                entry.key.software,
+                entry.key.backend,
+                migration.from,
+                &probe(&min.to_string()),
+                COMPATIBLE_MIGRATIONS,
+            ) {
+                Ok(selected)
+                    if selected.migrated && selected.selection.revision_id == migration.to => {}
+                other => fail(format!("listed migration {migration:?} answered {other:?}")),
+            }
+        }
+    }
+
+    // ---- recovery decisions for one entry ------------------------------------
+    let claude = registry
+        .classification(AgentSoftware::Claude, Backend::NativeCli)
+        .expect("claude entry");
+    let current_id = claude.revision_id();
+    let in_range = probe("2.1.312");
+    let decide = |registry: &Registry,
+                  recorded: &str,
+                  outcome: &ProbeOutcome,
+                  migrations: &[CompatibleMigration<'_>]| {
+        match registry.select_for_recovery(
+            AgentSoftware::Claude,
+            Backend::NativeCli,
+            recorded,
+            outcome,
+            migrations,
+        ) {
+            Ok(selected) if selected.migrated => "migrated".to_string(),
+            Ok(_) => "unchanged".to_string(),
+            Err(refusal) => refusal_tag(&refusal),
+        }
+    };
+    for (label, recorded, outcome, expected) in [
+        (
+            "same revision",
+            current_id.clone(),
+            in_range.clone(),
+            "unchanged",
+        ),
+        (
+            "same revision, version outside",
+            current_id.clone(),
+            probe("2.1.313"),
+            "version_outside_range",
+        ),
+        (
+            "same revision, probe failed",
+            current_id.clone(),
+            ProbeOutcome::Failed {
+                reason: "exit 127".into(),
+            },
+            "probe_failed",
+        ),
+        (
+            "unknown revision",
+            "claude/native_cli@2.1.312..=2.1.312#r1+sha256:0000".to_string(),
+            in_range.clone(),
+            "revision_not_migrated",
+        ),
+        (
+            "fixture string",
+            "recovery-r1".to_string(),
+            in_range.clone(),
+            "revision_not_migrated",
+        ),
+        (
+            "empty",
+            String::new(),
+            in_range.clone(),
+            "revision_not_migrated",
+        ),
+    ] {
+        let tag = decide(registry, &recorded, &outcome, COMPATIBLE_MIGRATIONS);
+        if tag != expected {
+            fail(format!("{label}: {tag}, expected {expected}"));
+        }
+    }
+    // A revision is refused, never migrated, for a backend it is not of.
+    match registry.select_for_recovery(
+        AgentSoftware::Claude,
+        Backend::Cloud,
+        &current_id,
+        &in_range,
+        COMPATIBLE_MIGRATIONS,
+    ) {
+        Err(Refusal::UnsupportedBackend { .. }) => {}
+        other => fail(format!("claude through cloud: {other:?}")),
+    }
+
+    // ---- a recipe bump: refused without a pair, admitted with one ----------
+    let mut bumped_entry = claude.clone();
+    if let Operation::Launch { recipe } = &mut bumped_entry.operations.resume {
+        recipe.argv.reverse();
+    }
+    bumped_entry.revision += 1;
+    let bumped_id = bumped_entry.revision_id();
+    let bumped = Registry::from_entries(
+        registry
+            .entries()
+            .iter()
+            .map(|entry| {
+                if std::ptr::eq(entry, claude) {
+                    bumped_entry.clone()
+                } else {
+                    entry.clone()
+                }
+            })
+            .collect(),
+    );
+    let pair = [CompatibleMigration {
+        from: &current_id,
+        to: &bumped_id,
+        justification: "test: the reversed recipe is declared compatible for this check only",
+    }];
+    for (label, migrations, expected) in [
+        ("no table", &[][..], "revision_not_migrated"),
+        (
+            "production table",
+            COMPATIBLE_MIGRATIONS,
+            "revision_not_migrated",
+        ),
+        ("listed pair", &pair[..], "migrated"),
+    ] {
+        let tag = decide(&bumped, &current_id, &in_range, migrations);
+        if tag != expected {
+            fail(format!(
+                "bumped recipe, {label}: {tag}, expected {expected}"
+            ));
+        }
+    }
+    // Not chained: r -> r+1 and r+1 -> r+2 do not admit r -> r+2.
+    let mut twice = bumped_entry.clone();
+    twice.revision += 1;
+    let twice_id = twice.revision_id();
+    let twice_registry = Registry::from_entries(vec![twice]);
+    let chain = [
+        pair[0],
+        CompatibleMigration {
+            from: &bumped_id,
+            to: &twice_id,
+            justification: "test: a second step, to prove pairs are not chained",
+        },
+    ];
+    let tag = decide(&twice_registry, &current_id, &in_range, &chain);
+    if tag != "revision_not_migrated" {
+        fail(format!("chained migration admitted: {tag}"));
+    }
+    if decide(&twice_registry, &bumped_id, &in_range, &chain) != "migrated" {
+        fail("the listed second step is not admitted".to_string());
+    }
+    log.line(format!("pairs={}", COMPATIBLE_MIGRATIONS.len()));
+    if COMPATIBLE_MIGRATIONS.is_empty() {
+        fail("the migration table is empty".to_string());
+    }
+    log.finish(&failures);
 }

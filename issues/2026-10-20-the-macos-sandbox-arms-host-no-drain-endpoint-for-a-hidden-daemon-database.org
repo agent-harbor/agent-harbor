@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-10-20
+  :resolved: 2026-11-14
   :observed_in: agent-harbor @ 44687bd638 (read from the code; not measured on macOS)
   :area: `crates/ah-cli/src/sandbox.rs` (macOS arm), `crates/ah-cli/src/agent/start.rs` (macOS Seatbelt arm), `crates/ah-macos-launcher/src/lib.rs` (`launch_in_sandbox`)
   :END:
@@ -80,6 +81,91 @@
   - The cross-session refusal is measured on Linux: the cell above fails on the
     unfixed monitor with the hidden file's =disk I/O error= and passes with the
     refusal.
+
+* Resolution
+
+  Resolved 2026-11-14. Part of it had already landed with the macOS work of
+  2026-11-11..13; the rest is `ah sandbox`'s macOS arm and the read-only carry
+  of the endpoint directories.
+
+** Already resolved before this change
+
+  - *Neither arm outlives the workload.* Both Seatbelt arms run the workload
+    as a child under =sandbox-exec= and wait for it as its stand-in
+    (=ah_macos_launcher::stand_in_command=, =crate::sandbox::run_seatbelt_stand_in=,
+    MACSB-AREQ1, private temp dir per launch): the stand-in forwards =SIGHUP=
+    and =SIGTERM= to the workload and survives =SIGINT= (the terminal's
+    foreground group delivers it); =ah agent start= exits with the agent's
+    status (=crate::sandbox::stand_in_exit_code=, 128+N for a signal, the
+    rule of the daemon's =session_exit_code= for approach 1). `ah sandbox`
+    reports a failed workload as an error, as before this change. Only a
+    configuration with a =chroot= root (approach 1 run as root) still
+    =exec=s in place.
+  - *=ah agent start='s Seatbelt arm hides nothing.* Since 9803137d737 it
+    hides Agent Harbor's state (§5.2), and it binds the hook's, the Active
+    Proxy note's and the session's own monitor's drain endpoints and (ANC-AREQ1)
+    the supervisor's append-only endpoint outside the profile, admitting a
+    connect to exactly each socket. Covered by
+    =macos_sandbox_agent_harbor_state.rs=
+    (=the_sandboxed_hook_and_monitor_reach_the_queue_through_their_endpoints=,
+    the proxy-note cell) and =launched_sub_session_notifications.rs=.
+
+** Fixed by this change
+
+  - *=ah sandbox='s macOS arm hosts the endpoints.* Under the Seatbelt
+    approach (approach 2, the default) it calls the Linux arm's
+    =bind_sandbox_drain_endpoints= for a session declared with =--session-id=
+    (the hook's, the note's, the monitor's and the TUI injection's), before
+    the private temporary directory replaces =TMPDIR=, and hands them down
+    with the Linux arm's environment (=sandbox_drain_handoff_env=, now shared
+    by both arms: stale hand-offs and =AH_SANDBOX_SESSION_ID= removed,
+    =AH_SESSION_ID= set to the declared session) to both the daemon request's
+    environment and the local launcher's inherited one. The profile admits a
+    connect to exactly each socket (as given and as Seatbelt resolves it);
+    the endpoints are dropped when the workload ends, before the private temp
+    dir is removed.
+  - *The endpoint directories are carried in read-only on macOS.* Both macOS
+    arms placed the sockets under a =TMPDIR= the profile lets the workload
+    write, so the workload could unlink a socket (or rename its directory)
+    and bind a listener in its place — measured on m3: without a deny, unlink,
+    create and rename in the socket's directory all succeeded. New
+    =SbplBuilder::deny_write_subpath= / =LauncherConfig::deny_write= emit
+    =(deny file-write* (subpath …))= after every write allowance and pin the
+    directory's ancestors like a hidden path's; a connect is a
+    =network-outbound= check and still succeeds. =ah sandbox= carries its
+    endpoints' directories this way, and =ah agent start= its drain, monitor
+    and supervisor endpoints' directories.
+
+  Not covered: approach 1 (=AH_MACOS_SANDBOX_APPROACH=1=, the chroot
+  approach) binds no endpoint — its root daemon =chroot=s the workload away
+  from every host socket, and its profile adds no deny rule for the database,
+  so its readers keep the database route (recorded in
+  =specs/Agent-Notification-Channel.md= § "Implementation gap"). `ah
+  sandbox`, like its Linux arm, binds no supervisor endpoint: a nested `ah
+  agent start` inside binds its own.
+
+** Evidence (m3, macOS 26, 2026-11-14)
+
+  - =crates/ah-cli/tests/macos_sandbox_agent_harbor_state.rs=
+    =ah_sandbox_hosts_the_declared_sessions_endpoints_outside_the_profile=:
+    under =ah sandbox --session-id= the probe sees =AH_SESSION_ID= and the four
+    endpoint variables (four distinct sockets) and no =AH_SANDBOX_SESSION_ID=,
+    cannot open the daemon database, its =ah agent monitor= streams the queued
+    event and its hook delivers it, and unlinking the hook's socket, creating
+    a file beside it and renaming its directory are refused. Control, the
+    same launch without =--session-id=: nothing handed down, the hook answers
+    ={}=, the monitor is refused. Passes; with the read-only carry removed
+    from =ah sandbox= it fails on the replacement assertions.
+  - =ah-sandbox-macos= =a_carried_socket_directory_is_connectable_but_cannot_be_replaced=
+    (kernel-enforced, with an unsandboxed-profile control for each refusal and
+    a control that the connect is refused without the socket's allowance) and
+    =a_read_only_carry_follows_every_write_allowance_and_pins_its_ancestors=.
+  - =ah-cli= unit tests =the_drain_handoff_replaces_stale_names_and_exports_the_declared_session=
+    and =a_declared_session_gets_a_drain_endpoint_for_each_reader= (now also
+    run on macOS).
+  - =the_sandboxed_hook_and_monitor_reach_the_queue_through_their_endpoints=
+    still passes with =ah agent start='s endpoint directories carried
+    read-only.
 
 * Related
 

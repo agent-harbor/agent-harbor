@@ -1782,10 +1782,10 @@ impl SandboxRunArgs {
         } = self;
         #[cfg(not(target_os = "linux"))]
         let _ = command_status_file;
-        // The notification drain endpoint is hosted by the Linux arm only;
-        // no other arm builds a sandbox that denies the hook's database write
-        // while carrying a socket directory in.
-        #[cfg(not(target_os = "linux"))]
+        // The notification drain endpoints are hosted by the Linux arm and
+        // the macOS arm's Seatbelt approach; the Windows arm builds no
+        // sandbox that hides the daemon database.
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = (
             workload_session_id,
             notification_drain_org,
@@ -2537,34 +2537,13 @@ impl SandboxRunArgs {
                 notification_drain_org.as_deref(),
                 notification_drain_database.as_deref(),
             );
-            // A hand-off this process did not make belongs to someone else,
-            // and the declaration has been consumed: the workload learns its
-            // session as `AH_SESSION_ID`, the variable a nested `ah agent
-            // start` reads as its own.
-            env_vars.retain(|(key, _)| {
-                key != crate::notification_drain::ENV_NOTIFICATION_DRAIN_SOCKET
-                    && key != crate::notification_drain::ENV_NOTIFICATION_PROXY_DRAIN_SOCKET
-                    && key != crate::notification_drain::ENV_NOTIFICATION_MONITOR_SOCKET
-                    && key != crate::notification_drain::ENV_NOTIFICATION_TUI_DRAIN_SOCKET
-                    && key != crate::notification_drain::ENV_NOTIFICATION_DRAIN_SESSION_ID
-                    && key != crate::notification_drain::ENV_SANDBOX_SESSION_ID
-            });
-            if let Some(session) = workload_session_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|session| !session.is_empty())
-            {
-                env_vars.retain(|(key, _)| key != "AH_SESSION_ID");
-                env_vars.push(("AH_SESSION_ID".to_string(), session.to_string()));
-            }
+            sandbox_drain_handoff_env(
+                workload_session_id.as_deref(),
+                &notification_drain_endpoints,
+            )
+            .apply_to(&mut env_vars);
             for endpoint in &notification_drain_endpoints {
                 ipc_endpoint_dirs.push(endpoint.socket_dir().to_path_buf());
-                for (key, value) in endpoint.handoff_environment() {
-                    // Every endpoint names the same session; it is set once.
-                    if !env_vars.iter().any(|(existing, _)| existing == key) {
-                        env_vars.push((key.to_string(), value));
-                    }
-                }
             }
 
             // SDS7: `ah sandbox run` grants no data source, so every configured
@@ -2944,6 +2923,56 @@ impl SandboxRunArgs {
                 command = rewrite_command_for_chroot(command, tools_dir.as_deref());
             }
 
+            // The session's notification drain endpoints, hosted HERE — outside
+            // the Seatbelt profile — as the Linux arm hosts them
+            // (`specs/Agent-Notification-Channel.md` § "Who hosts it"). The
+            // approach 2 profile hides the daemon database (SDS1, below), so
+            // for a session declared with `--session-id` these sockets are the
+            // only route its hook, its Active Proxy note, its own monitor and
+            // its TUI injection have to its queue. This process waits for the
+            // command as its stand-in (`launch_locally`), so the endpoints
+            // live exactly as long as the workload. Bound before the private
+            // temporary directory replaces `TMPDIR`, so the sockets are not
+            // placed inside the workload's own temporary directory (their
+            // directories are carried in read-only below). Approach 1 binds
+            // none: its daemon `chroot`s the workload away from every host
+            // socket, and its profile does not hide the database, so the
+            // readers keep the database route there.
+            let notification_drain_endpoints = if use_approach_2 {
+                bind_sandbox_drain_endpoints(
+                    workload_session_id.as_deref(),
+                    notification_drain_org.as_deref(),
+                    notification_drain_database.as_deref(),
+                )
+            } else {
+                Vec::new()
+            };
+            let drain_handoff = sandbox_drain_handoff_env(
+                workload_session_id.as_deref(),
+                &notification_drain_endpoints,
+            );
+            // `env_vars` is what a daemon launch hands the workload; the local
+            // launcher's command inherits this process's environment.
+            drain_handoff.apply_to(&mut env_vars);
+            drain_handoff.apply_to_process();
+            // Each socket is admitted by its exact path (as given and as
+            // Seatbelt resolves it), and its private directory is carried in
+            // read-only, so the workload can connect but cannot unlink the
+            // socket and bind a listener of its own in its place.
+            let mut endpoint_dirs_read_only: Vec<PathBuf> = Vec::new();
+            for endpoint in &notification_drain_endpoints {
+                for form in seatbelt_path_forms(endpoint.socket_path()) {
+                    if !unix_socket_allow.contains(&form) {
+                        unix_socket_allow.push(form);
+                    }
+                }
+                for form in seatbelt_path_forms(endpoint.socket_dir()) {
+                    if !endpoint_dirs_read_only.contains(&form) {
+                        endpoint_dirs_read_only.push(form);
+                    }
+                }
+            }
+
             // MACSB-AREQ1 (specs/Sandboxing/Local-Sandboxing-on-macOS.md):
             // every launch, under either approach, gets a private temporary
             // directory, removed when the command ends (the local launcher
@@ -3229,6 +3258,10 @@ impl SandboxRunArgs {
                     launcher_config =
                         launcher_config.deny_read(path.to_string_lossy().into_owned());
                 }
+                for dir in &endpoint_dirs_read_only {
+                    launcher_config =
+                        launcher_config.deny_write(dir.to_string_lossy().into_owned());
+                }
                 // System-level sensitive paths
                 launcher_config = launcher_config.deny_read("/private/var/db/dslocal");
                 launcher_config = launcher_config.deny_read("/etc/sudoers");
@@ -3337,6 +3370,9 @@ impl SandboxRunArgs {
                 success = result.is_ok(),
                 "Command execution finished"
             );
+            // The workload has ended: stop serving its endpoints and remove
+            // their sockets and directories.
+            drop(notification_drain_endpoints);
             {
                 let path = private_tmp.path().to_path_buf();
                 if let Err(error) = private_tmp.remove() {
@@ -5316,7 +5352,7 @@ pub(crate) fn ah_endpoint_dirs_from_env() -> Vec<PathBuf> {
 /// Never fails the sandbox: no session means no endpoint (logged at `debug`),
 /// and a bind failure is logged at `warn` — the reader inside then keeps the
 /// database route, which the static posture denies.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn bind_sandbox_drain_endpoints(
     session_flag: Option<&str>,
     org_flag: Option<&str>,
@@ -5378,6 +5414,89 @@ fn bind_sandbox_drain_endpoints(
         }
     }
     endpoints
+}
+
+/// How the environment `ah sandbox` hands its workload changes for the
+/// notification drain endpoints it hosts ([`bind_sandbox_drain_endpoints`]).
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DrainHandoffEnv {
+    /// Variables the workload must not inherit.
+    remove: Vec<&'static str>,
+    /// Variables the workload is given, each named once.
+    set: Vec<(&'static str, String)>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+impl DrainHandoffEnv {
+    /// Apply to an explicit environment list (what the Linux sandbox and the
+    /// macOS daemon launch hand the workload).
+    fn apply_to(&self, env_vars: &mut Vec<(String, String)>) {
+        env_vars.retain(|(key, _)| {
+            !self.remove.contains(&key.as_str()) && !self.set.iter().any(|(set, _)| set == key)
+        });
+        env_vars.extend(self.set.iter().map(|(key, value)| (key.to_string(), value.clone())));
+    }
+
+    /// Apply to this process's own environment, which the macOS local
+    /// launcher's command inherits.
+    #[cfg(target_os = "macos")]
+    fn apply_to_process(&self) {
+        for key in &self.remove {
+            std::env::remove_var(key);
+        }
+        for (key, value) in &self.set {
+            std::env::set_var(key, value);
+        }
+    }
+}
+
+/// The environment hand-off for `endpoints` and the declared `session`
+/// (`specs/Agent-Notification-Channel.md` § "Who hosts it"): a drain
+/// hand-off this process did not make belongs to someone else, and the
+/// declaration (`AH_SANDBOX_SESSION_ID`) has been consumed, so neither
+/// reaches the workload; the workload learns its declared session as
+/// `AH_SESSION_ID`, the variable a nested `ah agent start` reads as its own,
+/// and each endpoint's socket under its reader's variable with the session it
+/// is scoped to (set once: every endpoint names the same session).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn sandbox_drain_handoff_env(
+    session: Option<&str>,
+    endpoints: &[crate::notification_drain::NotificationDrainEndpoint],
+) -> DrainHandoffEnv {
+    drain_handoff_env(
+        session,
+        endpoints.iter().flat_map(|endpoint| endpoint.handoff_environment()),
+    )
+}
+
+/// [`sandbox_drain_handoff_env`] over the endpoints' hand-off pairs.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn drain_handoff_env(
+    session: Option<&str>,
+    handoffs: impl IntoIterator<Item = (&'static str, String)>,
+) -> DrainHandoffEnv {
+    use crate::notification_drain as drain;
+    let mut handoff = DrainHandoffEnv {
+        remove: vec![
+            drain::ENV_NOTIFICATION_DRAIN_SOCKET,
+            drain::ENV_NOTIFICATION_PROXY_DRAIN_SOCKET,
+            drain::ENV_NOTIFICATION_MONITOR_SOCKET,
+            drain::ENV_NOTIFICATION_TUI_DRAIN_SOCKET,
+            drain::ENV_NOTIFICATION_DRAIN_SESSION_ID,
+            drain::ENV_SANDBOX_SESSION_ID,
+        ],
+        set: Vec::new(),
+    };
+    if let Some(session) = session.map(str::trim).filter(|session| !session.is_empty()) {
+        handoff.set.push(("AH_SESSION_ID", session.to_string()));
+    }
+    for (key, value) in handoffs {
+        if !handoff.set.iter().any(|(existing, _)| *existing == key) {
+            handoff.set.push((key, value));
+        }
+    }
+    handoff
 }
 
 // New API with single config struct to reduce argument count
@@ -11276,6 +11395,85 @@ mod tests {
         );
     }
 
+    /// The environment `ah sandbox` hands its workload for the drain
+    /// endpoints, on every arm that hosts them (Linux, and macOS since the
+    /// Seatbelt arm hosts them too): a stale hand-off and the consumed
+    /// declaration never reach the workload, the declared session is exported
+    /// as `AH_SESSION_ID`, and each endpoint's variable is set once with the
+    /// session it is scoped to. Without a declaration an ambient
+    /// `AH_SESSION_ID` (the enclosing agent's) is left as it is.
+    ///
+    /// Fails if the macOS arm's daemon environment and its local launcher's
+    /// inherited one could diverge from the Linux arm's (they share this
+    /// function), or if a stale enclosing hand-off survives.
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    /// @tag unit
+    #[test]
+    fn the_drain_handoff_replaces_stale_names_and_exports_the_declared_session() {
+        use crate::notification_drain as drain;
+        let stale = |key: &str| (key.to_string(), "stale".to_string());
+        let base = vec![
+            stale(drain::ENV_NOTIFICATION_DRAIN_SOCKET),
+            stale(drain::ENV_NOTIFICATION_TUI_DRAIN_SOCKET),
+            stale(drain::ENV_NOTIFICATION_DRAIN_SESSION_ID),
+            stale(drain::ENV_SANDBOX_SESSION_ID),
+            ("AH_SESSION_ID".to_string(), "ses_enclosing".to_string()),
+            ("PATH".to_string(), "/bin".to_string()),
+        ];
+
+        let mut declared = base.clone();
+        drain_handoff_env(
+            Some(" ses_declared "),
+            [
+                (drain::ENV_NOTIFICATION_DRAIN_SOCKET, "/s/hook".to_string()),
+                (
+                    drain::ENV_NOTIFICATION_DRAIN_SESSION_ID,
+                    "ses_declared".to_string(),
+                ),
+                (
+                    drain::ENV_NOTIFICATION_MONITOR_SOCKET,
+                    "/s/monitor".to_string(),
+                ),
+                (
+                    drain::ENV_NOTIFICATION_DRAIN_SESSION_ID,
+                    "ses_declared".to_string(),
+                ),
+            ],
+        )
+        .apply_to(&mut declared);
+        declared.sort();
+        let mut expected = vec![
+            (
+                drain::ENV_NOTIFICATION_DRAIN_SOCKET.to_string(),
+                "/s/hook".to_string(),
+            ),
+            (
+                drain::ENV_NOTIFICATION_DRAIN_SESSION_ID.to_string(),
+                "ses_declared".to_string(),
+            ),
+            (
+                drain::ENV_NOTIFICATION_MONITOR_SOCKET.to_string(),
+                "/s/monitor".to_string(),
+            ),
+            ("AH_SESSION_ID".to_string(), "ses_declared".to_string()),
+            ("PATH".to_string(), "/bin".to_string()),
+        ];
+        expected.sort();
+        assert_eq!(declared, expected);
+
+        let mut undeclared = base;
+        drain_handoff_env(None, []).apply_to(&mut undeclared);
+        assert_eq!(
+            undeclared,
+            vec![
+                ("AH_SESSION_ID".to_string(), "ses_enclosing".to_string()),
+                ("PATH".to_string(), "/bin".to_string()),
+            ]
+        );
+    }
+
     /// Agent Notification Channel M5: for a declared session, `ah sandbox`
     /// hosts one drain endpoint per reader — the hook's, the Active Proxy
     /// note's and the session's own monitor's — each handed down under its own
@@ -11291,7 +11489,7 @@ mod tests {
     /// @tag notifications
     /// @tag agent-notification-channel
     /// @tag unit
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn a_declared_session_gets_a_drain_endpoint_for_each_reader() {

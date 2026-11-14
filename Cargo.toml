@@ -62,6 +62,7 @@ members = [
   "crates/ah-ampa-ui-adapter-sdk",
   # Session-analytics foundation: metric store + generic event-stream processor
   "crates/ah-analytics",
+  "crates/ah-approval-surface",
   "crates/ah-authenticator",
   # Human-cadence sampling (typing/idle pacing) for ah browser + AMPA adapters
   "crates/ah-automation-pacing",
@@ -517,6 +518,7 @@ ah-ampa-manifest = { path = "./crates/ah-ampa-manifest" }
 ah-ampa-placement = { path = "./crates/ah-ampa-placement" }
 ah-ampa-ui-adapter-sdk = { path = "./crates/ah-ampa-ui-adapter-sdk" }
 ah-analytics = { path = "./crates/ah-analytics" }
+ah-approval-surface = { path = "./crates/ah-approval-surface" }
 ah-authenticator = { path = "./crates/ah-authenticator" }
 ah-automation-pacing = { path = "./crates/ah-automation-pacing" }
 ah-automation-sessions = { path = "./crates/ah-automation-sessions" }

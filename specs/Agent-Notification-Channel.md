@@ -43,7 +43,9 @@ How it is implemented: the macOS arm of `ah agent start` calls the same
 `bind_supervisor_notify_endpoint` as the Linux arm, before it removes the
 coordinates from the environment the agent inherits; the profile allows
 connecting to exactly the endpoint's socket (as given and canonical,
-`allow_unix_socket`); `ah`, which waits for the agent as its stand-in
+`allow_unix_socket`) and denies every write in the socket's directory
+(`LauncherConfig::deny_write`, added 2026-11-14), so the agent cannot replace
+the socket with a listener of its own; `ah`, which waits for the agent as its stand-in
 (Local-Sandboxing-on-macOS.md, MACSB-AREQ1), holds the endpoint until the
 agent ends.
 
@@ -2120,6 +2122,20 @@ start --agent codex|gemini`, with the agent's home under `$AH_HOME/agents`
 - **`ah agent start`'s Linux local-sandbox arm** binds its own endpoint before
   installing the hook, when no enclosing launcher handed it one, and a monitor
   endpoint for every session it sandboxes (§ "Active Proxy delivery").
+- **`ah sandbox`'s macOS arm**, under its Seatbelt approach (approach 2, the
+  default), hosts the same four endpoints for a declared session and hands
+  them down under the same names. It waits for the workload as its stand-in
+  (Local-Sandboxing-on-macOS.md, MACSB-AREQ1), so the endpoints live as long
+  as the workload. The profile admits a connect to exactly each socket and
+  carries each endpoint's directory in read-only: Seatbelt denies every write
+  under it and pins its ancestors against renaming
+  (`ah_sandbox_macos::SbplBuilder::deny_write_subpath`), so the workload can
+  connect but cannot unlink the socket and bind a listener in its place,
+  although the sockets sit under the `TMPDIR` the profile otherwise lets it
+  write. `ah agent start`'s macOS arm carries its endpoints' directories the
+  same way. The chroot approach (approach 1) binds none: its daemon `chroot`s
+  the workload away from every host socket and its profile does not hide the
+  database, so its readers keep the database route.
 
 The endpoint is dropped, closing the socket and removing its directory, when
 its host's launch returns.
@@ -2201,14 +2217,13 @@ write to the ledger from inside any sandbox. `ah agent start`'s macOS
 (Seatbelt) arm does the same: it runs the agent as its child under the profile
 (Local-Sandboxing-on-macOS.md, MACSB-AREQ1), so it binds the hook's, the
 Active Proxy note's and the session's own monitor's endpoints outside the
-profile, admits a connect to exactly each socket, and closes them when the
-agent ends; the profile hides the daemon database
+profile, admits a connect to exactly each socket, carries each socket's
+directory in read-only (§ "Who hosts it"), and closes them when the agent
+ends; the profile hides the daemon database
 (Local-Sandboxing-on-macOS.md §5.2). A launch that builds no local sandbox and
 is handed no endpoint binds none: unsandboxed, a container or VM sandbox, or
 the Windows arm. Its arm `exec`s the agent or does not outlive it. Its hook
-keeps the database route, which those configurations grant the agent, except
-`ah sandbox`'s macOS arm, which hides the database and hosts nothing
-(§ "Implementation gap").
+keeps the database route, which those configurations grant the agent.
 
 **Logging** follows [Logging-Guidelines.md](Logging-Guidelines.md), with
 `component = "ah-cli"`. The host logs under `operation = "notification_drain"`.
@@ -2835,14 +2850,12 @@ organization was read from the request instead of the authenticated context.
 
 ## Implementation gap
 
-- `ah sandbox`'s macOS (Seatbelt) arm hosts no drain endpoint. It hides the
-  daemon database (SDS1), so the hook, the Active Proxy note and the own
-  monitor of a session it sandboxes on macOS have no route to their queue; the
-  monitor refuses with the reason (§ "The command"). `ah agent start`'s
-  Seatbelt arm hides Agent Harbor's state and hosts all three endpoints
-  (§ "The drain endpoint", "In both postures"), so an `ah <agent>` launch is
-  not affected; `ah sandbox --session-id` closes it when its macOS arm binds
-  the endpoints the Linux arm binds (`bind_sandbox_drain_endpoints`).
+- The macOS daemon-launched sandbox (approach 1, `ah sandbox`'s chroot
+  approach) hosts no drain endpoint: the root daemon `chroot`s the workload,
+  so no host socket is reachable from it. It does not hide the daemon database
+  either, so its readers keep the database route; the Seatbelt approach (the
+  default) and `ah agent start`'s macOS arm host the endpoints
+  (§ "Who hosts it").
 - Class 1 where there is no queue or no trace: a REST server whose database is PostgreSQL keeps no agent notification queue (the queue is a SQLite store), so its sessions' live conclusions are persisted and recorded with the session but published nowhere (the recorder says so once); and GitHub Copilot CLI and Cursor CLI do not run with the command-trace shim loaded, so their commands are not monitored (the recorder warns).
 
 `SinkKind::AgentSession`, `ah agent monitor` (with own-reader presence), the proxy's first-response monitor bootstrap and its synthesized-turn ledger (`native-stream`, M9), the `native-hook` reader (`ah agent notification-hook`), the Active Proxy's `proxy-inject` response note and its fold and audit record (M5), TUI injection for sessions whose traffic passes no proxy (`inject-next-turn` for Claude Code, and through installed turn-boundary hooks for Gemini CLI, Qwen Code, Goose, Grok, Copilot CLI, Cursor CLI, AntiGravity and opencode; `inject-mid-turn` through Codex's steer path; M6, § "TUI injection"), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`), `process.timeout` (its backoff reminders, each replacing the last, naming `ah agent pty-snapshot|send-keys|kill|list-background` for a command the `auto_background` takeover owns), `loop.detected` and `thinking.stall` (the two behavioural detectors' conclusions, published once and retracted when the pattern stops; § "The two behavioural detectors"), `safety.prompt.parked` (a destructive-removal confirmation the acceptance gate would not answer, published the moment the recognizer sees it, with no command in its `follow_up` because a person answers it on the session's own terminal), the `auto_background` delivery itself (the in-band takeover that detaches a hung foreground command and returns `[AH-ANTI-HALT]` with synthetic exit code 130 in its tool result, with the crash-recovery leases that reap what a killed Agent Harbor left running), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.

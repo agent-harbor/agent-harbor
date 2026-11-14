@@ -6,7 +6,7 @@
 //! RLP-AREQ1, RLP-AREQ6, `RAR-AREQ4`, `RAR-AREQ6`).
 //!
 //! The selection policy is the one local launches use
-//! (`ah_credentials::selection`, `SelectionStrategy::Auto`); this module
+//! (`ah_credentials::selection`, `SelectionStrategy::Balanced`); this module
 //! feeds it what the proxy host knows and orders the accounts a capture
 //! session tries:
 //!

@@ -1481,6 +1481,25 @@ impl Server {
                 "/email/suppressions/:address",
                 delete(handlers::email_outbound::lift_email_suppression),
             )
+            // The prepared surface of an approval request (APR-AREQ3,
+            // APR-AREQ5): a person's handle and heartbeat, the agent's guarded
+            // actions, and verified completion.
+            .route(
+                "/approval-requests/:id/surface",
+                get(handlers::approval_surfaces::get_approval_surface),
+            )
+            .route(
+                "/approval-requests/:id/surface/heartbeat",
+                post(handlers::approval_surfaces::post_approval_surface_heartbeat),
+            )
+            .route(
+                "/approval-requests/:id/surface/actions",
+                post(handlers::approval_surfaces::post_surface_action),
+            )
+            .route(
+                "/approval-requests/:id/surface/verify",
+                post(handlers::approval_surfaces::verify_surface_completion),
+            )
             // Session capabilities (APR-AREQ4): policy, grants, revocation.
             .route(
                 "/capability-policy",
@@ -4496,6 +4515,13 @@ fn account_limits_routes() -> Router<AppState> {
         .route(
             "/account-limits/:account_id/history",
             get(handlers::account_limits::account_limit_history),
+        )
+        // The account picker's items (ACCP-AREQ1): the same data, as the
+        // picker lists it. It serves the `account-limits` source too, so the
+        // same grants admit it (`crate::data_auth::data_endpoint_sources`).
+        .route(
+            "/account-picker",
+            get(handlers::account_picker::get_account_picker),
         )
 }
 

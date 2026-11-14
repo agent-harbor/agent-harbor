@@ -14,6 +14,7 @@ pub mod env;
 pub mod extract;
 pub mod loader;
 pub mod merge;
+pub mod otel_floor;
 pub mod paths;
 pub mod provenance;
 pub mod schema;
@@ -70,6 +71,11 @@ pub struct Resolved {
     /// table field by field with per-field provenance — the sandbox profile
     /// catalog — needs both. See [`Resolved::sandbox_effective_config`].
     pub layers: Vec<ResolvedLayer>,
+    /// The `[telemetry.otel]` export settings an untrusted layer set and this
+    /// resolution kept out of [`Resolved::json`] ([`otel_floor`]; OpenTelemetry
+    /// M6). Each names the key and the layer, never the value. Empty when no
+    /// untrusted layer tried to choose where telemetry is exported.
+    pub otel_floor: Vec<otel_floor::FlooredValue>,
 }
 
 /// One layer of a [`Resolved`] configuration, as it was merged.
@@ -912,12 +918,18 @@ pub fn load_all_with_workspace_file(
     // dropping the flag restores the CLI immediately.
     warn_about_unloaded_layers(&layer_errors);
 
+    // The `[telemetry.otel]` export settings are honoured only from trusted
+    // layers, whoever reads the merged document (`otel_floor`).
+    let otel_floor = otel_floor::apply(&mut json, &resolved_layers, &mut prov);
+    otel_floor::warn_about_floored_values(&otel_floor);
+
     Ok(Resolved {
         json,
         provenance: prov,
         conflicts,
         layer_errors,
         layers: resolved_layers,
+        otel_floor,
     })
 }
 

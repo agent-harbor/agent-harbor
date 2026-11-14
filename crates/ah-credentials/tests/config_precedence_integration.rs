@@ -54,7 +54,7 @@ fn every_credentials_key_the_reader_honours_passes_the_schema() {
             parallelism: 2,
             cache_ttl_secs: 60,
         },
-        selection_strategy: ah_credentials::SelectionStrategy::Auto,
+        selection_strategy: ah_credentials::SelectionStrategy::Balanced,
         proxy_auto_switch: true,
         minting: ah_credentials::vault_account::MintingConfig {
             on_demand_accounts: vec!["claude:work".to_string()],
@@ -68,6 +68,35 @@ fn every_credentials_key_the_reader_honours_passes_the_schema() {
         faults.is_empty(),
         "the schema rejects keys CredentialsConfig reads: {faults:?}"
     );
+}
+
+/// ASTR-AREQ1: `auto` is accepted wherever a strategy name is, as the alias of
+/// `balanced`, so a configuration file that says `selection-strategy = "auto"`
+/// passes the schema (which rejects a misspelling) and reads as `balanced`.
+#[test]
+fn selection_strategy_auto_is_accepted_by_the_schema_as_the_alias_of_balanced() {
+    for accepted in [
+        "balanced",
+        "auto",
+        "default",
+        "round-robin",
+        "highest-limit",
+    ] {
+        let layer = serde_json::json!({ "credentials": { "selection-strategy": accepted } });
+        let faults = config_core::loader::schema_faults(&layer);
+        assert!(
+            faults.is_empty(),
+            "the schema rejects selection-strategy = {accepted:?}: {faults:?}"
+        );
+    }
+    let misspelt = serde_json::json!({ "credentials": { "selection-strategy": "fastest" } });
+    assert!(
+        !config_core::loader::schema_faults(&misspelt).is_empty(),
+        "a misspelling must still fail the layer"
+    );
+    let parsed: ah_credentials::SelectionStrategy =
+        serde_json::from_value(serde_json::json!("auto")).expect("auto reads");
+    assert_eq!(parsed, ah_credentials::SelectionStrategy::Balanced);
 }
 
 /// Tests extracting credentials config from merged config-core JSON.

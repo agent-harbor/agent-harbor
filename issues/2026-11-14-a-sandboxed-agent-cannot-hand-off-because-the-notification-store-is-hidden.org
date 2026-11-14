@@ -1,0 +1,62 @@
+#+TITLE: A sandboxed agent cannot hand a browser page to the person, because `ah browser` raises the handoff in a notification store the sandbox hides
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ 94fba3d50 (AQ6 follow-up working tree)
+  :area: crates/ah-cli/src/browser_handoff.rs (HandoffContext::from_env, open_store, BrokerParts::raise_and_wait), specs/Browser-Automation/Browser-Command.md
+  :END:
+
+* Observed
+
+  =ah browser run-script= raises an =ah.requestHumanAttention= handoff by
+  opening the daemon's database itself (=handoff_database_path= →
+  =ah_local_db::Database::default_daemon_path=, =AH_DAEMON_DB_PATH= or
+  =daemon.sqlite=) and publishing into its notification store, then polling
+  that store for the answer. Inside an agent sandbox that database is hidden
+  (Sensitive-Data-Sources.md § "The sandbox removes every other path": the
+  Linux sandbox binds =/dev/null= over it, Seatbelt denies it on macOS), so
+  =open_store= fails and the script's promise rejects with
+  =HANDOFF_UNAVAILABLE= (its message names =opening the notification store
+  at <path>=). Inferred
+  from the code; not reproduced under a real sandbox (the browser e2e suite
+  runs unsandboxed with a temporary =AH_DAEMON_DB_PATH=).
+
+* Expected
+
+  BRW-AREQ2 (=specs/Browser-Automation/Browser-Command.md=): "When a site
+  shows a captcha, a login wall or a bot check, the agent stops and raises an
+  inbox request that opens the live page for the person through remote
+  view". Agents run sandboxed by default, so the handoff must work from inside
+  the sandbox. The way in for a sandboxed session is the daemon, through its
+  session capability token (Sensitive-Data-Sources.md § "Daemon
+  authentication"), as the notification monitor does through its monitor
+  endpoint (Agent-Notification-Channel.md § "The drain endpoint"). Not
+  specified: which daemon route raises and awaits a handoff for a session.
+
+* Evidence
+
+  - =HandoffContext::from_env= and =open_store= in
+    =crates/ah-cli/src/browser_handoff.rs=: the store is opened by path.
+  - Sensitive-Data-Sources.md § "The sandbox removes every other path"
+    (SDS1, delivered on Linux, macOS and Windows): =daemon.sqlite= is in the
+    hidden =sensitive-data= set.
+  - Agent-Notification-Channel.md: "Inside a sandbox the daemon database is
+    hidden … so a monitor there reads a queue only through the monitor
+    endpoint its launch binds".
+
+* Suggested direction
+
+  Raise and await the handoff through the daemon: a session-token-authorized
+  route (or the launch's monitor endpoint) that publishes the person-answered
+  request (=answer_by_person=) and reports its resolution, with the view URL
+  passed once and never echoed back to the session. The person-answer checks
+  of =ah_notification_routing::person_answer= stay as they are: the waiter
+  still verifies the answer's proof against its own copy of the view URL.
+  The e2e should run =ah browser run-script= under the local sandbox profile.
+
+* Related
+
+  - specs/Browser-Automation/Browser-Command.md § "Handing the page to a person" ("Who can answer", "Threat model")
+  - milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org AQ6

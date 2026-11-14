@@ -46,6 +46,11 @@ pub struct LauncherConfig {
     /// Paths to explicitly deny reading (blacklist for sensitive dirs like ~/.ssh).
     /// Deny rules are applied after allow rules, so they take precedence.
     pub deny_read: Vec<String>,
+    /// Paths carried in read-only: readable, never written, unlinked or
+    /// renamed, even under a write allowance (`SbplBuilder::deny_write_subpath`).
+    /// A launcher outside the profile carries the directory of each socket it
+    /// serves this way, so the workload can connect to it but not replace it.
+    pub deny_write: Vec<String>,
     /// AF_UNIX socket paths the sandboxed process may connect to
     pub allow_unix_sockets: Vec<String>,
     /// Allow network egress (default: off per strategy)
@@ -79,6 +84,7 @@ impl LauncherConfig {
             allow_write: Vec::new(),
             allow_exec: Vec::new(),
             deny_read: Vec::new(),
+            deny_write: Vec::new(),
             allow_unix_sockets: Vec::new(),
             allow_network: false,
             deny_loopback_tcp_ports: Vec::new(),
@@ -125,6 +131,12 @@ impl LauncherConfig {
     /// Deny rules are applied after allow rules, so they take precedence.
     pub fn deny_read(mut self, path: impl Into<String>) -> Self {
         self.deny_read.push(path.into());
+        self
+    }
+
+    /// Carry a path in read-only (see [`LauncherConfig::deny_write`]).
+    pub fn deny_write(mut self, path: impl Into<String>) -> Self {
+        self.deny_write.push(path.into());
         self
     }
 
@@ -299,6 +311,9 @@ fn seatbelt_profile(config: &LauncherConfig) -> SbplBuilder {
     // Deny rules must come after allow rules for precedence in SBPL
     for p in &config.deny_read {
         builder = builder.deny_read_subpath(p.clone());
+    }
+    for p in &config.deny_write {
+        builder = builder.deny_write_subpath(p.clone());
     }
     for sock in &config.allow_unix_sockets {
         builder = builder.allow_unix_socket(sock.clone());

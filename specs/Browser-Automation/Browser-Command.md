@@ -109,7 +109,7 @@ An instance created **explicitly** — `ah browser instance new`, or `--new` on 
 
 - **Commands act on the instance's page.** `run-script`, `screenshot`, `dom`, `eval` and `network` targeting the instance (by `--instance`, `AH_BROWSER_INSTANCE`, `attach`, or default resolution) send their script to the host, which runs it with `sessionEvalScript` on the page it keeps. Navigation, cookies, form state and anything a person did in the window carry over from one command to the next. `--url` is optional for the convenience commands: given, the command navigates first, as before; omitted, it acts on the current page without navigating. Without `--url` a command needs a durable instance; otherwise it fails before starting anything and says to pass `--url` or create one.
 - **Visibility is decided at spawn.** `--headed` shows the window on the operator's desktop (on Linux, on the display the host was started with). A per-page command that passes `--headed` for an instance created without it fails. The viewport is fixed at creation too (`instance new --viewport-size WxH`); a different `--viewport-size` on a later command is ignored with a warning.
-- **Transport.** The host listens on a loopback TCP port and publishes the port and a random 256-bit token in `<runtime-dir>/agent-harbor/browser-entities/<id>.host` (owner-only, mode 0600) next to the registration, whose `rpc_endpoint` is `ah-browser-host://<profile-root>?headed=<bool>`. One JSON line each way per command; commands are served one at a time, in arrival order. A command that cannot reach the host fails; it never starts a second Electron on the profile, which could not see the instance's page.
+- **Transport.** The host listens on a loopback TCP port and publishes the port and a random 256-bit token in `<runtime-dir>/agent-harbor/browser-entities/<id>.host` (owner-only, mode 0600) next to the registration, whose `rpc_endpoint` is `ah-browser-host://<profile-root>?headed=<bool>`. One JSON line each way per command; commands are served one at a time, in arrival order. A script's `ah.requestHumanAttention` works as in a per-command run ([Handing the page to a person](#handing-the-page-to-a-person)): the command's request says it answers the host's own requests (`host_calls`), and the host then keeps that connection open both ways, forwarding each of the Electron host's requests and notifications to the command as a `{"host_call": …}` line and relaying the command's `{"host_reply": …}` answers back. The `ah browser` that sent the script raises the inbox request, pauses the reaper (as the pause's holder), records the measurements and withdraws an unfinished request at the end of its run; the host only relays. A command that goes away while a handoff is pending (killed, or past its `--timeout`) has the request rejected with `HANDOFF_CANCELLED`, which closes the view. An older host or an older `ah` on either side makes the call fail at once with `HANDOFF_UNAVAILABLE`. A command that cannot reach the host fails; it never starts a second Electron on the profile, which could not see the instance's page.
 - **Site modes.** The host opens the page with the profile's site modes and refuses a command whose reading of the profile's modes differs (`PROFILE_NOT_READY`): changed modes apply to a new instance, never silently to an old one.
 - **A window the person closed** is reopened (blank) on the next command, which gets a warning saying so.
 - **Teardown.** `instance kill` (SIGTERM to the host), idle reaping, and removal of the registration make the host shut Electron down and delete its state file; a host that dies abruptly takes Electron with it, because the automation host exits when its stdin closes. If Electron exits, the host removes the registration and exits.
@@ -465,9 +465,11 @@ How BRW-AREQ2 is met. When a script calls `ah.requestHumanAttention(opts)`:
    instance's idle reaper ([Automation-Session-Lifecycle § Pausing the reaper](../Automation-Session-Lifecycle.md#pausing-the-reaper)).
 3. The person opens the request, drives the page in the view, and says they
    are done (or decline) with the view's **Done** / **Decline** buttons, or by
-   answering the request (`POST /api/v1/notifications/{id}/respond`: a
-   `selection` of `decline` or a `boolean` `false` declines; any other
-   answer is done). Both end in the same recorded response.
+   answering the request in the signed-in inbox
+   (`POST /api/v1/notifications/{id}/respond` with the person's UI
+   credential: a `selection` of `decline` or a `boolean` `false` declines;
+   any other answer is done). Both end in the same recorded response; nobody
+   else can answer ([Who can answer](#handing-the-page-to-a-person)).
 4. `ah browser` sees the response in the store, answers the host, the
    view closes and the script's promise settles. If the run ends first
    (timeout, error, killed), the request is withdrawn (`retracted`).
@@ -495,19 +497,87 @@ JSON envelope carries each record in `events[]` as `{ "type": "handoff", … }`.
 `{ exported_at, sites: [{ site, handoffs, completed, mean_challenge_to_takeover_secs, person_minutes_total }], handoffs: [...] }`,
 and `--format csv` one RFC 4180 row per handoff.
 
-**Who can answer.** The remote view's server binds `127.0.0.1` only, accepts
-a request only when its `Host` header names that address and port (a page
-that rebinds its own name to loopback is refused), and serves only paths
-carrying the token; its WebSocket refuses a foreign `Origin`. The script is
-given neither the view's URL nor its token. The answer is still not
-authenticated as the person's: anything that can read the daemon's
-notification store or reach its `/respond` as the same OS user — an agent
-with a shell, or a script that escapes its `node:vm` context
-(`issues/2026-11-13-a-run-script-script-reaches-the-electron-hosts-node-process-through-its-injected-globals.org`)
-— can answer the request or press Done in the view, and the measurements
-then count it as the person's. The view's URL (with its token) is kept in the
-request's `payload.extras.visual_handoff_url`; it is dead once the handoff
-ends, as the server stops with it.
+**Who can answer.** Only the person completes or declines a handoff: the
+measurements count the person's time, and the agent resumes on their word.
+A handoff request is published **person-answered**
+(`payload.extras.answer_by = "person"`, in the insert that creates it), and
+it is answered in exactly two ways:
+
+- **The remote view's Done / Decline.** The view's server binds `127.0.0.1`
+  only, accepts a request only when its `Host` header names that address and
+  port (a page that rebinds its own name to loopback is refused), serves only
+  paths carrying its 256-bit token, and its WebSocket refuses a foreign
+  `Origin`. `ah browser` records a press relayed from the view as the
+  person's answer.
+- **The inbox, signed in as the person.** `POST /api/v1/notifications/{id}/respond`
+  accepts an answer to a person-answered request only with the person's UI
+  credential: the desktop app's `AhUiToken`, or the WebUI's session cookie on
+  a request the WebUI itself made (`Sec-Fetch-Site: same-origin`), the
+  credentials of
+  [Sensitive-Data-Sources § Daemon authentication as implemented](../Sensitive-Data-Sources.md#daemon-authentication-as-implemented-sds5),
+  which the daemon mints only for an attested, unsandboxed Agent Harbor
+  process. No credential, an agent's session or SDK token, an invalid UI
+  token, or the cookie on a cross-site request is refused (`403`) and
+  audited (`ah_audit` event `person_answer_refused`), and the request stays
+  open. A multi-tenant deployment defines no person credential for handoffs
+  and refuses every such answer.
+
+What the person's answer is bound to: the view's URL is the handoff's
+secret. It goes to the script's host and to the person's delivery
+(`payload.extras.visual_handoff_url` of the request), and nowhere else: the
+script never sees it, the daemon's notification reads (`GET
+/api/v1/notifications[/{id}]`) replace it with a placeholder for every caller
+without the person's credential, every sink other than the WebUI inbox (a
+chat session, a webhook, email, SMS: none is authenticated as the person)
+receives the request with the placeholder and a pointer to the signed-in
+inbox, `POST /api/v1/notifications/{id}/reassign` (which moves the request's
+deliveries and returns it) is refused (`403`, audited as
+`person_answer_reassign_refused`) without the person's credential,
+`ah browser` redacts the token from every
+line it logs (the Electron host's JSON-RPC lines are traced at `trace` level;
+they appear as `/handoff/<redacted>`), and it leaves the store when the
+handoff ends, when its view stops working anyway. Every answer the person
+gives writes a proof into the request (`payload.extras.person_answer`: the
+SHA-256 of a domain separator, the request's id and the view URL; with
+`via` = `inbox` or `remote_view` and the responder `ui:<credential digest
+prefix>`, never the secret). `ah browser` accepts an answer only when that
+proof matches its own copy of the URL. An answer recorded through the
+notification library without the person's path (`record_response`, what any
+other `ah` command or an inline sink would use) is refused before it is
+written; a row written into the store around the library carries no valid
+proof, and the handoff then ends `failed` with the refusal in its record
+(`answer_refused`), the script's promise rejecting with
+`HANDOFF_UNAVAILABLE`, so it is never counted as the person's.
+
+**Threat model.** Agent Harbor runs agents in a sandbox
+([Sensitive-Data-Sources § The sandbox removes every other path](../Sensitive-Data-Sources.md#session-availability-three-conditions-all-required)):
+the daemon's database is hidden from it, it reaches the daemon only through
+its session capability token, and it cannot mint a UI credential. Defended,
+for such an agent and for the script:
+
+| Agent-side channel                                                    | Outcome                                                                                                                                                                                                                 |
+| --------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The script (`run-script`): `browser.*`, `ah.*`, the realm it runs in  | No answer call, no Node.js, no network of its own; files only through `browser.setInputFiles`, which reads what the host process may read, so not the hidden database ([Sandboxing and safety](#sandboxing-and-safety)) |
+| The daemon's `/respond` without the person's credential               | Refused and audited; the request stays open                                                                                                                                                                             |
+| Reading the view URL from the daemon                                  | Placeholder in its place                                                                                                                                                                                                |
+| Routing or reassigning the request to a sink it reads                 | Non-inbox sinks get the placeholder; `/reassign` without the person's credential is refused                                                                                                                             |
+| The notification library from any `ah` process (`record_response`)    | Refused (`PersonAnswerRequired`); the request stays open                                                                                                                                                                |
+| A row written into the store around the library, without the view URL | Not the person's answer: the handoff ends `failed`                                                                                                                                                                      |
+| The view without its token                                            | `404`                                                                                                                                                                                                                   |
+| `ah browser`'s logs and output, at any log level                      | Token redacted                                                                                                                                                                                                          |
+
+Not defended: a process of the same OS user **outside** a sandbox (an agent
+launched with the sandbox off, or anything else the user runs) can read the
+daemon's database while the handoff is open, take the view URL and answer as
+the person, as it can read anything else the user can; Agent Harbor does not
+defend against such a process anywhere. A script run by such an unsandboxed
+`ah browser` can do the same through `browser.setInputFiles`, which reads
+any file the host process can. Nor is a process that can debug the
+`ah browser` process or its Electron host (`ptrace`, `task_for_pid`), which
+hold the URL in memory while the handoff is open. A sandboxed agent cannot
+raise a handoff through the store either: the hidden database makes
+`requestHumanAttention` reject with `HANDOFF_UNAVAILABLE`
+(`issues/2026-11-14-a-sandboxed-agent-cannot-hand-off-because-the-notification-store-is-hidden.org`).
 
 **Not yet.** The view cannot be reached from another machine (it is
 loopback-only; the daemon's proxy does not carry it). The WebUI inbox card
@@ -516,11 +586,6 @@ does not show the measurements (they are in the request's
 is a Notification Routing notification, not a session inbox item, so `ah inbox
 list` does not show it; on the command line only `ah browser handoffs list`
 does.
-A script sent to a durable instance
-([The durable host and its page](#the-durable-host-and-its-page)) cannot hand
-off yet: the host's IPC does not carry the Electron host's requests back to
-the calling `ah`, so `ah.requestHumanAttention` rejects at once with
-`HANDOFF_UNAVAILABLE`. Handoffs work in per-command runs.
 
 ### Profile resolution semantics
 
@@ -577,7 +642,63 @@ The `artifacts[]` paths are relative to `--output-dir` (`run-script`) or to the 
 
 ### Sandboxing and safety
 
-The injected `browser` global runs in the Electron renderer alongside the page. The user script does **not** get direct Node.js access; it cannot `require('fs')`, spawn processes, or escape to the host. Side effects flow only through the `browser.*` methods. This matches [Computer-Use › Capability Discovery](../Computer-Use/Computer-Use.md#capability-discovery) for `ah desktop`.
+A `run-script` script (and the scripts behind `screenshot`, `dom`, `eval` and
+`network`) runs in a **sandboxed renderer process of its own**, not in the
+Electron host's Node.js process and not in the page. For each run the host
+opens a fresh hidden window with Chromium's sandbox on, context isolation on,
+no Node.js integration and no preload, on an in-memory session reserved for
+scripts, and destroys it when the run ends (returned, threw, timed out or
+killed). The script's realm holds only web-platform built-ins and the four
+globals the host defines there: `browser`, `ah`, `console` and a small
+`Buffer` (a `Uint8Array` with `alloc`, `from`, `concat`, `isBuffer`,
+`byteLength` and `toString` for `utf8`, `base64` and `hex`). These are stubs
+created inside the sandbox; no object, function, prototype or error of the
+host process is ever placed in it. So the script has no `process`, `require`
+or `module`, and no host constructor to reach them through
+(`Buffer.constructor`, a method's `.constructor`, a prototype walk, a thrown
+error, a promise or its value, `this` in a callback).
+
+- **What crosses.** Each `browser.*` / `ah.*` call is sent to the host as JSON
+  (a function passed to `evaluate` or `evaluatePopup` as its source text),
+  checked against the fixed list of methods above, and answered with JSON
+  that the stub turns back into a value or an `Error` (`code`, `message`,
+  `refusal`, `cause`) of the script's own realm. A message the host cannot
+  parse ends the run with `INTERNAL`; a method outside the list is refused
+  with `INVALID_ARGUMENT`. The script's return value must be
+  JSON-serializable (`EVAL_ERROR` otherwise).
+- **No network of its own.** The scripts' session cancels every request and
+  denies every permission, the page has a `connect-src 'none'` policy, and
+  the window cannot navigate or open windows. WebRTC, which neither governs,
+  is held to the window's `disable_non_proxied_udp` policy (no UDP) and to the
+  session's proxy, a dead end, so its ICE (STUN, TURN over TCP) reaches
+  nothing either. `fetch`, `WebSocket` or
+  `XMLHttpRequest` in the script reach nothing, so it cannot talk to the
+  local daemon, a remote view or any site directly. Network access is the
+  page's, through `browser.goto`, `browser.fetch` and the page itself, under
+  the profile's [site modes](#site-modes).
+- **What the methods still give.** The boundary narrows the script to the
+  `browser.*` and `ah.*` methods; it does not make them harmless.
+  `browser.evaluate` runs code in the page (itself a sandboxed renderer with
+  no Node.js), with the page's cookies and origin. `browser.cookies` reads
+  the profile's cookies. `browser.setInputFiles` is a deliberate **file-read
+  capability**: the host reads the absolute paths it is given (any regular
+  file the host process's user can read, up to 50 MiB per call) and puts
+  their bytes in the page, where `browser.evaluate` can read them back. An
+  agent that may not read a file must not be given `ah browser` outside its
+  own sandbox, which decides what the host process can read
+  ([Sensitive-Data-Sources § Session availability](../Sensitive-Data-Sources.md#session-availability-three-conditions-all-required), "The sandbox removes every other path").
+- **Why a separate process.** Node.js documents that `node:vm` "is not a
+  security mechanism" (<https://nodejs.org/api/vm.html>); a script that ran in
+  `node:vm` beside host objects reached the host's `process` through any
+  injected function's `constructor`. A sandboxed renderer is a process
+  boundary that Chromium's sandbox confines
+  (<https://www.electronjs.org/docs/latest/tutorial/sandbox>). `ShadowRealm` is
+  not shipped in the Electron this host pins, and a `utilityProcess` is a full
+  Node.js process.
+- **Test backends.** `AH_BROWSER_SCRIPT_BACKEND=local|playwright` (test
+  fixtures only) do not run scripts in this sandbox.
+
+This matches [Computer-Use › Capability Discovery](../Computer-Use/Computer-Use.md#capability-discovery) for `ah desktop`.
 
 The Electron host enforces a per-invocation maximum:
 

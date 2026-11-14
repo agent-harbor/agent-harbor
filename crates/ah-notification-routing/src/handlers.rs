@@ -18,6 +18,10 @@ use crate::model::{
     NotificationKind, NotificationKindMatcher, NotificationRecipient, NotificationRoute,
     NotificationRoutePatch, NotificationState, OwnerScope, ResponsePayload, RouteId,
 };
+use crate::person_answer::{
+    PersonAnswerVia, PersonCredential, record_person_answer, redact_person_only_extras,
+    requires_person_answer,
+};
 use crate::publish_await::PendingAwaitRegistry;
 use crate::resolver::RouteResolver;
 use crate::router::{
@@ -331,6 +335,12 @@ impl From<RouterError> for HandlerError {
             RouterError::ExpectResponseRequired(id) => HandlerError::BadRequest(format!(
                 "publish_and_await requires expect_response=true (notification {id})"
             )),
+            error @ RouterError::PersonAnswerRequired(_) => {
+                HandlerError::Forbidden(error.to_string())
+            }
+            RouterError::PersonAnswerUnavailable(msg) => {
+                HandlerError::BadRequest(format!("cannot record the person's answer: {msg}"))
+            }
         }
     }
 }
@@ -520,6 +530,7 @@ pub(crate) fn build_router(state: &NotificationApiState, org_id: &str) -> BasicN
 async fn list_notifications(
     Extension(tenant): Extension<TenantId>,
     caller: Option<Extension<CallingUser>>,
+    person: Option<Extension<PersonCredential>>,
     State(state): State<NotificationApiState>,
     Query(q): Query<ListNotificationsQuery>,
 ) -> Result<Json<Vec<Notification>>, HandlerError> {
@@ -558,21 +569,30 @@ async fn list_notifications(
         kind: kind_filter,
         limit: q.limit,
     };
-    let rows = state.store.list_notifications(&tenant.0, &recipient, &filters).await?;
+    let mut rows = state.store.list_notifications(&tenant.0, &recipient, &filters).await?;
+    if person.is_none() {
+        // The handoff secret (the remote view's token) reaches the person's
+        // delivery only (crate::person_answer).
+        rows.iter_mut().for_each(redact_person_only_extras);
+    }
     Ok(Json(rows))
 }
 
 async fn get_notification(
     Extension(tenant): Extension<TenantId>,
+    person: Option<Extension<PersonCredential>>,
     State(state): State<NotificationApiState>,
     Path(id_str): Path<String>,
 ) -> Result<Json<NotificationWithDeliveries>, HandlerError> {
     let id = parse_notification_id(&id_str)?;
-    let notif = state
+    let mut notif = state
         .store
         .get_notification(&tenant.0, id)
         .await?
         .ok_or_else(|| HandlerError::NotFound(format!("notification {id} not found")))?;
+    if person.is_none() {
+        redact_person_only_extras(&mut notif);
+    }
     let deliveries = state.store.list_deliveries(id).await?;
     Ok(Json(NotificationWithDeliveries {
         notification: notif,
@@ -653,6 +673,7 @@ pub struct ReassignBody {
 async fn respond_notification(
     Extension(tenant): Extension<TenantId>,
     caller: Option<Extension<CallingUser>>,
+    person: Option<Extension<PersonCredential>>,
     State(state): State<NotificationApiState>,
     Path(id_str): Path<String>,
     Json(body): Json<ResponsePayload>,
@@ -679,7 +700,35 @@ async fn respond_notification(
     // `Completed` — it persists as the mirror of the remaining condition
     // (the daemon-side consumer that owns the substrate providers picks up
     // the recorded response, executes it, and republishes the remainder).
-    let resolved = if notif.kind.is_level_triggered() {
+    let resolved = if requires_person_answer(&notif) {
+        // A request only the person answers (a browser handoff): the REST
+        // layer must have authenticated a person's UI credential. An agent's
+        // credential (session or SDK token), or none at all, is refused and
+        // audited, and the request stays open (crate::person_answer).
+        let Some(Extension(person)) = person else {
+            tracing::warn!(
+                target: "ah_audit",
+                event = "person_answer_refused",
+                notification_id = %id,
+                "refused /respond without a person's credential on a request only the person answers"
+            );
+            return Err(HandlerError::Forbidden(format!(
+                "notification {id} is answered only by the person: sign in to the inbox (the \
+                 desktop app, or `ah webui --open`) and answer it there, or finish in the live \
+                 page's remote view"
+            )));
+        };
+        record_person_answer(
+            state.store.as_ref(),
+            &state.registry,
+            &tenant.0,
+            id,
+            body,
+            PersonAnswerVia::Inbox,
+            &person.responder,
+        )
+        .await?
+    } else if notif.kind.is_level_triggered() {
         record_level_triggered_response(
             state.store.as_ref(),
             &state.registry,
@@ -782,6 +831,7 @@ async fn respond_notification(
 ///    the WebUI can deep-link to the new deliveries list.
 async fn reassign_notification(
     Extension(tenant): Extension<TenantId>,
+    person: Option<Extension<PersonCredential>>,
     State(state): State<NotificationApiState>,
     Path(id_str): Path<String>,
     Json(body): Json<ReassignBody>,
@@ -792,6 +842,22 @@ async fn reassign_notification(
         .get_notification(&tenant.0, id)
         .await?
         .ok_or_else(|| HandlerError::NotFound(format!("notification {id} not found")))?;
+    // Moving a request only the person answers moves its deliveries, and the
+    // response below carries the request: only the person may do it, as only
+    // they may answer it (crate::person_answer). Otherwise any caller could
+    // send it to a recipient whose routes it wrote, or read the secret back.
+    if requires_person_answer(&notif) && person.is_none() {
+        tracing::warn!(
+            target: "ah_audit",
+            event = "person_answer_reassign_refused",
+            notification_id = %id,
+            "refused /reassign without a person's credential on a request only the person answers"
+        );
+        return Err(HandlerError::Forbidden(format!(
+            "notification {id} is answered only by the person: only they can reassign it, from \
+             the signed-in inbox"
+        )));
+    }
     if matches!(
         notif.state,
         NotificationState::Completed | NotificationState::Failed | NotificationState::Expired

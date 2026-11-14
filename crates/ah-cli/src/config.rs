@@ -2869,8 +2869,10 @@ editor = "vim"
         //! OpenTelemetry-Observability-Export M4: the turnkey vendor presets
         //! on the wire.
         //!
-        //! Each preset's `[telemetry.otel]` table is read from a real
-        //! repository `.agents/config.toml` through the layered loader, its
+        //! Each preset's `[telemetry.otel]` table is read from a real user
+        //! configuration file (a trusted layer: OpenTelemetry M6 honours the
+        //! export settings only from trusted layers) through the layered
+        //! loader, its
         //! credentials from an explicit environment, and a synthetic campaign
         //! trace (`ah.campaign` -> `ah.session` -> `gen_ai.chat`, plus the
         //! token and cost metrics measured inside the LLM span) runs through
@@ -2891,11 +2893,11 @@ editor = "vim"
         };
         use ah_otel::{ContentPolicy, KnownValueScanner, TelemetryEmitter, TelemetryShield};
 
-        /// The table a repository's `.agents/config.toml` resolves to through
+        /// The table the user's own configuration file resolves to through
         /// the layered loader.
-        fn table_from_repo(toml_text: &str) -> OtelConfig {
+        fn table_from_user(toml_text: &str) -> OtelConfig {
             crate::telemetry::otel_table_from_resolved(
-                &crate::telemetry::tests::resolve_repo_config(toml_text),
+                &crate::telemetry::tests::resolve_user_config(toml_text),
             )
             .expect("a valid table")
             .expect("[telemetry.otel] is set")
@@ -2999,7 +3001,7 @@ editor = "vim"
 
             // --- Langfuse: OTLP/HTTP under `LANGFUSE_HOST`, Basic auth ---------
             let langfuse = OtlpHttpReceiver::start().await;
-            let table = table_from_repo(
+            let table = table_from_user(
                 "[telemetry.otel]\nenabled = true\npreset = \"langfuse\"\n\
                  public_key_env = \"LANGFUSE_PUBLIC_KEY\"\nsecret_key_env = \"LANGFUSE_SECRET_KEY\"\n\
                  include_prompts = true\nscheduled_delay_ms = 50\n",
@@ -3056,7 +3058,7 @@ editor = "vim"
                     (receiver.endpoint().to_string(), Some(receiver), None)
                 };
                 let protocol = if grpc { "otlp-grpc" } else { "otlp-http" };
-                let table = table_from_repo(&format!(
+                let table = table_from_user(&format!(
                     "[telemetry.otel]\nenabled = true\npreset = \"datadog\"\nprotocol = \"{protocol}\"\n\
                      endpoint = \"{endpoint}\"\napi_key_env = \"DD_API_KEY\"\n\
                      service_name = \"ah-wire-test\"\nscheduled_delay_ms = 50\n"
@@ -3103,7 +3105,7 @@ editor = "vim"
 
             // --- Grafana: OTLP/gRPC with `X-Scope-OrgID`, trace exemplars -----
             let grafana = OtlpGrpcReceiver::start().await;
-            let table = table_from_repo(&format!(
+            let table = table_from_user(&format!(
                 "[telemetry.otel]\nenabled = true\npreset = \"grafana\"\nendpoint = \"{}\"\n\
                  tenant_id = \"4242\"\nscheduled_delay_ms = 50\n",
                 grafana.endpoint()
@@ -3120,7 +3122,7 @@ editor = "vim"
             assert_exemplars_name(&metrics, &context);
             // Grafana Cloud over OTLP/HTTP: Basic auth from the instance id.
             let cloud = OtlpHttpReceiver::start().await;
-            let table = table_from_repo(&format!(
+            let table = table_from_user(&format!(
                 "[telemetry.otel]\nenabled = true\npreset = \"grafana\"\nprotocol = \"otlp-http\"\n\
                  endpoint = \"{}\"\napi_key_env = \"GRAFANA_CLOUD_TOKEN\"\nscheduled_delay_ms = 50\n",
                 cloud.endpoint()
@@ -3150,7 +3152,7 @@ editor = "vim"
                     (receiver.endpoint().to_string(), Some(receiver), None)
                 };
                 let protocol = if grpc { "otlp-grpc" } else { "otlp-http" };
-                let table = table_from_repo(&format!(
+                let table = table_from_user(&format!(
                     "[telemetry.otel]\nenabled = true\npreset = \"honeycomb\"\nprotocol = \"{protocol}\"\n\
                      endpoint = \"{endpoint}\"\ndataset = \"agent-harbor\"\nscheduled_delay_ms = 50\n"
                 ));
@@ -3220,7 +3222,7 @@ editor = "vim"
                     "HONEYCOMB_API_KEY",
                 ),
             ] {
-                let table = table_from_repo(toml_text);
+                let table = table_from_user(toml_text);
                 let env = lookup(&[("LANGFUSE_PUBLIC_KEY", "pk-only"), status_env]);
                 let error = ah_otel::ExporterSettings::from_config(&table, &env).unwrap_err();
                 assert!(error.to_string().contains(variable), "{error}");

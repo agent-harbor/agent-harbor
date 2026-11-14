@@ -191,6 +191,12 @@ interface AutomationRpcTestState {
   // The work areas the Electron `screen` mock reports (forwarding-setup tests).
   displays?: Array<{ x: number; y: number; width: number; height: number }>;
   consoleMessages: string[];
+  // The run-script sandbox windows (script-sandbox.ts), kept apart from the
+  // page windows above so the page assertions are unchanged.
+  sandboxWindows: Array<{ destroyed: boolean; loadedUrls: string[]; sources: string[] }>;
+  // When set, a source matching the pattern is answered with this value
+  // instead of being evaluated (tampered-channel tests).
+  sandboxOverride?: { pattern: RegExp; value: unknown; once?: boolean };
 }
 
 declare global {
@@ -246,6 +252,7 @@ function createAutomationRpcTestState(): AutomationRpcTestState {
     textProbeResults: [],
     launchPersistentContextCalls: [],
     consoleMessages: [],
+    sandboxWindows: [],
   };
 }
 
@@ -293,6 +300,8 @@ async function withAutomationRpcModule<T>(
   await writeFile(
     electronMockPath,
     `
+import vm from 'node:vm';
+
 const state = () => {
   if (!globalThis.__automationRpcTestState) {
     throw new Error('automation RPC test state is not installed');
@@ -314,6 +323,12 @@ export const screen = {
 };
 
 export const session = {
+  fromPartition: () => ({
+    isScriptSandbox: true,
+    webRequest: { onBeforeRequest: () => undefined },
+    setPermissionRequestHandler: () => undefined,
+    setPermissionCheckHandler: () => undefined,
+  }),
   fromPath: path => {
     const profileSession = {
       path,
@@ -341,8 +356,61 @@ export const session = {
   },
 };
 
+
+// The run-script sandbox renderer (script-sandbox.ts), simulated: the
+// sources the main process sends are evaluated in a fresh node:vm context
+// with web-like globals. Test-only; the real one is a sandboxed Chromium
+// renderer.
+class SandboxWindow {
+  constructor(options) {
+    this.options = options;
+    this.record = { destroyed: false, loadedUrls: [], sources: [] };
+    state().sandboxWindows.push(this.record);
+    const context = vm.createContext({
+      TextEncoder,
+      TextDecoder,
+      btoa,
+      atob,
+      URL,
+      setTimeout,
+      clearTimeout,
+    });
+    this.webContents = {
+      on: () => undefined,
+      setWindowOpenHandler: () => undefined,
+      isDestroyed: () => this.record.destroyed,
+      getOSProcessId: () => undefined,
+      executeJavaScript: async source => {
+        if (this.record.destroyed) throw new Error('the sandbox is destroyed');
+        this.record.sources.push(String(source));
+        const override = state().sandboxOverride;
+        if (override && override.pattern.test(String(source))) {
+          if (override.once) state().sandboxOverride = undefined;
+          return override.value;
+        }
+        return await vm.runInContext(String(source), context);
+      },
+    };
+  }
+
+  async loadURL(url) {
+    this.record.loadedUrls.push(url);
+  }
+
+  isDestroyed() {
+    return this.record.destroyed;
+  }
+
+  destroy() {
+    this.record.destroyed = true;
+  }
+}
+
 export class BrowserWindow {
   constructor(options) {
+    if (options.webPreferences?.session?.isScriptSandbox) {
+      return new SandboxWindow(options);
+    }
     this.options = options;
     this.loadedUrls = [];
     this.contentSizeCalls = [];
@@ -2912,6 +2980,157 @@ test.describe('modern browser automation path', () => {
       }
 
       expect(state.consoleMessages).toEqual(['repeat-run-marker', 'repeat-run-marker']);
+    });
+  });
+
+  /** Open a page and run `script` in the (simulated) script sandbox. */
+  async function runSandboxedScript(
+    server: Record<string, unknown>,
+    name: string,
+    script: string,
+    id: number,
+  ): Promise<{ result: unknown; error?: { code: string; message: string }; events?: unknown[] }> {
+    const profilePath = testProfilePath(name);
+    const openResponse = rpcResponse(
+      await invokeRpc(
+        server,
+        'sessionOpen',
+        {
+          profile: profilePath,
+          options: { startUrl: 'about:blank', headless: true, timeout: 300000 },
+        },
+        id,
+      ),
+      id,
+    );
+    const evalResponse = rpcResponse(
+      await invokeRpc(
+        server,
+        'sessionEvalScript',
+        {
+          instance_id: openResponse.result,
+          profile: { name, root: profilePath },
+          script,
+          options: { timeoutMs: 2000 },
+        },
+        id + 1,
+      ),
+      id + 1,
+    );
+    return evalResponse.result as {
+      result: unknown;
+      error?: { code: string; message: string };
+      events?: unknown[];
+    };
+  }
+
+  test('sessionEvalScript runs the script outside the host realm, in a destroyed-after-use sandbox window', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      try {
+        const outcome = await runSandboxedScript(
+          server,
+          'sandbox-realm-profile',
+          `const probe = f => { try { const p = f(); return typeof p === 'object' && p !== null && typeof p.pid === 'number' ? 'REACHED' : 'isolated'; } catch { return 'isolated'; } };
+           console.log('in the sandbox');
+           return {
+             buffer: probe(() => Buffer.constructor('return process')()),
+             goto: probe(() => browser.goto.constructor('return process')()),
+             ah: probe(() => ah.requestHumanAttention.constructor('return process')()),
+             console: probe(() => console.log.constructor('return process')()),
+             network: probe(() => browser.network().constructor.constructor('return process')()),
+             hex: Buffer.from('hi').toString('hex'),
+           };`,
+          1400,
+        );
+        expect(outcome.error).toBeUndefined();
+        expect(outcome.result).toEqual({
+          buffer: 'isolated',
+          goto: 'isolated',
+          ah: 'isolated',
+          console: 'isolated',
+          network: 'isolated',
+          hex: '6869',
+        });
+        expect(outcome.events).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ type: 'console', text: 'in the sandbox' }),
+          ]),
+        );
+      } finally {
+        await shutdownServer(server);
+      }
+      // A page window and one sandbox window, which the run destroyed.
+      expect(state.browserWindows).toHaveLength(1);
+      expect(state.sandboxWindows).toHaveLength(1);
+      expect(state.sandboxWindows[0].destroyed).toBe(true);
+      expect(state.sandboxWindows[0].loadedUrls[0]).toMatch(/^data:text\/html/);
+    });
+  });
+
+  test('sessionEvalScript ends the run when the sandbox sends a malformed message', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      try {
+        for (const [index, value] of [
+          'not json',
+          '{"t":"done","ok":true,"result":"1"}',
+          '[{"t":"call","id":-1,"ns":"browser","method":"goto","args":[]}]',
+          '[{"t":"call","id":1,"ns":"process","method":"exit","args":[]}]',
+          '[{"t":"done","ok":true,"result":{}}]',
+          42,
+        ].entries()) {
+          state.sandboxOverride = { pattern: /\.next\(\)$/, value };
+          const outcome = await runSandboxedScript(
+            server,
+            `sandbox-malformed-${index}`,
+            'await new Promise(() => undefined);',
+            1410 + index * 2,
+          );
+          expect(outcome.result).toBeNull();
+          expect(outcome.error?.code).toBe('INTERNAL');
+          expect(outcome.error?.message).toContain('malformed message');
+        }
+      } finally {
+        state.sandboxOverride = undefined;
+        await shutdownServer(server);
+      }
+      expect(state.sandboxWindows.every(window => window.destroyed)).toBe(true);
+    });
+  });
+
+  test('sessionEvalScript refuses a sandbox call outside the script API', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
+      const server = new AutomationRpcServer();
+      try {
+        state.sandboxOverride = {
+          pattern: /\.next\(\)$/,
+          value:
+            '[{"t":"call","id":9001,"ns":"browser","method":"constructor","args":[]},' +
+            '{"t":"call","id":9002,"ns":"ah","method":"hasHandoff","args":[]}]',
+          once: true,
+        };
+        const outcome = await runSandboxedScript(
+          server,
+          'sandbox-unknown-method',
+          'return "still running";',
+          1440,
+        );
+        expect(outcome.error).toBeUndefined();
+        expect(outcome.result).toBe('still running');
+      } finally {
+        state.sandboxOverride = undefined;
+        await shutdownServer(server);
+      }
+      const settles = state.sandboxWindows[0].sources.filter(source =>
+        source.includes('.settle(900'),
+      );
+      expect(settles).toHaveLength(2);
+      for (const settle of settles) {
+        expect(settle).toContain(', false, ');
+        expect(settle).toContain('INVALID_ARGUMENT');
+        expect(settle).toContain('is not part of the script API');
+      }
     });
   });
 
