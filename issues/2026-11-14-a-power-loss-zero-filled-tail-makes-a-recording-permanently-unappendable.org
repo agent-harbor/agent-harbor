@@ -93,7 +93,10 @@
   Tests:
   - =ah-recorder=: =append_truncates_a_zero_filled_crash_tail=,
     =append_truncates_a_final_block_whose_payload_a_crash_zero_filled=,
-    =append_still_refuses_non_zero_damage_after_complete_blocks=
+    =append_still_refuses_non_zero_damage_after_complete_blocks=,
+    =append_recovers_every_torn_final_block_shape=,
+    =append_refuses_an_invalid_block_followed_by_zeros_at_its_end=,
+    =append_recovers_incomplete_tail_and_preserves_offsets=
     (=crates/ah-recorder/src/writer.rs=).
   - =ah-rest-server=: =an_append_recovers_a_recording_whose_tail_a_crash_zero_filled=
     (=crates/ah-rest-server/tests/recording_append_m4.rs=), through
@@ -119,6 +122,41 @@
    =recordings_index.acknowledged_seq= (e.g. =03978cac=: acknowledged 15,122,
    file ends at 15,117; =21391708=: 18,953 vs 18,949; =c82b90a1=: 21,123 vs
    21,123), so each lost at most a few acknowledged events.
+
+** A recovered daemon-side file re-issues acknowledged event indices
+
+   The daemon allocates event indices locally as "highest in the file + 1"
+   (=next_event_index_after=, =crates/ah-rest-server/src/ahr_events.rs=). On
+   a daemon-side =events.ahr= whose zero tail recovery discarded, the highest
+   index left in the file can be below indices the hub has already
+   acknowledged, so the next events reuse those indices. The hub drops every
+   record with =seq <= hwm= as a retransmit (=crates/ah-rest-server/src/handlers/recording.rs=,
+   the append loop), so the new events are silently discarded and the two
+   copies of the session diverge with no error on either side. Closing it
+   needs the allocator to start above the acknowledged sequence (or the
+   recovery to report the loss to the sender). Not fixed here.
+
+** An unrecovered zero tail makes the whole recording unreadable
+
+   =AhrReader::read_all_records= and =visit_agent_event_records=
+   (=crates/ah-recorder/src/reader.rs=) treat only =UnexpectedEof= as the
+   end of the stream. A zero-filled tail reads as a full header with a bad
+   magic (=InvalidData=), so every reader of such a file — chat history,
+   replay, event counts — fails outright until a writer reopens the file and
+   recovers it. A session that had ended before the crash never gets another
+   append, so its recording stays unreadable indefinitely. The reader should
+   apply the same torn-tail rule as =recover_append_tail= (read-only: stop at
+   the torn block without truncating). Not fixed here.
+
+** An =Incomplete= verdict truncates without a zero check (pre-existing)
+
+   =recover_append_tail= truncates at any block =scan_block= calls
+   =Incomplete=, which includes a block whose =compressed_len= points past
+   the end of the file. A bit flip in =compressed_len= of a block in the
+   middle of the file therefore truncates the file there, silently dropping
+   every later complete block. This predates the zero-tail fix, which did
+   not change the =Incomplete= path; it should get the same "only zeros or
+   end of file after this block" guard as the =Damaged= path. Not fixed here.
 
 ** Genuine damage is still a retried 500
 

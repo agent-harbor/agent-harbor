@@ -972,6 +972,16 @@ mod tests {
             log_hint()
         );
 
+        // The torn tail is reported, not dropped silently: recovery on a copy
+        // names the discarded block's offset and length (the WARN's fields).
+        let report = recover_copy(&path)?;
+        anyhow::ensure!(
+            report.discarded == Some((complete_len, 3)),
+            "recovery reported discarding {:?}, expected Some(({complete_len}, 3)); {}",
+            report.discarded,
+            log_hint()
+        );
+
         let mut resumed = AhrWriter::open_append(&path, WriterConfig::default())?;
         writeln!(
             log,
@@ -1044,6 +1054,24 @@ mod tests {
         Ok(std::fs::metadata(path)?.len())
     }
 
+    /// A recording of two complete one-record blocks, and the offset where the
+    /// second starts and the file's length. The second block is appended to
+    /// the same file rather than measured from a separate one-block fixture:
+    /// a block's compressed length depends on its `now_ns()` timestamps, so
+    /// two fixtures' first blocks need not be the same length.
+    fn two_blocks_fixture(path: &Path, first: &[u8], second: &[u8]) -> Result<(u64, u64)> {
+        let first_len = complete_blocks_fixture(path, &[first])?;
+        let mut writer = AhrWriter::open_append(path, WriterConfig::default())?;
+        writer.append_record(Record::Data(RecData::new(
+            now_ns(),
+            writer.global_byte_off(),
+            second.to_vec(),
+        )))?;
+        writer.flush_current_block()?;
+        drop(writer);
+        Ok((first_len, std::fs::metadata(path)?.len()))
+    }
+
     /// Open `path` for append, write one more DATA record, and return every
     /// DATA payload the recording then replays.
     fn append_after_recovery(path: &Path) -> Result<Vec<Vec<u8>>> {
@@ -1062,6 +1090,26 @@ mod tests {
                 _ => None,
             })
             .collect())
+    }
+
+    /// Run [`recover_append_tail`] on a copy of `path`, leaving `path` itself
+    /// untouched, and return what it reported along with the copy's new length.
+    /// The report carries the same offset and length the WARN in `open_append`
+    /// logs, so asserting it pins that the discarded bytes are announced.
+    fn recover_copy(path: &Path) -> Result<RecoveredTailReport> {
+        let copy = NamedTempFile::new()?;
+        std::fs::copy(path, copy.path())?;
+        let mut file = OpenOptions::new().read(true).write(true).open(copy.path())?;
+        let tail = recover_append_tail(&mut file)?;
+        Ok(RecoveredTailReport {
+            discarded: tail.discarded,
+            recovered_len: std::fs::metadata(copy.path())?.len(),
+        })
+    }
+
+    struct RecoveredTailReport {
+        discarded: Option<(u64, u64)>,
+        recovered_len: u64,
     }
 
     /// A power loss while blocks are being appended can leave the file longer
@@ -1119,11 +1167,10 @@ mod tests {
     fn append_truncates_a_final_block_whose_payload_a_crash_zero_filled() -> Result<()> {
         let temp = NamedTempFile::new()?;
         let path = temp.path().to_path_buf();
-        let first_len = complete_blocks_fixture(&path, &[b"first"])?;
-        let complete_len = complete_blocks_fixture(&path, &[b"first", b"torn block"])?;
+        let (first_len, complete_len) = two_blocks_fixture(&path, b"first", b"torn block")?;
         // Keep the second block's header and zero its payload.
         let mut bytes = std::fs::read(&path)?;
-        let payload_start = first_len as usize + 44;
+        let payload_start = (first_len + BLOCK_HEADER_WIRE_SIZE) as usize;
         anyhow::ensure!(
             payload_start < complete_len as usize,
             "fixture has no payload to zero"
@@ -1172,6 +1219,117 @@ mod tests {
             anyhow::ensure!(
                 std::fs::metadata(&path)?.len() == damaged_len,
                 "{name}: a refused recording was truncated"
+            );
+        }
+        Ok(())
+    }
+
+    /// Every torn shape the hub's append path can leave in the final block
+    /// recovers: the block is truncated from its start, the discard is
+    /// reported, and the next append continues after the complete blocks.
+    /// The zero run starts inside the block in each case — just after the
+    /// magic (with the zeros running past the block's own length, as when the
+    /// file system committed a longer extent), at +4, +8 and +32 of the
+    /// header, and halfway through the payload.
+    #[test]
+    fn append_recovers_every_torn_final_block_shape() -> Result<()> {
+        const TORN: &[u8] = b"torn final block payload, long enough to compress to a body";
+        let header = BLOCK_HEADER_WIRE_SIZE as usize;
+        for shape in ["magic only", "+4", "+8", "+32", "half payload"] {
+            let temp = NamedTempFile::new()?;
+            let path = temp.path().to_path_buf();
+            let (first_len, full_len) = two_blocks_fixture(&path, b"first", TORN)?;
+            let block = first_len as usize;
+            let mut bytes = std::fs::read(&path)?;
+            anyhow::ensure!(
+                full_len as usize > block + header + 2,
+                "{shape}: fixture's final block has no payload to tear"
+            );
+            match shape {
+                "magic only" => {
+                    bytes.truncate(block + 4);
+                    bytes.resize(block + 620, 0);
+                }
+                "+4" => bytes[block + 4..].fill(0),
+                "+8" => bytes[block + 8..].fill(0),
+                "+32" => bytes[block + 32..].fill(0),
+                "half payload" => {
+                    let payload_len = full_len as usize - block - header;
+                    bytes[block + header + payload_len / 2..].fill(0);
+                }
+                _ => unreachable!(),
+            }
+            std::fs::write(&path, &bytes)?;
+            let torn_len = bytes.len() as u64;
+
+            let report = recover_copy(&path)
+                .map_err(|err| anyhow::anyhow!("{shape}: recovery refused: {err:#}"))?;
+            anyhow::ensure!(
+                report.recovered_len == first_len
+                    && report.discarded == Some((first_len, torn_len - first_len)),
+                "{shape}: recovery left {} bytes and reported {:?}, expected {first_len} \
+                 bytes and Some(({first_len}, {}))",
+                report.recovered_len,
+                report.discarded,
+                torn_len - first_len
+            );
+            let data = append_after_recovery(&path)
+                .map_err(|err| anyhow::anyhow!("{shape}: append refused: {err:#}"))?;
+            anyhow::ensure!(
+                data == [b"first".to_vec(), b"after recovery".to_vec()],
+                "{shape}: the recovered recording replayed {data:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// The zero run must start *inside* the damaged block for it to count as
+    /// torn. A final block that is wholly non-zero but invalid, followed by
+    /// zeros that start exactly where it ends, is corruption with padding
+    /// after it, not a crash's zero fill: it is refused and the file is left
+    /// byte-for-byte as it was. Pins both extents `scan_block` reports — a
+    /// garbage header (`BLOCK_HEADER_WIRE_SIZE`) and a valid header with a
+    /// corrupt payload (`payload_end`).
+    #[test]
+    fn append_refuses_an_invalid_block_followed_by_zeros_at_its_end() -> Result<()> {
+        const BLOCK: &[u8] = b"a block whose payload is overwritten with non-zero garbage";
+        let header = BLOCK_HEADER_WIRE_SIZE as usize;
+        for shape in ["corrupt payload", "garbage header"] {
+            let temp = NamedTempFile::new()?;
+            let path = temp.path().to_path_buf();
+            let (first_len, full_len) = two_blocks_fixture(&path, b"first", BLOCK)?;
+            let block = first_len as usize;
+            let mut bytes = std::fs::read(&path)?;
+            match shape {
+                "corrupt payload" => bytes[block + header..].fill(0x5a),
+                "garbage header" => {
+                    bytes.truncate(block);
+                    bytes.resize(block + header, 0x5a);
+                }
+                _ => unreachable!(),
+            }
+            let extent_end = bytes.len();
+            anyhow::ensure!(
+                shape != "corrupt payload" || extent_end == full_len as usize,
+                "{shape}: fixture changed the block's extent"
+            );
+            bytes.resize(extent_end + 300, 0);
+            std::fs::write(&path, &bytes)?;
+
+            let Err(err) = AhrWriter::open_append(&path, WriterConfig::default()) else {
+                anyhow::bail!(
+                    "{shape}: open_append accepted an invalid block whose zero padding \
+                     starts at its extent end ({extent_end})"
+                );
+            };
+            let message = format!("{err:#}");
+            anyhow::ensure!(
+                message.contains(&format!("offset {first_len}")),
+                "{shape}: the refusal does not name the damaged offset: {message}"
+            );
+            anyhow::ensure!(
+                std::fs::read(&path)? == bytes,
+                "{shape}: a refused recording was modified"
             );
         }
         Ok(())
