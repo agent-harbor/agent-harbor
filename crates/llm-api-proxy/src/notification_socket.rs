@@ -2250,6 +2250,63 @@ mod tests {
         server_handle.abort();
     }
 
+    /// The breaker-armed signal (`kind == 1`, Spend Circuit-Breakers M3,
+    /// Deliverable 4) crosses a real Unix socket with its scope and its
+    /// tripped flag: the recorder's client reads a frame whose kind is 1 and
+    /// whose scope, window, unit, limit and spent are the tripped limit's.
+    #[tokio::test]
+    async fn test_breaker_armed_spend_signal_roundtrip_over_socket() {
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let socket_path = temp_dir.path().join("test-breaker-signal.sock");
+        let server = NotificationSocketServer::bind(&socket_path)
+            .await
+            .expect("Failed to bind server");
+        let event_tx = server.event_sender();
+        let server_handle = tokio::spawn(async move {
+            let _ = server.run().await;
+        });
+        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+        let mut client = ah_ipc::connect(&socket_path).await.expect("Failed to connect client");
+        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+
+        // The turn that armed the breaker: 400,000 microdollars spent against a
+        // 300,000 cap, so the signal is the trip (kind 1) and not a warning.
+        let sent = SpendSignalData {
+            session_id: b"ses-breaker".to_vec(),
+            kind: 1,
+            scope: b"role:implementer".to_vec(),
+            window: b"per_branch".to_vec(),
+            unit: b"usd".to_vec(),
+            limit: 300_000,
+            spent: 400_000,
+            soft_warn_percent: 80,
+            hard_limit_percent: 100,
+            recorded_at_ms: 1_800_000_000_456,
+        };
+        send_spend_signal_event(&event_tx, sent.clone()).expect("the signal is sent");
+
+        let mut len_buf = [0u8; 4];
+        client.read_exact(&mut len_buf).await.expect("Failed to read length");
+        let mut msg_buf = vec![0u8; u32::from_le_bytes(len_buf) as usize];
+        client.read_exact(&mut msg_buf).await.expect("Failed to read message");
+        match ExpectedEventRequest::from_ssz_bytes(&msg_buf).expect("Failed to decode request") {
+            ExpectedEventRequest::SpendSignal(got) => {
+                assert_eq!(got.session_id, sent.session_id);
+                assert_eq!(got.kind, 1, "the breaker is armed: the tripped flag");
+                assert_eq!(got.scope, b"role:implementer".to_vec());
+                assert_eq!(got.window, b"per_branch".to_vec());
+                assert_eq!(got.unit, b"usd".to_vec());
+                assert_eq!(got.limit, 300_000);
+                assert_eq!(got.spent, 400_000);
+                assert_eq!(got.soft_warn_percent, 80);
+                assert_eq!(got.hard_limit_percent, 100);
+                assert_eq!(got.recorded_at_ms, sent.recorded_at_ms);
+            }
+            other => panic!("Expected SpendSignal variant, got {other:?}"),
+        }
+        server_handle.abort();
+    }
+
     /// Test SSZ roundtrip for LlmApiCallData.
     #[test]
     fn test_llm_api_call_data_ssz_roundtrip() {
