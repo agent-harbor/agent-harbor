@@ -91,4 +91,5 @@
 
 * Related
 
-  - issues/2026-10-25-the-daemon-log-ignores-the-daemons-isolated-state.org
+  - 0a7f8433136: an =AH_HOME=-isolated daemon logs inside its =AH_HOME= (the log half of
+    this issue)

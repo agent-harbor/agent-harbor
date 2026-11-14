@@ -1691,8 +1691,7 @@ mod tests {
         }
     }
 
-    /// `issues/2026-10-25-the-daemon-log-ignores-the-daemons-isolated-state.org`:
-    /// a daemon isolated by `AH_HOME` logs inside it, not in the user's own
+    /// Since 0a7f8433136 a daemon isolated by `AH_HOME` logs inside it, not in the user's own
     /// log directory; `AH_LOG_FILE` still wins, and without `AH_HOME` the
     /// standard location is used.
     #[test]

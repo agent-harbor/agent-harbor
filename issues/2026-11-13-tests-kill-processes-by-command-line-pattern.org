@@ -81,7 +81,8 @@
   - Found by the same search, test code outside the four above:
     =scripts/test_probe_agent_credential_switch.py=
     (=pkill -f "^sleep <marker>$"=, run only when the test is already failing).
-  - =issues/2026-10-20-webui-e2e-start-servers-kills-every-checkouts-dev-server.org=
-    and
+  - =webui/e2e-tests/start-servers.sh= killing every checkout's dev server
+    (fixed in =08d8c70d2cc=: it now stops only the process group it
+    recorded) and
     =issues/2026-10-23-a-clean-restart-in-one-worktree-destroys-the-zfs-test-tree-every-other-worktree-is-using.org=:
     the same class of defect in a harness script and a recipe.
