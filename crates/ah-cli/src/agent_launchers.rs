@@ -3760,6 +3760,7 @@ impl AgentLaunch {
         let mut record_args = ah_tui::record::RecordArgs {
             adoption: Default::default(),
             resume_launch: Some(crate::resume_launch::resume_args),
+            launch_sandbox: Some(crate::resume_launch::launch_sandbox),
             direct_events: false,
             // OpenTelemetry export from layered configuration lands in M4.
             otel: None,

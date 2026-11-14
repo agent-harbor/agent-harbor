@@ -922,6 +922,7 @@ async fn run() -> Result<()> {
                     }
                 }
                 args.resume_launch = Some(ah_cli::resume_launch::resume_args);
+                args.launch_sandbox = Some(ah_cli::resume_launch::launch_sandbox);
                 // For headless passthrough mode, skip expensive TuiDependencies initialization
                 // since execute_with_passthrough_api doesn't use them. This avoids blocking
                 // operations like VcsRepo::new() and DatabaseManager::new() that can fail
