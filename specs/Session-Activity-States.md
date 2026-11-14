@@ -595,6 +595,24 @@ that publishes no state at all.
    something broke, and hid that it can be continued. The editors should say
    what the session view and inbox say.
 
+   Amended 2026-11-14 when building it: "marked resumable" is also an
+   action. Each plugin offers a resume action for a resumable session, which
+   sends `POST /api/v1/sessions/{id}/resume`
+   ([REST-Service/API.md § Pause / Resume](REST-Service/API.md#pause--resume))
+   through the plugin's own REST client, and refuses a session that is not
+   resumable with a message and no request. A session record that carries an
+   explicit `resumable` boolean, as `session.finished` does
+   ([Agent-Notification-Channel.md § Event shape](Agent-Notification-Channel.md#event-shape)), is
+   resumable exactly when that field says so; without one the status decides.
+   A task row stands for several sessions, so a task is resumable when one
+   of its sessions is and none of them is still live, and the action resumes
+   the newest resumable one. Emacs and Neovim write the status word as they
+   write every other status, in lower case (`stopped`, `interrupted`), in its
+   own face or highlight, followed by `(resumable)` when the action applies;
+   `cancelled` keeps VS Code's `Failed` status, since the decision names only
+   the two dormant statuses. The per-editor gestures are in
+   [Editor-Support.md](Editor-Support/Editor-Support.md).
+
 6. **A hub delete also deletes the origin daemon's local copy.** The daemon
    removes its copy once the hub has recorded the deletion, by the same
    deletion a local `DELETE /api/v1/sessions/{id}` makes (the row, the

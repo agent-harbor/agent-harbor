@@ -234,7 +234,8 @@ Both surfaces consume the same shared `webui/shared/` ViewModels. The difference
 
 The mapping from agent-harbor concepts to the API:
 
-- **Task** → `ChatSessionItem` with `id` = task id, `label` = task title, `status` mapped from the WebUI's task-status enum. A `stopped` or `interrupted` session is not a failure: it has no `ChatSessionStatus` (the enum has no such value) and its description and tooltip say `Stopped` or `Interrupted`, with `resumable` (operator decision, 2026-11-12, [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 5).
+- **Task** → `ChatSessionItem` with `id` = task id, `label` = task title, `status` mapped from the WebUI's task-status enum. A `stopped` or `interrupted` session is not a failure: it has no `ChatSessionStatus` (the enum has no such value) and its description and tooltip say `Stopped` or `Interrupted`, with `resumable` (operator decision, 2026-11-12, [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 5). The tooltip names the resume action when it applies; the item's metadata carries `daemonStatus`, `stateLabel` and `resumable`. [status:implemented]
+- **Resume** (amended 2026-11-14 when building the rule above) → the `Agent Harbor: Resume Session` command (`agentHarbor.chatSessions.resume`), contributed to the item's context menu (`chat/chatSessions`, `when: chatSessionType == agent-harbor`), where VS Code passes the `ChatSessionItem`, and to the command palette, where it offers a quick-pick of the resumable tasks. It sends `POST /api/v1/sessions/{id}/resume` through the REST client (`ApiClient.resumeSession`) for the task's newest resumable session (an explicit `resumable` boolean on a session decides; otherwise `stopped` and `interrupted`), and refuses any other task, including one with a session still live, with a warning and no request. The API has no per-item context value, so the menu entry shows on every Agent Harbor item and the refusal covers the rest. [status:implemented]
 - **Session within a task** → either a sub-`ChatSessionItem` or surfaced via the stream picker; the API does not yet model sub-sessions cleanly, so multi-agent tasks initially expose only the primary session here.
 - **Activity timeline** → `registerChatSessionContentProvider` returning a `ChatSession` whose history we synthesize from the SSE event stream (thought/ran/edited/read/completed mapped onto chat-style messages with rich content blocks).
 - **Changed files** → `ChatSessionChangedFile[]` updated from the modified-files stream the WebUI already tracks.
@@ -517,6 +518,7 @@ Contributed commands (default keybindings; all rebindable):
 | `agentHarbor.openAgentShell`      | (none)                                    | Open a terminal targeting the focused session's pty.                         |
 | `agentHarbor.daemon.restart`      | (none)                                    | Stop and re-launch the daemon.                                               |
 | `agentHarbor.daemon.showLogs`     | (none)                                    | Open daemon logs in an output channel.                                       |
+| `agentHarbor.chatSessions.resume` | (none)                                    | Resume a stopped or interrupted task's session (chat-session item menu).     |
 
 ## URI Handler
 
