@@ -169,6 +169,17 @@
 //!     that cell's ignore reason.
 //!   * **opencode-local** SIGILLs (CPU baseline).
 //!
+//! **Why the native-TUI cells use a mock agent.** The native-TUI cells
+//! (`remote_agent_matrix_native_tui_*`) need an agent that makes a model turn
+//! through the capture and runs the declared command itself, deterministically
+//! and on every host. No real native agent qualifies: none is shown hermetic
+//! on macOS (`REAL_AGENT_HERMETICITY_ISSUE`), and installed versions vary by
+//! host. So they run `mock-native-agent`
+//! (`crates/mock-agent/src/bin/mock-native-agent.rs`) as the codex binary.
+//! Only the agent's own logic is replaced: the launch, the capture wrapper and
+//! its MITM, the shim, the allowlist, the SSH session and the daemon are all
+//! production code (SRS-AREQ2).
+//!
 //! The agent's own forwarded-FS leg is separately proven by the M8 Part-1 test
 //! `remote_session_child_shares_agent_harbor_fs_view` and the M9
 //! `ah_ssh_inplace_agent_edits_real_remote_fs` loopback test.

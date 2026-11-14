@@ -48,6 +48,10 @@
 //!   (`AH_CMDTRACE_CONNECT_REDIRECTS`) and dials only the provider addresses
 //!   that redirect names (no DNS lookup of its own), so its only TCP connects
 //!   are ones the shim moves to the loopback MITM;
+//! * it refuses to dial unless the command-trace shim, which performs that
+//!   redirect, is actually mapped into its own process (an environment that
+//!   names a redirect proves nothing when the loader dropped the shim), so a
+//!   launch without the shim fails before any packet leaves the host;
 //! * it trusts only the capture CA (`CODEX_CA_CERTIFICATE`, else the MITM's
 //!   `ca.pem` named by `NODE_EXTRA_CA_CERTS`), never the built-in or system
 //!   roots, so a connect the shim did not redirect fails the TLS handshake
@@ -196,6 +200,12 @@ fn provider_client() -> Result<reqwest::Client> {
 /// every connect inside the redirect even when the provider's DNS answer has
 /// changed since.
 fn redirected_provider_addresses() -> Result<Vec<SocketAddr>> {
+    if !command_trace_shim_is_loaded() {
+        bail!(
+            "the command-trace shim is not loaded into this process: refusing to dial \
+             {PROVIDER_HOST}, because nothing would redirect the connect to the capture"
+        );
+    }
     let rules = std::env::var(ENV_CONNECT_REDIRECTS).unwrap_or_default();
     let addresses = parse_redirect_sources(&rules);
     if addresses.is_empty() {
@@ -205,6 +215,49 @@ fn redirected_provider_addresses() -> Result<Vec<SocketAddr>> {
         );
     }
     Ok(addresses)
+}
+
+/// File-name stem of the command-trace shim library in either of its builds
+/// (`libah_command_trace_shim.{so,dylib}` and the `_static` variant).
+const SHIM_LIBRARY_STEM: &str = "libah_command_trace_shim";
+
+/// Whether the command-trace shim is mapped into this process: on Linux a
+/// mapping in `/proc/self/maps` (proc(5)), on macOS an image dyld loaded
+/// (`_dyld_get_image_name`, dyld(3)). Any other platform answers `false`, so
+/// the mock never dials there.
+fn command_trace_shim_is_loaded() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/self/maps")
+            .is_ok_and(|maps| maps.lines().any(|line| line.contains(SHIM_LIBRARY_STEM)))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: dyld's image table may grow concurrently; an index past the
+        // end yields a null name, which is skipped. A non-null name is a
+        // NUL-terminated string dyld owns for the image's lifetime.
+        let count = unsafe { _dyld_image_count() };
+        (0..count).any(|index| {
+            let name = unsafe { _dyld_get_image_name(index) };
+            !name.is_null()
+                && unsafe { std::ffi::CStr::from_ptr(name) }
+                    .to_string_lossy()
+                    .contains(SHIM_LIBRARY_STEM)
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        false
+    }
+}
+
+// dyld's image-list API (dyld(3), `<mach-o/dyld.h>`), exported by libSystem.
+// Declared here because the `libc` crate deprecates its bindings in favour of
+// `mach2`, a dependency this one lookup does not justify.
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn _dyld_image_count() -> u32;
+    fn _dyld_get_image_name(image_index: u32) -> *const std::ffi::c_char;
 }
 
 /// The `:443` sources of `DEST:PORT=REDIRECT:PORT,…` rules, in rule order.
@@ -347,6 +400,14 @@ mod tests {
         let call = shell_call(&response).expect("a shell call");
         assert_eq!(call.call_id, "c1");
         assert_eq!(call.command, "echo hi");
+    }
+
+    #[test]
+    fn the_shim_is_not_loaded_into_the_test_process() {
+        // The unit tests run without the command-trace shim, so the mock's
+        // guard must see it absent and refuse to dial.
+        assert!(!command_trace_shim_is_loaded());
+        assert!(redirected_provider_addresses().is_err());
     }
 
     #[test]

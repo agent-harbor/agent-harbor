@@ -166,7 +166,9 @@ The production-grade path is transparent capture:
    `AH_CMDTRACE_CONNECT_REDIRECT_FAIL_CLOSED=1`: then the shim refuses every TCP
    connect to a destination outside the host (not loopback, not the
    unspecified address) that matches no redirect, with `ECONNREFUSED` and
-   without touching the socket. Production launches leave it off, since agents
+   without touching the socket. Only the shim's connect hooks decide
+   this: UDP, a Linux TCP Fast Open `sendto()` and direct system calls
+   do not pass through them. Production launches leave it off, since agents
    legitimately reach hosts outside the capture; a hermetic test turns it on so
    that a host the redirect does not cover fails the run instead of being
    reached ([SSH-Remote-Sessions.md](SSH-Remote-Sessions.md) SRS-AREQ1).

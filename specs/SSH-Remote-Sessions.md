@@ -21,8 +21,10 @@ They settle the two "needs a decision" points of
 ◐ Partly implemented. The capture's connect redirect can now fail closed
 (`AH_CMDTRACE_CONNECT_REDIRECT_FAIL_CLOSED`, [LLM-Request-Capture.md](LLM-Request-Capture.md)
 § Transparent interpose/MITM path), and every capture chain of the matrix sets
-it, so a process carrying the native shim cannot reach a host the redirect
-does not cover. Not yet done: the same refusal for the Node connect shim and
+it, so a process carrying the native shim cannot open a TCP connection
+(`connect(2)` and its macOS extended variant) to a host the redirect does not cover.
+UDP, a Linux TCP Fast Open `sendto(2)` and direct system calls are outside
+those hooks. Not yet done: the same refusal for the Node connect shim and
 for agents outside the native shim (the static grok, macOS images the shim is
 withheld from), the macOS trust path for platform-verifier agents, the
 in-test socket poller, and the per-agent runs that would extend

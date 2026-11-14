@@ -21,8 +21,8 @@ async fn shim_redirects_configured_tcp_connect_to_local_listener() {
     let redirect_addr = redirect_listener.local_addr().expect("redirect local_addr");
     let payload = format!("redirected-{}", std::process::id());
 
-    let dest_capture = tokio::spawn(capture_one(dest_listener));
-    let redirect_capture = tokio::spawn(capture_one(redirect_listener));
+    let dest_capture = capture_one(dest_listener);
+    let redirect_capture = capture_one(redirect_listener);
 
     let rule = format!("{dest_addr}={redirect_addr}");
     let output = run_probe(dest_addr, &payload, Some(&rule)).await;
@@ -33,8 +33,8 @@ async fn shim_redirects_configured_tcp_connect_to_local_listener() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let dest_seen = dest_capture.await.expect("destination capture task");
-    let redirect_seen = redirect_capture.await.expect("redirect capture task");
+    let dest_seen = dest_capture.await;
+    let redirect_seen = redirect_capture.await;
 
     assert_eq!(redirect_seen.as_deref(), Some(payload.as_bytes()));
     assert_eq!(dest_seen, None);
@@ -49,8 +49,8 @@ async fn shim_redirects_configured_tcp_connectx_to_local_listener() {
     let redirect_addr = redirect_listener.local_addr().expect("redirect local_addr");
     let payload = format!("redirected-connectx-{}", std::process::id());
 
-    let dest_capture = tokio::spawn(capture_one(dest_listener));
-    let redirect_capture = tokio::spawn(capture_one(redirect_listener));
+    let dest_capture = capture_one(dest_listener);
+    let redirect_capture = capture_one(redirect_listener);
 
     let rule = format!("{dest_addr}={redirect_addr}");
     let output = run_probe_with_args(dest_addr, &payload, Some(&rule), &["--connectx"]).await;
@@ -61,8 +61,8 @@ async fn shim_redirects_configured_tcp_connectx_to_local_listener() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let dest_seen = dest_capture.await.expect("destination capture task");
-    let redirect_seen = redirect_capture.await.expect("redirect capture task");
+    let dest_seen = dest_capture.await;
+    let redirect_seen = redirect_capture.await;
 
     assert_eq!(redirect_seen.as_deref(), Some(payload.as_bytes()));
     assert_eq!(dest_seen, None);
@@ -76,8 +76,8 @@ async fn shim_does_not_redirect_tcp_connect_without_config() {
     let dest_addr = dest_listener.local_addr().expect("destination local_addr");
     let payload = format!("direct-{}", std::process::id());
 
-    let dest_capture = tokio::spawn(capture_one(dest_listener));
-    let redirect_capture = tokio::spawn(capture_one(redirect_listener));
+    let dest_capture = capture_one(dest_listener);
+    let redirect_capture = capture_one(redirect_listener);
 
     let output = run_probe(dest_addr, &payload, None).await;
     assert!(
@@ -87,8 +87,8 @@ async fn shim_does_not_redirect_tcp_connect_without_config() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let dest_seen = dest_capture.await.expect("destination capture task");
-    let redirect_seen = redirect_capture.await.expect("redirect capture task");
+    let dest_seen = dest_capture.await;
+    let redirect_seen = redirect_capture.await;
 
     assert_eq!(dest_seen.as_deref(), Some(payload.as_bytes()));
     assert_eq!(redirect_seen, None);
@@ -164,7 +164,7 @@ async fn fail_closed_shim_still_redirects_a_matched_non_local_connect() {
     let redirect_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind redirect listener");
     let redirect_addr = redirect_listener.local_addr().expect("redirect local_addr");
     let payload = format!("fail-closed-redirected-{}", std::process::id());
-    let redirect_capture = tokio::spawn(capture_one(redirect_listener));
+    let redirect_capture = capture_one(redirect_listener);
 
     let rule = format!("{UNROUTED_DESTINATION}={redirect_addr}");
     let output = run_probe_with_env(
@@ -180,10 +180,7 @@ async fn fail_closed_shim_still_redirects_a_matched_non_local_connect() {
         "connect_probe failed: stderr={}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(
-        redirect_capture.await.expect("redirect capture task").as_deref(),
-        Some(payload.as_bytes())
-    );
+    assert_eq!(redirect_capture.await.as_deref(), Some(payload.as_bytes()));
 }
 
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
@@ -192,7 +189,7 @@ async fn fail_closed_shim_lets_an_unmatched_loopback_connect_through() {
     let dest_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind destination listener");
     let dest_addr = dest_listener.local_addr().expect("destination local_addr");
     let payload = format!("fail-closed-loopback-{}", std::process::id());
-    let dest_capture = tokio::spawn(capture_one(dest_listener));
+    let dest_capture = capture_one(dest_listener);
 
     // A rule for some other destination, so the unmatched path is the one
     // taken with rules present.
@@ -210,12 +207,18 @@ async fn fail_closed_shim_lets_an_unmatched_loopback_connect_through() {
         "connect_probe failed: stderr={}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(
-        dest_capture.await.expect("destination capture task").as_deref(),
-        Some(payload.as_bytes())
-    );
+    assert_eq!(dest_capture.await.as_deref(), Some(payload.as_bytes()));
 }
 
+/// What one connection to `listener` sent, or `None` when nothing connected.
+///
+/// Await it only after the probe has exited: the future is lazy, so the
+/// listener just queues the probe's connection (and its payload, closed by the
+/// probe's exit) in the kernel backlog until then, and `ACCEPT_TIMEOUT` bounds
+/// only the wait for a connection that already happened. Spawning it before
+/// the probe would start the timeout before the probe connects; a probe slowed
+/// by a loaded host then finds the listener already closed and gets
+/// `ECONNREFUSED`.
 async fn capture_one(listener: TcpListener) -> Option<Vec<u8>> {
     let accept = async move {
         let (mut stream, _) = listener.accept().await.ok()?;
