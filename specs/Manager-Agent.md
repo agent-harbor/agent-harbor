@@ -2451,10 +2451,13 @@ on top of B, D or E, for every agent whose fork or resume diverges early.
      baseline's ID back.
   2. **Claude Code's first-request environment message.** Claude Code 2.1.322
      ends a session's first request with a `system`-role `# Environment`
-     message that its later requests, and its resumes and forks, do not carry.
-     G inserts the baseline's message, byte for byte, at the same position in
-     every later request of that conversation, so the first fork stops
-     writing the seed again.
+     message whose content is a list of text blocks, and puts its cache
+     breakpoint there. Its later requests, resumes and forks carry the same
+     text at the same position, but as a plain string, so their bytes differ
+     there (measured 2026-11-14 on the live request bodies). G gives every
+     later request of that conversation the first request's form back, so the
+     first fork stops writing the seed again. A request that dropped the
+     message would get it inserted in place.
   3. **Dates and other early-varying fields** that a fork or resume made on a
      later day carries: Claude Code's environment date, Codex's environment
      context, Gemini CLI's first message. Each one found is added to this
@@ -2614,8 +2617,10 @@ What the rows show:
   launch. These rows were measured before Q119.
 - **The first fork of a baseline writes the seed again**: 3,600 tokens in
   the fleet run and 7,400 locally. Claude Code 2.1.322 ends a session's first
-  request with a `system`-role `# Environment` message, which later requests
-  do not have, so they diverge from it once. This happens with B and with E.
+  request with a `system`-role `# Environment` message as a list of text
+  blocks; later requests carry the same text as a plain string, so they diverge
+  from it once (corrected 2026-11-14: the message was first reported as
+  missing from later requests). This happens with B and with E.
 - **E costs nothing per feed upstream.** Each fork then writes what was fed
   since the previous fork, about 1,200 tokens for two entries and their replies.
   That makes E the cheapest in total at this cadence: 37,773 against B's

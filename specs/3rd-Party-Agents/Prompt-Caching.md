@@ -286,8 +286,9 @@ Codex 0.167.1, and two findings there apply beyond the Manager:
 - A fleet launch that resumes a native session gets a fresh account, so it reads
   only the system prompt.
 - Claude Code 2.1.322's first request of a session ends in a `system`-role
-  message, which resumed requests lack. Its first resume therefore writes the
-  first turn again.
+  message whose content is a list of text blocks; resumed requests carry the
+  same text as a plain string. Its first resume therefore writes the first
+  turn again.
 
 Measured for the Manager's per-event sessions
 ([Manager Agent → How a Manager Session Is Made](../Manager-Agent.md#how-a-manager-session-is-made-candidates-under-evaluation),
