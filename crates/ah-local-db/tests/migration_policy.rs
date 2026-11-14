@@ -505,7 +505,7 @@ fn back_dated_additions<'a>(baseline: &[&str], added: &[&'a str]) -> Vec<(&'a st
 /// compares against. Unset, it is [`DEFAULT_AGENTS_BASELINE_REF`].
 const AGENTS_BASELINE_REF_ENV: &str = "AH_MIGRATION_BASELINE_REF";
 /// The `agents` branch: where migrations land first, and where a back-dated
-/// one landed unnoticed (`issues/2026-11-13-a-back-dated-spend-ledger-migration-landed-on-agents-and-breaks-in-place-db-upgrades.org`).
+/// one landed unnoticed (`20261107000500_spend_ledger`; guarded since b963761df1e).
 const DEFAULT_AGENTS_BASELINE_REF: &str = "origin/agents";
 /// The manifest, as the reference history has it.
 const MIGRATION_CHECKSUM_MANIFEST_PATH: &str =

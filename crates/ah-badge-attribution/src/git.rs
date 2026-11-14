@@ -549,8 +549,8 @@ pub fn patch_id(repo: &Path, sha: &str) -> Result<Option<String>, GitError> {
 /// say) gets the id `git patch-id --stable` gives the commit, as
 /// `specs/Public-Telemetry-Badges.md` § "Session-Level Git & PR Attribution
 /// in `.ahr` Recordings", item 4, requires. (Ids recorded before 2026-11-14
-/// came from a lossily converted patch for such commits; see
-/// `issues/2026-11-13-badge-patch-ids-of-non-utf-8-patches-are-computed-from-a-lossily-converted-patch.org`.)
+/// came from a lossily converted patch for such commits; fixed in
+/// 59b30bd00ea.)
 /// Patches stream through and are never held whole.
 fn patch_ids(repo: &Path, shas: &[&str]) -> Result<HashMap<String, String>, GitError> {
     let io = |command: &str| {

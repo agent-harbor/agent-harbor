@@ -3,8 +3,7 @@
 
 //! Regression coverage for the AgentHarborFS-on-Linux on-demand FUSE gap.
 //!
-//! Issue: `issues/2026-11-06-ah-branch-create-agentharborfs-on-linux-requires-\
-//! the-workspace-inside-an-agentharborfs-mount.org`. `ah branch create
+//! Fixed in 1b11388a9a5. `ah branch create
 //! --fs-snapshots agentharborfs --working-copy cow-overlay` over an arbitrary
 //! existing path used to bail with "AgentHarborFS control file not found …
 //! Ensure the path resides inside the mounted filesystem." instead of
@@ -192,8 +191,7 @@ fn agentharborfs_fuse_on_demand_reports_daemon_not_the_mount_probe() -> Result<(
 /// Two *different* workspaces branched concurrently each get their own
 /// on-demand host at their own per-workspace mount point, instead of the second
 /// colliding on a single default mount with "FUSE host already mounted
-/// elsewhere" (issue 2026-11-12-ah-claude-agentharborfs-on-linux-uses-one-\
-/// global-mount-point-...). On the pre-fix code the second branch-create fails
+/// elsewhere" (fixed in 6c1eb77a1c5). On the pre-fix code the second branch-create fails
 /// `AlreadyMounted`; the per-workspace mount point plus the daemon's multi-mount
 /// map let both coexist.
 #[serial_test::file_serial(agentharborfs)]
