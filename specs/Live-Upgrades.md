@@ -509,7 +509,7 @@ _Amended in LU-M4:_
   the session reports `RunnerReplacing` (the message arrives with LU-M6).
   Until then a check that overlaps an agent upgrade can fail, and that viewer
   keeps its build until the next current build. _Amendment (LU-M6 viewer gap,
-  proposed by the LU-M6 session; awaiting approval):_ the wait is built for a
+  approved by the operator (Zahary) on 2026-11-14, via the manager agent-upgrades):_ the wait is built for a
   viewer that sees the frame: while the placeholder of an agent upgrade
   stands, the viewer starts no upgrade of its own. A check that began before
   the frame can still fail, and then the rule above applies.
@@ -1239,8 +1239,8 @@ The daemon recomputes what a **new** launch of each running session's agent
 would resolve now when it lists or shows the session: at most every 10
 minutes per session, and at once after the activation store's current
 version changes. (A recheck that runs without a read, which the `eager`
-policy needs, comes with it.) _Amendment (LU-M6 slice 3c, proposed by the
-LU-M6 session; awaiting approval):_ the `eager` trigger looks at each running
+policy needs, comes with it.) _Amendment (LU-M6 slice 3c, approved by the operator (Zahary) on 2026-11-14, via the manager agent-upgrades):_
+the `eager` trigger looks at each running
 session every 30 s and acts on the judgement the daemon holds. A judgement
 stands for 10 minutes, whoever asked for it (a session list or `ah upgrade
 status` read judges the session too), so an agent installed after the last
@@ -1413,8 +1413,8 @@ from, to }`. From this frame on, viewers draw the placeholder
    step 3 does about it is for that step to say. `RunnerReplacing` goes to the
    followers connected at the fence and is not kept in the backlog replayed to
    later attachers.
-   _Amendment (LU-M6 viewer gap, proposed by the LU-M6 session; awaiting
-   approval):_ the viewer's side of the fence, for a viewer of the runner's own
+   _Amendment (LU-M6 viewer gap, approved by the operator (Zahary) on 2026-11-14, via the manager agent-upgrades):_ the viewer's side of the
+   fence, for a viewer of the runner's own
    session socket (the local route), is this:
    - **Placeholder.** On `RunnerReplacing` it holds the agent's output off the
      terminal (the screen model keeps following it) and draws the placeholder

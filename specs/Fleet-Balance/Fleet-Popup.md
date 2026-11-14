@@ -1,0 +1,206 @@
+---
+status: Draft
+last_updated: 2026-11-09
+---
+
+# Fleet Popup
+
+> **Status:** ☐ Proposed, 2026-11-09. Serves
+> [FBAL-AREQ2](Fleet-Balance.md#fbal-areq2-the-tray-icon-opens-a-fleet-popup) and
+> [FBAL-AREQ1](Fleet-Balance.md#fbal-areq1-the-balance-of-inference-compute-and-backlog-is-measured-and-shown).
+> Part of the [Fleet Balance](Fleet-Balance.md) suite.
+
+## Summary
+
+The fleet popup is a small window of the **Background Process**
+([Glossary](../Glossary.md#desktop-processes)) that opens from the tray icon. The
+icon answers "are my agents working?"
+([Agent-Harbor-GUI.md → Animated Tray Icon](../Agent-Harbor-GUI.md#animated-tray-icon)).
+The popup answers the next questions: what limits the fleet, what is going to
+waste, and what to do about it. It shows the [balance](Balance-Model.md), the
+fleet's vital statistics, and at most two [remedies](Remedies.md). It is a
+glance surface, not a dashboard. Every row links to the page of the app that
+owns the detail.
+
+## Opening and closing
+
+| Platform | Opens the popup                                                    | Opens the menu               |
+| -------- | ------------------------------------------------------------------ | ---------------------------- |
+| macOS    | Click on the menu-bar icon                                         | Right-click or Control-click |
+| Windows  | Left click on the notification-area icon                           | Right click                  |
+| Linux    | StatusNotifierItem `Activate` (left click where the host sends it) | `ContextMenu` (right click)  |
+
+- The menu's first item is **Fleet overview…**, which opens the popup. Some
+  Linux tray hosts (the GNOME AppIndicator extension among them) open the menu
+  on every click and never send `Activate`. On those hosts the popup is one
+  extra click away instead of unreachable.
+- The menu keeps its current items
+  ([Agent-Harbor-GUI.md → Tooltip + context menu](../Agent-Harbor-GUI.md#tooltip--context-menu)).
+  On macOS this moves the menu from a primary click to a secondary click.
+- The popup closes on Esc, on a second click on the icon, and on focus loss.
+  Choosing an action closes it after the action has started.
+- An optional global hotkey, `AH_BACKGROUND_POPUP_HOTKEY` (unset by default),
+  toggles it like the launcher hotkeys
+  ([Slint-Tier1-Launcher-PRD.md → Configuration and Defaults](../Slint-Tier1-Launcher-PRD.md#configuration-and-defaults)).
+
+## Window
+
+- Borderless, rounded, 360 logical pixels wide. Its height follows the content
+  up to 560 px, after which the remedies section scrolls.
+- Anchored to the icon: below it on a top menu bar or panel, above it on a
+  bottom taskbar, kept inside the work area of the icon's monitor. Where the
+  platform does not report the icon's position (some StatusNotifierItem hosts),
+  it opens at the pointer.
+- Visual language of the launcher
+  ([Slint-Tier1-Launcher-PRD.md → Visual Requirements](../Slint-Tier1-Launcher-PRD.md#visual-requirements)):
+  neutral surfaces, one accent, amber for warnings and red for errors, macOS
+  translucency, system light and dark themes, no nested cards.
+- No dollar figure appears anywhere in the popup
+  ([WUI-AREQ1](../WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui)). Offers that
+  cost money show their price on the offer page they open
+  ([Remedies.md → Prices](Remedies.md#prices)).
+
+## Layout
+
+From top to bottom:
+
+```text
+┌────────────────────────────────────────────┐
+│ 12 active on 5 machines · 3.4k tok/s · 88% │  header
+├────────────────────────────────────────────┤
+│ Limited by backlog: 6 of 14 sessions       │  balance
+│ Inference ████████████████████████░░░ 22   │
+│ Compute   ██████████████░░░░░░░░░░░░░ 14   │
+│ Backlog   ██████│                       6  │
+│           ↑ throughput 6                   │
+│ macOS: limited by compute (2 of 5)       › │
+│ ⚠ 31 session-hours of quota reset in 21 h │
+├────────────────────────────────────────────┤
+│ Machines  ● 3 room  ● 1 full  ○ 1 offline  │  fleet
+│ Accounts  7 in rotation · 1 exhausted 4h › │
+│ Work      6 running · 0 ready · 6 on you › │
+├────────────────────────────────────────────┤
+│ Review 2 plans waiting on you            › │  remedies
+│ Start a spec-review hunt in agent-harbor › │
+├────────────────────────────────────────────┤
+│ Open Agent Harbor · Account limits · Health│  footer
+└────────────────────────────────────────────┘
+```
+
+### Header
+
+The same numbers as the tooltip, with the same scope rules and the same
+`degraded` suffix
+([Agent-Harbor-GUI.md → Fleet scope](../Agent-Harbor-GUI.md#fleet-scope)). The
+popup and the icon never disagree.
+
+### Balance
+
+- **Headline.** It names the state of the pool `any` from the
+  [balance model](Balance-Model.md#binding-resource-and-state): "Limited by
+  backlog: 6 of 14 sessions", "Balanced: 9 sessions", or "Balance unknown: 3
+  accounts not checked". The second number is the throughput the next resource
+  would allow, so the reader sees what the deficit costs.
+- **Bars.** One horizontal bar each for inference, compute and backlog, on one
+  shared scale of sustainable sessions, with a vertical rule at the throughput.
+  The binding bar is drawn in the accent colour and the slack beyond the rule
+  is drawn light. Bars of equal length are chosen over a triangle or radar
+  chart because lengths on a common axis can be compared at a glance, and the
+  slack reads directly as the part past the rule.
+- **Other pools.** One line per other pool in deficit, worst first, up to two,
+  each linking to the WebUI capacity panel filtered to that pool.
+- **Perishable surplus.** The largest
+  [perishable surplus](Balance-Model.md#perishable-surplus) in amber, with its
+  deadline. Quota that resets within 24 hours, and rented executors idle for more
+  than an hour, qualify.
+
+### Fleet
+
+Three rows, each linking to its page:
+
+- **Machines.** Executor counts by host-room verdict
+  ([Fleet-Capacity.md → Signal 1](../Fleet-Capacity.md#signal-1-host-room)),
+  offline ones hollow. With up to six executors the row lists them by name.
+- **Accounts.** Accounts in rotation, exhausted ones with their soonest reset,
+  and the count needing a login. Links to `agent-harbor://account-limits`.
+- **Work.** Running sessions, ready work, and work waiting on the operator.
+  "On you" links to the inbox.
+
+### Remedies
+
+The two highest-ranked open [remedies](Remedies.md#ranking), each one line with
+one action. An action that needs no money and no decision (opening the inbox,
+starting a planning session the operator configured as automatic) runs from
+the popup. Every other action opens the remedy's page in the app, where its
+details, price and confirmation live. When no remedy is open, the section is
+absent.
+
+### Footer
+
+Open Agent Harbor, Account limits, and Health
+([Agent-Harbor-GUI.md → Health Page](../Agent-Harbor-GUI.md#health-page-proposed)).
+
+## Data feed
+
+- The daemon serves the balance on its local loopback API, as it does for the
+  tray: `GET /api/v1/fleet/balance` and its `balance` SSE event. It aggregates
+  the connected servers the same way it aggregates the token rollup
+  ([Auto-Daemonization.md → Local scope vs. fleet scope](../Auto-Daemonization.md#local-scope-vs-fleet-scope-multi-server-aggregation)).
+  With no server it computes the balance of this machine alone: compute from
+  this host, inference from the local account store, backlog from the local
+  workspaces.
+- The Background Process subscribes only while the popup is open. It keeps the
+  last snapshot in memory, so the popup renders at once from it and then
+  updates live. The header shows the snapshot's age when it is older than one
+  sample interval.
+- The Background Process talks only to the local daemon, never to a remote
+  server, as the tray does.
+
+### When the daemon is asleep
+
+The Background Process never starts the daemon just to feed the tray
+([Auto-Daemonization.md](../Auto-Daemonization.md) § _Tier 1 — the shortcut daemon_).
+The popup follows the same rule. It shows the last snapshot with its age ("as of
+2 h ago") and a **Wake Agent Harbor** button. With no snapshot at all, it shows
+the button and the footer.
+
+## Footprint
+
+The popup's window is created on first open and destroyed after
+`AH_BACKGROUND_POPUP_KEEP_SECS` (default 300) hidden, so the Background
+Process's resident memory stays within its budget when the popup is not used
+([Slint-Tier1-Launcher-PRD.md → Testing and Acceptance Strategy](../Slint-Tier1-Launcher-PRD.md#testing-and-acceptance-strategy)).
+
+## Accessibility
+
+- Every bar exposes its value as text in the accessibility tree ("Inference:
+  22 sessions; Compute: 14; Backlog: 6, limiting").
+- Tab moves through the rows and actions in visual order. Enter activates.
+  Esc closes.
+- State is never conveyed by colour alone. The binding bar is also named in
+  the headline, and perishable surplus carries a warning glyph.
+
+## Other surfaces
+
+The WebUI capacity panel
+([Fleet-Capacity.md → Surfaces](../Fleet-Capacity.md#surfaces)) shows the same
+balance bars for every pool, the balance history chart, and every open remedy.
+The popup links there for detail. Both read the same REST resource, so they
+never disagree.
+
+## Testing Strategy
+
+- **Rendering.** Slint screenshot tests of the popup from fixture snapshots,
+  covering each state (each resource binding, two binding, balanced, unknown),
+  perishable surplus, no remedies, a stale snapshot and the daemon asleep, in
+  both themes. Captures are added to the visual gallery for review with
+  [Visual-Design-Iteration.md](../../ah-lib/guides/Visual-Design-Iteration.md).
+- **Opening.** On Linux, a test StatusNotifierItem host sends `Activate` and
+  `ContextMenu` and asserts popup and menu respectively. The menu's **Fleet
+  overview…** item opens the popup. macOS and Windows activation are checked by
+  the desktop automation harness ([Computer-Use.md](../Computer-Use/Computer-Use.md)).
+- **Feed.** A test daemon serving scripted `balance` events updates the open
+  popup without reopening it. Closing the popup ends the subscription. With the
+  daemon stopped, no process start is observed.
+- **Accessibility.** The accessibility tree carries the bar values and the
+  headline for every fixture state.

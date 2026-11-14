@@ -17932,7 +17932,7 @@ impl AgentStartArgs {
             .map(PathBuf::from)
             .map(Ok)
             .unwrap_or_else(|| std::env::current_exe().context("locating current ah executable"))?;
-        let log_file = ah_logging::get_standard_log_path_for_component("daemon");
+        let log_file = ah_logging::daemon_log_path();
         if let Some(parent) = log_file.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating daemon log directory {}", parent.display()))?;

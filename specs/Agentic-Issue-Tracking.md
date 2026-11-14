@@ -803,33 +803,23 @@ oracle answers one question: **do we have the capacity to run more sessions on
 this computer at this moment?** Not "is the user within their monthly budget",
 not "is the fleet healthy" — this computer, right now.
 
-It is informed by two signals:
+It defines no measure of its own. It reads two verdicts of
+[`Fleet-Capacity.md`](Fleet-Capacity.md), the one definition of capacity:
 
-**Resources.** A quota-style accounting of what this host is already running —
-the owner's phrasing for this is "RunQuota style". No type by that name exists
-in the repository (measured: `RunQuota` appears nowhere in the tree, including
-the `platform` submodule), so the signal is assembled from what does:
-[`Task-Resource-Management.md`](Task-Resource-Management.md) owns the
-resource-intent ledger, which is the authoritative record of what this host has
-provisioned and not yet reclaimed, and § 6 "Branch lifetime and user-facing
-management" is where `ah branch list` reads the live set with age, idle time and
-abandonment. A `finished` session still counted by the in-use guards is still
-holding resources, per that section, so "how many sessions are live" and "how
-much is held" are different numbers and the oracle needs the second.
+- **This computer's host-room verdict** (Signal 1). It covers CPU headroom and
+  pressure, memory, and the free disk that the resources this host holds use up.
+  [`Task-Resource-Management.md`](Task-Resource-Management.md) owns what those
+  resources are and what may be reclaimed, and a `finished` session still
+  counted by the in-use guards is still holding them. The answer is yes on
+  `room` or `ok`.
+- **The token-surplus verdict** (Signal 2) of the account the fix session would
+  use. Its burn rate comes from the LLM proxy's reconciled usage
+  ([`LLM-Request-Capture.md`](LLM-Request-Capture.md) § "Preflight token-budget
+  gate and exactly-once egress accounting"). The answer is yes unless the account
+  is `exhausted` or `unknown`.
 
-**Observed token burn from the LLM proxy.** The proxy already meters this, and
-the metering is pre-flight rather than retrospective:
-[`LLM-Request-Capture.md`](LLM-Request-Capture.md) § "Preflight token-budget
-gate and exactly-once egress accounting" estimates each call's maximum, reserves
-it against the usage ledger keyed by the proxy-minted logical-call id, enforces
-the output cap while streaming, and reconciles against the provider's
-authoritative usage on completion. The burn **rate** over a recent window is
-derivable from those reconciled rows, and a rate is what the oracle needs: a
-host three minutes into a burst is at capacity even though no ledger total has
-been crossed yet.
-
-**An unreadable signal means no capacity.** If the resource ledger cannot be
-opened, or the proxy's accounting cannot be read, the oracle answers **no**. It
+**An unreadable signal means no capacity.** If either verdict is `unknown` or
+cannot be read, the oracle answers **no**. It
 does not answer "probably fine" and it does not fall back to a static
 concurrency number. The cost of a wrong **no** is an issue that stays filed —
 which is the normal outcome of a soft flag. The cost of a wrong **yes** is a
@@ -1029,8 +1019,10 @@ acceptable error is the false negative.
 - [`Task-Resource-Management.md`](Task-Resource-Management.md) and
   [`Agent-Session-Supervision.md`](Agent-Session-Supervision.md) — failure
   semantics for a fix-now session.
-- [`LLM-Request-Capture.md`](LLM-Request-Capture.md) — the token accounting the
-  capacity oracle reads.
+- [`Fleet-Capacity.md`](Fleet-Capacity.md) — the host-room and token-surplus
+  verdicts the capacity oracle reads.
+- [`LLM-Request-Capture.md`](LLM-Request-Capture.md) — the token accounting behind
+  the token-surplus verdict.
 - [`Active-Proxy.md`](Active-Proxy.md) — the correction framework the
   `TodoWrite` interception is a plugin in.
 - [`CLI/snapshot.md`](CLI/snapshot.md) — `ah branch list` / `show` and the

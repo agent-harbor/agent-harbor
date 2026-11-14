@@ -2073,7 +2073,7 @@ Keep **control** traffic on its own stream (or a tiny control service) and invok
 
 - Periodic `Heartbeat` (default every 5 seconds) reports dynamic state:
   - `timestamp` and monotonic `uptime_ms`.
-  - `ResourceUsage`: 1-minute CPU load average per core, memory used/free (RSS + cache breakdown), ephemeral disk usage, GPU utilization per device (core % + memory %), and current network throughput. Nomad clients expose similar deltas; we mirror that model so scheduling heuristics like bin packing behave predictably.
+  - `ResourceUsage`: cumulative CPU counters (per-mode CPU time across all cores, the time all cores were saturated, and on Linux PSI `cpu some` and `io some` totals for the sessions' cgroup and for the host) plus the 1-, 5- and 15-minute load averages where the OS has them, memory used/free (RSS + cache breakdown), ephemeral disk usage, GPU utilization per device (core % + memory %), and current network throughput. Nomad clients expose similar deltas; we mirror that model so scheduling heuristics like bin packing behave predictably. The executor reports counters and does not judge them; whether it has room is [Fleet-Capacity.md → Signal 1](Fleet-Capacity.md#signal-1-host-room)'s verdict, computed by the server over a window.
   - `Sessions`: list of active `executor_session_id`, their states (`running`, `pausing`, `stopped`), and cumulative resource reservations.
   - `HealthChecks`: results of executor-local probes (SSH loopback, workspace mount availability, container runtime health). Each probe records `name`, `status`, `latency_ms`, and optional `details`.
   - `alerts`: optional array of warning strings for transient conditions (disk pressure, GPU ECC errors, etc.).
