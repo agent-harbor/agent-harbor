@@ -107,6 +107,7 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         session_index: Default::default(),
         db: Arc::clone(&db),
         background_db: Arc::clone(&db),
+        badge_service_pool: None,
         config: config.clone(),
         session_store: Arc::clone(&session_store),
         background_session_store: session_store,
