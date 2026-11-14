@@ -67,7 +67,7 @@ use std::process::{Command, Output};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use launcher_commands_e2e::{resolve_ah_bin, resolve_llm_api_proxy_bin};
+use launcher_commands_e2e::{private_daemon, resolve_ah_bin, resolve_llm_api_proxy_bin};
 
 /// How long mock-agent waits for a turn's pending terminal commands before it
 /// ends the turn anyway (`crates/mock-agent/src/executor.rs`).
@@ -1726,6 +1726,22 @@ struct RunningRecorder {
     stderr_path: PathBuf,
 }
 
+impl Drop for RunningRecorder {
+    /// A recorder a failing test leaves running is killed with its process
+    /// group (the launch, its agent and the turn's tool command), so it can
+    /// neither outlive the test nor respawn the daemon [`Fixture`]'s `Drop`
+    /// stops (the recorder is declared after the fixture, so it is dropped
+    /// first). Only a recorder not yet reaped is signalled: until it is, its
+    /// pid, and the group it leads, cannot belong to anyone else.
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            // SAFETY: a plain signal to the group this unreaped child leads.
+            unsafe { libc::killpg(self.child.id() as libc::pid_t, libc::SIGKILL) };
+            let _ = self.child.wait();
+        }
+    }
+}
+
 /// The agent [`Fixture::signal_noting_agent`] wrote.
 struct SignalNotingAgent {
     /// The `--acp-agent-cmd`.
@@ -2365,6 +2381,7 @@ impl Fixture {
                 self.root.path().join("detached-runs"),
             )
             .env("PATH", &self.path)
+            .env_remove("AH_LOG_FILE")
             .env_remove("AH_PRIORITY")
             .env_remove("AH_DETACH_AGENTS")
             .env_remove("IN_AGENT_SHELL")
@@ -2932,28 +2949,9 @@ impl Fixture {
     /// Stop this fixture's local daemon, if one is running, and wait for it to
     /// exit. (`ah` has no `daemon stop`; the PID file names the process.)
     fn stop_daemon(&self) {
-        let Some(pid) = std::fs::read_to_string(self.ah_home.join("server.pid"))
-            .ok()
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-            .and_then(|pid_file| pid_file["pid"].as_u64())
-            .and_then(|pid| libc::pid_t::try_from(pid).ok())
-        else {
-            return;
-        };
-        // SAFETY: plain signals to one pid; a stale pid is a no-op (ESRCH).
-        unsafe { libc::kill(pid, libc::SIGTERM) };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        // SAFETY: signal 0 only probes.
-        while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
+        if let Some(pid) = private_daemon::stop_private_daemon(&self.ah_home) {
+            self.record(&format!("stopped daemon pid {pid}"));
         }
-        // Only a daemon that outlived the grace is killed, so an exited one's
-        // pid, which may be reused by now, is never signalled again.
-        // SAFETY: as above.
-        if unsafe { libc::kill(pid, 0) } == 0 {
-            unsafe { libc::kill(pid, libc::SIGKILL) };
-        }
-        self.record(&format!("stopped daemon pid {pid}"));
     }
 
     /// Make the fixture repository a place `ah task create` launches

@@ -101,6 +101,7 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         ah_rest_server::dependencies::build_default_chat_room_binding_store(Arc::clone(&db));
 
     let state = AppState {
+        context_asks: Default::default(),
         marketplace_catalog: ah_rest_server::state::MarketplaceCatalogState::new().into(),
         credentials: None,
         chat_history_keys: ah_rest_server::state::unconfigured_chat_history_keys(),

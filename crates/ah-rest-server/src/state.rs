@@ -2479,6 +2479,9 @@ pub struct AppState {
     /// The remote proxy's usage records, per session, for the sessions'
     /// event streams (`crate::proxy_usage`, LRC-AREQ1).
     pub proxy_usage: Arc<crate::proxy_usage::ProxyUsageBus>,
+    /// The queue of context-breakdown asks for the remote proxies that hold the
+    /// sessions' request bodies (`crate::context_asks`, LRC-AREQ4).
+    pub context_asks: Arc<crate::context_asks::ContextAskBroker>,
     /// What each session waits on, for `GET /api/v1/inbox`
     /// ([`crate::inbox::InboxTracker`]), with the selector's settings. The
     /// production dependencies wire it to the session store's events; the

@@ -7,14 +7,25 @@
 " path only. These checks prove that path works, which the Neovim spec cannot:
 " `ftplugin/agent-harbor-task-prompt.vim` bails out under Neovim by design.
 "
-" Run with:
+" Run it only through the isolating runner, which sets AH_VIM9_LOG:
 "
-"   AH_VIM9_LOG=/tmp/vim9.log \
 "   AH_TASK_PROMPT_TEST_AH=/path/to/ah \
-"     vim -es -u NONE -S ide-plugins/nvim/tests/task_prompt_vim9.vim
+"     ide-plugins/nvim/tests/run-isolated.sh ide-plugins/nvim/tests/task_prompt_vim9.vim
 "
 " Results go to $AH_VIM9_LOG because `vim -es` discards `:echo`. The script
 " exits non-zero on failure.
+
+" Refuse to run outside ide-plugins/nvim/tests/run-isolated.sh, before any
+" plugin code loads: HOME (and so ~/.vim, ~/.vimrc) must be inside the
+" runner's isolated root, AH_IDE_TEST_ISOLATED, and no vimrc may be in use.
+if empty($AH_IDE_TEST_ISOLATED) || stridx($HOME, $AH_IDE_TEST_ISOLATED . '/') != 0
+      \ || !empty($MYVIMRC) || !empty($VIMINIT)
+      \ || &runtimepath !~# '^' . escape($HOME, '\.~[]*^$')
+  call writefile(['refusing to run: HOME=' . $HOME . ' is not inside an isolated test root'
+        \ . ' (or a vimrc is in use); run this through ide-plugins/nvim/tests/run-isolated.sh'],
+        \ '/dev/stderr')
+  cquit 2
+endif
 
 set nocompatible
 let &runtimepath = 'ide-plugins/nvim,' . &runtimepath

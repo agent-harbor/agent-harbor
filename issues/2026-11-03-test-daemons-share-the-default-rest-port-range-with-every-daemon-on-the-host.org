@@ -6,7 +6,7 @@
   :recorded: 2026-11-03
   :observed_in: agent-harbor bf918f933b (agents), a shared Linux development host running several agent sessions, =just test-rust-package-focused ah-cli=, cargo-nextest 0.9.143
   :area: .config/nextest.toml (setup scripts), crates/ah-cli/src/daemon/serve.rs (=resolve_rest_port_pref=, =bind_rest_listener=), every test that starts a daemon directly or through a command that auto-starts one
-  :related: [[file:2026-10-27-launcher-basic-e2e-tests-leave-a-daemon-writing-the-real-daemon-log.org][2026-10-27-launcher-basic-e2e-tests-leave-a-daemon-writing-the-real-daemon-log]], [[file:2026-10-28-a-campaign-on-the-host-keeps-respawning-a-daemon-on-the-operators-real-daemon-database.org][2026-10-28-a-campaign-on-the-host-keeps-respawning-a-daemon-on-the-operators-real-daemon-database]]
+  :related: =d69dc0f6157= (resolved 2026-10-27-launcher-basic-e2e-tests-leave-a-daemon-writing-the-real-daemon-log), [[file:2026-10-28-a-campaign-on-the-host-keeps-respawning-a-daemon-on-the-operators-real-daemon-database.org][2026-10-28-a-campaign-on-the-host-keeps-respawning-a-daemon-on-the-operators-real-daemon-database]]
   :END:
 
 * Observed

@@ -103,6 +103,7 @@ members = [
   "crates/ah-config-types",
   "crates/ah-connectivity",
   "crates/ah-container-runtime",
+  "crates/ah-context-channel",
   "crates/ah-core",
   # Credentials management
   "crates/ah-cred-test-server",
@@ -547,6 +548,7 @@ ah-command-trace-shim-static = { path = "./crates/ah-command-trace-shim-static" 
 ah-config-types = { path = "./crates/ah-config-types" }
 ah-connectivity = { path = "./crates/ah-connectivity" }
 ah-container-runtime = { path = "./crates/ah-container-runtime" }
+ah-context-channel = { path = "./crates/ah-context-channel" }
 ah-core = { path = "./crates/ah-core" }
 ah-credential-broker = { path = "./crates/ah-credential-broker" }
 ah-credentials = { path = "./crates/ah-credentials" }

@@ -595,6 +595,31 @@ that publishes no state at all.
    something broke, and hid that it can be continued. The editors should say
    what the session view and inbox say.
 
+   Amended 2026-11-14 when building it: "marked resumable" is also an
+   action. Each plugin offers a resume action for a resumable session, which
+   sends `POST /api/v1/sessions/{id}/resume`
+   ([REST-Service/API.md § Pause / Resume](REST-Service/API.md#pause--resume))
+   through the plugin's own REST client, and refuses a session that is not
+   resumable with a message and no request. A session record that carries an
+   explicit `resumable` boolean, as `session.finished` does
+   ([Agent-Notification-Channel.md § Event shape](Agent-Notification-Channel.md#event-shape)), is
+   resumable exactly when that field says so; without one the status decides.
+   A task row stands for several sessions, so a task is resumable when one
+   of its sessions is and none of them is still live, and the action resumes
+   the newest resumable one, newest by start time and not by the order the
+   server lists the sessions in. Such a task shows that session's status, so
+   `resumable` never stands beside a failure: a task holding a failed and a
+   stopped session shows `Stopped`. The resume request does not block the
+   editor, and a client that stops waiting for it (after 90 s) says the
+   server may not have finished it rather than that it will happen: the
+   daemon runs the resume inside the request, so a closed connection can
+   stop it partway. Emacs and Neovim write the status word as they
+   write every other status, in lower case (`stopped`, `interrupted`), in its
+   own face or highlight, followed by `(resumable)` when the action applies;
+   `cancelled` keeps VS Code's `Failed` status, since the decision names only
+   the two dormant statuses. The per-editor gestures are in
+   [Editor-Support.md](Editor-Support/Editor-Support.md).
+
 6. **A hub delete also deletes the origin daemon's local copy.** The daemon
    removes its copy once the hub has recorded the deletion, by the same
    deletion a local `DELETE /api/v1/sessions/{id}` makes (the row, the
@@ -613,6 +638,18 @@ session_deleted` to a registration, an append or a finalize;
      request, which is not an acknowledgement, so the hub keeps it for a
      later daemon; a hub that predates it sends none, and that daemon keeps
      its copy of a session it has finished uploading.
+
+   _Amended 2026-11-14 when building it:_ a server can delete only what it
+   was given. The daemon deletes its copy only for a session it uploads to
+   the server asking (under any catalog entry of the same address), and
+   acknowledges a request naming any other session with nothing deleted;
+   otherwise any server in a machine's catalog could delete that machine's
+   sessions, including ones uploaded only elsewhere. Likewise only the hub's
+   own `410` with the code `session_deleted` deletes the copy: a bare `410`
+   (a proxy's, say) ends the upload as a refusal and deletes nothing. The
+   hub records a deletion for the origin before the session's row goes, and
+   forgets it if the row is not deleted after all, so an origin is never
+   told of a session the hub still holds.
 
    This replaces the earlier rule, under which the daemon kept its copy and
    only stopped uploading. The origin does not forward the deletion to the

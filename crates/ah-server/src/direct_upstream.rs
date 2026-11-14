@@ -198,6 +198,17 @@ pub trait LocalSessions: Send + Sync {
     /// Type into the session's terminal.
     async fn inject_bytes(&self, session_id: &str, bytes: &[u8]);
 
+    /// Delete this machine's copy of the session, as its own
+    /// `DELETE /api/v1/sessions/{id}` does but without telling a parent
+    /// again: a server it uploads the session to deleted it (operator
+    /// decision, 2026-11-12, `specs/Session-Activity-States.md` § How an
+    /// execution ends, decision 6). `Ok` once this machine holds no copy,
+    /// also when it held none. The default deletes nothing and fails, so the
+    /// server's request stays unacknowledged and is asked again later.
+    async fn delete_session(&self, _session_id: &str) -> Result<(), String> {
+        Err("this daemon does not delete sessions".to_string())
+    }
+
     /// Resize the session's terminal.
     async fn inject_resize(&self, session_id: &str, cols: u16, rows: u16);
 
@@ -1259,16 +1270,32 @@ async fn adopt_registered_handle(
     }
 }
 
-/// Whether `err` is the server's answer that it deleted the session
-/// (`410 Gone`): the session is not to be sent there again.
+/// Whether `err` is the server's answer that it deleted the session: `410
+/// Gone` with the code `session_deleted` (`specs/REST-Service/API.md`,
+/// `PUT /api/v1/sessions/{id}/direct`). The session is not sent there again,
+/// and this machine deletes its copy, so a bare `410` (a proxy's, or a server
+/// that is not an Agent Harbor one) is not read as one: it is a refusal like
+/// any other client error, which ends the upload and deletes nothing.
 fn deleted_on_server(err: &RestClientError) -> bool {
-    status_of(err) == Some(reqwest::StatusCode::GONE)
+    let RestClientError::ServerError { status, details } = err else {
+        return false;
+    };
+    // The server's body is not a problem document, so the client keeps it
+    // whole as the detail.
+    *status == reqwest::StatusCode::GONE
+        && serde_json::from_str::<serde_json::Value>(&details.detail)
+            .ok()
+            .and_then(|body| body.get("code")?.as_str().map(|code| code == "session_deleted"))
+            .unwrap_or(false)
 }
 
 /// The server deleted `session_id` (it answered `what` with `410 Gone`): stop
-/// replicating it there for good. The outbox is settled as abandoned, so no
-/// later pass, connection or daemon start registers it again.
-fn deleted_by_server(
+/// replicating it there for good, and delete this machine's copy (operator
+/// decision, 2026-11-12, `specs/Session-Activity-States.md` § How an
+/// execution ends, decision 6). The outbox is settled as abandoned, so no
+/// later pass, connection or daemon start registers it again; the copy's
+/// deletion stops its upload to every other server ([`pay_session`]).
+async fn deleted_by_server(
     inner: &Inner,
     server: &str,
     session_id: &str,
@@ -1288,6 +1315,15 @@ fn deleted_by_server(
         outbox,
         format!("the server deleted the session (410 Gone to the {what})"),
     );
+    if let Err(reason) = inner.local.delete_session(session_id).await {
+        warn!(
+            event = "upstream_session_not_deleted_here",
+            session_id = %session_id,
+            server = %server,
+            reason = %scrubbed(&reason),
+            "the server deleted the session, but this machine could not delete its copy"
+        );
+    }
     Pass::Done
 }
 
@@ -1357,6 +1393,21 @@ async fn pay_session(
     mut outbox: OutboxState,
     sent: &mut Sent,
 ) -> Pass {
+    // A session deleted on this machine (locally, or by a server it uploads
+    // to) is not uploaded anywhere again: the origin stops uploading a
+    // session it no longer holds and does not forward the deletion
+    // (decision 6).
+    if ah_rest_server::session_deletion::recording_marked_deleted(&inner.recordings_dir, session_id)
+    {
+        give_up(
+            inner,
+            server,
+            session_id,
+            outbox,
+            "the session was deleted on this machine".to_string(),
+        );
+        return Pass::Done;
+    }
     let events = ah_rest_server::ahr_events::events_ahr_path(&inner.recordings_dir, session_id);
     let live = lock(&inner.live).contains(session_id);
     let len = std::fs::metadata(&events).map(|meta| meta.len()).unwrap_or(0);
@@ -1446,7 +1497,7 @@ async fn pay_session(
                 .await;
             }
             Err(err) if deleted_on_server(&err) => {
-                return deleted_by_server(inner, server, session_id, outbox, "registration");
+                return deleted_by_server(inner, server, session_id, outbox, "registration").await;
             }
             Err(err) if is_refusal(&err) => {
                 give_up(
@@ -1523,7 +1574,7 @@ async fn pay_session(
                 return server_lost_session(inner, server, session_id, outbox, sent);
             }
             Err(err) if deleted_on_server(&err) => {
-                return deleted_by_server(inner, server, session_id, outbox, "append");
+                return deleted_by_server(inner, server, session_id, outbox, "append").await;
             }
             Err(err) if status_of(&err) == Some(reqwest::StatusCode::CONFLICT) => {
                 // Finalized there already (an earlier daemon finished it).
@@ -1600,7 +1651,7 @@ async fn pay_session(
                 return server_lost_session(inner, server, session_id, outbox, sent);
             }
             Err(err) if deleted_on_server(&err) => {
-                return deleted_by_server(inner, server, session_id, outbox, "finalize");
+                return deleted_by_server(inner, server, session_id, outbox, "finalize").await;
             }
             Err(err) if is_refusal(&err) => {
                 give_up(
@@ -1815,6 +1866,12 @@ async fn run_channel_worker(weak: std::sync::Weak<Inner>, server: String) {
         let inputs: AttachInputs = Arc::default();
         let local = inner.local.clone();
         let hubs_held = inner.hubs_held.clone();
+        let recordings_dir = inner.recordings_dir.clone();
+        let statuses = inner.pool.status();
+        let same_server = same_server_names(
+            statuses.iter().map(|status| (status.name.as_str(), status.url.as_str())),
+            &server,
+        );
         drop(inner);
         // This stream's hold on its hub for this daemon, and whether it found
         // another entry already holding it.
@@ -1861,7 +1918,14 @@ async fn run_channel_worker(weak: std::sync::Weak<Inner>, server: String) {
                 warn!(server = %server, "an unreadable reverse-stream request");
                 continue;
             };
-            handle_request(request, &client, &device_id, &local, &inputs);
+            let stream = StreamContext {
+                client: &client,
+                device_id: &device_id,
+                server: &server,
+                same_server: &same_server,
+                recordings_dir: &recordings_dir,
+            };
+            handle_request(request, &stream, &local, &inputs);
         };
         // Every attachment of this stream ends with it, and so does its hold.
         lock(&inputs).clear();
@@ -1903,13 +1967,49 @@ async fn run_channel_worker(weak: std::sync::Weak<Inner>, server: String) {
     }
 }
 
+/// What one reverse stream's requests are answered with: its connection,
+/// this machine's device id, the catalog name holding the stream, every
+/// catalog name of the same server ([`same_server_names`]) and the
+/// recordings directory its uploads are recorded in.
+struct StreamContext<'a> {
+    client: &'a RestClient,
+    device_id: &'a str,
+    server: &'a str,
+    same_server: &'a [String],
+    recordings_dir: &'a Path,
+}
+
+/// The catalog names that name the same server as `server` (the same
+/// canonical URL, [`canonical_server_url`]), `server` among them: one
+/// reverse stream serves them all, and a session may have been uploaded
+/// under any of them. `servers` are the `(name, url)` pairs of the catalog.
+fn same_server_names<'a>(
+    servers: impl IntoIterator<Item = (&'a str, &'a str)>,
+    server: &str,
+) -> Vec<String> {
+    let servers: Vec<(&str, String)> = servers
+        .into_iter()
+        .map(|(name, url)| (name, canonical_server_url(url)))
+        .collect();
+    let key = servers.iter().find(|(name, _)| *name == server).map(|(_, url)| url.clone());
+    let mut names: Vec<String> = servers
+        .iter()
+        .filter(|(_, url)| key.as_ref() == Some(url))
+        .map(|(name, _)| (*name).to_string())
+        .collect();
+    if !names.iter().any(|name| name == server) {
+        names.push(server.to_string());
+    }
+    names
+}
+
 fn handle_request(
     request: DaemonChannelRequest,
-    client: &RestClient,
-    device_id: &str,
+    stream: &StreamContext<'_>,
     local: &Arc<dyn LocalSessions>,
     inputs: &AttachInputs,
 ) {
+    let (client, device_id) = (stream.client, stream.device_id);
     match request {
         DaemonChannelRequest::Diff { id, session_id } => {
             let local = local.clone();
@@ -2047,6 +2147,86 @@ fn handle_request(
         }
         DaemonChannelRequest::AttachClose { id } => {
             lock(inputs).remove(&id);
+        }
+        DaemonChannelRequest::SessionDeleted { id, session_id } => {
+            let local = local.clone();
+            let sent_there = sent_to(stream.recordings_dir, &session_id, stream.same_server);
+            let server = stream.server.to_string();
+            answer_json(client, device_id, id, "session deletion", async move {
+                delete_for_server(local.as_ref(), &server, &session_id, sent_there).await
+            });
+        }
+    }
+}
+
+/// Whether this machine uploads `session_id` to the server whose catalog
+/// names are `names`: an outbox exists under one of them. Every catalog
+/// entry is owed every session started while it is configured.
+fn sent_to(recordings_dir: &Path, session_id: &str, names: &[String]) -> bool {
+    ah_rest_server::ahr_events::is_safe_session_id_component(session_id)
+        && names.iter().any(|name| outbox_path(recordings_dir, session_id, name).is_file())
+}
+
+/// Answer a server's `sessionDeleted` for `session_id` (operator decision,
+/// 2026-11-12, `specs/Session-Activity-States.md` § How an execution ends,
+/// decision 6): delete this machine's copy and answer `204`, the
+/// acknowledgement, once it holds none; any failure is a `500`, which the
+/// server keeps for the next stream.
+///
+/// Only a session this machine sent that server is deleted. The server can
+/// delete only what it was given, so a request for any other session is
+/// answered `204` with nothing deleted: this machine holds no copy of it on
+/// that server's behalf, and another server's session is not that server's
+/// to delete. (A server reached by two catalog entries with different
+/// addresses, whose stream is held by an entry added after the session
+/// ended, is answered the same way, and this machine keeps its copy: the
+/// entries share a stream through the hub id of its `hello`, which is not
+/// known per entry.)
+async fn delete_for_server(
+    local: &dyn LocalSessions,
+    server: &str,
+    session_id: &str,
+    sent_there: bool,
+) -> DaemonDiffAnswer {
+    // The id is the server's text: logged only when it is a plain id.
+    let loggable = ah_rest_server::handlers::direct_sessions::loggable_id(session_id);
+    let acknowledged = || DaemonDiffAnswer {
+        status: 204,
+        body: serde_json::Value::Null,
+    };
+    if !sent_there {
+        info!(
+            event = "upstream_session_deletion_not_ours",
+            session_id = %loggable,
+            server = %server,
+            "a server deleted a session this machine did not send it; nothing is deleted here"
+        );
+        return acknowledged();
+    }
+    match local.delete_session(session_id).await {
+        Ok(()) => {
+            info!(
+                event = "upstream_session_deleted_here",
+                session_id = %loggable,
+                server = %server,
+                "a server deleted the session; this machine deleted its copy"
+            );
+            acknowledged()
+        }
+        Err(reason) => {
+            let reason = scrubbed(&reason);
+            warn!(
+                event = "upstream_session_not_deleted_here",
+                session_id = %loggable,
+                server = %server,
+                reason = %reason,
+                "a server deleted the session, but this machine could not delete its copy; the \
+                 server asks again"
+            );
+            DaemonDiffAnswer {
+                status: 500,
+                body: serde_json::json!({"code": "session_not_deleted", "message": reason}),
+            }
         }
     }
 }
@@ -2419,6 +2599,16 @@ async fn own_handle(
 
 #[async_trait::async_trait]
 impl LocalSessions for AppStateLocalSessions {
+    async fn delete_session(&self, session_id: &str) -> Result<(), String> {
+        ah_rest_server::handlers::sessions::delete_session_deleted_upstream(
+            &self.state,
+            &ah_local_db::TenantContext::default(),
+            session_id,
+        )
+        .await
+        .map_err(|error| error.to_string())
+    }
+
     async fn describe(&self, session_id: &str) -> Option<DirectSessionRegistration> {
         let view = ah_rest_server::handlers::sessions::get_session(
             axum::Extension(ah_local_db::TenantContext::default()),
@@ -2950,6 +3140,137 @@ mod tests {
             .await
             .expect("server state");
         deps.into_state_with_abort_handles().0
+    }
+
+    /// NI-M7 item 6: a server's deletion is applied for a session uploaded
+    /// under any catalog name of that server (the names sharing its
+    /// canonical URL share its one reverse stream), and only those.
+    #[test]
+    fn test_ni_m7_6_the_names_of_one_server_are_its_canonical_url_s() {
+        let statuses = [
+            ("hub-a", "https://Hub.Example:443"),
+            ("hub-b", "https://hub.example/"),
+            ("other", "https://other.example"),
+        ];
+        assert_eq!(same_server_names(statuses, "hub-b"), vec!["hub-a", "hub-b"]);
+        assert_eq!(same_server_names(statuses, "other"), vec!["other"]);
+        // A name the pool no longer lists stands for itself.
+        assert_eq!(same_server_names(statuses, "gone"), vec!["gone"]);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(outbox_path(dir.path(), "s-1", "hub-a").parent().unwrap()).unwrap();
+        std::fs::write(outbox_path(dir.path(), "s-1", "hub-a"), "{}").unwrap();
+        let names = same_server_names(statuses, "hub-b");
+        assert!(
+            sent_to(dir.path(), "s-1", &names),
+            "uploaded under a sibling name"
+        );
+        assert!(!sent_to(dir.path(), "s-1", &["other".to_string()]));
+        assert!(
+            !sent_to(dir.path(), "../s-1", &names),
+            "an unsafe id is never ours"
+        );
+    }
+
+    /// NI-M7 item 6 (`specs/Session-Activity-States.md` § How an execution
+    /// ends, decision 6): the daemon's own deletion of a session a server
+    /// deleted is the local `DELETE` (the row goes, and the recording is
+    /// marked so it neither lists nor uploads again), without a second
+    /// `session.finished` to the parent; deleting it again, or a session this
+    /// machine never held, is `Ok` (it holds no copy). The control: an
+    /// ordinary local `DELETE` of a sibling sub-session does tell the parent,
+    /// so the parent's queue is where a second notice would show.
+    #[tokio::test]
+    async fn test_ni_m7_6_the_origins_deletion_is_the_local_delete_without_a_parent_notice() {
+        use ah_notification_routing::{AdmissionAllowlist, AgentEventQueue, register_m3_producers};
+
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-server-ni-m7-6-origin-deletion-{}-{}.log",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let mut log = std::fs::File::create(&log_path).expect("create the test log");
+        let hint = || format!("test log: {}", log_path.display());
+        let local = server_state(dir.path(), "local").await;
+        let tenant = ah_local_db::TenantContext::default();
+        let org = tenant.org_id().as_str().to_string();
+        for (id, parent) in [
+            ("parent", None),
+            ("deleted-upstream", Some("parent")),
+            ("deleted-here", Some("parent")),
+        ] {
+            let mut record =
+                ah_local_db::SessionRecord::new(id, "completed", "2026-11-14T08:00:00Z");
+            record.parent_session_ids =
+                parent.and_then(|parent| ah_local_db::SpawnParentage::from_ids(&[parent]).encode());
+            ah_local_db::SessionStore::for_database(&local.db, &tenant)
+                .insert(&record)
+                .await
+                .expect("the launch writes its row");
+        }
+        let recordings = dir.path().join("local-recordings");
+        let sessions = AppStateLocalSessions {
+            state: local.clone(),
+            host: None,
+        };
+
+        sessions
+            .delete_session("deleted-upstream")
+            .await
+            .unwrap_or_else(|error| panic!("the origin's deletion: {error}; {}", hint()));
+        ah_rest_server::handlers::sessions::delete_session(
+            axum::Extension(tenant.clone()),
+            axum::Extension(ah_local_db::TeamContext::new(tenant.clone(), None)),
+            axum::extract::State(local.clone()),
+            axum::extract::Path("deleted-here".to_string()),
+            axum::body::Bytes::new(),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("the control's local DELETE: {error}; {}", hint()));
+
+        let store = ah_local_db::SessionStore::for_database(&local.db, &tenant);
+        assert!(
+            store.get("deleted-upstream").await.expect("read").is_none(),
+            "the row is gone; {}",
+            hint()
+        );
+        assert!(
+            ah_rest_server::session_deletion::recording_marked_deleted(
+                &recordings,
+                "deleted-upstream"
+            ),
+            "the recording is marked deleted; {}",
+            hint()
+        );
+        sessions
+            .delete_session("deleted-upstream")
+            .await
+            .unwrap_or_else(|error| panic!("deleting it again: {error}; {}", hint()));
+        sessions
+            .delete_session("never-held-here")
+            .await
+            .unwrap_or_else(|error| panic!("a session never held: {error}; {}", hint()));
+
+        let store = local.notification_routes.clone().expect("the daemon's notification store");
+        let mut allowlist = AdmissionAllowlist::new();
+        register_m3_producers(&mut allowlist);
+        let told = AgentEventQueue::new(store.pool().clone(), allowlist)
+            .read_from(&org, "parent", 0)
+            .await
+            .expect("the parent's queue");
+        use std::io::Write as _;
+        let _ = writeln!(log, "parent's queue: {told:#?}");
+        let about: Vec<_> = told
+            .iter()
+            .filter(|event| event.kind.as_str() == "session.finished")
+            .filter_map(|event| event.correlation_id.as_deref())
+            .collect();
+        assert_eq!(
+            about,
+            vec!["deleted-here"],
+            "only the ordinary DELETE tells the parent; {}",
+            hint()
+        );
     }
 
     /// SH-AREQ1: a session launched here with `--name` (its row asks for the

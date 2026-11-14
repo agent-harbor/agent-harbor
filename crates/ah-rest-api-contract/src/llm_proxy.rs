@@ -592,3 +592,93 @@ pub const LLM_USAGE_WINDOW_HEADERS_BYTES_MAX: usize = 8 * 1024;
 pub const LLM_USAGE_RAW_USAGE_BYTES_MAX: usize = 16 * 1024;
 /// The most bytes of one record in its JSON form.
 pub const LLM_USAGE_RECORD_BYTES_MAX: usize = 32 * 1024;
+
+// ---------------------------------------------------------------------------
+// Context-breakdown asks (LRC-AREQ4)
+// ---------------------------------------------------------------------------
+
+/// `GET /api/v1/llm-proxy/context-requests[?wait=<seconds, 0..30>]`: how the
+/// hub reaches the proxy that holds a session's request bodies for `GET
+/// /api/v1/sessions/{id}/context-breakdown`
+/// (`specs/LLM-Request-Capture.md` LRC-AREQ4, "Carrier and authorization";
+/// `specs/REST-Service/API.md` § "Remote LLM Proxy"). The proxy keeps no
+/// inbound channel from the hub: it long-polls here, with its service token
+/// (scope `llm-usage:write`), and answers each ask on
+/// [`llm_proxy_context_answer_path`].
+pub const LLM_PROXY_CONTEXT_REQUESTS_PATH: &str = "/api/v1/llm-proxy/context-requests";
+
+/// The longest a poll of [`LLM_PROXY_CONTEXT_REQUESTS_PATH`] may wait, seconds.
+pub const LLM_PROXY_CONTEXT_WAIT_MAX_SECS: u64 = 30;
+
+/// The most asks one poll of [`LLM_PROXY_CONTEXT_REQUESTS_PATH`] returns.
+pub const LLM_PROXY_CONTEXT_REQUESTS_MAX: usize = 8;
+
+/// The path a proxy answers ask `id` on (`POST`, the same token).
+pub fn llm_proxy_context_answer_path(id: &str) -> String {
+    format!("{LLM_PROXY_CONTEXT_REQUESTS_PATH}/{id}")
+}
+
+/// One ask the hub hands a polling proxy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct LlmProxyContextRequest {
+    /// The ask's id, which the answer names.
+    pub id: String,
+    /// The Agent Harbor session asked about.
+    pub ah_session_id: String,
+    /// The capture session the proxy holds the bodies under (the one its
+    /// usage items named for the session).
+    pub capture_session_id: String,
+    /// The request the caller wants (the viewer's latest `main` usage
+    /// record); absent: the last `main` request that completed with usage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// Recompute instead of answering from the per-`(session, requestId)`
+    /// cache.
+    #[serde(default)]
+    pub refresh: bool,
+    /// When the ask expires (Unix ms, the hub's clock); the proxy does not
+    /// answer after it.
+    pub deadline_ms: u64,
+}
+
+/// The answer to [`LLM_PROXY_CONTEXT_REQUESTS_PATH`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct LlmProxyContextRequests {
+    /// At most [`LLM_PROXY_CONTEXT_REQUESTS_MAX`] asks; empty when the wait
+    /// elapsed with none.
+    pub requests: Vec<LlmProxyContextRequest>,
+}
+
+/// The error half of a proxy's answer to an ask.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct LlmProxyContextError {
+    /// One of `request_superseded`, `body_unavailable`, `unparseable_body`,
+    /// `holder_error` (the Context Breakdown table's codes, which the hub
+    /// relays with that table's status); another value is a `holder_error`.
+    pub code: String,
+    /// Why the body is unavailable (`body_unavailable`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The request the holder keeps (`request_superseded`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_request_id: Option<String>,
+}
+
+/// The body of `POST /api/v1/llm-proxy/context-requests/{id}`: a result or an
+/// error, at most 256 KiB.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct LlmProxyContextAnswer {
+    /// The breakdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<crate::context_breakdown::ContextBreakdown>,
+    /// The error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<LlmProxyContextError>,
+}
