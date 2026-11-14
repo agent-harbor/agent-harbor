@@ -413,8 +413,29 @@ ah-command-trace-shim` (a `--bin` filter drops the shim's cdylib), then
 --min-age-minutes=30`.
 - **The push** caught up by merge, as the db2b65744f issue advises, and the
   record-store race did not occur.
-- **The queue's state.** The m1 order is done. g37 stays parked. The
-  snapshot-indicator issue (2026-11-09) has all three causes resolved
-  (06e0339e7, 8f711cee81; Codex TUI is the environment) but is still open.
-  Closing it, and whether the orphan-at-pid-1 and PTY-gate issues join
-  the queue, are the manager's calls.
+- **Then, on the manager's order (2026-11-14):**
+  - **Snapshot-indicator issue closed:** b6c123e42e.
+  - **PTY-gate issue closed:** 28c4f2aca4. It was already fixed by
+    8e58d63d66, which left the issue file behind.
+  - **Orphan-at-pid-1, fixed at the root:** a587f079bf (spec), c59aa508ce
+    (fix), 91a45bbed0 (close). The tag sweep itself looked only at pid 1's
+    children, so under any child subreaper (`systemd --user`, a container
+    init) it never found an orphan. It now takes every same-user process
+    whose environment names the session and whose parent's does not.
+  - **The orphan fix's safeguards:** the scan stops with the sweep's budget,
+    because an unbounded scan of every process's environment measured up
+    to 5 s against the 250 ms startup budget. A sweep whose lease was
+    rewritten mid-scan (a resume) signals nothing. These came from
+    measuring and from the reviewer.
+- **Linux red runs from m1:** use nixos-ci-bare-001 (the manager's choice,
+  not home-pc). Put a fresh `repro branch <path> --unstable
+--projects=agent-harbor` workspace in `~/ah/fixes/`, `git apply` the
+  diff there, and run under `systemd-run --user --wait --pipe` for the
+  subreaper case. Remove the workspace and its
+  `~/.cache/ah/cargo-target/<hash>` (named in its `.ah-checkout`)
+  afterwards.
+- **Pushing from m1 needs 42 GiB free** (the cargo disk guard), and a
+  clippy commit hook leaves the target at over 20 GB. Prune with
+  `--cap=18G --min-age-minutes=0`, which removes least-recently-used
+  units first.
+- **The queue's state.** Nothing is left in the m1 order. g37 stays parked.

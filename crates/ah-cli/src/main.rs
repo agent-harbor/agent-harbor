@@ -249,6 +249,15 @@ fn main() -> Result<()> {
             let _ = writeln!(std::io::stderr(), "Error: {error}");
             std::process::exit(exit.code);
         }
+        // `ah sandbox` whose command failed exits with the command's status
+        // (`specs/CLI/sandbox.md` § Exit Codes). The launch has cleaned up
+        // (private temporary directory, drain endpoints, workspace) before
+        // returning, and the runtime is gone, so exiting here skips nothing.
+        if let Some(failed) = error.downcast_ref::<ah_cli::sandbox::SandboxCommandFailed>() {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "Error: {error:?}");
+            std::process::exit(failed.exit_code());
+        }
         if error.downcast_ref::<ah_cli::daemon::runtime::DaemonAlreadyRunning>().is_some() {
             use std::io::Write as _;
             let _ = writeln!(std::io::stderr(), "Error: {error:?}");
@@ -1165,6 +1174,14 @@ async fn run() -> Result<()> {
         Some(Commands::Inbox { subcommand }) => {
             ah_cli::inbox_cmd::handle_inbox_command(subcommand, &config_result.config, cli.json)
                 .await
+        }
+        Some(Commands::Proposals { subcommand }) => {
+            ah_cli::proposals_cmd::handle_proposals_command(
+                subcommand,
+                &config_result.config,
+                cli.json,
+            )
+            .await
         }
         Some(Commands::SessionFile(args)) => args.run(cli.json).await,
         Some(Commands::System { subcommand }) => subcommand.run().await,

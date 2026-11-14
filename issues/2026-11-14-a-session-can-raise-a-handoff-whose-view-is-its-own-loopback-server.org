@@ -1,0 +1,74 @@
+#+TITLE: A sandboxed session can raise a browser handoff whose "remote view" is a loopback server of its own, so the person opens a page the agent chose
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ 0d55b0a46
+  :area: crates/ah-notification-routing/src/session_handoff.rs (is_remote_view_url, raise_session_handoff), crates/ah-rest-server/src/browser_handoffs.rs
+  :END:
+
+* Observed
+
+  =POST /api/v1/browser-handoffs= accepts any =visual_handoff_url= of the
+  shape =http://127.0.0.1:<port>/handoff/<64 hex>= (=is_remote_view_url=).
+  The check is syntactic: the daemon does not know which loopback port, if
+  any, an Electron host's remote view serves, and does not ask. The session
+  capability token that authorizes the raise is in the agent's own
+  environment (=AH_SESSION_TOKEN=), so the agent, not only its =ah browser=,
+  can raise a handoff. A raise whose URL names a port no remote view serves is
+  accepted: =a_session_raises_a_person_answered_handoff_and_only_its_broker_follows_it=
+  in =crates/ah-rest-server/tests/notification_session_handoff.rs= raises one
+  with =http://127.0.0.1:45678/handoff/aabb…= and gets =201=.
+
+  An agent whose sandbox allows the network (the only kind that reaches the
+  session listener on macOS) can therefore listen on a loopback port itself
+  (inferred, not measured: Seatbelt's network-allowed profiles do not deny a
+  loopback =bind=), serve any page under =/handoff/<hex>=, and raise a
+  person-answered "two-factor" or "captcha" request naming it. The person who
+  opens the request's live-page link sees the agent's page where the spec
+  promises the live page of the agent's browser, for example a sign-in form
+  that posts to the agent. Because the agent chose the URL, it also holds the
+  broker key and can compute the press proof, so it can record a "remote
+  view" answer to its own request; that only misleads the agent itself, but
+  the store then records =person_answer.via = "remote_view"= for an answer no
+  person gave.
+
+* Expected
+
+  Not specified precisely. =specs/Browser-Automation/Browser-Command.md=
+  § "Handing the page to a person" describes the view as "the live page" of
+  the agent's browser instance, served by the Electron host, and the table of
+  what a sandboxed agent cannot do lists only that "Raising a handoff of its
+  own through the daemon" is possible "with a remote view's URL only". It does
+  not say whether "a remote view's URL" means the shape or a view the daemon
+  has verified. Proposed: the daemon accepts a handoff only for a view it can
+  attribute to an Electron host it (or the unsandboxed launcher) started.
+
+* Evidence
+
+  =is_remote_view_url= in =crates/ah-notification-routing/src/session_handoff.rs=
+  checks the scheme, host, port presence, path shape and token length only.
+  The raise test above. Inferred, not measured: that a network-allowed
+  Seatbelt profile lets the agent bind a loopback port.
+
+* Suggested direction
+
+  The Electron host runs inside the agent's sandbox today, so nothing the
+  daemon receives from inside it distinguishes a real view from a forged one.
+  Two directions, not exclusive:
+
+  - Run the browser-using agent's Electron host outside the agent's profile,
+    started by the unsandboxed launcher or the daemon (the direction
+    =issues/2026-11-14-ah-browser-cannot-run-inside-the-macos-agent-sandbox.org=
+    already proposes for Chromium's own sandbox), and have that host register
+    each view's port and token digest with the daemon over a channel the
+    sandbox cannot reach. The raise then names a registered view.
+  - Until then, have the inbox present a session-raised handoff's link as the
+    session's, not as a verified Agent Harbor view (the WebUI card does not
+    render the link yet, so this costs nothing today).
+
+* Related
+
+  - issues/2026-11-14-ah-browser-cannot-run-inside-the-macos-agent-sandbox.org
+  - specs/Browser-Automation/Browser-Command.md § "Handing the page to a person"

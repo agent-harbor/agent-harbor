@@ -619,6 +619,7 @@ async fn get_notification_deliveries(
 async fn acknowledge_notification(
     Extension(tenant): Extension<TenantId>,
     caller: Option<Extension<CallingUser>>,
+    person: Option<Extension<PersonCredential>>,
     State(state): State<NotificationApiState>,
     Path(id_str): Path<String>,
     body: Option<Json<AcknowledgeBody>>,
@@ -626,11 +627,25 @@ async fn acknowledge_notification(
     let id = parse_notification_id(&id_str)?;
     let caller = caller.map(|Extension(c)| c).unwrap_or_default();
     // Existence check first so we don't ack a missing row silently.
-    state
+    let notif = state
         .store
         .get_notification(&tenant.0, id)
         .await?
         .ok_or_else(|| HandlerError::NotFound(format!("notification {id} not found")))?;
+    // Acknowledging moves a delivery to a terminal state: on a request only
+    // the person answers, that would take it out of the person's inbox, so
+    // it is the person's to do.
+    if requires_person_answer(&notif) && person.is_none() {
+        tracing::warn!(
+            target: "ah_audit",
+            event = "person_answer_acknowledge_refused",
+            notification_id = %id,
+            "refused to acknowledge a person-answered request without the person's credential"
+        );
+        return Err(HandlerError::Forbidden(
+            "this request is the person's: acknowledge it from the signed-in inbox".to_string(),
+        ));
+    }
     let hint = body.and_then(|Json(b)| b.sink_id_hint);
     state
         .store

@@ -3242,7 +3242,8 @@ impl DaemonState {
                                             | TaskManagerMessage::PrepareUpgrade(..)
                                             | TaskManagerMessage::RunnerReplacing(..)
                                             | TaskManagerMessage::UpgradePrepared(..)
-                                            | TaskManagerMessage::RunnerReplacingAborted(..),
+                                            | TaskManagerMessage::RunnerReplacingAborted(..)
+                                            | TaskManagerMessage::PtyExitSignal(..),
                                         ) => {
                                             // These recorder-originated or ACP-only messages are
                                             // not controls for this child process. BacklogFloor is

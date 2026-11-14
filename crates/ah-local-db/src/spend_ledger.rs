@@ -214,6 +214,21 @@ impl SpendTurnScopes {
         keys
     }
 
+    /// The rollup row of one scope's window that a turn of these scopes at
+    /// `at_ms` updates: the key the pre-turn gate reads and the warning and
+    /// breaker updates of [`SpendLedgerStore::mark_warned`] and
+    /// [`SpendLedgerStore::arm_breaker`] address. `None` for a `per_campaign`
+    /// window of a turn with no campaign.
+    pub fn rollup_key(
+        &self,
+        scope_kind: SpendScopeKind,
+        scope_id: &str,
+        window_kind: SpendWindowKind,
+        at_ms: i64,
+    ) -> Option<SpendRollupKey> {
+        self.window_key((scope_kind, scope_id), window_kind, at_ms)
+    }
+
     /// Refuse empty identifiers: a scope id of `''` would merge unrelated
     /// spend into one row.
     fn validate(&self) -> Result<()> {
@@ -436,6 +451,66 @@ impl<'a> SpendLedgerStore<'a> {
         query.execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(SpendRecordOutcome::Recorded { entry_id })
+    }
+
+    /// Record that the warning for `percent` was emitted for the window at
+    /// `key`, unless the row already carries that percentage or a higher one.
+    /// Returns `true` only for the call that moved the row, so a warning is
+    /// emitted once per crossing even when turns settle concurrently.
+    pub async fn mark_warned(
+        &self,
+        org_id: &str,
+        key: &SpendRollupKey,
+        percent: i64,
+    ) -> Result<bool> {
+        let sql = portable(
+            self.pool,
+            "UPDATE spend_window_rollups SET last_warned_percent = ? \
+             WHERE org_id = ? AND scope_kind = ? AND scope_id = ? AND window_kind = ? \
+             AND window_id = ? AND window_start_ms = ? AND last_warned_percent < ?",
+        )
+        .await?;
+        let written = sqlx::query(&sql)
+            .bind(percent)
+            .bind(org_id)
+            .bind(key.scope_kind.as_str())
+            .bind(key.scope_id.as_str())
+            .bind(key.window_kind.as_str())
+            .bind(key.window_id.as_str())
+            .bind(key.window_start_ms)
+            .bind(percent)
+            .execute(self.pool)
+            .await?;
+        Ok(written.rows_affected() > 0)
+    }
+
+    /// Arm the circuit breaker of the window at `key` at `at_ms`, unless it
+    /// is already armed (`breaker_tripped_at_ms` keeps the first trip).
+    /// Returns `true` only for the call that armed it.
+    pub async fn arm_breaker(
+        &self,
+        org_id: &str,
+        key: &SpendRollupKey,
+        at_ms: i64,
+    ) -> Result<bool> {
+        let sql = portable(
+            self.pool,
+            "UPDATE spend_window_rollups SET breaker_tripped_at_ms = ? \
+             WHERE org_id = ? AND scope_kind = ? AND scope_id = ? AND window_kind = ? \
+             AND window_id = ? AND window_start_ms = ? AND breaker_tripped_at_ms IS NULL",
+        )
+        .await?;
+        let written = sqlx::query(&sql)
+            .bind(at_ms)
+            .bind(org_id)
+            .bind(key.scope_kind.as_str())
+            .bind(key.scope_id.as_str())
+            .bind(key.window_kind.as_str())
+            .bind(key.window_id.as_str())
+            .bind(key.window_start_ms)
+            .execute(self.pool)
+            .await?;
+        Ok(written.rows_affected() > 0)
     }
 
     /// The rollup row of `org_id` at `key`, if any turn has reached it.

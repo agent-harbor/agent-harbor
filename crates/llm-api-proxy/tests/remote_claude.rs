@@ -609,9 +609,13 @@ async fn held_claude_refresh_failures_are_diagnosed() {
 
 /// G2: an Anthropic API key and a minted setup token are static: they are
 /// presented without custody (the key in `x-api-key`, the setup token as a
-/// bearer), their sessions carry no placeholder descriptor (the device's
-/// Claude Code runs with the placeholder API key), and a placeholder refresh
-/// on `platform.claude.com` has nothing to refresh for them.
+/// bearer). An API key's session carries no placeholder descriptor (the
+/// device's Claude Code runs with the placeholder API key). A setup token's
+/// session is described as `claude-oauth-token` (decision Q99,
+/// `specs/Remote-LLM-Proxy-Placeholder-Logins.md`): the device's Claude Code
+/// runs with the placeholder as `CLAUDE_CODE_OAUTH_TOKEN`, so it sends the
+/// placeholder as a bearer. A placeholder refresh on `platform.claude.com`
+/// has nothing to refresh for either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn claude_api_keys_and_setup_tokens_are_presented_without_custody() {
     let mut log = TestLog::new("claude_api_keys_and_setup_tokens_without_custody");
@@ -656,15 +660,32 @@ async fn claude_api_keys_and_setup_tokens_are_presented_without_custody() {
             &format!("ses-{account}"),
         )
         .await;
+        // Q99: a setup token is described as a subscription token; an API key
+        // is not described at all.
+        let expected_descriptor = if account == "claude-setup" {
+            serde_json::json!({ "shape": "claude-oauth-token" })
+        } else {
+            serde_json::Value::Null
+        };
+        let descriptor = issued.get("placeholder").cloned().unwrap_or(serde_json::Value::Null);
         log.check(
-            issued.get("placeholder").is_none_or(serde_json::Value::is_null),
-            format!("{account}: no placeholder descriptor"),
+            descriptor == expected_descriptor,
+            format!(
+                "{account}: placeholder descriptor is {expected_descriptor} (got {descriptor})"
+            ),
         );
-        // The device's Claude Code in API-key mode: the placeholder key.
+        // The device's Claude Code: the placeholder API key in `x-api-key` for an
+        // API key (API-key mode), and the placeholder as the subscription bearer
+        // for a setup token (`CLAUDE_CODE_OAUTH_TOKEN`, Q99).
+        let placeholder_header = if account == "claude-setup" {
+            format!("authorization: Bearer {placeholder_key}")
+        } else {
+            format!("x-api-key: {placeholder_key}")
+        };
         let body = r#"{"model":"claude-sim","max_tokens":16,"messages":[]}"#;
         let request = format!(
             "POST /v1/messages HTTP/1.1\r\nHost: {ANTHROPIC_HOST}\r\ncontent-type: \
-             application/json\r\nanthropic-version: 2023-06-01\r\nx-api-key: {placeholder_key}\r\n\
+             application/json\r\nanthropic-version: 2023-06-01\r\n{placeholder_header}\r\n\
              content-length: {}\r\n\r\n{body}",
             body.len()
         );

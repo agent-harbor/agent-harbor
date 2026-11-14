@@ -2909,10 +2909,19 @@ test.describe('modern browser automation path', () => {
         await shutdownServer(server);
       }
 
-      const fetchCalls = state.executeJavaScriptCalls.filter(source =>
-        source.includes('fetch({"url":"https://example.com/api"'),
+      // The page receives the URL and the validated init as JSON data it
+      // parses (`browser-automation/page-fetch.ts`), never as object-literal
+      // source.
+      const fetchCalls = state.executeJavaScriptCalls.filter(
+        source =>
+          source.includes('fetch(payload.url, payload.init)') &&
+          source.includes('https://example.com/api'),
       );
       expect(fetchCalls).toHaveLength(2);
+      for (const call of fetchCalls) {
+        expect(call).toContain('JSON.parse(');
+        expect(call).not.toContain('{"url":"https://example.com/api"');
+      }
       expect(fetchCalls[0]).not.toContain('await response.text()');
       expect(fetchCalls[1]).toContain('result.body = await response.text()');
     });

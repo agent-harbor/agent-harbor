@@ -27,6 +27,7 @@ pub mod llm_traffic_chunks;
 pub mod llm_traffic_sources;
 pub mod login_mailboxes;
 pub mod org;
+pub mod proposals;
 pub mod recording;
 pub mod redaction;
 pub mod sandbox_jobs;
@@ -72,6 +73,11 @@ pub use login_mailboxes::{
     LoginMailboxArrival, LoginMailboxView, NegativeProbeRecord, OpenPendingLoginRequest,
     OpenPendingLoginResponse, PendingLoginSummary, PositiveProbeRecord, TakePendingLoginResponse,
     login_mailbox_problem,
+};
+pub use proposals::{
+    CreateProposalRequest, CreateProposalResponse, DecideProposalRequest, Proposal,
+    ProposalDecisionInfo, ProposalEscalation, ProposalExecution, ProposalExecutionReceipt,
+    ProposalListResponse, ProposalRoutedLevel, ProposalRouting, ProposalStatus,
 };
 pub use recording::*;
 pub use session_handles::*;
@@ -239,6 +245,18 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             InboxItem,
             InboxResponse,
             InboxDegradedServer,
+            CreateProposalRequest,
+            CreateProposalResponse,
+            DecideProposalRequest,
+            Proposal,
+            ProposalDecisionInfo,
+            ProposalEscalation,
+            ProposalExecution,
+            ProposalExecutionReceipt,
+            ProposalListResponse,
+            ProposalRoutedLevel,
+            ProposalRouting,
+            ProposalStatus,
             SessionEvent,
             // M4 click-to-open source map + resolve-path fallback
             LinkTarget,

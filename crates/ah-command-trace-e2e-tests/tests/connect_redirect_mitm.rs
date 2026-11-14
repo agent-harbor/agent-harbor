@@ -67,6 +67,7 @@ async fn shim_redirects_https_child_to_raw_tls_mitm_and_local_upstream() {
     let (capture_tx, mut capture_rx) = broadcast::channel(8);
     let (event_tx, mut event_rx) = broadcast::channel(8);
     let mitm = TlsMitmProxy::bind(TlsMitmConfig {
+        spend_gate: None,
         listen_addr: "127.0.0.1:0".parse().expect("listen addr"),
         ca_cert_path: mitm_ca_cert_path.clone(),
         ca_key_path: mitm_ca_key_path,
