@@ -2857,8 +2857,11 @@ through `ah-semantic-index`: `llm-api-proxy` reaches it via `ah-server` and
 `ah-rest-server`, and it reaches `fastembed` and `tokenizers`, which depend on
 `spm_precompiled`. That crate is a generic SentencePiece normalizer (Apache-2.0),
 not Gemma tokenizer data; no Gemma tokenizer file is bundled, and the tokenizer
-verification above checks the bundled data. The transitive reader is tracked in
-[issues/2026-11-13-the-workspace-build-holds-a-sentencepiece-reader-through-fastembed.org](../issues/2026-11-13-the-workspace-build-holds-a-sentencepiece-reader-through-fastembed.org).
+verification above checks the bundled data. Operator decision (2026-11-13): the transitive reader stays in the build,
+through `fastembed` and `ah-semantic-index`, and the restriction of 2026-11-11
+covers only shipping Gemma tokenizer data. The gate checks the counting crates'
+data and manifests, as stated above; the transitive reader is not a counting
+path and is not a Gemma tokenizer.
 A model of a family above with no entry in tiktoken's model table (an OpenAI
 model newer than the pinned crate) is estimated, with the reason
 `unsupported_model`.
