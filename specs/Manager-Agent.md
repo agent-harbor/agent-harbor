@@ -663,12 +663,26 @@ last**, and only ever appends to it between two rolling restarts.
 **The seed says what the prefix holds, not how a session gets it.** A spawned
 session may be a fresh session given the seed, a native fork of a session already
 holding it, a reconstructed session, one made through an agent's RPC, or one forked
-from a baseline the LLM proxy holds in memory. Which one is the
-`ManagerSessionHost`'s choice (`crates/ah-rest-server/src/manager_session.rs`), and
-the mechanisms are under evaluation, with their proofs of concept and live results,
-in [How a Manager Session Is Made: Candidates Under
-Evaluation](#how-a-manager-session-is-made-candidates-under-evaluation). The order and the append-only rule below hold for every mechanism:
-they define the prefix each must produce.
+from a baseline the LLM proxy holds in memory. **The mechanism is chosen per agent**
+(operator decision, 2026-11-14): each agent gets the most efficient mechanism that can be
+built for it, using every technique, so the Manager's agent decides which mechanism
+makes its sessions. The candidates, their measurements and the mechanism each agent
+gets are in [How a Manager Session Is Made: Candidates Under
+Evaluation](#how-a-manager-session-is-made-candidates-under-evaluation). The order and
+the append-only rule below hold for every mechanism: they define the prefix each must
+produce.
+
+☐ Proposed: **how a mechanism gets its seed** (`crates/ah-rest-server/src/manager_session.rs`,
+`crates/ah-manager-agent/src/spawn.rs`). For every spawn the server reads the journal and builds
+the seed and the event part (part 7) itself, the same way whatever the mechanism, and
+hands both to the `ManagerSessionHost` registered for the Manager's agent. A mechanism
+decides only how a session comes to hold that prefix: given whole, forked from a
+session that holds part of it, or fed by the proxy. The seed's journal plan (its
+baseline and its count of resets) tells a mechanism that keeps a baseline when a
+rolling restart has started the prefix over. An agent with no registered mechanism
+cannot run the Manager: its spawns fail with an error that names the agent, and no
+other agent's mechanism stands in for it, since that one could not produce this
+agent's prefix.
 
 ☐ Proposed, for the operator: **the order.**
 
@@ -702,7 +716,8 @@ they define the prefix each must produce.
    uncommitted work, its new entries by file name and then each edited index or
    Behavior File as one diff against the last commit; and the event's own prompt
    (the evaluation prompt, the operator's message, the wake or the distillation
-   step). Uncommitted work is not append-only: a diff against the last commit
+   step), less the shared role prompt at its start, which part 2 already holds.
+   Uncommitted work is not append-only: a diff against the last commit
    changes in place when the file is edited again, and a commit of some of it
    reorders the rest. Once committed, it reaches the seed as part 5 and 6
    items.
