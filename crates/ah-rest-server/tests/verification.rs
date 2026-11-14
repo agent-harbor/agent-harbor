@@ -23,9 +23,10 @@
 //!   task's SDK token, naming the Manager as the parent); the executor
 //!   launches each the same way, deriving its `AH_TRACEPARENT` from the
 //!   campaign root.
-//! - Each session's `[telemetry.otel]` table comes from its workspace's
-//!   `.agents/config.toml` through the executor's layered resolution
-//!   (`AH_TELEMETRY_OTEL`); the recorders, the MITM proxies and the
+//! - Each session's `[telemetry.otel]` table comes from the executor's
+//!   layered resolution (`AH_TELEMETRY_OTEL`): the collector and content
+//!   switches from the user's file (a trusted layer, OpenTelemetry M6), and
+//!   `enabled` from the workspace's `.agents/config.toml`; the recorders, the MITM proxies and the
 //!   executor's `ah.campaign` span all export to the collector.
 //!
 //! Asserted at the collector: every span shares the campaign `trace_id`; the
@@ -740,19 +741,27 @@ async fn e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_coll
         anthropic.url, openai.url
     ));
 
-    // --- The workspace: a repository whose configuration exports to the
-    // collector, with prompts and command arguments as content. ---
+    // --- The user's configuration names the collector, with prompts and
+    // command arguments as content; the repository switches export on.
+    // (OpenTelemetry M6: the endpoint and the content switches are honoured
+    // only from a trusted layer, here the user file `$AH_HOME/config.toml`,
+    // which the executor's layered resolution reads.) ---
+    std::fs::create_dir_all(scratch.path("ah-home")).unwrap();
+    std::fs::write(
+        scratch.path("ah-home").join("config.toml"),
+        format!(
+            "[telemetry.otel]\npreset = \"custom\"\nendpoint = \"{}\"\n\
+             include_prompts = true\ninclude_command_args = true\n",
+            collector.endpoint()
+        ),
+    )
+    .unwrap();
     let workspace = scratch.path("workspace");
     std::fs::create_dir_all(workspace.join(".agents")).unwrap();
     std::fs::write(workspace.join("README.md"), "# campaign\n").unwrap();
     std::fs::write(
         workspace.join(".agents").join("config.toml"),
-        format!(
-            "[telemetry.otel]\nenabled = true\npreset = \"custom\"\nendpoint = \"{}\"\n\
-             include_prompts = true\ninclude_command_args = true\n\
-             scheduled_delay_ms = 100\nexport_timeout_ms = 5000\n",
-            collector.endpoint()
-        ),
+        "[telemetry.otel]\nenabled = true\nscheduled_delay_ms = 100\nexport_timeout_ms = 5000\n",
     )
     .unwrap();
     git(&workspace, &["init", "--quiet", "-b", "main"]);
