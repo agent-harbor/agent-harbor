@@ -363,7 +363,33 @@
       design; the step 5 sentence is the one place that disagrees. This does not
       block EWS4.
 
-EVIDENCE_PLACEHOLDER
+    - Evidence (review agent, host nixos-ci-bare-004, CARGO_BUILD_JOBS=4
+      NEXTEST_TEST_THREADS=4, tree rebased on origin/agents c8403858946):
+      =just test-rust-package-focused llm-api-proxy test_load_fallback_ties_break_by_tier_then_reset_then_name=:
+      1 passed. MUT-91 (the name compared before the weekly reset in
+      =rank_load_fallback=) applied alone: the test is red (=zed and mid at the
+      cap: amy, then reset order=, left =[amy, mid, zed]=, right
+      =[amy, zed, mid]=). A second mutation (the unused-share floor removed from
+      the counted reset): red as well (left =[aaa, zed]=, right =[zed, aaa]=).
+      Each time the file was restored byte-identically (sha256 =9ec56224...=
+      before and after).
+    - =just test-rust-package llm-api-proxy=: 1420 run, 1420 passed, 1 skipped
+      (a nextest skip, not this milestone's), including the new test and
+      =t_m20_credential_broker_process::t_a_granted_session_runs_the_broker_under_its_own_account=.
+      =just test-rust-package ah-credentials=: 768 run, 762 passed, 6 failed:
+      the six =enrollment_m17= Chromium-launch tests, which fail the same way on
+      a clean origin/agents; the new
+      =test_rank_load_fallback_orders_by_limited_load_tier_reset_then_name=
+      passes. =cargo fmt -p ah-credentials -p llm-api-proxy -- --check=,
+      =cargo clippy --locked -p llm-api-proxy -p ah-credentials --all-targets -- -D warnings=
+      and =cargo check --locked -p ah-cli --all-targets= (the local launcher's
+      =SelectionReason::Policy= gained a field) all exit 0.
+    - The implementation run's one failure, the M20 broker-process test
+      ("ah-credential-broker-isolation-probe is not built"), is already recorded
+      as =issues/2026-10-21-the-m20-broker-process-test-needs-an-isolation-probe-no-recipe-builds.org=.
+      On a clean origin/agents (d7d781a4160) the focused recipe still fails on
+      it (evidence added to that issue); the full package recipe passed it on
+      the rebased tree.
 
 ** EWS5: Metrics and the status surfaces for the reset ordering
    :PROPERTIES:
