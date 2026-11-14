@@ -85,6 +85,6 @@
   branch file and has it read a lower-layer file.
 
 * Cross-references
-  - =issues/2026-11-12-agentharborfs-overlay-orphans-an-undeletable-dirent-after-sed-i-rename-readdir-and-unlink-disagree.org= (sibling: readdir vs unlink disagree; fixed in bbc5d280c4a).
+  - =bbc5d280c4a= (sibling: after =sed -i= a rename left a dirent readdir listed and unlink refused; the permission check looked the directory up in the wrong branch).
   - =44a620a8b29= / =423343ca26d= (readlink / listxattr lower-layer fixes), same "two paths disagree about a lower-only object" family.
   - Surfaced by the heavy git/file-lifecycle dogfood workload.

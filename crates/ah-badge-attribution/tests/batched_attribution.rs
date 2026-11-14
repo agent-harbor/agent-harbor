@@ -7,7 +7,7 @@
 //! A session that fetches and merges a busy upstream used to have every
 //! commit of its `start..end` range diffed and patch-id'd — four Git
 //! processes per commit — before the ones committed before the session were
-//! dropped (`issues/2026-11-13-badge-commit-attribution-spawns-four-git-processes-per-commit-of-a-fetched-range.org`).
+//! dropped (fixed in b2905301fb2).
 //! This test builds that session for real: an upstream of hundreds of
 //! commits made before the session, fetched and merged during it, around
 //! session commits that cover every edge the attribution handles (empty,
@@ -24,7 +24,7 @@
 //!    One field is the exception, by design: the reference converted each
 //!    patch lossily to UTF-8 before `git patch-id` hashed it, and the
 //!    crate now relays the patch byte for byte
-//!    (`issues/2026-11-13-badge-patch-ids-of-non-utf-8-patches-are-computed-from-a-lossily-converted-patch.org`).
+//!    (59b30bd00ea, operator decision of 2026-11-14).
 //!    So the non-UTF-8 commit's patch id must instead equal what the real
 //!    `git diff-tree ... -p <commit> | git patch-id --stable` pipeline
 //!    prints ([`git_patch_id`]), and must differ from the reference's lossy

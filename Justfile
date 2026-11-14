@@ -849,7 +849,7 @@ refresh-cargo-locks *args:
     python3 "{{root-dir}}/scripts/refresh-cargo-locks.py" {{args}}
 
 # Check Rust code for compilation errors (both workspaces)
-check: check-workspace-dep-alignment check-cargo-lock check-snapshot-daemon-units
+check: check-workspace-dep-alignment check-cargo-lock check-snapshot-daemon-units check-darwin-user-activation
     #!/usr/bin/env bash
     set -uo pipefail
     status=0
@@ -909,6 +909,12 @@ dev-env-tools:
 # the socket is the machine-wide path clients resolve. See the script header.
 check-snapshot-daemon-units:
     "{{root-dir}}/scripts/check-snapshot-daemon-units.sh"
+
+# The macOS per-user daemon handoff is a LaunchAgent, not a root activation
+# call: evaluates the nix-darwin modules with the locked nix-darwin
+# (specs/Packaging.md "Activation Procedure").
+check-darwin-user-activation:
+    "{{root-dir}}/scripts/check-darwin-user-activation.sh"
 
 # SBI-M1 invariant: the static command-trace shim must be a zero-DT_NEEDED,
 # zero-undefined-dynsym cdylib (else it cannot inject into a libc-less target).

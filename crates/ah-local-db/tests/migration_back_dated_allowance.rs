@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The one tolerated out-of-order migration (`BACK_DATED_ALLOWANCE`, operator
-//! decision of 2026-11-13, `issues/2026-11-13-a-back-dated-spend-ledger-migration-landed-on-agents-and-breaks-in-place-db-upgrades.org`).
+//! decision of 2026-11-13, b963761df1e).
 //!
 //! `20261107000500_spend_ledger` reached `agents` after
 //! `20261111000100_recording_summaries` was already released, so a database
