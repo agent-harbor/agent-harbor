@@ -141,6 +141,12 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 19] = [
     ("session_prompt_snapshots", "INSERT,SELECT", ""),
 ];
 
+/// Connections of the real-hosted badge service pool
+/// (`AppState::badge_service_pool`). The badge service writes only on a
+/// rollup materialization or a forge merge confirmation, each a handful of
+/// statements, so a small pool serves it.
+const BADGE_SERVICE_POOL_CONNECTIONS: u32 = 4;
+
 /// Genesis tenant relations that no hosted serving path touches: the
 /// base-local `agents` and `runtimes` (SQLite local-mode stores only) and the
 /// durable-HA control plane `operations`, `shards`, `org_cell_routes`,
@@ -4541,6 +4547,30 @@ impl DefaultServerDependencies {
         } else {
             Arc::clone(&db)
         };
+        // The badge relations are class B (`specs/Hosted-Tenant-Isolation.md`):
+        // on the real-hosted plane the request login holds nothing on them,
+        // and the badge stores run on the badge service's own pool, whose
+        // connections assume the badge role as they open. The role's posture
+        // was verified above (`validate_real_hosted_badge_service_role`).
+        let badge_service_pool = if real_hosted {
+            let names = config
+                .hosted_pg_names
+                .clone()
+                .unwrap_or_else(ah_platform_api::schema::PgNames::production);
+            let badge_role = ah_local_db::hosted_badge_service_role(&names.request)
+                .context("derive hosted badge service role")?;
+            Some(
+                ah_local_db::connect_badge_service_pool(
+                    &config.database_path,
+                    &badge_role,
+                    BADGE_SERVICE_POOL_CONNECTIONS,
+                )
+                .await
+                .context("open the hosted badge service pool")?,
+            )
+        } else {
+            None
+        };
         let mut background_abort_handles = Vec::new();
         if let Some(recordings_dir) = config.recordings_dir.clone() {
             if start_executor {
@@ -5304,6 +5334,7 @@ impl DefaultServerDependencies {
         let state = AppState {
             db,
             background_db,
+            badge_service_pool,
             config,
             chat_history_keys,
             session_index: Default::default(),

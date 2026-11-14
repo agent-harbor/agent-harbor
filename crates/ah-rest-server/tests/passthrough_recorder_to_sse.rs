@@ -102,6 +102,7 @@ impl PassthroughRecorderTestHarness {
             session_index: Default::default(),
             db: Arc::clone(&db),
             background_db: Arc::clone(&db),
+            badge_service_pool: None,
             config: config.clone(),
             session_store: session_store.clone(),
             background_session_store: session_store.clone(),

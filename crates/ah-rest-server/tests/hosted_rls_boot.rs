@@ -3456,6 +3456,178 @@ async fn hosted_badge_relations_are_reachable_only_through_the_badge_service_rol
     assert_eq!(restored_error, None, "the reverted catalog must boot");
 }
 
+/// Public-Telemetry-Badges M3 on the real hosted catalog: the forge merge
+/// confirmation (`BadgeLedgerStore::confirm_forge_merge`, what the verified
+/// GitHub and GitLab webhooks run) works only through the badge service role.
+///
+/// * the request login is refused ("permission denied");
+/// * the badge service pool confirms the matching request rows of two users
+///   whose rows are counted under two organizations (the forge statement is
+///   about the request, across tenants: class B), drops their materialized
+///   rollups, ignores a request of another number or head without inserting
+///   anything, and changes nothing on a repeat;
+/// * the real hosted boot opens that pool for the server's badge stores
+///   (`Server::badge_store_pool` runs as the badge role), and the
+///   confirmation runs on it.
+#[tokio::test]
+async fn hosted_forge_merge_confirmation_runs_through_the_badge_service_role() {
+    use ah_domain_types::telemetry_badge::{
+        BadgeForgeMerge, BadgeOrgExclusions, BadgePullRequestAction, BadgePullRequestObservation,
+    };
+    use ah_local_db::{
+        BadgeLedgerStore, BadgeObserver, BadgeUserRollupStore, MaterializedBadgeRollup,
+    };
+
+    let mut log = FailureLog::new("badge-forge-merge-confirmation");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_badge_forge_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+    let badge_role =
+        ah_local_db::hosted_badge_service_role(&names.request).expect("derive badge role");
+    let repo = "a".repeat(64);
+    let head = "1".repeat(40);
+    let merge = |number: u64, head: &str| BadgeForgeMerge {
+        repo_fingerprint: repo.clone(),
+        forge_kind: "github".into(),
+        pr_number: number,
+        head_sha: head.to_string(),
+        merged_at: 2_000,
+    };
+
+    // ── the request login: refused ──
+    ensure_drivers();
+    let request_pool = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect(&serving_url)
+        .await
+        .expect("request login");
+    let request_refusal = BadgeLedgerStore::new(&request_pool)
+        .confirm_forge_merge(&merge(7, &head))
+        .await
+        .err()
+        .map(|error| error.to_string());
+    log.record(format!("request confirmation: {request_refusal:?}"));
+    request_pool.close().await;
+
+    // ── the badge service pool: two users, two organizations ──
+    let badge_pool = ah_local_db::connect_badge_service_pool(&serving_url, &badge_role, 2)
+        .await
+        .expect("badge service pool");
+    let ledger = BadgeLedgerStore::new(&badge_pool);
+    let none = BadgeOrgExclusions::default();
+    let (org_a, org_b) = (
+        uuid::Uuid::new_v4().to_string(),
+        uuid::Uuid::new_v4().to_string(),
+    );
+    for (user, org) in [("alice", &org_a), ("bob", &org_b)] {
+        ledger
+            .record_pull_request(
+                &BadgeObserver {
+                    user_id: user,
+                    org_id: org,
+                    exclusions: &none,
+                },
+                &BadgePullRequestObservation {
+                    session_id: format!("s-{user}"),
+                    repo_fingerprint: repo.clone(),
+                    forge_kind: "github".into(),
+                    pr_number: 7,
+                    head_sha: Some(head.clone()),
+                    action: BadgePullRequestAction::Opened,
+                    observed_at: 1_000,
+                },
+            )
+            .await
+            .expect("record request");
+    }
+    let rollups = BadgeUserRollupStore::new(&badge_pool);
+    rollups
+        .put(
+            "alice",
+            &MaterializedBadgeRollup {
+                bucket_start: 900,
+                config_revision: 0,
+                rollup: "{}".into(),
+            },
+        )
+        .await
+        .expect("materialize");
+    let unmatched = [
+        ledger.confirm_forge_merge(&merge(8, &head)).await.expect("other number"),
+        ledger
+            .confirm_forge_merge(&merge(7, &"2".repeat(40)))
+            .await
+            .expect("other head"),
+    ];
+    let rollup_kept = rollups.get("alice").await.expect("rollup").is_some();
+    let confirmed = ledger.confirm_forge_merge(&merge(7, &head)).await.expect("confirm");
+    let repeat = ledger.confirm_forge_merge(&merge(7, &head)).await.expect("repeat");
+    let rollup_after = rollups.get("alice").await.expect("rollup");
+    let alices = ledger.pull_requests("alice").await.expect("alice's requests");
+    let bobs = ledger.pull_requests("bob").await.expect("bob's requests");
+    let row_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM public.badge_attributed_prs")
+        .fetch_one(&badge_pool)
+        .await
+        .expect("count requests");
+    log.record(format!(
+        "unmatched={unmatched:?} confirmed={confirmed:?} repeat={repeat:?} alice={alices:?} \
+         bob={bobs:?} rows={row_count}"
+    ));
+    badge_pool.close().await;
+
+    // ── the real hosted boot opens the badge service pool ──
+    let config = hosted_config(&serving_url, &worker_url, &maintenance_url, &names);
+    let server = Server::new(config).await.expect("hosted boot");
+    let server_pool = server.badge_store_pool();
+    let server_role: String = sqlx::query_scalar("SELECT current_user::text")
+        .fetch_one(&server_pool)
+        .await
+        .expect("server badge pool role");
+    let server_repeat = BadgeLedgerStore::new(&server_pool)
+        .confirm_forge_merge(&merge(7, &head))
+        .await
+        .expect("confirm on the server's pool");
+    log.record(format!(
+        "server pool role={server_role} repeat={server_repeat:?}"
+    ));
+    drop(server_pool);
+    drop(server);
+    fixture.release().await;
+
+    let refused = request_refusal.expect("the request login must not confirm a merge");
+    assert!(refused.contains("permission denied"), "{refused}");
+    assert_eq!(
+        unmatched,
+        [Vec::<String>::new(), Vec::new()],
+        "no match, no write"
+    );
+    assert!(rollup_kept, "an unmatched merge invalidates nothing");
+    assert_eq!(confirmed, vec!["alice".to_string(), "bob".to_string()]);
+    assert!(repeat.is_empty(), "a repeat changes nothing");
+    assert_eq!(rollup_after, None, "the confirmation drops alice's rollup");
+    for rows in [&alices, &bobs] {
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].forge_verified);
+        assert_eq!(
+            rows[0].status,
+            ah_domain_types::telemetry_badge::BadgePullRequestStatus::Merged
+        );
+        assert_eq!(rows[0].merged_at, Some(2_000));
+    }
+    assert_eq!(row_count, 2, "nothing inserted");
+    assert_eq!(
+        server_role, badge_role,
+        "the server's badge stores run as the badge role"
+    );
+    assert!(server_repeat.is_empty());
+}
+
 /// `executor_features` (the executor capability inventory) is forced-RLS by
 /// ah-migrate convergence only, keyed by `org_id` (the org of each executor's
 /// issued SVID), with request SELECT alone, and a cross-org write policy plus
