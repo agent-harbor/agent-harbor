@@ -42,6 +42,7 @@ fn source(journal: Vec<JournalItem>) -> SeedSource {
             file("AGENTS.md", "rules"),
         ],
         journal,
+        uncommitted: Vec::new(),
     }
 }
 
@@ -146,12 +147,13 @@ fn within_the_window_nothing_moves() {
 fn crossing_the_window_restarts_from_what_the_retain_budget_holds() {
     let window = window(1_000, 500);
     let journal: Vec<JournalItem> = (0..40).map(|n| entry(n, 400)).collect();
-    let sizes: Vec<usize> = journal.iter().map(item_tokens).collect();
+    let sizes: Vec<usize> = journal.iter().map(item_bytes).collect();
     let per = sizes[0];
     let mut last = JournalPlan::default();
     for len in 1..=journal.len() {
         let plan = plan_journal(&journal[..len], window);
-        let held: usize = sizes[plan.baseline..len].iter().sum();
+        let held_bytes: usize = sizes[plan.baseline..len].iter().sum();
+        let held = bytes_to_tokens(held_bytes);
         assert!(
             held <= window.window_tokens,
             "{held} tokens held past the window"
@@ -165,7 +167,7 @@ fn crossing_the_window_restarts_from_what_the_retain_budget_holds() {
             assert_eq!(plan.fold_point, len, "a restart folds through its item");
             assert!(held <= window.retain_tokens, "a restart kept {held} tokens");
             assert!(
-                held + per > window.retain_tokens,
+                bytes_to_tokens(held_bytes + per) > window.retain_tokens,
                 "a restart dropped an entry the retain budget had room for"
             );
         } else {
@@ -240,8 +242,11 @@ fn a_restart_folds_the_deltas_and_keeps_only_entries_before_its_item() {
         entry(2, 20),
         delta(DeltaKind::Behavior, "AGENTS.md", "+after", Some("rules v3")),
     ];
-    let sizes: Vec<usize> = journal.iter().map(item_tokens).collect();
-    let window = window(sizes[..4].iter().sum(), sizes[2] + sizes[4]);
+    let sizes: Vec<usize> = journal.iter().map(item_bytes).collect();
+    let window = window(
+        bytes_to_tokens(sizes[..4].iter().sum()),
+        bytes_to_tokens(sizes[2] + sizes[4]),
+    );
     let seed = build_seed(&source(journal), window);
     assert_eq!(
         seed.plan,
@@ -366,6 +371,45 @@ fn behavior_files_rank_by_the_configured_path_that_covers_them() {
     assert_eq!(behavior_rank(&paths, ".ah/manager/x/y.md"), 1);
     // A sibling whose name only starts with a configured directory's.
     assert_eq!(behavior_rank(&paths, ".ah/manager-old/z.md"), 2);
+}
+
+#[test]
+fn the_window_is_measured_over_the_part_not_per_item() {
+    // Four items of 4k+1 rendered bytes each: 16k+4 bytes, 4k+1 tokens.
+    // Rounding each item up first would count 4k+4 and restart.
+    let journal: Vec<JournalItem> = (0..4)
+        .map(|n| {
+            let pad = (5 - item_bytes(&entry(n, 0)) % 4) % 4;
+            entry(n, pad)
+        })
+        .collect();
+    assert!(journal.iter().all(|item| item_bytes(item) % 4 == 1));
+    let total: usize = journal.iter().map(item_bytes).sum();
+    let plan = plan_journal(&journal, window(bytes_to_tokens(total), 1));
+    assert_eq!(plan.restarts, 0, "{total} bytes in {} items", journal.len());
+}
+
+#[test]
+fn uncommitted_work_is_rendered_apart_from_the_seed() {
+    let mut with = source(vec![entry(1, 4)]);
+    with.uncommitted = vec![
+        entry(2, 4),
+        delta(DeltaKind::Behavior, "AGENTS.md", "+wip", Some("rules v2")),
+    ];
+    let without = source(vec![entry(1, 4)]);
+    assert_eq!(
+        build_seed(&with, JournalWindow::default()),
+        build_seed(&without, JournalWindow::default())
+    );
+    assert_in_order(
+        &render_uncommitted(&with),
+        &[
+            "# Uncommitted Manager context\n\n",
+            "## .ah/manager-journal/2026/11/entry-002.org",
+            "## [MANAGER-BEHAVIOR-DELTA] AGENTS.md\n\n+wip\n",
+        ],
+    );
+    assert_eq!(render_uncommitted(&without), "");
 }
 
 #[test]

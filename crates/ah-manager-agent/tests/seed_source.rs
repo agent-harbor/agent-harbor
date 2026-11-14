@@ -7,15 +7,18 @@
 //! Every test builds a git repository in a temporary directory and commits
 //! to it with the `git` binary, as an operator's workspace would; nothing is
 //! mocked. The properties under test are the ones the cached prefix rests
-//! on: the journal follows the history's order, not the file names'; an
-//! entry is copied as it was added; and as the repository grows, each seed
-//! starts with the one before.
+//! on: the journal follows the first-parent history's order, not the file
+//! names'; an entry is copied as it was added; uncommitted work stays out of
+//! the seed; nothing the host's git settings change reaches it; and as the
+//! repository grows, each seed starts with the one before.
 
 use std::path::Path;
 use std::process::Command;
 
 use ah_config_types::manager::ManagerContextConfig;
-use ah_manager_agent::seed::{DeltaKind, JournalItem, JournalWindow, SeedSource, build_seed};
+use ah_manager_agent::seed::{
+    DeltaKind, JournalItem, JournalWindow, SeedSource, build_seed, render_uncommitted,
+};
 use ah_manager_agent::seed_source::read_seed_source;
 
 fn git(root: &Path, args: &[&str]) {
@@ -59,8 +62,12 @@ fn read(root: &Path) -> SeedSource {
 
 /// The journal's items as `kind path`, for comparing orders.
 fn shape(source: &SeedSource) -> Vec<String> {
-    source
-        .journal
+    shape_of(&source.journal)
+}
+
+/// `items` as `kind path`.
+fn shape_of(items: &[JournalItem]) -> Vec<String> {
+    items
         .iter()
         .map(|item| match item {
             JournalItem::Entry(file) => format!("entry {}", file.path),
@@ -72,7 +79,7 @@ fn shape(source: &SeedSource) -> Vec<String> {
 const J: &str = ".ah/manager-journal";
 
 #[test]
-fn the_journal_follows_the_history_then_uncommitted_entries_by_name() {
+fn the_journal_follows_the_history_and_uncommitted_work_stays_apart() {
     let dir = repo();
     let root = dir.path();
     write(root, "AGENTS.md", "rules\n");
@@ -121,6 +128,11 @@ fn the_journal_follows_the_history_then_uncommitted_entries_by_name() {
             format!("entry {J}/2026/11/2026-11-13T10-00-00Z-b.org"),
             "WorkspaceIndex .ah/workspace-index.md".to_string(),
             format!("entry {J}/2026/10/2026-10-01T00-00-00Z-a.org"),
+        ],
+    );
+    assert_eq!(
+        shape_of(&source.uncommitted),
+        [
             format!("entry {J}/2026/11/2026-11-13T11-00-00Z-c.org"),
             format!("entry {J}/2026/11/2026-11-13T12-00-00Z-d.org"),
             "Behavior AGENTS.md".to_string(),
@@ -145,8 +157,8 @@ fn the_journal_follows_the_history_then_uncommitted_entries_by_name() {
         edit.diff
     );
     assert_eq!(edit.after.as_deref(), Some("index v2\n"));
-    let JournalItem::Delta(new_file) = &source.journal[8] else {
-        panic!("not a delta: {:?}", source.journal[8]);
+    let JournalItem::Delta(new_file) = &source.uncommitted[3] else {
+        panic!("not a delta: {:?}", source.uncommitted[3]);
     };
     assert!(new_file.diff.contains("+a new guide"), "{}", new_file.diff);
     // The standing state and files outside the context are not in the seed.
@@ -203,15 +215,15 @@ fn the_base_is_each_file_as_it_was_before_its_first_edit() {
         ("AGENTS.md", Some("rules v2\n"))
     );
 
-    // A file no commit has yet is an edit at the end, not part of the base.
+    // A file no commit has yet is uncommitted work, not part of the base.
     write(root, ".ah/manager/untracked.md", "local guide\n");
     let source = read(root);
-    assert_eq!(source.journal.len(), 5, "{:?}", shape(&source));
+    assert_eq!(source.journal.len(), 4, "{:?}", shape(&source));
     assert!(source.base_behavior.is_empty());
-    let JournalItem::Delta(new_file) = source.journal.last().unwrap() else {
-        panic!("not a delta");
-    };
-    assert_eq!(new_file.path, ".ah/manager/untracked.md");
+    assert_eq!(
+        shape_of(&source.uncommitted),
+        ["Behavior .ah/manager/untracked.md"]
+    );
 }
 
 #[test]
@@ -224,23 +236,32 @@ fn as_the_repository_grows_each_seed_starts_with_the_one_before() {
     let mut previous = build_seed(&read(root), JournalWindow::default()).text;
     for n in 0..6 {
         let entry = format!("{J}/2026/11/2026-11-13T10-00-0{n}Z-e.org");
-        // Written uncommitted first, then committed: the seed only grows.
+        // Written uncommitted first, with an index edit beside it: the seed
+        // does not move until they are committed, then it only grows.
         write(root, &entry, &format!("* entry {n}\n"));
-        let uncommitted = build_seed(&read(root), JournalWindow::default()).text;
-        assert!(
-            uncommitted.starts_with(&previous),
-            "an uncommitted entry broke the prefix"
-        );
-        commit(root, &format!("entry {n}"));
-        let committed = build_seed(&read(root), JournalWindow::default()).text;
-        assert_eq!(
-            committed, uncommitted,
-            "committing an entry changed the seed"
-        );
         if n % 2 == 1 {
             write(root, ".ah/workspace-index.md", &format!("index {n}\n"));
-            commit(root, &format!("index {n}"));
         }
+        let source = read(root);
+        assert_eq!(
+            build_seed(&source, JournalWindow::default()).text,
+            previous,
+            "uncommitted work moved the seed"
+        );
+        assert!(render_uncommitted(&source).contains(&format!("* entry {n}")));
+        if n % 2 == 1 {
+            // The index edited again before the commit: still outside.
+            write(
+                root,
+                ".ah/workspace-index.md",
+                &format!("index {n} again\n"),
+            );
+            assert_eq!(
+                build_seed(&read(root), JournalWindow::default()).text,
+                previous
+            );
+        }
+        commit(root, &format!("entry {n}"));
         let next = build_seed(&read(root), JournalWindow::default()).text;
         assert!(next.starts_with(&previous) && next.len() > previous.len());
         previous = next;
@@ -258,11 +279,173 @@ fn a_repository_without_commits_reads_its_working_tree() {
         "* a\n",
     );
     let source = read(root);
+    assert!(source.journal.is_empty());
     assert_eq!(
-        shape(&source),
+        shape_of(&source.uncommitted),
         [
             format!("entry {J}/2026/11/2026-11-13T10-00-00Z-a.org"),
             "Behavior AGENTS.md".to_string(),
         ]
     );
+}
+
+#[test]
+fn a_merge_is_one_change_against_its_first_parent() {
+    let dir = repo();
+    let root = dir.path();
+    write(
+        root,
+        ".ah/workspace-index.md",
+        "one\ntwo\nthree\nfour\nfive\nsix\n",
+    );
+    write(
+        root,
+        &format!("{J}/2026/11/2026-11-13T09-00-00Z-base.org"),
+        "* base\n",
+    );
+    commit(root, "base");
+    git(root, &["checkout", "-q", "-b", "side"]);
+    write(
+        root,
+        ".ah/workspace-index.md",
+        "one\ntwo\nthree\nfour\nfive\nSIX\n",
+    );
+    write(
+        root,
+        &format!("{J}/2026/11/2026-11-13T10-00-00Z-side.org"),
+        "* side\n",
+    );
+    commit(root, "side");
+    git(root, &["checkout", "-q", "latest"]);
+    write(
+        root,
+        ".ah/workspace-index.md",
+        "ONE\ntwo\nthree\nfour\nfive\nsix\n",
+    );
+    write(
+        root,
+        &format!("{J}/2026/11/2026-11-13T11-00-00Z-main.org"),
+        "* main\n",
+    );
+    commit(root, "main");
+    git(root, &["merge", "-q", "--no-edit", "side"]);
+
+    let source = read(root);
+    // The side branch's commit is not walked; the merge brings its entry
+    // and its index edit, after the first parent's own.
+    assert_eq!(
+        shape(&source),
+        [
+            format!("entry {J}/2026/11/2026-11-13T09-00-00Z-base.org"),
+            "WorkspaceIndex .ah/workspace-index.md".to_string(),
+            format!("entry {J}/2026/11/2026-11-13T11-00-00Z-main.org"),
+            "WorkspaceIndex .ah/workspace-index.md".to_string(),
+            format!("entry {J}/2026/11/2026-11-13T10-00-00Z-side.org"),
+            "WorkspaceIndex .ah/workspace-index.md".to_string(),
+        ],
+    );
+    let JournalItem::Delta(merge) = source.journal.last().unwrap() else {
+        panic!("not a delta");
+    };
+    assert_eq!(
+        merge.after.as_deref(),
+        Some("ONE\ntwo\nthree\nfour\nfive\nSIX\n"),
+        "the merged index"
+    );
+    assert!(
+        merge.diff.contains("-six") && merge.diff.contains("+SIX") && !merge.diff.contains("+ONE"),
+        "{}",
+        merge.diff
+    );
+}
+
+#[test]
+fn the_hosts_diff_settings_do_not_reach_the_seed() {
+    let read_with = |settings: &[(&str, &str)]| {
+        let dir = repo();
+        let root = dir.path();
+        for (key, value) in settings {
+            git(root, &["config", key, value]);
+        }
+        write(root, "AGENTS.md", "rules\n");
+        commit(root, "base");
+        write(root, "AGENTS.md", "rules v2\n");
+        commit(root, "rules v2");
+        write(root, "AGENTS.md", "rules v3\n");
+        write(root, ".ah/manager/new.md", "a new guide\n");
+        let source = read(root);
+        (
+            build_seed(&source, JournalWindow::default()).text,
+            render_uncommitted(&source),
+        )
+    };
+    let plain = read_with(&[]);
+    let configured = read_with(&[
+        ("diff.noprefix", "true"),
+        ("diff.mnemonicPrefix", "true"),
+        ("color.ui", "always"),
+        ("diff.context", "0"),
+        ("diff.external", "false"),
+    ]);
+    assert_eq!(plain, configured);
+    assert!(plain.1.contains("+++ b/AGENTS.md"), "{}", plain.1);
+}
+
+#[test]
+fn configured_paths_are_literal() {
+    let dir = repo();
+    let root = dir.path();
+    write(root, "g[u]ide.md", "bracketed\n");
+    write(root, "guide.md", "plain\n");
+    commit(root, "base");
+    let config = ManagerContextConfig {
+        manager_behavior_paths: vec!["g[u]ide.md".into()],
+        ..ManagerContextConfig::default()
+    };
+    let source = read_seed_source(root, &config, "role".into()).unwrap();
+    assert_eq!(shape(&source), ["Behavior g[u]ide.md"]);
+    let JournalItem::Delta(delta) = &source.journal[0] else {
+        panic!("not a delta");
+    };
+    assert!(!delta.diff.contains("plain"), "{}", delta.diff);
+}
+
+#[test]
+fn nothing_under_the_journal_directory_is_a_behavior_file() {
+    let dir = repo();
+    let root = dir.path();
+    write(root, ".ah/notes.md", "a guide\n");
+    write(root, &format!("{J}/standing-state.org"), "* state\n");
+    write(
+        root,
+        &format!("{J}/2026/11/2026-11-13T10-00-00Z-a.org"),
+        "* a\n",
+    );
+    commit(root, "base");
+    write(root, &format!("{J}/standing-state.org"), "* state v2\n");
+    let config = ManagerContextConfig {
+        manager_behavior_paths: vec![".ah".into()],
+        ..ManagerContextConfig::default()
+    };
+    let source = read_seed_source(root, &config, "role".into()).unwrap();
+    assert_eq!(
+        shape(&source),
+        [
+            format!("entry {J}/2026/11/2026-11-13T10-00-00Z-a.org"),
+            "Behavior .ah/notes.md".to_string(),
+        ]
+    );
+    assert!(source.uncommitted.is_empty(), "{:?}", source.uncommitted);
+}
+
+#[test]
+fn a_new_file_staged_then_deleted_is_not_uncommitted_work() {
+    let dir = repo();
+    let root = dir.path();
+    write(root, "AGENTS.md", "rules\n");
+    commit(root, "base");
+    write(root, ".ah/manager/gone.md", "briefly\n");
+    git(root, &["add", ".ah/manager/gone.md"]);
+    std::fs::remove_file(root.join(".ah/manager/gone.md")).unwrap();
+    assert!(read(root).uncommitted.is_empty());
 }

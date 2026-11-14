@@ -87,10 +87,15 @@ pub struct SeedSource {
     pub base_index: Option<String>,
     /// The Behavior Files before the journal's first item.
     pub base_behavior: Vec<SeedFile>,
-    /// The whole journal, in seed order: entries in the order they were
-    /// added to the workspace root repository's history, then uncommitted
-    /// ones by file name, with the deltas where they were made.
+    /// The whole committed journal, in seed order: entries in the order
+    /// they were added to the workspace root repository's history, with the
+    /// deltas where they were made.
     pub journal: Vec<JournalItem>,
+    /// The working tree's uncommitted work: new entries by file name, then
+    /// each edited index or Behavior File as one diff against the last
+    /// commit. Not append-only, so it is not part of the seed; the caller
+    /// puts [`render_uncommitted`] after it (part 7).
+    pub uncommitted: Vec<JournalItem>,
 }
 
 /// The rolling restart's two settings, in estimated tokens
@@ -163,11 +168,18 @@ pub fn estimate_tokens(text: &str) -> usize {
     text.len().div_ceil(4)
 }
 
-/// The estimated size of `item` as the seed renders it.
-fn item_tokens(item: &JournalItem) -> usize {
+/// The size of `item` as the seed renders it, in bytes. The window is
+/// measured over the journal part's rendered items as a whole, so their
+/// bytes are added up before the estimate rounds.
+fn item_bytes(item: &JournalItem) -> usize {
     let mut rendered = String::new();
     render_item(&mut rendered, item);
-    estimate_tokens(&rendered)
+    rendered.len()
+}
+
+/// [`estimate_tokens`] of a byte count.
+fn bytes_to_tokens(bytes: usize) -> usize {
+    bytes.div_ceil(4)
 }
 
 /// Replays `journal` item by item and returns where its journal part stands.
@@ -188,7 +200,7 @@ fn item_tokens(item: &JournalItem) -> usize {
 /// the entries after it, and those are all still there, so the scan for the
 /// new baseline stops at the previous one.
 pub fn plan_journal(journal: &[JournalItem], window: JournalWindow) -> JournalPlan {
-    let sizes: Vec<usize> = journal.iter().map(item_tokens).collect();
+    let sizes: Vec<usize> = journal.iter().map(item_bytes).collect();
     let first_entry = journal
         .iter()
         .position(|item| matches!(item, JournalItem::Entry(_)))
@@ -201,7 +213,7 @@ pub fn plan_journal(journal: &[JournalItem], window: JournalWindow) -> JournalPl
     let mut held = 0;
     for (index, size) in sizes.iter().enumerate().skip(first_entry) {
         held += size;
-        if held <= window.window_tokens {
+        if bytes_to_tokens(held) <= window.window_tokens {
             continue;
         }
         let previous_baseline = plan.baseline;
@@ -214,7 +226,7 @@ pub fn plan_journal(journal: &[JournalItem], window: JournalWindow) -> JournalPl
             if !matches!(item, JournalItem::Entry(_)) {
                 continue;
             }
-            if held + sizes[kept] > window.retain_tokens {
+            if bytes_to_tokens(held + sizes[kept]) > window.retain_tokens {
                 break;
             }
             held += sizes[kept];
@@ -259,6 +271,21 @@ pub fn render_seed(source: &SeedSource, plan: &JournalPlan) -> String {
         render_item(&mut seed, item);
     }
     seed
+}
+
+/// The working tree's uncommitted work as the event part renders it, after
+/// the seed (part 7); empty when there is none. Rendered like journal items,
+/// under its own heading so the session can tell it from the seed.
+pub fn render_uncommitted(source: &SeedSource) -> String {
+    let mut out = String::new();
+    if source.uncommitted.is_empty() {
+        return out;
+    }
+    out.push_str("# Uncommitted Manager context\n\n");
+    for item in &source.uncommitted {
+        render_item(&mut out, item);
+    }
+    out
 }
 
 /// The Workspace Index and the Behavior Files, in seed order, with every

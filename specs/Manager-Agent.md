@@ -685,11 +685,11 @@ they define the prefix each must produce.
 4. The Workspace Index.
 5. The journal, from the baseline (§ Zero-Compaction Rolling Session Restart) on,
    one entry after another in the order the entries were added to the workspace
-   root repository's history, then entries not yet committed, by file name. That
-   order is append-only on a direct-push `latest` branch and the same on every host
-   that shares it, where file-name order would put an entry pulled late from
-   another workspace in the middle. Each entry is copied verbatim with its path as
-   its heading.
+   root repository's history. That order is append-only on a direct-push `latest`
+   branch and the same on every host that shares it, where file-name order would
+   put an entry pulled late from another workspace in the middle. Each entry is
+   copied verbatim with its path as its heading. Only committed work is in the
+   seed; the working tree's is in part 7.
 6. Edits to the Workspace Index or a Behavior File made since the baseline,
    appended to the journal part as unified diff hunks in the order they were made
    (`[WORKSPACE-INDEX-DELTA]`, `[MANAGER-BEHAVIOR-DELTA]`), rather than rewriting
@@ -698,22 +698,33 @@ they define the prefix each must produce.
    there is an entry no journal part's cache depends on them, and folding them puts
    the files in parts 3 and 4 rather than as creation diffs in part 6.
 7. What changes on every spawn, after the seed and outside the shared prefix:
-   `standing-state.org`, which is rewritten in place, and the event's own prompt
+   `standing-state.org`, which is rewritten in place; the Manager context's
+   uncommitted work, its new entries by file name and then each edited index or
+   Behavior File as one diff against the last commit; and the event's own prompt
    (the evaluation prompt, the operator's message, the wake or the distillation
-   step).
+   step). Uncommitted work is not append-only: a diff against the last commit
+   changes in place when the file is edited again, and a commit of some of it
+   reorders the rest. Once committed, it reaches the seed as part 5 and 6
+   items.
 
 ☐ Proposed, for the operator: **how the journal is read** (implemented in
 `crates/ah-manager-agent/src/seed_source.rs`; the seed itself in `seed.rs`). The
-commits that touch the Manager context are walked oldest first
-(`git rev-list --reverse --topo-order`, the same on every host sharing the
-history). Each yields the entries it added, by path, then its edit to the Workspace
-Index, then its edits to the Behavior Files in part 3's order. Uncommitted work
-follows: new entries by file name, then the working tree's edits to the index and
-the Behavior Files. An entry is copied as the commit that added it holds it, so an
-edit the append-only rule forbids cannot rewrite a cached prefix. An entry is a file
-at `<manager-journal-dir>/<YYYY>/<MM>/*.org`; `standing-state.org` is not one. The
-Manager context is what git sees: tracked files and the uncommitted work
-`git status` lists, ignored files excepted.
+history of `HEAD` is walked along its first parents, oldest first, and each
+commit that changes the Manager context against its first parent yields the
+entries it added, by path, then its edit to the Workspace Index, then its edits to
+the Behavior Files in part 3's order. A merge is one change, its first parent's
+tree to its own, so an index edited on both sides reaches the seed as the merged
+file, and an entry merged in lands at the merge. That order is the same on every
+host sharing the history; a host that rewrites its own commits (a rebase onto
+newly pulled ones) changes its seed from the first rewritten commit on, a cache
+reset that moves no baseline. An entry is copied as the commit that added it holds
+it, as a blob without filters, so an edit the append-only rule forbids cannot
+rewrite a cached prefix. Diffs are git's plumbing diffs, which no diff setting of
+the host changes. An entry is a file at `<manager-journal-dir>/<YYYY>/<MM>/*.org`;
+`standing-state.org` is not one, and no file under `<manager-journal-dir>` is a
+Behavior File, even when a `manager-behavior-paths` entry covers it. The configured
+paths are literal, not patterns. Uncommitted work (part 7) is what `git status`
+lists, ignored files excepted.
 
 **Append-only.** An entry, once written, is never edited: a correction is a new
 entry that names the one it corrects. ☐ Proposed: `ah lint` refuses an edit to a
@@ -772,8 +783,9 @@ prefix; at a restart the next spawn pays one uncached read of the new seed.
 
 1. **The trigger.** A spawn whose seed's journal part (parts 5 and 6 of [The seed](#the-seed-fixed-order-append-only))
    would exceed `manager-journal-window-tokens` (default `40000`) restarts. Tokens are
-   estimated as the part's bytes divided by four, so every host computes the same
-   point. A change to parts 1 or 2 (an agent or Agent Harbor upgrade) breaks the
+   estimated as the bytes of the part's rendered items divided by four, rounded up,
+   so every host computes the same point; the retain budget is estimated the same
+   way. A change to parts 1 or 2 (an agent or Agent Harbor upgrade) breaks the
    prefix too, a cache reset that moves no baseline: the next spawn pays one
    uncached read of the same seed, and the restart point stays where the journal
    puts it.
