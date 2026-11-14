@@ -251,10 +251,11 @@ pub struct VerifiedStreamWatchContract {
 /// tier, each with the versions it was verified against.
 ///
 /// Claude Code's `Monitor` is the only surveyed facility whose output reaches
-/// the model line by line as it arrives. It is gated server-side
-/// (`tengu_amber_sentinel`), so a verified version does not guarantee the tool
-/// is offered: the proxy synthesizes the call only when the request offers it —
-/// declared in `tools` (with a schema the contract fills, also when marked
+/// the model line by line as it arrives. Through 2.1.309 it is gated
+/// server-side (`tengu_amber_sentinel`); from 2.1.310 it is enabled wherever a
+/// shell is available. Either way a verified version does not guarantee the
+/// tool is offered: the proxy synthesizes the call only when the request
+/// offers it — declared in `tools` (with a schema the contract fills, also when marked
 /// `defer_loading` after the model loaded it), or announced in the deferred-tool
 /// list when tool search defers it ([`DeferredToolRecord`]).
 pub const VERIFIED_STREAM_WATCH_TOOLS: &[VerifiedStreamWatchContract] =
@@ -270,7 +271,7 @@ pub const VERIFIED_STREAM_WATCH_TOOLS: &[VerifiedStreamWatchContract] =
         },
         user_agent_product: "claude-cli",
         first: "2.1.140",
-        last: "2.1.300",
+        last: "2.1.312",
         acts_during_foreground_command: false,
         deferral: Some(DeferredToolRecord {
             search_tool: "ToolSearch",
@@ -323,7 +324,25 @@ pub const VERIFIED_STREAM_WATCH_TOOLS: &[VerifiedStreamWatchContract] =
                    pins) and the same id in metadata.user_id; an Agent/Task sub-agent's \
                    request adds x-claude-code-agent-id; a nested claude process mints its \
                    own session id — observed with the real 2.1.272 binary; both header \
-                   names and --session-id are in all 115 builds",
+                   names and --session-id are in all 115 builds. Extended to 2.1.312 (the \
+                   pin since 2d43bf72): read from the 2.1.312 bundle, the Monitor module \
+                   keeps the same input fields, defaults and two schema variants (strict \
+                   session-length with `persistent`, plain bounded one that strips it; \
+                   `command` optional beside the `ws` source, exactly one of them \
+                   required, as in 2.1.300), the deferred-tool heading, \
+                   X-Claude-Code-Session-Id, x-claude-code-agent-id (2.1.312 adds \
+                   x-claude-code-parent-agent-id beside it) and --session-id; the \
+                   tengu_amber_sentinel gate is gone from 2.1.310 on (isEnabled checks \
+                   only that a shell is available); the contract strings are in every \
+                   build 2.1.300..=2.1.312 in the Nix store (2.1.313 not installed). \
+                   Observed with the real 2.1.312 binary offline against a fake provider \
+                   (ah-cli monitor_bootstrap_harness \
+                   test_real_claude_code_runs_the_bootstrapped_monitor): tool search on \
+                   and off, the exact Bash allow rule admits the call in the default \
+                   mode, the queued event reaches the model as a <task-notification>, \
+                   every request carries the pinned session id; likewise with only \
+                   tengu_breezy_crescent=false cached (session-length variant, \
+                   tengu_amber_sentinel unset)",
     }];
 
 /// Surveyed background facilities that do **not** qualify for the
@@ -1187,7 +1206,7 @@ mod tests {
 
         for reported in [
             Some("2.1.139"),
-            Some("2.1.301"),
+            Some("2.1.313"),
             Some("not a version"),
             None,
         ] {
