@@ -462,9 +462,9 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
   (same file): a handoff that expires and one the person declines reject
   with =HANDOFF_TIMEOUT= / =HANDOFF_DECLINED= and are recorded as not
   completed.
-- Not done: reaching the view from another machine (the daemon's proxy), and
-  showing the measurements in the WebUI inbox card (they are in the
-  notification's extras the inbox reads).
+- Not done: showing the measurements in the WebUI inbox card (they are in
+  the notification's extras the inbox reads). Reaching the view from
+  another machine is done (follow-up 3).
 - Follow-up (2026-11-14): the run-script script runs in a sandboxed renderer
   process (no Node.js, no network) instead of =node:vm=; a handoff is
   person-answered (only the view's token-gated Done/Decline or =/respond=
@@ -494,6 +494,45 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
   the daemon checks only the shape of a session's view URL, so a session can
   name a loopback page of its own,
   issues/2026-11-14-a-session-can-raise-a-handoff-whose-view-is-its-own-loopback-server.org.
+- Follow-up 3 (2026-11-14): inside an agent session the daemon runs the
+  browser. The session's =ah browser= starts no Electron and opens no
+  store; it sends its script to =/api/v1/browser-runs= on the session
+  listener, and the daemon runs it in an =ah browser internal-run= helper
+  outside every sandbox (site modes, the script sandbox with Chromium's
+  sandbox on, the durable instance, the remote view and the handoff broker
+  as for a person at the terminal). A session drives a profile only when
+  the configuration offers =browser-profile:<name>= to agents and its
+  launch grants it (the Sensitive-Data-Sources grant model; a new source
+  kind). A session cannot raise a handoff (the raise route and its
+  broker-key protocol are gone); the helper raises it with its own view
+  and names the session. The person opens the view through the daemon,
+  =/api/v1/notifications/{id}/remote-view= and =/ws=, behind the UI
+  credential with Host, Origin and CSP checks; the WebUI dashboard lists
+  open handoffs (=?recipient_role=operator=) and links them there.
+  =browser.setInputFiles= is refused in a daemon-hosted run. Closes
+  issues/2026-11-14-ah-browser-cannot-run-inside-the-macos-agent-sandbox.org
+  (the process-info hardening no longer matters: nothing in the sandbox
+  spawns or inspects a host) and
+  issues/2026-11-14-a-session-can-raise-a-handoff-whose-view-is-its-own-loopback-server.org;
+  opens issues/2026-11-14-a-sessions-daemon-hosted-browser-instances-outlive-the-session.org.
+  Tests: =browser_handoff_inside_the_real_macos_agent_sandbox= (a default
+  sandboxed =ah claude=, replacing the hidden-state Seatbelt cell),
+  =browser_handoff_inside_a_session_goes_through_the_daemon= (ah-cli);
+  =notification_session_handoff= (no raise, profile grants, cancellation,
+  the authenticated proxy; ah-rest-server); the =browser-profile= case of
+  ah-config-types; the =fileInputs= case of =automation-rpc.test.ts=; the
+  WebUI handoff card's view-model and hook tests.
+  Review: the helper's browser could load the daemon's own REST port
+  (unauthenticated on loopback) and read or drive the daemon; it now
+  refuses the daemon's ports on every local address
+  (=a_session_browser_never_reaches_the_daemons_own_ports=,
+  =daemon-ports.test.ts=). A session runs at most four helpers at once and
+  the daemon reads at most 64 MiB of a helper's output. Added
+  =a_session_run_whose_session_goes_away_is_stopped= and
+  =a_sessions_instances_are_its_own=. Opens
+  issues/2026-11-14-a-sessions-daemon-hosted-browser-reaches-the-hosts-loopback-and-local-network.org
+  and
+  issues/2026-11-14-a-directly-launched-sandboxed-agent-gets-no-session-token-so-ah-browser-still-fails-in-its-sandbox.org.
 
 ** AQ7: macOS desktop control from tmux (DMI-AREQ1)
 :PROPERTIES:

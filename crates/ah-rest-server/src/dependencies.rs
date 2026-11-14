@@ -5336,6 +5336,7 @@ impl DefaultServerDependencies {
             servers_catalog_observer: None,
             task_context_files: Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
+            browser_hosts: None,
             onboarding: None,
             daemon_channels: Default::default(),
             session_presence: Default::default(),
