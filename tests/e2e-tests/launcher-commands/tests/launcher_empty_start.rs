@@ -860,6 +860,15 @@ fn test_the_documented_empty_start_loop_delivers_a_prompt_to_the_printed_id() {
 /// recorded exited non-zero. The first failure recorded wins, so the report
 /// carries the inner cause.
 ///
+/// The verdict is `interrupted`, not `failed`: the ACP bridge started and then
+/// exited non-zero, which the operator decisions of 2026-11-12 read as a crash
+/// (`specs/Session-Activity-States.md` § "How an execution ends (operator
+/// decisions, 2026-11-12)", decision 2). An `interrupted` session keeps its
+/// failure reason, so the report and `ah session show` still carry it; the
+/// concise report's next line says "it failed" only of a `failed` outcome
+/// (`SessionReport::next_action`), so here it names the log instead of an
+/// empty `--detail`.
+///
 /// @tag ah-cli
 /// @tag cli
 /// @tag e2e
@@ -911,10 +920,15 @@ fn test_a_failed_detached_launch_reports_its_own_failure_reason() {
     fixture.stop_daemon();
 
     assert_eq!(report["state"], "finished", "the run finished: {report}");
-    assert_eq!(report["outcome"], "failed", "…and failed: {report}");
+    // Decision 2 of 2026-11-12 (see the doc comment): a non-zero exit with no
+    // signal and no stop is `interrupted`.
+    assert_eq!(
+        report["outcome"], "interrupted",
+        "…and was interrupted by its agent's non-zero exit: {report}"
+    );
     let failure = report["failure"]
         .as_str()
-        .unwrap_or_else(|| panic!("the report records why the run failed: {report}"));
+        .unwrap_or_else(|| panic!("the report records why the run ended: {report}"));
     assert!(
         !failure.trim().is_empty() && !failure.starts_with("Process exited with non-zero status"),
         "the reason is the launch's own error, not its recorder's \"the process exited\": \
@@ -922,9 +936,11 @@ fn test_a_failed_detached_launch_reports_its_own_failure_reason() {
     );
     let text = combined(&text);
     assert!(
-        text.contains(&format!("next: it failed: {failure}")),
-        "the concise report states the reason instead of sending the reader to a --detail \
-         with nothing in it:\n{}",
+        text.contains(&format!("claude {session_id} interrupted"))
+            && text.contains("--artifacts has the run's log")
+            && !text.contains("--detail"),
+        "the concise report leads with the verdict and sends the reader to the run's log \
+         instead of a --detail with nothing in it:\n{}",
         indent(&text)
     );
     let artifacts = report["artifacts"].as_array().cloned().unwrap_or_default();
