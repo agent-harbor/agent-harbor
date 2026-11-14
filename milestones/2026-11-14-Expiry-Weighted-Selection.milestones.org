@@ -421,7 +421,7 @@
 
 ** EWS6: Backtest and simulation against the MAS-AREQ7 measures
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: EWS2 EWS4
    :complexity: large
    :requires: os.linux
