@@ -72,5 +72,5 @@
 * Cross-references
   - =crates/agentharborfs-proto/src/dot_entries.rs= (the policy; =lists_dot_entries=, =DotDotRecord=, =pattern_lists_dot_entries=).
   - =specs/Sandboxing/Local-Sandboxing-on-Windows.md= § 1.2 (listing reads as the host's).
-  - =issues/2026-11-12-agentharborfs-overlay-orphans-an-undeletable-dirent-after-sed-i-rename-readdir-and-unlink-disagree.org= (another readdir-vs-reality mismatch, now fixed).
+  - =bbc5d280c4a= (another readdir-vs-reality mismatch: an undeletable dirent after =sed -i=, fixed).
   - Surfaced while dogfooding the readlink/listxattr fixes (=44a620a8b29=).

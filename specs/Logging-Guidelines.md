@@ -338,7 +338,7 @@ A daemon isolated by `AH_HOME` thus never writes the user's own `daemon.log`.
 Before 2026-11-14 it wrote that file whatever its `AH_HOME`, and under the
 test harness it was refused for it
 ([Auto-Daemonization.md § Test-run binding](Auto-Daemonization.md#test-run-binding);
-`issues/2026-10-25-the-daemon-log-ignores-the-daemons-isolated-state.org`).
+fixed in 0a7f8433136).
 Only the daemon's log follows `AH_HOME`; the logs of `ah` itself and of its
 other components stay in the standard directory. That includes a daemon
 started directly (`ah server start` with no `--log-file`),
