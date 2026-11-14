@@ -62,7 +62,7 @@
 
 ** EWS2: Export the recorded weekly series and the backtest baseline (X14 input)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: EWS1
    :complexity: medium
    :requires: os.linux
@@ -89,6 +89,18 @@
       status: pending
       allowed_mocks: none (a recorded fixture, no live Prometheus)
       falsifying_mutation: the reader drops the =window= label and merges the 5-hour and weekly series: the completed-window count is wrong.
+
+*** Notes
+    - 2026-11-14 (ews-b, nixos-ci-bare-002): question for the manager. The first deliverable
+      stores the recorded series as a committed fixture, but the test strategy's replay layer
+      (Account-Selection-Test-Strategy.md#sel-replay) says recorded traces are sanitized (ids
+      replaced, units scaled by a secret factor) and "kept in a private location, never
+      committed". The series hold no units (shares, timestamps, session counts), and the account
+      names are replaced. Until the manager decides, the raw export and the sanitized fixture are
+      kept outside the repository (=~/.local/state/ews-b/=), the reader, the baseline script and
+      the test are written against them, and nothing recorded is committed. Decision needed:
+      commit the sanitized fixture under =crates/ah-credentials/tests/=, or keep it private and
+      say how the test finds it (and whether it may run only where the fixture exists).
 
 ** EWS3: The exponential overdue boost in the scored selection
    :PROPERTIES:
