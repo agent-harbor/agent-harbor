@@ -1,7 +1,7 @@
 ---
 title: Agentic Issue Tracking
 status: Draft, Needs-Implementation
-last_updated: 2026-10-07
+last_updated: 2026-11-14
 ---
 
 <!-- cspell:words beads RunQuota unfiled Vivafolio -->
@@ -519,7 +519,7 @@ work it was actually doing.
 
 ```text
 ah agent issue new --title <TITLE> --area <PATH>... [--tracker <NAME>]
-                   [--fix-now | --no-fix-now] [--status filed|open]
+                   [--fix-now | --no-fix-now] [--status filed|provisional|open]
                    NOT IMPLEMENTED
 ```
 
@@ -528,6 +528,16 @@ It writes the artifact in the `filed` state by default
 vocabulary"), prints the path, and exits. It does **not** investigate, and it
 does **not** publish an `issue.confirmed`: a `filed` record is not confirmable,
 and completing the investigation is what makes it so.
+
+`--status provisional` files a finding that was investigated by reading and
+that nobody has watched fail, which is what a review or an
+[issue-hunting campaign](Fleet-Balance/Issue-Hunting-Campaigns.md#filing-and-confirmation)
+produces. The record carries what would demonstrate it, and it is not
+confirmable either: an adversarial test that fails for the stated reason is
+what moves it to `open`
+([`ah-lib/guides/Provisional-Issues.md`](../ah-lib/guides/Provisional-Issues.md)).
+Fix-now does not apply to a `provisional` record, because there is nothing
+demonstrated to fix yet.
 
 ### The four states
 
@@ -646,13 +656,16 @@ Once a tracker resolves:
    end**. The fork is the investigation: searching for an existing record,
    grounding the expectation, deciding whether this is a defect at all, and
    either promoting the record to `open` or deleting it and discharging the
-   closure obligation.
+   closure obligation. When the observation was read rather than measured, the
+   fork promotes the record to `provisional` instead, and writes what would
+   demonstrate it.
 3. **The fork's end-of-run notification** is the ordinary channel mechanism. A
    fork that promoted the record to `open` runs
    `ah agent issue confirmed --issue <FILE>`, which is admitted against the
-   artifact. A fork that concluded the finding was not a defect reports through
-   its final report, because there is no artifact to confirm and
-   `ah agent issue withdrawn` retracts a confirmation that was never published.
+   artifact. A fork that left the record `provisional`, or concluded the finding
+   was not a defect, reports through its final report, because there is no
+   confirmable artifact and `ah agent issue withdrawn` retracts a confirmation
+   that was never published.
 4. **Optionally attempt a fix** (§ "Fix-now").
 
 The fork is where the work goes rather than the calling session because the

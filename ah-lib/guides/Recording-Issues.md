@@ -122,13 +122,22 @@ goes **after** them; the drawer is deliberately extensible.
 
 ### The `:status:` vocabulary
 
-Three values, and the vocabulary is **closed**:
+Four values, and the vocabulary is **closed**:
 
-| Value         | Meaning                                                                                            |
-| ------------- | -------------------------------------------------------------------------------------------------- |
-| `filed`       | Filed on discovery, **not yet investigated**. `* Expected` may read `Not yet investigated.`        |
-| `open`        | Investigated. The expectation is grounded in a cited document, or explicitly declared unspecified. |
-| `in_progress` | Someone is working on it. The qualifier **must** point at the branch, plan, or milestone.          |
+| Value         | Meaning                                                                                                                                                             |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `filed`       | Filed on discovery, **not yet investigated**. `* Expected` may read `Not yet investigated.`                                                                         |
+| `provisional` | Investigated **by reading**, and not demonstrated: nobody has watched it fail. `* Confirmation` says what would demonstrate it.                                     |
+| `open`        | Investigated and **demonstrated**. The expectation is grounded in a cited document, or explicitly declared unspecified, and the observation was measured or tested. |
+| `in_progress` | Someone is working on the fix. The qualifier **must** point at the branch, plan, or milestone.                                                                      |
+
+An issue is `open` when someone watched the defect happen: `* Observed` quotes a
+run's output, or an adversarial test fails for the stated reason. A finding
+recorded from reading specifications or code, with nothing run, is
+`provisional` until such a test exists.
+[Provisional-Issues.md](Provisional-Issues.md) is the guide for those: how to
+write one, how a test confirms it, and how that test becomes the regression test
+when the issue is fixed.
 
 There is **no terminal value** — no `fixed`, no `closed`, no `wont_fix` — because
 closing an issue is deleting its file (§Rules). A record in any of those
@@ -140,6 +149,13 @@ one is a body section wearing a property.
 
 - **Measured, not remembered.** Quote the output. An issue that says "seems to"
   has recorded a feeling.
+- **Read, not measured, is provisional.** A finding that rests on quotes and
+  reasoning is filed `provisional`, not `open`, and is confirmed by an
+  adversarial test before anyone fixes it
+  ([Provisional-Issues.md](Provisional-Issues.md)).
+- **A fix ships with the test that demonstrated the defect.** The reproduction
+  becomes an automated test that fails without the fix and passes with it, and
+  it stays in the suite as the regression test.
 - **Cite symbols, not line numbers.** Name the function, the heading, the
   specification section. A line number is stale after the next unrelated edit; a
   symbol survives until the thing it names is gone, which is exactly when the
