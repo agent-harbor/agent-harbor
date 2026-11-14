@@ -498,6 +498,28 @@ artifacts come back as bytes, and the session's `ah browser` writes them
 where it may write, inside its sandbox. A token without a listener fails
 the command rather than run anything locally.
 
+**Which launches get a session.** A session the daemon's executor launches
+gets its token from the executor. A sandboxed agent launched directly (`ah
+claude`, `ah codex`, … and `ah agent start` with the local sandbox) that is
+granted a browser profile (`--data-source browser-profile:<name>`, on every
+direct launcher) gets one from the daemon too: before the agent starts, the
+launcher, still outside the sandbox, asks the local daemon over its control
+socket (`MintBrowserSession`; the daemon is started as for a recorder, and
+answers only a peer it attests as unsandboxed) to start the launch's browser
+session. The daemon records it in memory (`crates/ah-rest-server/src/direct_sessions.rs`),
+never as a stored session (nothing launches, resumes or lists it), and
+answers the agent's environment: `AH_SESSION_TOKEN` (listing only the
+granted `browser-profile:` sources the configuration offers to agents),
+`AH_DAEMON_SESSION_URL`, `AH_DATA_SOURCE_GRANT` and `AH_SESSION_ID` (the
+launch's own id, or one the daemon chose). Both sandbox arms pass them to
+the agent as they pass an executor's. The session lives exactly as long as
+the launcher's control connection, which the launcher holds until its agent
+exits; a launcher that dies, or a daemon that restarts, ends it. An id the
+daemon already holds is refused, so a launch never takes over another
+session. A launch that already has a token (the executor's), or is granted
+no browser profile, asks for nothing; a daemon that cannot be reached or
+refuses leaves the agent without a session, and the launcher prints why.
+
 | Route (session listener, session token)      | What it does                                                                                     |
 | -------------------------------------------- | ------------------------------------------------------------------------------------------------ |
 | `POST /api/v1/browser-runs`                  | Run a script on the session's instance of a profile (created for the run, or `--new` to keep it) |
@@ -532,28 +554,77 @@ browser-profile:<name>`), which puts it in the session's capability token.
   does not apply inside a session (an instance is named by its profile), nor
   do `instance info|attach|shell`. A run that creates the instance and is
   not `--new` removes it afterwards, so the profile is free again.
+- **The session's end.** The instances a session keeps (`instance new`, a
+  `--new` run) are stopped when the session ends, and the handoffs they left
+  open withdrawn: the daemon remembers which sessions keep instances (also
+  across its own restart, in `browser-session-instances.json` beside its
+  database) and checks them every two seconds
+  (`ah_rest_server::browser_hosts::spawn_session_reaper`). A session ends when
+  its stored status is terminal, or, for a direct launch, when its launcher's
+  connection closes. A run is stopped as soon as its session ends, whether
+  or not its `ah browser` keeps the connection open: the route watches the
+  session every half second for the run's whole length, not only when the
+  call starts.
 - **The handoff.** The helper's broker raises the request into the store
   itself, with the remote view its own Electron host started, and names the
   session in the insert that creates it (`payload.extras.raised_by_session`,
   from the session id the daemon gave the helper, never from the session).
   A session cannot raise a handoff: there is no such route, so no session
   can name a view, its own page or any other. A run whose session goes away
-  (killed, or the connection closed) is stopped, and the open request is
-  withdrawn.
+  (ended, killed, or the connection closed) is stopped, and the open request
+  is withdrawn. The daemon registers each helper it starts
+  (`crates/ah-rest-server/src/handoff_hosts.rs`) with a random id and a
+  256-bit key given to that helper alone (`AH_BROWSER_HANDOFF_HOST_ID`,
+  `AH_BROWSER_HANDOFF_HOST_KEY`, taken out of the helper's environment
+  before it starts anything); the broker writes
+  `payload.extras.raised_by_host = { id, mac }`, the HMAC-SHA256 of the key
+  over the organization, the session and the view URL, in the insert. The
+  daemon's proxy of the view forwards only for a request whose attestation
+  verifies against a helper it is running now.
 - **What a daemon-hosted run cannot do.** `browser.setInputFiles` is refused
   (`FILE_INPUT_REFUSED`): the helper reads with the daemon's rights, outside
   the session's sandbox, so a path the script named would be a way out of
   it. A profile the daemon's host does not have is never created. `--service`
   without `--profile` is refused inside a session (discovery reads the
-  daemon's profiles directory). The helper's browser refuses every request
-  to the daemon's own ports (its REST port and its session listener) on a
-  local address: a loopback, unspecified, private or link-local IP literal,
-  `localhost` and its subdomains, or a name that resolves to such an address
-  or does not resolve (`AH_BROWSER_DAEMON_PORTS`,
-  `electron-app/src/main/browser-automation/daemon-ports.ts`). The REST port
-  takes the unauthenticated single-user path on loopback, so a page there
-  would drive the whole daemon; the session's sandbox never lets the agent
-  reach it, and the browser the daemon runs for it does not either.
+  daemon's profiles directory).
+- **The session's network, no wider than its sandbox's.** A session whose
+  sandbox has no network (`--allow-network false`, the default) drives no
+  browser: `POST /api/v1/browser-runs` and `POST /api/v1/browser-instances`
+  are `403` (audited as `browser_network_refused`) and no helper starts, so
+  a session without the network never gains the web through the daemon. The
+  sandbox's no-network allowance (its model endpoints, [Local-Sandboxing-on-macOS](../Sandboxing/Local-Sandboxing-on-macOS.md) § 7.1)
+  is the agent's own model traffic, not a browsing allowlist, so the browser
+  gets none of it. A session with the network, or without a sandbox, gets
+  the public network only (the daemon reads the session's network from its
+  record at each call and gives the helper `AH_BROWSER_SESSION_NETWORK` =
+  `public` or `none`; absent or malformed in a daemon-hosted run, the host
+  allows none). The helper's Electron host routes every request of the
+  profile (HTTP, HTTPS, WebSockets, `browser.fetch`, page script, service
+  workers) through a filtering proxy of its own on loopback
+  (`session.setProxy` with `<-loopback>`, so loopback is not bypassed;
+  `electron-app/src/main/browser-automation/egress-proxy.ts`). The proxy
+  resolves each name once, checks every address, and connects only to an
+  address it checked, so a name that answers the check with a public address
+  and the connection with a local one (DNS rebinding) is refused. It refuses
+  loopback, unspecified, private (RFC 1918, RFC 6598, `fc00::/7`),
+  link-local, multicast, broadcast and reserved addresses, their
+  IPv4-mapped, compatible and NAT64 forms, and every address of this host's
+  own interfaces, unless the profile's own site modes name the site (an
+  explicit `siteModes.sites` entry of mode `agent` or `read-only` covering
+  the host; `default` does not count): an operator who means a profile for
+  an intranet or fixture site names it there, in the profile's
+  `metadata.json`, which no session can write. An entry names a whole
+  site: the site may be reached on any of its ports but the refused ones
+  below. Whatever the site modes say,
+  the daemon's own ports (its REST port, which takes the unauthenticated
+  single-user path on loopback, and its session listener;
+  `AH_BROWSER_DAEMON_PORTS`), the host's DevTools port, the proxy's own port
+  and every remote view's port are refused on a local address. A refused
+  request is a `network_refused` event; `browser.goto` and `browser.fetch`
+  reject with `NETWORK_REFUSED`. A navigation to any scheme but `http(s)`,
+  `ws(s)`, `data:`, `blob:` and `about:blank` (or a frame's inline document)
+  (`chrome-extension:`, `devtools:`, `file:`, …) is refused, and WebRTC
+  sends no UDP outside the proxy (`disable_non_proxied_udp`).
 - **Bounds.** A session has at most four browser calls running at once
   (`429`, `TOO_MANY_RUNS`, beyond), and the daemon reads at most 64 MiB of a
   helper's output.
@@ -601,12 +672,22 @@ it is answered in exactly two ways:
   `Host` it answers to (an IP literal, `localhost`, the host of its
   configured public base URL or canonical origin, or one listed in
   `AH_DAEMON_ALLOWED_HOSTS`; another is `421`, the DNS-rebinding defence),
-  only without a foreign `Origin` (the WebSocket must present its own), and
-  only for an open person-answered request whose view URL is a remote view's
-  loopback URL; it then forwards to that `127.0.0.1` port and token alone.
-  The page is served under the daemon's own Content-Security-Policy (the
-  view's script nonce, `connect-src` this origin only, `frame-ancestors
-'none'`), and the view's token never reaches the person's browser. The
+  only without a foreign `Origin`, and only for an open person-answered
+  request whose view URL is a remote view's loopback URL and which one of
+  the daemon's running browser helpers raised (`raised_by_host`, above;
+  a request inserted any other way, such as through the loopback
+  `POST /api/v1/notifications`, is `404`); it then forwards to that
+  `127.0.0.1` port and token alone. The page is served under the daemon's
+  own Content-Security-Policy: `sandbox allow-scripts` (an opaque origin, so
+  no script of the page ever runs in the daemon's origin), the view's script
+  nonce, `connect-src` this host only, `frame-ancestors 'none'`. Its
+  WebSocket therefore presents `Origin: null` and no cookie: the page
+  carries a one-time ticket the daemon issued with it (`<meta
+name="ah-view-ticket">`, sixty seconds, one socket, that notification
+  only), which the socket presents (`?ticket=`); a client that is not a
+  browser (the desktop app) may instead present the person's credential and
+  this host's own `Origin`. The view's token never reaches the person's
+  browser. The
   signed-in WebUI lists the open handoffs
   (`GET /api/v1/notifications?recipient_role=operator`) and links each to
   this page.
@@ -673,6 +754,10 @@ for such an agent and for the script:
 | Driving a browser profile it is not granted                            | `403` unless the configuration offers `browser-profile:<name>` and the launch granted it; no browser starts                                                                          |
 | Another session's browser instance or handoffs                         | Unreachable: instances are named by a digest of the session, the listing filters by the raising session                                                                              |
 | The live page through the daemon's proxy                               | Needs the person's UI credential; a session or SDK token, the cookie on a cross-site request, a foreign `Host` or `Origin` are refused                                               |
+| The host's loopback and local network through the daemon's browser     | Refused by the address actually connected to, unless the profile's site modes name the site; the daemon's ports, DevTools and the views never                                        |
+| A session without the network asking the daemon to browse              | `403`: a session whose sandbox has no network drives no browser                                                                                                                      |
+| A page of its own put in front of the person through the daemon        | Not proxied: only a handoff a running daemon helper attested is served, and in an opaque origin (CSP `sandbox`)                                                                      |
+| Keeping a browser instance past the session's end                      | Stopped when the session ends; a run is stopped as soon as its session ends                                                                                                          |
 | `browser.setInputFiles` in a run of the daemon's host                  | Refused (`FILE_INPUT_REFUSED`): the host reads outside the session's sandbox                                                                                                         |
 | The notification library from any `ah` process (`record_response`)     | Refused (`PersonAnswerRequired`); the request stays open                                                                                                                             |
 | A row written into the store around the library, without the view URL  | Not the person's answer: the handoff ends `failed`                                                                                                                                   |
@@ -695,9 +780,11 @@ around the daemon.
 in the request's `payload.extras.handoff`, which no WebUI view renders). A
 handoff request is a Notification Routing notification, not a session inbox
 item, so `ah inbox list` does not show it; on the command line only `ah
-browser handoffs list` does. A session's instances outlive the session until
-they are idle-reaped (30 minutes by default) or killed; the daemon does not
-stop them when the session ends. Inside a session `browser.setInputFiles` is
+browser handoffs list` does. A direct launch's browser session lives in the
+daemon's memory: a daemon that restarts while the launch runs ends it, and
+the agent's later `ah browser` calls are refused (`401`) for the rest of the
+launch.
+Inside a session `browser.setInputFiles` is
 refused rather than given the files the session itself may read, and
 `instance info|attach|shell` are not available. The daemon's proxy of the
 view admits the hosts listed above; a deployment reached under another name

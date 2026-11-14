@@ -350,6 +350,11 @@ async fn visible_candidates(
 /// on, for its remote proxy's usage records (LRC-AREQ1).
 const PROXY_USAGE_EVENTS_ROUTE: &str = "/sessions/:id/events";
 
+/// The route of the context breakdown, which the middleware likewise lets
+/// through for a session with no hub row that a remote proxy bound to the
+/// caller (LRC-AREQ4): the handler authorizes it itself.
+const CONTEXT_BREAKDOWN_ROUTE: &str = "/sessions/:id/context-breakdown";
+
 /// Marks a `GET /api/v1/sessions/{id}/events` request that
 /// [`session_team_scope_middleware`] admitted only for the remote proxy's
 /// usage records of a session the hub holds no row for (LRC-AREQ1).
@@ -388,10 +393,11 @@ async fn session_row_exists_in_org(
 }
 
 /// The launcher on record of the session `session_id` the hub holds a row
-/// for in organization `org_id` (the user who created its task; `None` when
-/// none is recorded), or `None` when it holds no row for it there
-/// (LRC-AREQ1: the remote proxy's usage records of a session with a row are
-/// its launcher's alone).
+/// for in organization `org_id` (the user who created its task, or, for a
+/// direct session, which has no task, the user its first registration was
+/// authenticated as; `None` when none is recorded), or `None` when it holds
+/// no row for it there (LRC-AREQ1: the remote proxy's usage records of a
+/// session with a row are its launcher's alone).
 pub(crate) async fn session_launcher_in_org(
     state: &AppState,
     org_id: &str,
@@ -407,9 +413,24 @@ pub(crate) async fn session_launcher_in_org(
             tracing::error!(session_id, error = %error, "failed to read the session's launcher");
             ServerError::Internal("Session launcher lookup is unavailable".to_string())
         })?;
+    let launcher = launcher.flatten();
+    // A direct session has no task (`PUT /api/v1/sessions/{id}/direct`): its
+    // registration recorded its launcher. It is read separately, through the
+    // single-user-only route's own store, never joined into the query above:
+    // a hosted deployment's serving role has no authority on that table.
+    if launcher.is_none() {
+        if let Some(direct) =
+            crate::handlers::direct_sessions::direct_session_in_org(state, org_id, session_id)
+                .await?
+        {
+            return Ok(Some(
+                direct.launcher_user_id.filter(|user| !user.trim().is_empty()),
+            ));
+        }
+    }
     // A row the session store sees but the database records no launcher for
     // is nobody's to post for (unless the deployment's users carry no id).
-    Ok(Some(launcher.flatten()))
+    Ok(Some(launcher))
 }
 
 /// Whether the caller (`extensions`' authenticated principal) is the user a
@@ -571,7 +592,10 @@ pub(crate) async fn session_team_scope_middleware(
     // appearing later is not served on it. A session with a row is never
     // admitted here: its ordinary team and ownership check above decides.
     let mut req = req;
-    if !authorized && matched_path.as_str().ends_with(PROXY_USAGE_EVENTS_ROUTE) {
+    if !authorized
+        && (matched_path.as_str().ends_with(PROXY_USAGE_EVENTS_ROUTE)
+            || matched_path.as_str().ends_with(CONTEXT_BREAKDOWN_ROUTE))
+    {
         let bound_to_caller = state
             .proxy_usage
             .owner_of(tenant_ctx.org_id().as_str(), &session_id)
@@ -610,6 +634,12 @@ pub(crate) async fn session_team_scope_middleware(
             selected_team = team_ctx.team().map(|team| team.as_str()).unwrap_or("<org-level>"),
             "selected team does not own requested session"
         );
+        // The context breakdown's `404` carries its code (API.md § Context
+        // Breakdown): `session_not_found`, never told apart from a session the
+        // caller may not read.
+        if matched_path.as_str().ends_with(CONTEXT_BREAKDOWN_ROUTE) {
+            return crate::handlers::context_breakdown::session_not_found().into_response();
+        }
         // Fail as not-found so a caller cannot use team selection to enumerate
         // session ids belonging to another team in the same organization. A
         // handle or prefix the path resolver replaced by this id is named as
@@ -10183,13 +10213,69 @@ pub async fn delete_session(
     // Read before anything changes, so a body the server cannot read deletes
     // nothing.
     let reason = crate::session_deletion::parse_delete_body(&body)?;
+    delete_held_session(
+        &state,
+        &tenant_ctx,
+        &session_id,
+        internal_session,
+        reason.as_deref(),
+        ParentNotice::Tell(&team_ctx),
+    )
+    .await
+}
+
+/// Whether a deletion tells a sub-session's parent.
+enum ParentNotice<'a> {
+    /// Tell it, when this caller can see it ([`crate::session_deletion::tell_the_parent`]).
+    Tell(&'a ah_local_db::TeamContext),
+    /// Tell it nothing: it was told already, by the server whose deletion
+    /// this one follows.
+    Skip,
+}
+
+/// Delete this machine's copy of `session_id` because a server it uploads
+/// the session to deleted it there (operator decision, 2026-11-12,
+/// `specs/Session-Activity-States.md` § How an execution ends, decision 6):
+/// the deletion `DELETE /api/v1/sessions/{id}` makes, without telling a
+/// parent a second time. `Ok` once this machine holds no copy, also when it
+/// held none.
+pub async fn delete_session_deleted_upstream(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> ServerResult<()> {
+    let internal_session = match require_tenant_session(state, tenant_ctx, session_id).await {
+        Ok(internal_session) => internal_session,
+        Err(ServerError::SessionNotFound(_)) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    delete_held_session(
+        state,
+        tenant_ctx,
+        session_id,
+        internal_session,
+        None,
+        ParentNotice::Skip,
+    )
+    .await
+}
+
+/// The deletion itself, of a session this server holds.
+async fn delete_held_session(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    internal_session: InternalSession,
+    reason: Option<&str>,
+    parent: ParentNotice<'_>,
+) -> ServerResult<()> {
     let was_terminal = internal_session.session.status.is_terminal();
 
     // The executor is the only authoritative source for remote workspace
     // inspection. Capture it before task-controller cancellation, status
     // events, database deletion, or durable-alias reclamation can destroy the
     // route, executor, or metadata needed by the capture.
-    teardown_active_vm_session_for_lifecycle(&state, &session_id, "delete session").await?;
+    teardown_active_vm_session_for_lifecycle(state, session_id, "delete session").await?;
 
     // Force-cancel the task if it's running. A cancel failure that is_db_unavailable
     // classifies as a Postgres outage falls back to the emergency safety path
@@ -10201,9 +10287,9 @@ pub async fn delete_session(
     // release from. The caller sees the failure and the session stays
     // addressable, so `DELETE` can be retried.
     if let Some(controller) = state.task_controller.as_ref() {
-        if let Err(e) = controller.cancel_task(&session_id).await {
+        if let Err(e) = controller.cancel_task(session_id).await {
             if is_db_unavailable(&e) {
-                maybe_safety_fallback_stop(&state, &session_id, &e, "cancel session").await?;
+                maybe_safety_fallback_stop(state, session_id, &e, "cancel session").await?;
             } else {
                 warn!(
                     session_id = %session_id,
@@ -10222,14 +10308,14 @@ pub async fn delete_session(
             SessionStatus::Cancelled,
             chrono::Utc::now().timestamp_millis() as u64,
         );
-        if let Err(e) = state.session_store.add_session_event(&session_id, event).await {
-            maybe_safety_fallback_stop(&state, &session_id, &e, "cancel session").await?;
+        if let Err(e) = state.session_store.add_session_event(session_id, event).await {
+            maybe_safety_fallback_stop(state, session_id, &e, "cancel session").await?;
         }
     }
 
     if let Some(recordings_dir) = state.config.recordings_dir.as_ref() {
         DurableSessionInspectionStore::new(recordings_dir)
-            .remove_session_async(tenant_ctx.org_id().as_str(), &session_id)
+            .remove_session_async(tenant_ctx.org_id().as_str(), session_id)
             .await
             .map_err(|error| {
                 ServerError::Internal(format!(
@@ -10239,42 +10325,92 @@ pub async fn delete_session(
         // The recording stays on disk; the marker keeps it from listing the
         // session again, now and after a restart. Written before the row is
         // removed, so a failure leaves the session in place for a retry.
-        crate::session_deletion::mark_recording_deleted(
-            recordings_dir,
-            &session_id,
-            reason.as_deref(),
-        )
+        crate::session_deletion::mark_recording_deleted(recordings_dir, session_id, reason)
+            .await
+            .map_err(|error| {
+                ServerError::Internal(format!(
+                    "failed to mark the recording of session '{session_id}' deleted; it was not \
+                 deleted: {error}"
+                ))
+            })?;
+        // Nor does its recording summary list it.
+        crate::recording_summaries::forget(state, session_id).await;
+    }
+
+    // A direct session's origin deletes its own copy too (decision 6). Its
+    // origin goes with the row, so the deletion is kept for it first; a
+    // failure leaves the session in place for a retry.
+    let origin = crate::session_deletion::record_for_origin(state, tenant_ctx, session_id)
         .await
         .map_err(|error| {
             ServerError::Internal(format!(
-                "failed to mark the recording of session '{session_id}' deleted; it was not \
-                 deleted: {error}"
+                "failed to record the deletion of session '{session_id}' for its origin \
+                 machine; it was not deleted: {error}"
             ))
         })?;
-        // Nor does its recording summary list it.
-        crate::recording_summaries::forget(&state, &session_id).await;
-    }
 
     // Delete from database. The session-store write IS the OLTP control write;
     // an outage here is exactly the §4 case the safety path covers. Deleting
     // the row is what ends a hosted session on its executor: the store
     // enqueues its `EndSession` in the delete's own transaction
     // (Executor-Enrollment §3.1.1, D8; `ah_local_db::SessionStore::delete`).
-    if let Err(e) = state.session_store.delete_session(&session_id).await {
-        maybe_safety_fallback_stop(&state, &session_id, &e, "cancel session").await?;
+    let deleted = state.session_store.delete_session(session_id).await;
+    if let Err(e) = &deleted {
+        let fallback = maybe_safety_fallback_stop(state, session_id, e, "cancel session").await;
+        if let Err(error) = fallback {
+            // The row stays, so the origin must not delete its copy: the
+            // deletion recorded for it above is forgotten, and a retried
+            // DELETE records it again.
+            if let Some(origin) = &origin {
+                crate::session_deletion::forget_for_origin(
+                    state,
+                    tenant_ctx.org_id().as_str(),
+                    origin,
+                    session_id,
+                )
+                .await;
+            }
+            return Err(error);
+        }
     }
+    // The safety path can stop a session without deleting its row; its
+    // origin is told only of a session this server no longer holds.
+    let origin = match origin {
+        Some(origin) if deleted.is_err() => {
+            crate::session_deletion::forget_for_origin(
+                state,
+                tenant_ctx.org_id().as_str(),
+                &origin,
+                session_id,
+            )
+            .await;
+            None
+        }
+        origin => origin,
+    };
 
     // The session index (session search, the chat history) holds an entry
     // for the session; it goes too, so neither finds the session again.
-    crate::session_deletion::forget_index_entry(&state, tenant_ctx.org_id().as_str(), &session_id)
+    crate::session_deletion::forget_index_entry(state, tenant_ctx.org_id().as_str(), session_id)
         .await;
-    crate::session_deletion::tell_the_parent(
-        &state,
-        &team_ctx,
-        &internal_session.session,
-        reason.as_deref(),
-    )
-    .await;
+    if let Some(origin) = origin {
+        crate::session_deletion::tell_the_origin(
+            state,
+            tenant_ctx.org_id().as_str(),
+            &origin,
+            vec![session_id.to_string()],
+            None,
+        );
+    }
+    if let ParentNotice::Tell(team_ctx) = parent {
+        crate::session_deletion::tell_the_parent(
+            state,
+            team_ctx,
+            &internal_session.session,
+            reason,
+        )
+        .await;
+    }
     Ok(())
 }
 
@@ -19503,6 +19639,7 @@ mod tests {
         );
         let registered = crate::handlers::direct_sessions::register_direct_session(
             Extension(tenant.clone()),
+            None,
             State(state.clone()),
             Path(SESSION.to_string()),
             headers,
@@ -19777,6 +19914,7 @@ mod tests {
                 .then(|| DateTime::from_timestamp_millis(Self::T as i64 + 30_000).unwrap());
             crate::handlers::direct_sessions::register_direct_session(
                 Extension(self.tenant.clone()),
+                None,
                 State(self.state.clone()),
                 Path(id.to_string()),
                 headers,
@@ -21425,6 +21563,7 @@ mod tests {
         );
         let answer = crate::handlers::direct_sessions::register_direct_session(
             Extension(hub.tenant.clone()),
+            None,
             State(hub.state.clone()),
             Path("direct-1".to_string()),
             headers,

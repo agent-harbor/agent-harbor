@@ -2498,6 +2498,54 @@ pub fn sandbox_daemon_session_access(
     access
 }
 
+/// How long a launch waits for the daemon to start its agent's browser
+/// session ([`AgentStartArgs::start_direct_browser_session`]), the daemon's
+/// start included.
+const BROWSER_SESSION_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The control connection a direct launch's browser session lives on
+/// (`ah_rest_server::direct_sessions`): the daemon ends the session when it
+/// closes, so the launch holds it until its agent is gone; if the launcher
+/// dies, the kernel closes it. Nothing is sent on it again.
+pub(crate) struct DirectBrowserSession {
+    #[allow(
+        dead_code,
+        reason = "held open, never used: its closing ends the session"
+    )]
+    stream: ah_ipc::BoxedIpcStream,
+}
+
+impl std::fmt::Debug for DirectBrowserSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DirectBrowserSession")
+    }
+}
+
+/// Whether a direct launch's browser session gets the network
+/// (`ah_rest_server::direct_sessions`): its browser's network is the public
+/// one or none, so a sandbox with the network restricted to an egress
+/// allowlist (Linux EX8b, `egress_allowlist_hosts`) gets none, never more
+/// than the sandbox reaches.
+pub(crate) fn direct_browser_session_network(
+    sandbox_allows_network: bool,
+    egress_allowlist_hosts: &[String],
+) -> bool {
+    sandbox_allows_network && egress_allowlist_hosts.is_empty()
+}
+
+/// The `browser-profile:<name>` sources of a launch's grant (`--data-source`
+/// and the daemon's `AH_DATA_SOURCE_GRANT`).
+pub(crate) fn granted_browser_profiles(grant: &[String]) -> Vec<String> {
+    grant
+        .iter()
+        .filter(|source| {
+            ah_config_types::data_sources::DataSourceName::parse(source)
+                .is_ok_and(|name| name.is_browser_profile())
+        })
+        .cloned()
+        .collect()
+}
+
 /// How long a launch waits for the daemon to mint its capture wrapper's
 /// limit-ingest capability (milestone AL2c), the daemon's start included. A
 /// launch that waits longer records no limits; it never fails over them.
@@ -4669,6 +4717,88 @@ fn agent_starting_point_repository(cwd: Option<&Path>) -> String {
 }
 
 impl AgentStartArgs {
+    /// AQ6 (`specs/Browser-Automation/Browser-Command.md` § "From inside a
+    /// sandbox"): start the browser session of a sandboxed launch granted a
+    /// browser profile, unless the launch already has a session token (the
+    /// daemon's executor launched it). The local daemon (started as for the
+    /// session's recorder) records the session for as long as the returned
+    /// connection is open and answers the agent's environment, which this
+    /// process takes on (`AH_SESSION_TOKEN`, `AH_DAEMON_SESSION_URL`,
+    /// `AH_DATA_SOURCE_GRANT`, `AH_SESSION_ID`), so both sandbox arms pass it
+    /// to the agent as they pass an executor's. `allow_network` is the
+    /// sandbox's: without it the session's browser has no network either.
+    /// A daemon that cannot be reached or refuses is not a failed launch: the
+    /// agent's `ah browser` then has no session, and the reason is printed.
+    /// The browser profiles a launch asks the daemon a browser session for
+    /// ([`Self::start_direct_browser_session`]): those its grant names, when
+    /// it is sandboxed and has no session token of its own; `None` otherwise.
+    fn direct_browser_profiles(&self) -> Option<Vec<String>> {
+        use ah_rest_server::data_auth::SESSION_TOKEN_ENV;
+        if !self.sandbox
+            || std::env::var(SESSION_TOKEN_ENV).is_ok_and(|token| !token.trim().is_empty())
+        {
+            return None;
+        }
+        let grant = crate::agent::data_source_grant::launch_grant(&self.data_sources, None).ok()?;
+        Some(granted_browser_profiles(&grant)).filter(|profiles| !profiles.is_empty())
+    }
+
+    /// `options` locate the local daemon, resolved before the launch's
+    /// environment scrub ([`Self::direct_browser_profiles`]).
+    #[allow(clippy::disallowed_methods)] // a one-line notice for the person
+    async fn start_direct_browser_session(
+        &mut self,
+        options: anyhow::Result<ah_server::client::EnsureDaemonOptions>,
+        allow_network: bool,
+    ) -> Option<DirectBrowserSession> {
+        let profiles = self.direct_browser_profiles()?;
+        let requested = self.session_id.clone().unwrap_or_default();
+        let start = async {
+            let options = options.map_err(|error| format!("{error:#}"))?;
+            let mut stream = ah_server::ensure_daemon_running(options)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+            let grant = ah_server::rpc::client::request_browser_session_on_stream(
+                &mut stream,
+                &requested,
+                &profiles,
+                allow_network,
+            )
+            .await?;
+            Ok::<_, String>((grant, stream))
+        };
+        let outcome = match tokio::time::timeout(BROWSER_SESSION_START_TIMEOUT, start).await {
+            Ok(outcome) => outcome,
+            Err(_) => Err("the local daemon did not answer in time".to_string()),
+        };
+        match outcome {
+            Ok((grant, stream)) => {
+                for (key, value) in &grant.env {
+                    std::env::set_var(key, value);
+                }
+                if self.session_id.is_none() {
+                    self.session_id = Some(grant.session_id.clone());
+                }
+                tracing::info!(
+                    session_id = %grant.session_id,
+                    profiles = ?profiles,
+                    allow_network,
+                    "the local daemon started this launch's browser session"
+                );
+                Some(DirectBrowserSession { stream })
+            }
+            Err(reason) => {
+                tracing::warn!(%reason, profiles = ?profiles, "no browser session for this launch");
+                eprintln!(
+                    "ah: the agent's `ah browser` has no session of the local daemon \
+                     ({}): {reason}",
+                    profiles.join(", ")
+                );
+                None
+            }
+        }
+    }
+
     /// The provider this launch snapshots continuously with (one snapshot after
     /// every file-changing tool call), or `None` — the default — when it does
     /// not ([`crate::continuous_snapshots::launch_continuous_provider`]).
@@ -9431,6 +9561,15 @@ impl AgentStartArgs {
             }
         }
 
+        // AQ6: where the local daemon a browser session is asked of lives,
+        // resolved from this process's `AH_HOME` (and the rest of its
+        // environment, which a daemon it has to start inherits) before the
+        // scrub below removes it; resolved after, it would name the default
+        // daemon of this user instead of this launch's.
+        let browser_daemon_options = self
+            .direct_browser_profiles()
+            .map(|_| crate::rest_cli::observer_local_daemon_ensure_options());
+
         // §5.2 (specs/Sandboxing/Local-Sandboxing-on-macOS.md): Agent
         // Harbor's own state, which the macOS sandbox arm below hides from the
         // workload. Resolved from this process's `AH_HOME`,
@@ -9601,6 +9740,30 @@ impl AgentStartArgs {
         // Execute the agent (replace current process)
         if self.sandbox {
             tracing::info!("Sandbox mode enabled, preparing sandboxed execution");
+
+            // AQ6: a sandboxed launch granted a browser profile gets a
+            // session of the local daemon for its agent's `ah browser`, as a
+            // launch of the daemon's executor does. Held until this process
+            // exits: the session ends when the connection closes.
+            //
+            // The browser's network is `public` or `none`: a Linux sandbox
+            // whose egress Extras restrict to a host allowlist reaches less
+            // than the public network, so its browser gets none rather than
+            // more than the sandbox.
+            #[cfg(target_os = "linux")]
+            let browser_allow_network = direct_browser_session_network(
+                extras_effective_allow_network,
+                &extras_egress_allowlist_hosts,
+            );
+            #[cfg(not(target_os = "linux"))]
+            let browser_allow_network =
+                direct_browser_session_network(extras_effective_allow_network, &[]);
+            let _browser_session = match browser_daemon_options {
+                Some(options) => {
+                    self.start_direct_browser_session(options, browser_allow_network).await
+                }
+                None => None,
+            };
 
             #[cfg(target_os = "macos")]
             {

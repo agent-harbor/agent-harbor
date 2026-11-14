@@ -698,6 +698,33 @@ impl AgentSessionViewModel {
         self.usage.cost_segment()
     }
 
+    /// The usage source behind [`Self::context_breakdown`], with the state of
+    /// the endpoint the breakdown's further rows come from (LRC-AREQ4): what the
+    /// popup and the sidebar draw.
+    pub fn context_usage(&self) -> &crate::view_model::context_breakdown::SessionUsage {
+        &self.usage
+    }
+
+    /// Ask `source` for the context breakdown whenever the popup or the
+    /// sidebar opens (LRC-AREQ4).
+    pub fn set_context_source(
+        &mut self,
+        source: std::sync::Arc<dyn crate::view_model::context_endpoint::ContextBreakdownSource>,
+    ) {
+        self.usage.set_context_source(source);
+    }
+
+    /// The operator opened the popup or the sidebar: ask for the breakdown of
+    /// the request the figure describes, unless it is already kept.
+    pub fn open_context_breakdown(&self) {
+        self.usage.open_context();
+    }
+
+    /// `r`: ask for the breakdown again.
+    pub fn refresh_context_breakdown(&self) {
+        self.usage.refresh_context();
+    }
+
     pub fn scroll_up(&mut self, delta: usize) {
         self.scroll = self.scroll.saturating_sub(delta);
         // Dock the hero card when scrolling up and it goes out of view.
@@ -857,6 +884,11 @@ impl AgentSessionViewModel {
 
     pub fn toggle_context_sidebar(&mut self) {
         self.context_sidebar_visible = !self.context_sidebar_visible;
+        if self.context_sidebar_visible {
+            // Opening the sidebar asks the endpoint for the files and parts
+            // (LRC-AREQ4); the usage rows are drawn at once.
+            self.usage.open_context();
+        }
     }
 
     pub fn context_sidebar_visible(&self) -> bool {
@@ -1522,6 +1554,9 @@ impl AgentSessionViewModel {
             SwitchUi => Some(AgentSessionMsg::ToggleAgentActivityUi),
             OpenContextBreakdown => {
                 self.context_sidebar_visible = true;
+                // A click on `N% ctx` opens the sidebar: ask the endpoint
+                // (LRC-AREQ4).
+                self.usage.open_context();
                 None
             }
             // The cost popup and the contributed widgets' actions belong to

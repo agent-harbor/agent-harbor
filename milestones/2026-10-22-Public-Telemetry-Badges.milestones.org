@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M3 forge webhook confirmation of AH-attributed requests and commits; then M4 endpoints, which now carry the included-organizations list, the organization opt-out endpoint and the hosted badge service wiring
-  :last_updated: 2026-11-13
+  :next_steps: M3 follow-up: write the badge ledger at recording ingest (operator decision 2026-11-14); operator approval of M3's three pending spec entries (incl. the hosted chat-install question); then M4 endpoints, which carry the included-organizations list, the organization opt-out endpoint and the hosted badge serving (the badge service pool is opened since M3)
+  :last_updated: 2026-11-14
   :current_milestone: M3
   :executive_summary: Serve live, server-generated SVG telemetry badges at /badges/users/<handle>/telemetry.svg backed exclusively by work executed inside Agent Harbor sessions (LLM token capture, autonomous session runs, anti-halting recoveries, deep research briefs, and session-attributed Git commits/PRs/LOC deltas), with default-off granular privacy controls and ETag/Cache-Control edge caching.
   :END:
@@ -428,29 +428,100 @@
 
 ** M3: Optional forge webhook PR merge confirmation for AH-attributed sessions
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M2
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Add webhook handler support in =crates/ah-rest-server= that matches incoming GitHub/GitLab PR merge events against existing rows in =badge_attributed_prs= and =badge_attributed_commits=.
-    - [ ] Enforce the strict Agent Harbor-only invariant: webhook events for commits or pull requests not present in =badge_attributed_prs= / =badge_attributed_commits= are ignored and never inserted.
-    - [ ] Support =require_forge_verified_commits= in =TelemetryBadgeConfig= so users can optionally restrict their badge's PR counter to forge-confirmed merged PRs originated by Agent Harbor sessions.
+    - [X] Add webhook handler support in =crates/ah-rest-server= that matches incoming GitHub/GitLab PR merge events against existing rows in =badge_attributed_prs= and =badge_attributed_commits=.
+    - [X] Enforce the strict Agent Harbor-only invariant: webhook events for commits or pull requests not present in =badge_attributed_prs= / =badge_attributed_commits= are ignored and never inserted.
+    - [X] Support =require_forge_verified_commits= in =TelemetryBadgeConfig= so users can optionally restrict their badge's PR counter to forge-confirmed merged PRs originated by Agent Harbor sessions.
 
 *** Verification
     - test_name: test_forge_webhook_confirms_ah_attributed_pr_and_drops_external_prs
       file: crates/ah-rest-server/tests/badge_forge_webhook.rs
-      description: A merge webhook for an AH-recorded PR marks forge_verified=true, whereas a merge webhook for a non-AH GitHub PR is ignored and leaves badge counters unchanged
-      status: pending
+      description: A merge webhook for an AH-recorded PR marks forge_verified=true, whereas a merge webhook for a non-AH GitHub PR is ignored and leaves badge counters unchanged. Over the bound in-process server and its real database, with the request row written by the M2 materialization from a session whose fingerprints come from a real repository with an SSH origin: signed GitHub merges of another request, another repository, a head no session produced and an unmerged close, and a push, leave every badge relation unchanged row for row (the materialized rollup included); the signed merge of the session's request (payload remotes in HTTPS, SSH and git:// spellings) marks the row forge_verified and merged at the forge's merge time, drops the rollup, and the recomputed rollup counts it merged; the same delivery and a redelivery under a new id change nothing; no repository name, URL, request title or branch is in any badge row or in the server's log
+      status: passing 2026-11-14
+    - test_name: bad_or_missing_signatures_are_refused_before_any_write
+      file: crates/ah-rest-server/tests/badge_forge_webhook.rs
+      description: A forged, stale (other body), malformed, unversioned or missing X-Hub-Signature-256 is refused with 401; no badge row changes and the delivery is not recorded as seen
+      status: passing 2026-11-14
+    - test_name: gitlab_merge_confirms_only_with_the_install_token
+      file: crates/ah-rest-server/tests/badge_forge_webhook.rs
+      description: A wrong or short X-Gitlab-Token, a webhook-signature under another secret and no token are refused with 401 and write nothing; an opened merge request changes nothing; the install's token confirms the merge request (iid, last commit in the user's commit ledger, session remote HTTPS, payload SSH/HTTPS) at the receipt time; a modern-signature redelivery is idempotent; no private name stored or logged
+      status: passing 2026-11-14
+    - test_name: require_forge_verified_commits_narrows_the_request_counters
+      file: crates/ah-rest-server/tests/badge_forge_webhook.rs
+      description: With the setting off the rollup counts two opened requests and the session-merged one; on, it counts none until a signed merge confirms request 1, then that one opened and merged; off again, both opened and both merged
+      status: passing 2026-11-14
+    - test_name: oversized_deliveries_are_refused_before_the_handler
+      file: crates/ah-rest-server/tests/badge_forge_webhook.rs
+      description: A signed delivery over CHAT_WEBHOOK_BODY_LIMIT_BYTES (2 MiB) is refused with 413; nothing written or recorded
+      status: passing 2026-11-14
+    - test_name: hosted_forge_merge_confirmation_runs_through_the_badge_service_role
+      file: crates/ah-rest-server/tests/hosted_rls_boot.rs
+      description: On the real full-current hosted catalog (ephemeral PostgreSQL), the request login's confirmation is refused with "permission denied"; the badge service pool confirms the request rows of two users counted under two organizations, drops the materialized rollup, ignores another number or head without inserting, and is idempotent; the real hosted boot opens the badge service pool for the server's badge stores (current_user is the badge role) and the confirmation runs on it
+      status: passing 2026-11-14
+    - test_name: github_ssh_and_https_remotes_give_one_fingerprint (and the other badge_forge_webhook unit tests)
+      file: crates/ah-rest-server/src/badge_forge_webhook.rs
+      description: Payload parsing: SSH, HTTPS and git:// spellings give one fingerprint; the GitHub merge time is clamped to the receipt; only merged requests are merges; disagreeing remotes, no remote, another host, a local path, a malformed head or number are ignored; GitLab reads the target project, iid and last commit; the install's forge host comes from platform_base_url or the public forge
+      status: passing 2026-11-14
+    - test_name: telemetry_badge_storage_on_sqlite / telemetry_badge_storage_on_postgres (scenario forge_merge_confirmation)
+      file: crates/ah-local-db/tests/telemetry_badges.rs
+      description: BadgeLedgerStore::confirm_forge_merge on both backends: a merge of another number, head or forge matches nothing and inserts nothing; the row's latest head confirms that user's row only, a commit of the user's ledger confirms another user's row; the earliest merge time is kept and an earlier forge time moves it back; repeats return no user; only the confirmed users' rollups are dropped
+      status: passing 2026-11-14
+    - test_name: forge_verified_requirement_narrows_the_counted_requests
+      file: crates/ah-domain-types/src/telemetry_badge.rs
+      description: TelemetryBadgeConfig::counts_pull_request counts every request by default and only forge-verified ones with require_forge_verified_commits
+      status: passing 2026-11-14
+
+*** Spec Changes
+    - spec: specs/Public-Telemetry-Badges.md
+      sections: Server-Side Verification & Deduplication, item 3 "Optional Forge Webhook Verification" (new rules list)
+      summary: Decides what the section left open. (a) Deliveries arrive on the existing GitHub App / GitLab integration route =POST /api/v1/chat/{github|gitlab}/webhook/{secret}= and are verified with the install's signing secret (X-Hub-Signature-256 HMAC-SHA256 of the raw body; GitLab webhook-signature HMAC within 5 minutes or legacy X-Gitlab-Token), constant-time, before anything else is read; 401 on a bad or missing signature, 413 over 2 MiB; no separate endpoint or secret. (b) The repository's payload remotes must agree after the §1 canonicalization and be on the install's forge host; only the fingerprint is kept. (c) A row matches on repository, forge and number (GitHub number, GitLab iid) when the merged head is the row's latest_head_sha or a commit of the row user's commit ledger in that repository (the core invariant's (repo_fingerprint, pr_number, head_sha)); the event confirms every user's matching row and drops their materialized rollups in the same transaction. (d) merged_at keeps the earliest of the session's and the forge's merge time (GitHub merged_at clamped to receipt; GitLab receipt). (e) Repeats are no-ops; the delivery id is recorded after the ledger write so a failed write (500) is redone on redelivery. (f) The answer does not depend on a match. (g) push events are not consumed (the section had named them): a commit row has no merge state and nothing counts a confirmed commit. (h) Ledger timing: the rows a confirmation matches are written at recording ingest (append or /finalize), so a merge delivered after the session's frames matches; one delivered before matches nothing and is not kept. The ingest-time write is the operator's decision of 2026-11-14 (relayed by fm-mgr; see Outstanding Tasks) and is not implemented yet: the M2 code still writes the ledger at materialization.
+      commits: uncommitted (working tree)
+      approval: pending
+    - spec: specs/Public-Telemetry-Badges.md
+      sections: Configuration Schema (TelemetryBadgeConfig), new paragraph on require_forge_verified_commits
+      summary: The setting (default false) restricts the request counters to forge-confirmed requests: when on, an unconfirmed request counts nowhere (not opened, not merged, not toward the active repositories); saving it invalidates the materialized rollup like any setting.
+      commits: uncommitted (working tree)
+      approval: pending
+    - spec: specs/Public-Telemetry-Badges.md (and specs/Hosted-Tenant-Isolation.md, specs/External-Conversation-Routing.md)
+      sections: §2 item 3 "Where deliveries arrive" on the real-hosted plane (no text written yet)
+      summary: Open question for the operator, no amendment made. The confirmation rides on the chat webhook route, whose install lookup reads =chat_org_installs=; that relation exists only in the SQLite genesis migration, so on the real-hosted plane the route resolves no install (404) before any badge code runs (open issue =issues/2026-09-30-chat-org-installs-have-no-hosted-postgresql-store.org=, which now also records this route). Either the chat installs get a hosted PostgreSQL store (class A, keyed on =org_id=, registered in Hosted-Tenant-Isolation) and the hosted confirmation works through the badge service pool already opened at boot, or the spec states that forge confirmation is a single-database-deployment feature until then. Choosing between them is the operator's.
+      commits: none (question only)
+      approval: pending
 
 *** Implementation Details
     - Verify webhook HMAC signatures before computing =repo_fingerprint= and looking up existing session attribution rows.
+    - The confirmation rides on the existing chat webhook handlers (=handlers/chat_webhook.rs= =handle_github= / =handle_gitlab=): after the install is resolved and the signature verified, and before the delivery is recorded in =chat_webhook_deliveries=, =badge_forge_webhook::apply_verified_delivery= runs; it returns a response only for a ledger failure (500, so the forge's redelivery is processed again); every other outcome falls through to the handler's normal answer, so a match is not observable. The secret is the install's =install_metadata.signing_secret= (the App webhook secret, =ServerConfig::github_webhook_secret=, for GitHub; the group hook token for GitLab), the existing install flows' source, so no new secret registration exists.
+    - =badge_forge_webhook::github_merge= / =gitlab_merge= reduce a payload to =ah_domain_types::telemetry_badge::BadgeForgeMerge= (fingerprint via =ah_badge_attribution::identity::canonicalize_remote= and =RepoIdentity::repo_fingerprint=, the M1 functions); =install_forge_host= binds the repository to the install's host. Log lines carry the install id, the forge, a fixed reason or the number of confirmed users, never a repository, URL, title or fingerprint.
+    - =ah_local_db::BadgeLedgerStore::confirm_forge_merge= is one guarded =UPDATE … RETURNING user_id= (=forge_verified = 1=, =status = 'merged'=, earliest =merged_at=; matching on =latest_head_sha= or an =EXISTS= on the user's =badge_attributed_commits=) plus the returned users' =badge_user_rollups= deletes, in one transaction. No migration: =forge_verified= and =require_forge_verified_commits= exist since =20261105000100_telemetry_badges=.
+    - =TelemetryBadgeConfig::counts_pull_request= is applied in =telemetry_badges::materialize= next to the organization filter; a config save already bumps the revision and drops the rollup. Redaction needs no change: the filter runs before the rollup, which carries only aggregates.
+    - Hosted posture: =AppState::badge_service_pool= is opened by the real-hosted dependency construction with =connect_badge_service_pool= on the serving URL and =hosted_badge_service_role= (after the boot's badge role checks); =AppState::badge_store_pool= returns it, else =db=. The confirmation runs on it. The request login is granted nothing.
+    - The chat webhook route's body limit is now explicit (=CHAT_WEBHOOK_BODY_LIMIT_BYTES=, 2 MiB, axum's default before).
 
 *** Key Source Files
-    - crates/ah-rest-server/src/handlers/github_oauth.rs
-    - crates/ah-rest-server/src/handlers/gitlab_oauth.rs
-    - crates/ah-rest-server/src/server.rs
+    - crates/ah-rest-server/src/badge_forge_webhook.rs - Payload reduction, forge host binding, =apply_verified_delivery=
+    - crates/ah-rest-server/src/handlers/chat_webhook.rs - The GitHub and GitLab handlers call it after signature verification; =CHAT_WEBHOOK_BODY_LIMIT_BYTES=
+    - crates/ah-rest-server/src/server.rs - The route's explicit body limit; =Server::badge_store_pool=
+    - crates/ah-rest-server/src/state.rs - =AppState::badge_service_pool=, =badge_store_pool=
+    - crates/ah-rest-server/src/dependencies.rs - Opens the hosted badge service pool
+    - crates/ah-rest-server/src/telemetry_badges.rs - =require_forge_verified_commits= in the materialization
+    - crates/ah-local-db/src/telemetry_badges.rs - =BadgeLedgerStore::confirm_forge_merge=
+    - crates/ah-domain-types/src/telemetry_badge.rs - =BadgeForgeMerge=, =TelemetryBadgeConfig::counts_pull_request=
+    - crates/ah-rest-server/tests/badge_forge_webhook.rs - The verification tests
+    - crates/ah-rest-server/tests/hosted_rls_boot.rs - The hosted badge service path test
+    - crates/ah-rest-server/src/handlers/github_oauth.rs - Where the GitHub install's signing secret is written
+    - crates/ah-rest-server/src/handlers/gitlab_oauth.rs - Where the GitLab hook (merge_requests_events) and its token are registered
+
+*** Outstanding Tasks
+    - [ ] Operator approval of the three =approval: pending= Spec Changes entries above (the §2 item 3 rules with =push= not consumed and the ingest-time ledger; the =require_forge_verified_commits= semantics; the hosted question).
+    - [ ] Write the deduplication ledger at recording ingest (operator decision 2026-11-14, relayed by fm-mgr, on =issues/2026-11-14-badge-forge-merge-confirmations-miss-requests-the-ledger-has-not-replayed-yet.org=): the M2 code fills =badge_attributed_commits= / =badge_attributed_prs= only when a rollup is materialized, so a merge delivered before then is lost. Follow-up work within M3, next; the spec's §2 item 3 "Ledger timing" now states the ingest-time rule (pending entry above). On the real-hosted plane the ingest write runs on the badge service pool.
+    - [ ] Operator answer to the pending hosted question above: the chat webhook route resolves no install on the real-hosted plane (=chat_org_installs= has no PostgreSQL half, =issues/2026-09-30-chat-org-installs-have-no-hosted-postgresql-store.org=), so the hosted half is ready (badge service pool) but unreachable until the chat installs are ported.
+    - [ ] External step (not done, outside-world rule): the Agent Harbor GitHub App must subscribe to the =pull_request= event in its App settings for merges to be delivered; the GitLab group hook is already registered with =merge_requests_events=.
+    - [X] Test results (2026-11-14, the M3 commit rebased on =origin/agents= =cda848f6c=, every run under =env -u LD_PRELOAD=, =CARGO_BUILD_JOBS=8=, =--test-threads 8=): =just test-rust-package-focused ah-rest-server= with =binary(badge_forge_webhook) | test(badge_forge_webhook::) | binary(hosted_rls_boot) | binary(telemetry_badge_privacy) | binary(badge_session_git_attribution) | binary(badge_sdk_ask_attribution) | binary(migrations) | test(telemetry_badges::) | test(dependencies::) | binary(github_m1..m3) | binary(gitlab_m1..m3)= 101/101 (the whole =hosted_rls_boot= binary on the ephemeral PostgreSQL, so every hosted boot now opens the badge service pool); =ah-domain-types= =telemetry_badge= 4/4; =ah-local-db= =binary(telemetry_badges)= 2/2 (=telemetry_badge_storage_on_sqlite= and =_on_postgres=, which now include the =forge_merge_confirmation= scenario: latest-head and commit-ledger matches, another number, head or forge matching nothing, no insert, earliest merge time, idempotent repeats, only the confirmed users' rollups dropped); =cargo clippy -p ah-domain-types -p ah-local-db -p ah-rest-server --all-targets -- -D warnings= clean; =prek run --files= on every changed file clean. An earlier run on the pre-rebase base also ran the =ah-local-db= (806/806) and =ah-analytics= (63/63) packages. No migration and no checksum change: =forge_verified= and =require_forge_verified_commits= exist since M2's =20261105000100_telemetry_badges=.
 
 ** M4: Deterministic SVG badge renderer and GET /badges/users/:handle/telemetry.svg endpoint
    :PROPERTIES:
@@ -466,7 +537,7 @@
     - [ ] (From M2, operator decision 2026-11-06) =GET /api/v1/user/telemetry-badge-config= returns the user's included-organizations list (=ah_rest_server::telemetry_badges::badge_org_inclusions=: each organization included, hidden by the user, or opted out) and =PUT= accepts =hidden_org_ids=; organization ids appear in no public output.
     - [ ] (From M2, operator decision 2026-11-06) An organization-scoped endpoint through which an administrator of the organization sets its badge opt-out (=save_org_badge_opt_out=).
     - [ ] (From M2) Resolve the badge owner with =BadgeOwner::for_principal= on authenticated routes and =BadgeOwner::for_user= after the handle lookup on public routes, so a single-user installation's badge is its local owner's.
-    - [ ] (From M2) Hosted serving of the badge: open the badge service pool (=ah_local_db::connect_badge_service_pool= on the serving URL with =hosted_badge_service_role=) for every badge store, and list a user's sessions per organization in that organization's signed transaction on the request login (the badge role holds nothing on =sessions= or =tasks=; =BadgeLedgerStore::owned_sessions= serves single-database deployments).
+    - [ ] (From M2) Hosted serving of the badge: open the badge service pool (=ah_local_db::connect_badge_service_pool= on the serving URL with =hosted_badge_service_role=) for every badge store, and list a user's sessions per organization in that organization's signed transaction on the request login (the badge role holds nothing on =sessions= or =tasks=; =BadgeLedgerStore::owned_sessions= serves single-database deployments). Since M3 the real-hosted server opens that pool at boot (=AppState::badge_service_pool=, read through =AppState::badge_store_pool=); M4 routes its badge stores through it.
 
 *** Verification
     - test_name: test_public_telemetry_svg_endpoint_etag_and_themes

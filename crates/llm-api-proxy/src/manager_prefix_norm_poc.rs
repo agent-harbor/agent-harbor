@@ -36,6 +36,16 @@
 //!    The inserted copies carry no `cache_control`, so the request's own
 //!    breakpoints are unchanged; the provider reaches the entry the first
 //!    request wrote there through its lookback.
+//! 3. **Codex's input item ids.** Codex 0.167.1 sends every Responses `input`
+//!    message with an `id`. A resumed thread replays the ids it stored, but each
+//!    `codex exec fork` process gives the first developer message (its
+//!    permissions and instructions) a new id, while its text is the same
+//!    (measured against the scenario mock, 2026-11-14). That id is the first
+//!    conversation item, so no two forks share a prefix past the instructions
+//!    and tools. The stage remembers the first id it saw for each message,
+//!    keyed by the request's `prompt_cache_key` (a fork keeps its parent's),
+//!    role and content, and gives a later message with the same key that id
+//!    back.
 //!
 //! A request is matched to its baseline by content, never by session identity:
 //! an in-process fork shares its parent's credentials, and a process fork has a
@@ -67,6 +77,9 @@ pub const AGY_CONVERSATION_ID: &str = "agy_conversation_id";
 
 /// The rule name of Claude Code's first-request environment re-insertion.
 pub const CLAUDE_FIRST_REQUEST_SYSTEM: &str = "claude_first_request_system";
+
+/// The rule name of Codex's input item id rewrite.
+pub const CODEX_ITEM_ID: &str = "codex_item_id";
 
 /// What the stage did to one request.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -103,6 +116,9 @@ pub struct Normalizer {
     agy_baselines: HashMap<String, String>,
     /// Claude Code: every first request seen.
     claude_firsts: Vec<ClaudeFirst>,
+    /// Codex: the first id seen per `prompt_cache_key`, role and content.
+    #[serde(default)]
+    codex_item_ids: HashMap<String, String>,
 }
 
 /// The process-wide stage, with its ledger.
@@ -203,7 +219,52 @@ impl Normalizer {
         let mut outcome = Outcome::default();
         self.agy_conversation_id(payload, &mut outcome);
         self.claude_first_request_system(payload, &mut outcome);
+        self.codex_item_id(payload, &mut outcome);
         outcome
+    }
+
+    /// Rule 3: Codex's per-process id of an `input` message (module docs).
+    /// Only messages are touched: a reasoning or tool-call item's id names the
+    /// provider's own output, which a later request must refer to unchanged.
+    fn codex_item_id(&mut self, payload: &mut Value, outcome: &mut Outcome) {
+        let Some(cache_key) = payload.get("prompt_cache_key").and_then(Value::as_str) else {
+            return;
+        };
+        let cache_key = cache_key.to_string();
+        let Some(items) = payload.get_mut("input").and_then(Value::as_array_mut) else {
+            return;
+        };
+        let (mut recorded, mut rewrote) = (false, false);
+        for item in items.iter_mut() {
+            if item.get("type").and_then(Value::as_str) != Some("message") {
+                continue;
+            }
+            let Some(id) = item.get("id").and_then(Value::as_str).map(str::to_string) else {
+                continue;
+            };
+            let key = format!(
+                "{cache_key}\u{0}{}\u{0}{}",
+                role(item).unwrap_or(""),
+                item.get("content").map(Value::to_string).unwrap_or_default()
+            );
+            let first = self.codex_item_ids.entry(key).or_insert_with(|| {
+                recorded = true;
+                id.clone()
+            });
+            if *first != id {
+                item["id"] = Value::String(first.clone());
+                rewrote = true;
+                if outcome.replaced_id.is_none() {
+                    outcome.replaced_id = Some((id, first.clone()));
+                }
+            }
+        }
+        if recorded {
+            outcome.recorded.push(CODEX_ITEM_ID);
+        }
+        if rewrote {
+            outcome.rewrote.push(CODEX_ITEM_ID);
+        }
     }
 
     /// Rule 1: agy's `Conversation ID: <uuid>` in the system instruction.
@@ -536,6 +597,44 @@ mod tests {
         assert!(outcome.recorded.is_empty());
         assert_eq!(fork["messages"][1], without_cache_control(&environment()));
         assert_eq!(fork["messages"][4], tools);
+    }
+
+    #[test]
+    fn a_codex_fork_gets_its_baselines_message_ids_back() {
+        let developer = |id: &str| {
+            json!({"type": "message", "role": "developer", "id": id,
+                   "content": [{"type": "input_text", "text": "<permissions>"}]})
+        };
+        let user = |id: &str, text: &str| {
+            json!({"type": "message", "role": "user", "id": id,
+                   "content": [{"type": "input_text", "text": text}]})
+        };
+        let mut normalizer = Normalizer::default();
+        let mut baseline = json!({"prompt_cache_key": "thread-1",
+            "input": [developer("msg_a"), user("msg_u1", "entry 1")]});
+        let outcome = normalizer.normalize(&mut baseline);
+        assert_eq!(outcome.recorded, [CODEX_ITEM_ID]);
+        assert!(!outcome.changed());
+        let reasoning = json!({"type": "reasoning", "id": "rs_1", "summary": []});
+        let mut fork = json!({"prompt_cache_key": "thread-1",
+            "input": [developer("msg_b"), user("msg_u1", "entry 1"), reasoning.clone(),
+                      user("msg_q", "question")]});
+        let outcome = normalizer.normalize(&mut fork);
+        assert_eq!(outcome.rewrote, [CODEX_ITEM_ID]);
+        assert_eq!(outcome.replaced_id, Some(("msg_b".into(), "msg_a".into())));
+        assert_eq!(fork["input"][0]["id"], "msg_a");
+        assert_eq!(
+            fork["input"][2], reasoning,
+            "a non-message item is untouched"
+        );
+        assert_eq!(
+            fork["input"][3]["id"], "msg_q",
+            "a new message keeps its id"
+        );
+        // Another thread's key is its own baseline.
+        let mut other = json!({"prompt_cache_key": "thread-2", "input": [developer("msg_c")]});
+        assert!(!normalizer.normalize(&mut other).changed());
+        assert_eq!(other["input"][0]["id"], "msg_c");
     }
 
     #[test]
