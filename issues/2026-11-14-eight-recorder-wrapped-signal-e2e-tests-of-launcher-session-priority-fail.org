@@ -6,7 +6,7 @@
   :recorded: 2026-11-14
   :observed_in: agent-harbor =agents= =94d9217563f= on m3 (macOS), debug =ah= built from it; narrowed on m3 the same day after the fixes listed under "Fixed"
   :area: =tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs= (=…_cold_start_keeps_the_recorders_daemon=, =…_sigterm_keeps_an_operators_stop=); =crates/ah-tui/src/record.rs= (=daemon_spawn_args_for_recording=); =crates/ah-rest-server/src/executor.rs= (=send_stop_to_recorder=)
-  :related: [[file:2026-10-24-macos-reports-si-code-0-for-kill-so-every-stop-signal-reads-as-unknown.org]]
+  :related: specs/CLI/server.md § Signals and exit status (the macOS sender reading; the issue that measured it was resolved by the same change)
   :END:
 
 * Observed

@@ -676,8 +676,7 @@ fn e2e_cli_recorder_wrapped_agent_start_sighup_to_the_launch_alone_settles_inter
 /// rule: not forwarded to an agent in its process group
 /// (`specs/CLI/server.md` § Signals and exit status: "On macOS, where the
 /// origin of a terminal's signal is not reported, `SIGINT` follows the
-/// terminal rule"; measured in
-/// `issues/2026-10-24-macos-reports-si-code-0-for-kill-so-every-stop-signal-reads-as-unknown.org`).
+/// terminal rule", which also records the measurement).
 /// What this asserts, that the launch forwards it, is therefore Linux
 /// behaviour.
 ///
@@ -828,8 +827,7 @@ fn e2e_cli_recorder_wrapped_agent_start_ctrl_c_reaches_the_agent_once() {
 /// rule: not forwarded to an agent in its process group
 /// (`specs/CLI/server.md` § Signals and exit status: "On macOS, where the
 /// origin of a terminal's signal is not reported, `SIGINT` follows the
-/// terminal rule"; measured in
-/// `issues/2026-10-24-macos-reports-si-code-0-for-kill-so-every-stop-signal-reads-as-unknown.org`).
+/// terminal rule", which also records the measurement).
 /// What this asserts, that the launch forwards it, is therefore Linux
 /// behaviour.
 ///

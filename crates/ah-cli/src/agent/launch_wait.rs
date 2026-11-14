@@ -1365,8 +1365,7 @@ fn siginfo_origin(
 /// The `libc` crate defines `SI_USER` for Linux but not for Apple targets, so
 /// the macOS build names it here. Darwin 25 was measured delivering
 /// `si_code` 0 for a `kill(2)`, so this comparison alone does not tell a
-/// `kill(2)` there:
-/// `issues/2026-10-24-macos-reports-si-code-0-for-kill-so-every-stop-signal-reads-as-unknown.org`.
+/// `kill(2)` there (`specs/CLI/server.md` § Signals and exit status).
 #[cfg(target_os = "macos")]
 const DARWIN_SI_USER: libc::c_int = 0x10001;
 
