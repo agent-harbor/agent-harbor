@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M7 assigned 2026-11-14 and broken into M7a-M7f plus the closing M7 (operator order: before M4). M7a (tools/list filtering) is implemented and its tests pass; it waits only on approval of its two spec amendments. Open decisions E-J and the scope approvals are M7's Outstanding Tasks. M7b-M7f wait on human decisions E-J (briefs given to the operator 2026-11-14; listed in M7's Notes): E shielding surface (M7f), F broker process and routing (M7c, M7d), G which credentials are brokered (M7d), H the service a placeholder names (M7c, M7d), I stdio executor and http/sse (M7e), J chat-binding reachability (M7b). M7d lifts operator decision C and must complete before M4, whose credentialed write-gated connectors are refused until then; M4 also needs M7e (or an HTTP endpoint per connector) for approved calls. The M7 block sits before M4, and M4's :depends_on: is now M2, M3, M7d, M7e. A live check of the seven OAuth providers needs registered OAuth applications (human step). A 2026-11-14 analysis of M4-M6 recorded open decisions K (preset practice dependencies, M4/M5), L (webhook ingress and signing secret, M4/M5/M6), N (polling adapter schema, M4/M5), O (argument-conditioned approval category, M6), P (staging-draft tier, M5), Q (WebUI approval credential, M6), R (connector hub data, M6) and S (where the gateway finds `ah-mcp-connector`, M4) in those milestones' Outstanding Tasks.
+  :next_steps: M7 assigned 2026-11-14 and broken into M7a-M7f plus the closing M7 (operator order: before M4). M7a (tools/list filtering) is implemented and its tests pass; it waits only on approval of its two spec amendments. Open decisions E-J and the scope approvals are M7's Outstanding Tasks. M7b-M7f wait on human decisions E-J (briefs given to the operator 2026-11-14; listed in M7's Notes): E shielding surface (M7f), F broker process and routing (M7c, M7d), G which credentials are brokered (M7d), H the service a placeholder names (M7c, M7d), I stdio executor and http/sse (M7e), J chat-binding reachability (M7b). M7d lifts operator decision C and must complete before M4, whose credentialed write-gated connectors are refused until then; M4 also needs M7e (or an HTTP endpoint per connector) for approved calls. The M7 block sits before M4, and M4's :depends_on: is now M2, M3, M7d, M7e. A live check of the seven OAuth providers needs registered OAuth applications (human step). A 2026-11-14 analysis of M4-M6 recorded open decisions K (preset practice dependencies, M4/M5), L (webhook ingress and signing secret, M4/M5/M6), N (polling adapter schema, M4/M5), O (argument-conditioned approval category, M6), P (staging-draft tier, M5), Q (WebUI approval credential, M6), R (connector hub data, M6) and S (where the gateway finds `ah-mcp-connector`, M4) in those milestones' Outstanding Tasks. The M4 connector server framework (`crates/ah-mcp-connector`) is implemented; its spec section awaits approval.
   :last_updated: 2026-11-14
   :current_milestone: M7
   :executive_summary: Turnkey SaaS connectors and extension presets (--with <connector>) for Finance & Billing (Stripe, QuickBooks, Xero, Mercury/Brex), Marketing & CRM (HubSpot, Salesforce, GA4/Search Console, CMS/Social), and Legal & Knowledge (Google Workspace, Notion, DocuSign/PandaDoc), with vault OAuth/credential brokering, outbound secret shielding, write-gated tool approval proposals, and webhook triggers.
@@ -1392,11 +1392,55 @@
 
 *** Deliverables
     - [ ] Package `stripe-finance`, `quickbooks-accounting`, `xero-accounting`, `mercury-brex-treasury`, and the `finance-suite` preset under `ah-lib/extensions/`. (The `finance-suite` preset is blocked on decision K; the four connectors are not.)
+    - [x] The connector server framework the handlers below are served by (the `ah-mcp-connector` command every connector manifest declares): crate `crates/ah-mcp-connector` with a stdio JSON-RPC MCP server (`initialize`, `ping`, `tools/list` with input schemas, `tools/call`; malformed input answered with JSON-RPC errors), a transport-independent `ConnectorHandler` trait, the fixed `<connector> --mode <mode>` command line, an HTTP client that honours `HTTPS_PROXY` and an extra CA bundle (`SSL_CERT_FILE`), follows no redirect and addresses only the connector's compile-time API base, and, under the test-only `test-hooks` feature, a fixture-replay HTTP mock server, a TLS-intercepting proxy fixture and the base-URL override. No connector handler yet. The spec text is pending approval (Spec Changes below).
     - [ ] (How the gateway finds the binary is blocked on decision S.) Ship the `ah-mcp-connector` binary beside `ah` in every distribution, so the `command = "ah-mcp-connector"` a connector manifest declares can be launched outside a cargo test build. Nothing packages it yet: add `--package ah-mcp-connector --bin ah-mcp-connector` to the `ah` derivations in `nix/packages.nix` (as `ah-command-relay` and `llm-api-proxy` are), to the macOS app bundle's binary list (`nix/macos-app.nix`), to the staged Linux and Darwin CLI binaries (`scripts/stage-linux-cli-binaries.sh`, `scripts/stage-darwin-cli-binaries.sh`, the nfpm and Homebrew manifests under `packaging/`) and the Windows installer, and to `scripts/verify-package-completeness.sh`. Every packaged build is built without the `test-hooks` feature (a cargo build that also builds this crate's tests unifies it in), so a test asserts that the packaged binary refuses the `fixture` connector and lists no test connector.
     - [ ] Implement the Finance MCP connector handlers (`stripe`, `quickbooks`, `xero`, `mercury-brex`) normalizing balance sheets, general ledger entries, invoices, bank statements, and SaaS subscription metrics into `departments/finance/inbox/` and `departments/finance/ledgers/`.
     - [ ] (Blocked on decisions L and N.) Wire HMAC webhook verification adapters (`Stripe-Signature`, Intuit HMAC, `x-xero-signature`) and scheduled statement polling triggers for `[triggers]`.
 
+*** Spec Changes
+    - spec: specs/Department-SaaS-Connectors.md
+      sections: The connector server (`ah-mcp-connector`); Implementation; Key Integration Tests
+      summary: New section naming the one `ah-mcp-connector` binary (crate `crates/ah-mcp-connector`) that hosts every built-in connector, selected by its first argument. It specifies the closed `<connector> --mode <read-only|write-gated>` grammar (anything else exits 2, an unserved name lists the served ones), the MCP stdio protocol subset and the JSON-RPC error for each malformed input, and the outbound HTTP rules: `HTTPS_PROXY`/`https_proxy` and an extra `SSL_CERT_FILE` bundle are honoured; `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` are not read; an unusable proxy or bundle refuses startup; the API base is a compile-time constant that no argument, environment variable, manifest option or workspace file can change, and the only override is a test-only build feature; redirects are not followed; credentials are sent as bearer header values. What `--mode` changes is left to each connector's handlers.
+      commits: uncommitted
+      approval: pending
+
 *** Verification
+    - test_name: stdio_initialize_list_and_call_round_trip_through_the_binary
+      file: crates/ah-mcp-connector/tests/stdio_server.rs
+      description: The built ah-mcp-connector binary over real pipes. initialize negotiates the protocol revision, a notification gets no answer, and tools/list lists every tool with its inputSchema on one page. tools/call returns structuredContent plus a JSON text block, a tool failure is an isError result, invalid arguments and an unknown tool are -32602, and a closed stdin is a clean exit with nothing unsolicited on stdout
+      status: passing 2026-11-14
+    - test_name: malformed_json_rpc_is_answered_and_the_server_keeps_serving
+      file: crates/ah-mcp-connector/tests/stdio_server.rs
+      description: Invalid JSON and invalid UTF-8 get -32700. Batches, non-objects, a missing or wrong jsonrpc or method, and ids that are null, boolean or objects get -32600. Unknown methods get -32601, and bad params or arguments and a tools/list cursor get -32602, each with the request's id where it is valid. Blank lines, notifications and responses get no answer, a line over 16 MiB gets -32600 and is skipped, and the next request is served every time
+      status: passing 2026-11-14
+    - test_name: the_binary_refuses_bad_command_lines_and_unknown_connectors_without_writing_to_stdout
+      file: crates/ah-mcp-connector/tests/stdio_server.rs
+      description: These are refused with exit 2 and nothing on stdout: a missing connector, a missing or unknown --mode, an --api-base option, an extra argument, and a connector this build does not serve (the error lists the served ones). An unusable HTTPS_PROXY or an unreadable SSL_CERT_FILE exits 1
+      status: passing 2026-11-14
+    - test_name: the_client_reaches_the_api_through_https_proxy_trusting_the_extra_ca
+      file: crates/ah-mcp-connector/tests/proxy_and_ca.rs
+      description: With HTTPS_PROXY naming a TLS-intercepting CONNECT proxy and SSL_CERT_FILE its per-test CA, a tools/call reaches the fixture API only through one CONNECT to the connector's production host. The replayed answer comes back, and the request arrives with that Host and the bearer header
+      status: passing 2026-11-14
+      allowed_mocks: The intercepting proxy stands in for the M7c broker, and the fixture-replay API for the SaaS API; the binary, TLS and certificate verification are real
+    - test_name: without_the_extra_ca_the_intercepting_proxy_is_refused
+      file: crates/ah-mcp-connector/tests/proxy_and_ca.rs
+      description: The same call without SSL_CERT_FILE is a tool error. The tunnel is opened, but no request (and so no bearer header) is written into it, because only the built-in public roots are trusted
+      status: passing 2026-11-14
+      vacuity_guard: The first test shows the same proxy succeeds with the CA, so this failure is the certificate check
+    - test_name: only_https_proxy_routes_the_client_and_no_proxy_cannot_bypass_it
+      file: crates/ah-mcp-connector/tests/proxy_and_ca.rs
+      description: HTTP_PROXY and ALL_PROXY alone route nothing, so the call fails without touching the proxy. HTTPS_PROXY (also spelled https_proxy) with NO_PROXY set to * or to the host still goes through the proxy
+      status: passing 2026-11-14 (falsifying mutation applied: fails)
+      falsifying_mutation: Removing `.no_proxy()` from `SaasHttpClient::new` lets reqwest read ALL_PROXY and route through the proxy, and the test fails
+    - test_name: the_api_base_cannot_be_overridden_at_run_time
+      file: crates/ah-mcp-connector/tests/proxy_and_ca.rs
+      description: Environment variables naming a decoy server as the API base are ignored, and the call goes to the production host through the proxy. Tool paths naming another authority (//host, an absolute URL) or climbing with .. are refused with -32602, and the decoy records no request
+      status: passing 2026-11-14
+    - test_name: the_replay_server_answers_fixtures_records_requests_and_redirects_are_not_followed
+      file: crates/ah-mcp-connector/tests/proxy_and_ca.rs
+      falsifying_mutation: Removing `redirect(Policy::none())` makes the client follow the 302, the redirect target records a request, and the test fails
+      description: The handler is driven in process against the fixture-replay server through the test-only base override, with fixtures parsed from their JSON file form. Fixtures are replayed, an unmatched request is a recorded 404, and a 302 reaches the handler as a response without the redirect target ever being contacted
+      status: passing 2026-11-14 (falsifying mutation applied: fails)
     - test_name: test_finance_connectors_ingest_ledgers_and_gate_refunds_and_journal_entries
       file: crates/ah-extensions/src/builtin.rs
       description: Verifies against a local mock SaaS server that stripe-finance, quickbooks-accounting, xero-accounting, and mercury-brex-treasury ingest statements into departments/finance/inbox/, enforce read-only floor on mercury-brex, and gate Stripe refunds and QBO journal entries on spend.approve
@@ -1419,6 +1463,15 @@
     - ah-lib/extensions/mercury-brex-treasury/extension.toml - Mercury & Brex read-only treasury manifest
     - ah-lib/extensions/finance-suite/extension.toml - Finance department preset bundle
     - ah-lib/skills/Accounting-Operations.md - Accounting operating loop skill
+    - crates/ah-mcp-connector/src/server.rs - The stdio MCP server (`McpServer`: framing, lifecycle, dispatch, JSON-RPC error mapping, bounded line reader)
+    - crates/ah-mcp-connector/src/handler.rs - `ConnectorHandler`, `ToolDefinition`, `ToolCall`, `ToolOutput`, `ToolError`, `AccessMode`
+    - crates/ah-mcp-connector/src/http.rs - `SaasHttpClient`, `ApiBase` (compile-time base, path joining, test-only override), `HttpClientConfig::from_env`
+    - crates/ah-mcp-connector/src/registry.rs - The compiled-in connector table the handlers will be added to
+    - crates/ah-mcp-connector/src/cli.rs - The `<connector> --mode <mode>` command line and `run`, as a library
+    - crates/ah-mcp-connector/src/main.rs - The `ah-mcp-connector` binary
+    - crates/ah-mcp-connector/src/test_support.rs - (`test-hooks` only) fixture-replay server, intercepting proxy fixture, test CA, `fixture` connector
+    - crates/ah-mcp-connector/tests/stdio_server.rs - Stdio round trips and malformed input through the binary
+    - crates/ah-mcp-connector/tests/proxy_and_ca.rs - Proxy, CA, base-override and redirect tests
 
 *** Outstanding Tasks
     Open operator decisions found by a read-only analysis of M4-M6 against the
