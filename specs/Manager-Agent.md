@@ -2324,9 +2324,12 @@ made](Persistent-Agents.md#how-a-fork-is-made)):
 
 - **As a process.** Claude Code `--resume <seed> --fork-session
 --no-session-persistence -p`; Codex `codex exec fork --ephemeral <id>`.
-- **In process**, inside the seed's running agent. This is ACP
+- **Inside the seed's running agent**, over its control protocol. This is ACP
   `session/fork` (claude-code-acp, goose, opencode), and the Codex
-  app-server's `thread/fork`.
+  app-server's `thread/fork`. For claude-code-acp the fork is still a process:
+  0.52.0 answers `session/fork` by starting a Claude Code process with the
+  Agent SDK's `resume` and `forkSession` options, so it pays Claude Code's
+  start-up and resume but not an `ah` launch.
 
 - **Prefix.** The fork replays the seed's own recorded history, so the
   loader's additions are the seed's, not new ones. The measured matrix shows
@@ -2441,8 +2444,9 @@ baseline**, and its LLM requests go through Agent Harbor's
      the other agents it is to be measured.
   3. Does the instance stay stable across many fed turns and forks: memory,
      the agent's own compaction, and its limit on concurrent sessions?
-- **Agents.** Those with an in-process fork: claude-code-acp, goose,
-  opencode, the Codex app-server, and agy if its ACP server or RPC forks.
+- **Agents.** Those whose running instance forks on request: claude-code-acp
+  (with a Claude Code process per fork, see B), goose, opencode, the Codex
+  app-server, and agy if its ACP server or RPC forks.
   With the process-fork variant, also Claude Code's CLI.
 
 ### F. Hybrids
