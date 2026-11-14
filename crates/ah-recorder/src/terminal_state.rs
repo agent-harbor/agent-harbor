@@ -366,6 +366,9 @@ pub struct TerminalState {
     /// read, held back until the next read completes it or shows it is
     /// something else ([`Self::process_data`]).
     alternate_screen_pending: Vec<u8>,
+    /// Whether this model is a follower's **view** of a session rather than
+    /// the recording of one ([`Self::as_follower_view`]).
+    follower_view: bool,
 }
 
 /// Finds a full reset (RIS, `ESC c`) where the parser performs one, across
@@ -587,6 +590,7 @@ impl TerminalState {
             frame_lines_dropped: 0,
             full_reset_scan: FullResetScan::default(),
             alternate_screen_pending: Vec::new(),
+            follower_view: false,
         }
     }
 
@@ -615,6 +619,37 @@ impl TerminalState {
     /// A switch is recognised wherever the PTY reads cut it: the start of one
     /// at the end of `data` is held back until the next call completes it or
     /// shows it is something else.
+    /// Mark this model as a follower's **view** of a session (`ah session
+    /// view`, the viewer beside a recorder) rather than the recording of one.
+    ///
+    /// A recording must keep what a full reset would discard: an agent that
+    /// resets its terminal has not lost its history
+    /// (`specs/ah-agent-record.md` section 7.7). A view is fed a stream that
+    /// *repaints* it -- the recorder replays its retained frames to a new
+    /// follower and then, when the follower asks for the screen, sends a
+    /// screen snapshot as well, which opens with a full reset
+    /// ([`crate::screen_snapshot`]). That reset lands on a grid the replay
+    /// has already painted, and keeping it put a screenful of duplicated rows
+    /// above the agent's screen, where `ah session view` then opened
+    /// (2026-11-13).
+    ///
+    /// So for a view, a full reset arriving while the model holds nothing
+    /// above its screen keeps nothing: there is no history to lose, and what
+    /// it would keep is the screen the bytes behind the reset redraw. A view
+    /// that has accumulated history keeps it, exactly as a recording does, so
+    /// an agent's own reset mid-session still leaves its scrollback reachable.
+    ///
+    /// This infers the repaint from the model's state. The exact fix is for
+    /// the producer to say so: `FollowerToServer::RequestScreenBacklog`
+    /// already promises that "the recorder reads it before it sends any
+    /// backlog", which would send one paint instead of two, and honouring it
+    /// needs a way for a follower that wants the retained frames to say so.
+    #[must_use]
+    pub fn as_follower_view(mut self) -> Self {
+        self.follower_view = true;
+        self
+    }
+
     pub fn process_data(&mut self, data: &[u8]) {
         self.mouse_encodings.scan(data);
         let joined;
@@ -712,6 +747,11 @@ impl TerminalState {
         // the screen snapshot it is painted from begins with a full reset, and
         // keeping its blank grid put a screenful of empty "history" above the
         // agent's screen, where the view then opened (2026-11-05).
+        // A view holding nothing above its screen is being repainted, not
+        // reset by the agent ([`Self::as_follower_view`]).
+        if self.follower_view && self.holds_no_history() {
+            return;
+        }
         if self.is_pristine() {
             return;
         }
@@ -933,15 +973,22 @@ impl TerminalState {
 
     /// Check if the current screen is blank (all rows empty or whitespace-only).
     /// Used to avoid capturing empty frames before the TUI app has written any content.
-    /// Whether nothing has been drawn on this model or recorded against it:
-    /// a blank screen, no scrollback (the parser's or the frame
-    /// scrollback), no line dropped and no snapshot.
-    fn is_pristine(&self) -> bool {
+    /// Whether nothing is held above the screen: no snapshot recorded
+    /// against this model, no frame scrollback, no parser scrollback and no
+    /// line dropped off the top. A full reset of such a model can discard
+    /// only its screen.
+    fn holds_no_history(&self) -> bool {
         self.snapshots.is_empty()
             && self.frame_scrollback_plain.is_empty()
             && self.parser.screen().used_scrollback_lines() == 0
             && self.lines_dropped() == 0
-            && self.is_screen_blank()
+    }
+
+    /// Whether nothing has been drawn on this model or recorded against it:
+    /// a blank screen, no scrollback (the parser's or the frame
+    /// scrollback), no line dropped and no snapshot.
+    fn is_pristine(&self) -> bool {
+        self.holds_no_history() && self.is_screen_blank()
     }
 
     fn is_screen_blank(&self) -> bool {
@@ -7865,6 +7912,90 @@ mod tests {
             state.frame_scrollback_line_count(),
             29,
             "the drawn screen is kept"
+        );
+    }
+
+    /// A follower's view is repainted, not reset by the agent: the recorder
+    /// replays its retained frames to a new follower and then, when the
+    /// follower asks for the screen, sends a snapshot too, so the snapshot's
+    /// full reset lands on a grid the replay has already painted. Keeping
+    /// that paint put a screenful of duplicated rows above the agent's
+    /// screen, where `ah session view` then opened (2026-11-13).
+    #[test]
+    fn a_full_reset_of_a_view_holding_no_history_keeps_no_lines() {
+        let drawn: &[u8] = b"\x1b[2J\x1b[HAREQ3-TOP-LEFT\x1b[3;10HABS-3-10";
+        let mut view = TerminalState::new_with_scrollback(29, 100, 1000).as_follower_view();
+
+        // The retained frames, replayed to a follower that just attached.
+        view.process_data(drawn);
+        assert_eq!(
+            view.frame_scrollback_line_count(),
+            0,
+            "the replay alone holds nothing above the screen"
+        );
+
+        // The snapshot that answers the follower's screen request: a full
+        // reset, then the same screen painted again.
+        let mut repaint = b"\x1bc".to_vec();
+        repaint.extend_from_slice(drawn);
+        view.process_data(&repaint);
+        assert_eq!(
+            view.frame_scrollback_line_count(),
+            0,
+            "the repaint keeps no lines: the bytes behind its reset redraw them"
+        );
+        assert_eq!(
+            view.total_output_lines_in_memory(),
+            29,
+            "just the screen, painted once"
+        );
+        assert_eq!(
+            view.line_content(InMemoryLineIndex(0)).trim_end(),
+            "AREQ3-TOP-LEFT",
+            "the first line held is the repainted screen's first row"
+        );
+    }
+
+    /// The same model keeps its history across a full reset once it has any:
+    /// an agent that resets its terminal mid-session must leave what it drew
+    /// before reachable in the view's scrollback, exactly as in a recording.
+    #[test]
+    fn a_full_reset_of_a_view_holding_history_keeps_it() {
+        let mut view = TerminalState::new_with_scrollback(5, 40, 1000).as_follower_view();
+        // Enough rows to push lines into the parser's scrollback.
+        for row in 0..8 {
+            view.process_data(format!("ROW-{row}\r\n").as_bytes());
+        }
+        let held_before = view.total_output_lines_in_memory();
+        assert!(
+            view.parser.screen().used_scrollback_lines() > 0,
+            "the view has scrollback of its own to lose"
+        );
+
+        view.process_data(b"\x1bcafter the agent's own reset");
+        assert!(
+            view.total_output_lines_in_memory() >= held_before,
+            "a view with history keeps it across a reset: had {held_before} lines, \
+             now {}",
+            view.total_output_lines_in_memory()
+        );
+        assert!(
+            view.frame_scrollback_line_count() > 0,
+            "the lines the reset would have discarded moved to the frame scrollback"
+        );
+    }
+
+    /// A recording is not a view: its full reset keeps the screen even with
+    /// no history above it (`specs/ah-agent-record.md` section 7.7).
+    #[test]
+    fn a_recordings_full_reset_keeps_its_screen_without_history() {
+        let mut recording = TerminalState::new_with_scrollback(29, 100, 1000);
+        recording.process_data(b"\x1b[2J\x1b[HDRAWN-BY-THE-AGENT");
+        recording.process_data(b"\x1bcafter");
+        assert_eq!(
+            recording.frame_scrollback_line_count(),
+            29,
+            "a recording keeps the screen its reset discards"
         );
     }
 

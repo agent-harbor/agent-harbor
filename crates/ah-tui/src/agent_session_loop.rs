@@ -229,11 +229,17 @@ fn build_viewer_session(
         shared_view_banner,
     } = parts;
     let (native_config, activity_config) = viewer_terminal_configs(&terminal_config);
-    let native_terminal_state = Rc::new(RefCell::new(TerminalState::new_with_scrollback(
-        viewer_config.terminal_rows,
-        viewer_config.terminal_cols,
-        viewer_config.scrollback.max(1000),
-    )));
+    // A view, not a recording: the stream it is fed repaints it, and a
+    // repaint's full reset must not leave the screen it redraws above it
+    // (`TerminalState::as_follower_view`).
+    let native_terminal_state = Rc::new(RefCell::new(
+        TerminalState::new_with_scrollback(
+            viewer_config.terminal_rows,
+            viewer_config.terminal_cols,
+            viewer_config.scrollback.max(1000),
+        )
+        .as_follower_view(),
+    ));
     // "Has a native view" ⇔ the caller supplied a seed (see
     // `native_terminal_seed`); for those without one the switch affordance is
     // suppressed and the toggle is inert (threaded into `SwitchableSession`).
