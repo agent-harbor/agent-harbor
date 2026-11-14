@@ -111,7 +111,7 @@ export type WebSessionCheck = () => Promise<WebSessionStatus>;
 let webSessionCheck: WebSessionCheck | null = null;
 
 /** The session check in flight, shared by a burst of parallel 401s. */
-let webSessionCheckInFlight: Promise<boolean> | null = null;
+let webSessionCheckInFlight: Promise<WebSessionStatus> | null = null;
 
 /**
  * How long a `signed-in` answer stands for later 401s. On a plain-HTTP hub the
@@ -121,8 +121,8 @@ let webSessionCheckInFlight: Promise<boolean> | null = null;
  */
 export const LIVE_SESSION_ANSWER_TTL_MS = 60_000;
 
-/** When the last `signed-in` answer was received (`Date.now()`), if any. */
-let liveSessionAnsweredAt: number | null = null;
+/** The last `signed-in` answer and when it came (`Date.now()`), if any. */
+let liveSessionAnswer: { status: WebSessionStatus; at: number } | null = null;
 
 /** The current {@link LoginRedirectPolicy}. */
 export function getLoginRedirectPolicy(): LoginRedirectPolicy {
@@ -165,7 +165,7 @@ function applyLoginRedirectPolicy(enabled: boolean): void {
   const pending = loginRedirectPending;
   loginRedirectPending = false;
   if (enabled && pending) {
-    handleUnauthorized();
+    void handleUnauthorized();
   }
 }
 
@@ -182,7 +182,7 @@ export function resetLoginRedirectLatch(): void {
   loginRoute = LOGIN_ROUTE;
   webSessionCheck = null;
   webSessionCheckInFlight = null;
-  liveSessionAnsweredAt = null;
+  liveSessionAnswer = null;
 }
 
 /**
@@ -377,39 +377,57 @@ export function redirectToLogin(): boolean {
 }
 
 /**
- * Reacts to an unauthenticated response: starts the login redirect, except on
- * a single-user hub whose session is still live (see {@link webSessionCheck}).
- * Returns at once; on a hub the navigation, if any, follows the session check.
- * A check that fails, or cannot tell, navigates: the hub's sign-in page then
- * says whether the hub can be reached (fail closed, as before).
+ * This browser's web session as the hub reports it (`GET
+ * /api/v1/auth/webui/session`), asked once for every caller at a time: a burst
+ * of 401s, a 401 replayed when capabilities resolve, and `PlatformContext`'s
+ * own start-up check share one request. A `signed-in` answer is reused for
+ * {@link LIVE_SESSION_ANSWER_TTL_MS}; any other answer is asked afresh. A
+ * check that throws is `unknown`. Off a single-user hub (no check configured)
+ * it asks the hub's route directly.
  */
-export function handleUnauthorized(): void {
-  const check = webSessionCheck;
-  if (check === null || loginRedirectPolicy !== 'enabled' || loginRedirectStarted) {
-    redirectToLogin();
-    return;
-  }
+export function checkWebSession(): Promise<WebSessionStatus> {
   if (
-    liveSessionAnsweredAt !== null &&
-    Date.now() - liveSessionAnsweredAt < LIVE_SESSION_ANSWER_TTL_MS
+    liveSessionAnswer !== null &&
+    Date.now() - liveSessionAnswer.at < LIVE_SESSION_ANSWER_TTL_MS
   ) {
-    return;
+    return Promise.resolve(liveSessionAnswer.status);
   }
   if (webSessionCheckInFlight === null) {
-    const inFlight = check()
+    const check = webSessionCheck ?? fetchWebSession;
+    const inFlight: Promise<WebSessionStatus> = check()
+      .catch((): WebSessionStatus => ({ kind: 'unknown' }))
       .then(status => {
-        const live = status.kind === 'signed-in';
-        liveSessionAnsweredAt = live ? Date.now() : null;
-        return live;
+        liveSessionAnswer = status.kind === 'signed-in' ? { status, at: Date.now() } : null;
+        return status;
       })
-      .catch(() => false)
       .finally(() => {
         if (webSessionCheckInFlight === inFlight) webSessionCheckInFlight = null;
       });
     webSessionCheckInFlight = inFlight;
   }
-  void webSessionCheckInFlight.then(live => {
+  return webSessionCheckInFlight;
+}
+
+/**
+ * Reacts to an unauthenticated response: starts the login redirect, except on
+ * a single-user hub whose session is still live (see {@link webSessionCheck}).
+ * On a hub the navigation, if any, follows the session check
+ * ({@link checkWebSession}). A check that fails, or cannot tell, navigates:
+ * the hub's sign-in page then says whether the hub can be reached (fail
+ * closed, as before).
+ *
+ * @returns whether the session was found live, so nothing navigated and the
+ *   401 refused only that request; `false` everywhere else.
+ */
+export function handleUnauthorized(): Promise<boolean> {
+  if (webSessionCheck === null || loginRedirectPolicy !== 'enabled' || loginRedirectStarted) {
+    redirectToLogin();
+    return Promise.resolve(false);
+  }
+  return checkWebSession().then(status => {
+    const live = status.kind === 'signed-in';
     if (!live) redirectToLogin();
+    return live;
   });
 }
 
@@ -429,7 +447,7 @@ export function createAuthAwareFetch(baseFetch?: typeof fetch): typeof fetch {
   return async (...args: Parameters<typeof fetch>): Promise<Response> => {
     const response = baseFetch ? await baseFetch(...args) : await fetch(...args);
     if (response.status === 401) {
-      handleUnauthorized();
+      void handleUnauthorized();
     }
     return response;
   };
