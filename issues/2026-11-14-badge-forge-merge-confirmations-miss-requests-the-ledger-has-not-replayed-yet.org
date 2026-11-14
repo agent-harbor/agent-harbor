@@ -1,0 +1,62 @@
+#+TITLE: Badge forge merge confirmations miss requests the ledger has not replayed yet, and the chat webhook route that carries them is not served on the hosted plane
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor =badges-launchers= working tree (Public-Telemetry-Badges M3, on =origin/agents= =93f7ef098=)
+  :area: =crates/ah-rest-server/src/telemetry_badges.rs= (=materialize=), =crates/ah-rest-server/src/badge_forge_webhook.rs=, =crates/ah-rest-server/src/handlers/chat_webhook.rs=
+  :END:
+
+* Observed
+
+  1. *Ledger timing.* =specs/Public-Telemetry-Badges.md= §2 opens with "When
+     =ah-rest-server= receives recording frames via =append= or =/finalize=",
+     and lists the deduplication ledger among what happens then. The M2 code
+     fills =badge_attributed_commits= / =badge_attributed_prs= only when a
+     user's badge rollup is materialized (=telemetry_badges::materialize=,
+     the sole caller of =record_commit= / =record_pull_request=). The M3 forge
+     confirmation matches existing ledger rows and, by the core invariant
+     ("never inserted"), keeps nothing for a request it cannot match. So a
+     merge webhook that arrives before anything computed the user's rollup
+     after the session that opened the request is dropped, and the forge does
+     not send it again: with =require_forge_verified_commits= on, that request
+     never counts. M3 states the behaviour in §2 item 3 ("Ledger timing").
+
+  2. *Hosted route.* The confirmation rides on
+     =POST /api/v1/chat/{github|gitlab}/webhook/{secret}=, whose install
+     lookup reads =chat_org_installs=. That table exists only in the SQLite
+     genesis migration; there is no PostgreSQL half, and the hosted plane
+     serves no chat install, so on the real-hosted plane the route resolves
+     no install and answers 404 before any badge code runs. The badge half is
+     ready for it (=AppState::badge_store_pool= is the badge service pool
+     there, tested in =hosted_rls_boot.rs=
+     =hosted_forge_merge_confirmation_runs_through_the_badge_service_role=).
+
+* Expected
+
+  1. A merge of a request an Agent Harbor session recorded is confirmed
+     whenever the session's frames reached the server before the merge
+     webhook, which needs the ledger to be written at ingest (as §2 reads)
+     or the materialization to run before matching.
+  2. When the chat integrations are ported to the hosted plane, the forge
+     confirmation works there through the badge service pool.
+
+* Decision
+
+  Item 1 was a product/architecture choice: write the ledger at recording
+  ingest (the hosted plane does it on the badge service pool, from a request
+  whose tenant context is the session's), or materialize the user's ledger
+  before matching a webhook (which needs a user the webhook does not name).
+  The operator chose *writing the ledger at recording ingest* (2026-11-14,
+  relayed by fm-mgr). =specs/Public-Telemetry-Badges.md= §2 item 3 "Ledger
+  timing" states the rule (approval of that entry pending); the
+  implementation is the next follow-up work within M3
+  (=milestones/2026-10-22-Public-Telemetry-Badges.milestones.org=, M3
+  Outstanding Tasks). This issue stays open until it lands.
+
+  Item 2 is the missing hosted store of =chat_org_installs=, already open as
+  =issues/2026-09-30-chat-org-installs-have-no-hosted-postgresql-store.org=
+  (which now also records the webhook route). Whether the forge confirmation
+  waits for that port or the spec scopes it to single-database deployments
+  is pending with the operator (M3 Spec Changes).
