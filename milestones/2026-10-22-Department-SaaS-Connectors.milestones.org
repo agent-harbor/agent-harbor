@@ -941,12 +941,12 @@
     - spec: specs/Department-SaaS-Connectors.md
       sections: The interceptor; Key Integration Tests
       summary: tools/list is now filtered instead of relayed unchanged: the connector's answer to each agent tools/list lists only read-only and write-gated tools (every page, nextCursor kept, kept tool objects as written); at most 32 lists pending, a duplicate or non-string/integer id, a batched tools/list and an id-less one are refused or dropped; ids match by numeric value; an answer that cannot be filtered (not JSON, over 16 MiB, no result.tools array, both or neither of result and error, inside a batch) becomes a -32603 error and an unreadable line counts as the oldest pending list's answer, whose late real answer is dropped; the connector's output is read with the 16 MiB bounded reader and an over-limit line with nothing pending becomes a null-id error.
-      commits: <uncommitted>
+      commits: d1b4345ec
       approval: pending
     - spec: specs/CLI/proposals.md
       sections: ah extensions connector-gateway
       summary: "The server's output reaches the agent unchanged" gains the tools/list exception (only callable tools listed, unfilterable answers replaced by an error, at most 32 pending), a batch containing tools/list is refused like one containing tools/call, and a server line over 16 MiB is not relayed.
-      commits: <uncommitted>
+      commits: d1b4345ec
       approval: pending
 
 *** Verification
