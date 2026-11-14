@@ -6443,6 +6443,45 @@ pub struct SessionProxyRateLimitAbsorbedEvent {
     pub timestamp: u64,
 }
 
+/// Spend circuit-breaker: a limit of the session's hierarchy reached its soft
+/// threshold for the first time in its window
+/// (`specs/Spend-Circuit-Breakers.md` §"Boundary 1", item 3). Emitted once per
+/// crossing.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionSpendWarningEvent {
+    /// The scope the limit belongs to: `branch`, `campaign`, `role:<id>`,
+    /// `department:<id>` or `org`. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub scope: Vec<u8>,
+    /// The window: `per_branch`, `per_campaign`, `daily`, `weekly` or `monthly`.
+    /// UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub window: Vec<u8>,
+    /// The unit that crossed: `usd` or `tokens`. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub unit: Vec<u8>,
+    /// The cap: microdollars for `usd`, tokens for `tokens`.
+    pub limit: u64,
+    /// The spend in the window, in the same unit.
+    pub spent: u64,
+    /// The soft threshold that was crossed, 0-100.
+    pub soft_warn_percent: u8,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
 /// Objective event: the long-horizon loop driver respawned a fresh dispatcher
 /// session to continue a campaign that would otherwise have ended (the "outer
 /// restart loop", see `specs/Long-Horizon-Task-Execution.md`).
@@ -7391,6 +7430,9 @@ pub enum SessionEvent {
     /// Objective: the proxy absorbed a 429/529 throttle transparently
     /// (Prevented-Halts source).
     ProxyRateLimitAbsorbed(SessionProxyRateLimitAbsorbedEvent),
+    /// Spend circuit-breaker: a limit reached its soft threshold for the first
+    /// time in its window (`specs/Spend-Circuit-Breakers.md` §"Boundary 1").
+    SpendWarning(SessionSpendWarningEvent),
     /// Objective: the loop driver respawned a fresh dispatcher to continue a
     /// campaign (Prevented-Halts source).
     DispatcherRestarted(SessionDispatcherRestartedEvent),
@@ -7709,6 +7751,7 @@ impl SessionEvent {
             SessionEvent::SessionEnded(event) => event.timestamp,
             SessionEvent::ProxyCredentialRotated(event) => event.timestamp,
             SessionEvent::ProxyRateLimitAbsorbed(event) => event.timestamp,
+            SessionEvent::SpendWarning(event) => event.timestamp,
             SessionEvent::DispatcherRestarted(event) => event.timestamp,
             SessionEvent::AntiHaltingResumeConfirmed(event) => event.timestamp,
             SessionEvent::SessionLeadershipMigrated(event) => event.timestamp,

@@ -204,6 +204,7 @@ refused. The registered categories are `practice`, `workspace-template`,
 ### Operational Notes
 
 - The offered Marketplace catalog is refreshed as part of the general server configuration reload (`ah config reload`).
+- `ah extensions connector-gateway` is the stdio MCP proxy that enforces a SaaS connector's `[connector_policy]` tool tiers; the launch path runs every connector's MCP server behind it ([CLI: Proposals](proposals.md#ah-extensions-connector-gateway)).
 - Per-task overrides on agent-launch commands use `--with <ext>` and `--without <ext>`; `ah task create` accepts `--with`. A SaaS connector or department preset named by `--with` also enables its transitive `depends_on` Extensions ([Department SaaS Connectors](../Department-SaaS-Connectors.md)).
 
 ---

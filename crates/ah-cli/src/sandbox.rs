@@ -308,6 +308,60 @@ async fn stop_before_sandbox(
     crate::agent::launch_wait::die_by(signal)
 }
 
+/// The sandboxed command ran and ended unsuccessfully: `ah sandbox` exits
+/// with [`Self::exit_code`], the command's own code, or `128 + N` when
+/// signal `N` ended it (`specs/CLI/sandbox.md` § Exit Codes;
+/// MACSB-AREQ1 in `specs/Sandboxing/Local-Sandboxing-on-macOS.md`), as if
+/// the command had replaced the launcher.
+///
+/// [`SandboxRunArgs::run`] returns it as its error once the launch has
+/// cleaned up after the command, and the `ah` binary exits with its code
+/// instead of the generic failure status `1`. Only the macOS arm reports a
+/// failed command this way; the Linux arm keeps its `0`/`1` status
+/// (`specs/REST-Service/Direct-Sandbox-Launch.md` § Exit codes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxCommandFailed {
+    exit_code: i32,
+    description: String,
+}
+
+impl SandboxCommandFailed {
+    /// The command, which this process waited for, ended with `status`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn from_status(status: std::process::ExitStatus) -> Self {
+        Self {
+            exit_code: ah_proc_contain::forward_signals::stand_in_exit_code(status),
+            description: format!(
+                "Failed to execute command inside sandbox: the command ended with {status}"
+            ),
+        }
+    }
+
+    /// The command the privileged daemon ran ended with `code`, the daemon's
+    /// shell-convention status (the command's code, or `128 + N`). A code
+    /// outside `1..=255`, which a process cannot exit with (`exit(256)`
+    /// would read as success), is reported as `1`.
+    pub fn from_daemon_code(code: i32) -> Self {
+        Self {
+            exit_code: if (1..=255).contains(&code) { code } else { 1 },
+            description: format!("daemon-launched process exited with status {code}"),
+        }
+    }
+
+    /// The status `ah sandbox` exits with.
+    pub fn exit_code(&self) -> i32 {
+        self.exit_code
+    }
+}
+
+impl std::fmt::Display for SandboxCommandFailed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.description)
+    }
+}
+
+impl std::error::Error for SandboxCommandFailed {}
+
 fn combine_sandbox_execution_and_workspace_cleanup<T>(
     execution: Result<T>,
     cleanup: Result<()>,
@@ -1782,10 +1836,10 @@ impl SandboxRunArgs {
         } = self;
         #[cfg(not(target_os = "linux"))]
         let _ = command_status_file;
-        // The notification drain endpoint is hosted by the Linux arm only;
-        // no other arm builds a sandbox that denies the hook's database write
-        // while carrying a socket directory in.
-        #[cfg(not(target_os = "linux"))]
+        // The notification drain endpoints are hosted by the Linux arm and
+        // the macOS arm's Seatbelt approach; the Windows arm builds no
+        // sandbox that hides the daemon database.
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = (
             workload_session_id,
             notification_drain_org,
@@ -2537,34 +2591,13 @@ impl SandboxRunArgs {
                 notification_drain_org.as_deref(),
                 notification_drain_database.as_deref(),
             );
-            // A hand-off this process did not make belongs to someone else,
-            // and the declaration has been consumed: the workload learns its
-            // session as `AH_SESSION_ID`, the variable a nested `ah agent
-            // start` reads as its own.
-            env_vars.retain(|(key, _)| {
-                key != crate::notification_drain::ENV_NOTIFICATION_DRAIN_SOCKET
-                    && key != crate::notification_drain::ENV_NOTIFICATION_PROXY_DRAIN_SOCKET
-                    && key != crate::notification_drain::ENV_NOTIFICATION_MONITOR_SOCKET
-                    && key != crate::notification_drain::ENV_NOTIFICATION_TUI_DRAIN_SOCKET
-                    && key != crate::notification_drain::ENV_NOTIFICATION_DRAIN_SESSION_ID
-                    && key != crate::notification_drain::ENV_SANDBOX_SESSION_ID
-            });
-            if let Some(session) = workload_session_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|session| !session.is_empty())
-            {
-                env_vars.retain(|(key, _)| key != "AH_SESSION_ID");
-                env_vars.push(("AH_SESSION_ID".to_string(), session.to_string()));
-            }
+            sandbox_drain_handoff_env(
+                workload_session_id.as_deref(),
+                &notification_drain_endpoints,
+            )
+            .apply_to(&mut env_vars);
             for endpoint in &notification_drain_endpoints {
                 ipc_endpoint_dirs.push(endpoint.socket_dir().to_path_buf());
-                for (key, value) in endpoint.handoff_environment() {
-                    // Every endpoint names the same session; it is set once.
-                    if !env_vars.iter().any(|(existing, _)| existing == key) {
-                        env_vars.push((key.to_string(), value));
-                    }
-                }
             }
 
             // SDS7: `ah sandbox run` grants no data source, so every configured
@@ -2944,6 +2977,56 @@ impl SandboxRunArgs {
                 command = rewrite_command_for_chroot(command, tools_dir.as_deref());
             }
 
+            // The session's notification drain endpoints, hosted HERE — outside
+            // the Seatbelt profile — as the Linux arm hosts them
+            // (`specs/Agent-Notification-Channel.md` § "Who hosts it"). The
+            // approach 2 profile hides the daemon database (SDS1, below), so
+            // for a session declared with `--session-id` these sockets are the
+            // only route its hook, its Active Proxy note, its own monitor and
+            // its TUI injection have to its queue. This process waits for the
+            // command as its stand-in (`launch_locally`), so the endpoints
+            // live exactly as long as the workload. Bound before the private
+            // temporary directory replaces `TMPDIR`, so the sockets are not
+            // placed inside the workload's own temporary directory (their
+            // directories are carried in read-only below). Approach 1 binds
+            // none: its daemon `chroot`s the workload away from every host
+            // socket, and its profile does not hide the database, so the
+            // readers keep the database route there.
+            let notification_drain_endpoints = if use_approach_2 {
+                bind_sandbox_drain_endpoints(
+                    workload_session_id.as_deref(),
+                    notification_drain_org.as_deref(),
+                    notification_drain_database.as_deref(),
+                )
+            } else {
+                Vec::new()
+            };
+            let drain_handoff = sandbox_drain_handoff_env(
+                workload_session_id.as_deref(),
+                &notification_drain_endpoints,
+            );
+            // `env_vars` is what a daemon launch hands the workload; the local
+            // launcher's command inherits this process's environment.
+            drain_handoff.apply_to(&mut env_vars);
+            drain_handoff.apply_to_process();
+            // Each socket is admitted by its exact path (as given and as
+            // Seatbelt resolves it), and its private directory is carried in
+            // read-only, so the workload can connect but cannot unlink the
+            // socket and bind a listener of its own in its place.
+            let mut endpoint_dirs_read_only: Vec<PathBuf> = Vec::new();
+            for endpoint in &notification_drain_endpoints {
+                for form in seatbelt_path_forms(endpoint.socket_path()) {
+                    if !unix_socket_allow.contains(&form) {
+                        unix_socket_allow.push(form);
+                    }
+                }
+                for form in seatbelt_path_forms(endpoint.socket_dir()) {
+                    if !endpoint_dirs_read_only.contains(&form) {
+                        endpoint_dirs_read_only.push(form);
+                    }
+                }
+            }
+
             // MACSB-AREQ1 (specs/Sandboxing/Local-Sandboxing-on-macOS.md):
             // every launch, under either approach, gets a private temporary
             // directory, removed when the command ends (the local launcher
@@ -3229,6 +3312,10 @@ impl SandboxRunArgs {
                     launcher_config =
                         launcher_config.deny_read(path.to_string_lossy().into_owned());
                 }
+                for dir in &endpoint_dirs_read_only {
+                    launcher_config =
+                        launcher_config.deny_write(dir.to_string_lossy().into_owned());
+                }
                 // System-level sensitive paths
                 launcher_config = launcher_config.deny_read("/private/var/db/dslocal");
                 launcher_config = launcher_config.deny_read("/etc/sudoers");
@@ -3337,6 +3424,9 @@ impl SandboxRunArgs {
                 success = result.is_ok(),
                 "Command execution finished"
             );
+            // The workload has ended: stop serving its endpoints and remove
+            // their sockets and directories.
+            drop(notification_drain_endpoints);
             {
                 let path = private_tmp.path().to_path_buf();
                 if let Err(error) = private_tmp.remove() {
@@ -5316,7 +5406,7 @@ pub(crate) fn ah_endpoint_dirs_from_env() -> Vec<PathBuf> {
 /// Never fails the sandbox: no session means no endpoint (logged at `debug`),
 /// and a bind failure is logged at `warn` — the reader inside then keeps the
 /// database route, which the static posture denies.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn bind_sandbox_drain_endpoints(
     session_flag: Option<&str>,
     org_flag: Option<&str>,
@@ -5380,6 +5470,126 @@ fn bind_sandbox_drain_endpoints(
     endpoints
 }
 
+/// Create the connector proposal directory and its approver credential, as
+/// their owner, for the daemon whose state lives in `daemon_dir` (`None`: the
+/// daemon this process's environment names), and return the directory.
+///
+/// Runs before every sandbox is built, whether or not the launch has a
+/// connector (`specs/Department-SaaS-Connectors.md` § "Approval Proposals",
+/// "The approver credential"). The Linux sandbox hides only the Agent Harbor
+/// state that exists when it starts, so a directory first created after a
+/// sandbox started (by the daemon's first start, or by a later connector
+/// launch) would be a path that sandbox's workload could have created
+/// itself, approver credential included, and
+/// `ah_extensions::proposal::ApproverCredentialDir::initialize` cannot tell a
+/// credential it wrote from one of the same user's processes wrote. Created
+/// here, both are hidden from every workload. Fail closed: a sandbox must not
+/// start when they cannot be created.
+#[cfg(target_os = "linux")]
+pub(crate) fn initialize_connector_proposal_dir(daemon_dir: Option<&Path>) -> Result<PathBuf> {
+    let directory = match daemon_dir {
+        Some(dir) => dir.join(ah_domain_types::agent_harbor_state::CONNECTOR_PROPOSALS_DIR_NAME),
+        None => ah_rest_server::handlers::proposals::default_proposal_dir().ok_or_else(|| {
+            anyhow::anyhow!(
+                "refusing to start a sandbox: the connector proposal directory cannot be resolved"
+            )
+        })?,
+    };
+    ah_rest_server::handlers::proposals::initialize_approver_credential(&directory).with_context(
+        || {
+            format!(
+                "refusing to start a sandbox: the connector proposal directory {} could not be \
+                 initialized",
+                directory.display()
+            )
+        },
+    )?;
+    Ok(directory)
+}
+
+/// How the environment `ah sandbox` hands its workload changes for the
+/// notification drain endpoints it hosts ([`bind_sandbox_drain_endpoints`]).
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DrainHandoffEnv {
+    /// Variables the workload must not inherit.
+    remove: Vec<&'static str>,
+    /// Variables the workload is given, each named once.
+    set: Vec<(&'static str, String)>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+impl DrainHandoffEnv {
+    /// Apply to an explicit environment list (what the Linux sandbox and the
+    /// macOS daemon launch hand the workload).
+    fn apply_to(&self, env_vars: &mut Vec<(String, String)>) {
+        env_vars.retain(|(key, _)| {
+            !self.remove.contains(&key.as_str()) && !self.set.iter().any(|(set, _)| set == key)
+        });
+        env_vars.extend(self.set.iter().map(|(key, value)| (key.to_string(), value.clone())));
+    }
+
+    /// Apply to this process's own environment, which the macOS local
+    /// launcher's command inherits.
+    #[cfg(target_os = "macos")]
+    fn apply_to_process(&self) {
+        for key in &self.remove {
+            std::env::remove_var(key);
+        }
+        for (key, value) in &self.set {
+            std::env::set_var(key, value);
+        }
+    }
+}
+
+/// The environment hand-off for `endpoints` and the declared `session`
+/// (`specs/Agent-Notification-Channel.md` § "Who hosts it"): a drain
+/// hand-off this process did not make belongs to someone else, and the
+/// declaration (`AH_SANDBOX_SESSION_ID`) has been consumed, so neither
+/// reaches the workload; the workload learns its declared session as
+/// `AH_SESSION_ID`, the variable a nested `ah agent start` reads as its own,
+/// and each endpoint's socket under its reader's variable with the session it
+/// is scoped to (set once: every endpoint names the same session).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn sandbox_drain_handoff_env(
+    session: Option<&str>,
+    endpoints: &[crate::notification_drain::NotificationDrainEndpoint],
+) -> DrainHandoffEnv {
+    drain_handoff_env(
+        session,
+        endpoints.iter().flat_map(|endpoint| endpoint.handoff_environment()),
+    )
+}
+
+/// [`sandbox_drain_handoff_env`] over the endpoints' hand-off pairs.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn drain_handoff_env(
+    session: Option<&str>,
+    handoffs: impl IntoIterator<Item = (&'static str, String)>,
+) -> DrainHandoffEnv {
+    use crate::notification_drain as drain;
+    let mut handoff = DrainHandoffEnv {
+        remove: vec![
+            drain::ENV_NOTIFICATION_DRAIN_SOCKET,
+            drain::ENV_NOTIFICATION_PROXY_DRAIN_SOCKET,
+            drain::ENV_NOTIFICATION_MONITOR_SOCKET,
+            drain::ENV_NOTIFICATION_TUI_DRAIN_SOCKET,
+            drain::ENV_NOTIFICATION_DRAIN_SESSION_ID,
+            drain::ENV_SANDBOX_SESSION_ID,
+        ],
+        set: Vec::new(),
+    };
+    if let Some(session) = session.map(str::trim).filter(|session| !session.is_empty()) {
+        handoff.set.push(("AH_SESSION_ID", session.to_string()));
+    }
+    for (key, value) in handoffs {
+        if !handoff.set.iter().any(|(existing, _)| *existing == key) {
+            handoff.set.push((key, value));
+        }
+    }
+    handoff
+}
+
 // New API with single config struct to reduce argument count
 #[cfg(target_os = "linux")]
 #[allow(unexpected_cfgs)] // seccomp feature may not be defined in all configurations
@@ -5416,6 +5626,12 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
     // refuse to run as root (Claude Code's `--dangerously-skip-permissions`
     // guard, npm's root warnings, etc.) then accept the sandboxed process
     // without per-program escape hatches.
+    // Every sandbox this function builds, `ah agent start`'s (also the one a
+    // daemon task launches) and `ah sandbox run`'s (sandbox jobs and
+    // execution sessions), with or without connectors: the connector proposal directory
+    // and its approver credential exist before the workload can start.
+    initialize_connector_proposal_dir(args.agent_harbor_daemon_dir)?;
+
     let real_uid = nix::unistd::Uid::current().as_raw();
     let real_gid = nix::unistd::Gid::current().as_raw();
     let namespace_config = NamespaceConfig {
@@ -6270,9 +6486,7 @@ async fn launch_locally(
     if status.success() {
         Ok(())
     } else {
-        Err(anyhow::anyhow!(
-            "Failed to execute command inside sandbox: the command ended with {status}"
-        ))
+        Err(SandboxCommandFailed::from_status(status).into())
     }
 }
 
@@ -6327,59 +6541,153 @@ pub(crate) async fn run_seatbelt_stand_in(
             });
         }
     }
+    // The forwarder is registered before the command is spawned, so a
+    // `SIGHUP`/`SIGTERM` that arrives while it starts is held and passed on
+    // once its PID is known instead of taking the default action and ending
+    // this process (and with it the clean-up it stands in for). The guard is
+    // dropped on every way out of this function — the command's end, a
+    // failed spawn or wait, and a caller that drops this future — and
+    // dropping it unregisters the handlers and joins the thread, so nothing
+    // is left forwarding to a PID that is no longer this command's.
+    let target = std::sync::Arc::new(std::sync::Mutex::new(StandInTarget::default()));
+    let forwarder_target = std::sync::Arc::clone(&target);
+    let _forwarding = SignalForwarder::start(
+        "ah-stand-in-signals",
+        &[SIGHUP, SIGINT, SIGTERM],
+        move |signal| {
+            if signal == SIGINT {
+                return;
+            }
+            forwarder_target
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .deliver(signal);
+        },
+    )
+    .context("failed to install the stand-in's signal handlers")?;
     let mut child = tokio::process::Command::from(command)
         .spawn()
         .context("failed to spawn the sandboxed command")?;
-    let pid = child.id().map(|pid| pid as libc::pid_t);
-    let mut signals = Signals::new([SIGHUP, SIGINT, SIGTERM])
-        .context("failed to install the stand-in's signal handlers")?;
-    let handle = signals.handle();
-    let forwarder = std::thread::spawn(move || {
-        for signal in signals.forever() {
-            if signal == SIGINT {
-                continue;
-            }
-            if let Some(pid) = pid {
-                // SAFETY: a plain signal to the child this launch spawned.
-                unsafe { libc::kill(pid, signal) };
-            }
+    if let Some(pid) = child.id() {
+        target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .spawned(pid as libc::pid_t);
+    }
+    child.wait().await.context("failed to wait for the sandboxed command")
+}
+
+/// Where the stand-in's forwarder sends a signal: the command, once it has
+/// been spawned; until then the signal is held ([`run_seatbelt_stand_in`]).
+#[cfg(target_os = "macos")]
+#[derive(Debug, Default)]
+struct StandInTarget {
+    /// The command's PID, once spawned.
+    pid: Option<libc::pid_t>,
+    /// The last signal that arrived before the command existed.
+    pending: Option<libc::c_int>,
+}
+
+#[cfg(target_os = "macos")]
+impl StandInTarget {
+    /// Pass `signal` on to the command, or hold it until it is spawned.
+    fn deliver(&mut self, signal: libc::c_int) {
+        match self.pid {
+            // SAFETY: a plain signal to the child this launch spawned, which
+            // the stand-in has not reaped (it is still waiting for it while
+            // the forwarder that calls this is registered).
+            Some(pid) => unsafe {
+                libc::kill(pid, signal);
+            },
+            None => self.pending = Some(signal),
         }
-    });
-    let status = child.wait().await.context("failed to wait for the sandboxed command");
-    handle.close();
-    let _ = forwarder.join();
-    status
-}
+    }
 
-/// The exit code a stand-in launcher reports for its command's `status`: the
-/// command's own code, or `128 + N` for a command killed by signal `N`, the
-/// shell convention, as if the command had replaced the launcher. (The same
-/// rule as `ah_proc_contain::forward_signals::stand_in_exit_code`, which is
-/// built on Linux only.)
-#[cfg(target_os = "macos")]
-pub(crate) fn stand_in_exit_code(status: std::process::ExitStatus) -> i32 {
-    use std::os::unix::process::ExitStatusExt as _;
-    status
-        .code()
-        .or_else(|| status.signal().map(|signal| 128 + signal))
-        .unwrap_or(1)
-}
-
-#[cfg(target_os = "macos")]
-fn spawn_signal_forwarder(sender: SessionSender) {
-    std::thread::spawn(move || {
-        if let Ok(mut signals) = Signals::new([SIGINT, SIGTERM, SIGQUIT]) {
-            for sig in signals.forever() {
-                sender.send(ah_core::task_manager_wire::TaskManagerMessage::Signal(
-                    sig as u32,
-                ));
-            }
+    /// The command is `pid`: deliver the signal held for it, if any.
+    fn spawned(&mut self, pid: libc::pid_t) {
+        self.pid = Some(pid);
+        if let Some(signal) = self.pending.take() {
+            self.deliver(signal);
         }
-    });
+    }
+}
+
+/// A thread that runs `on_signal` for each of a set of signals this process
+/// receives, for as long as the guard lives (`signal_hook`'s iterator).
+///
+/// Dropping the guard closes the iterator, joins the thread and unregisters
+/// the handlers, so a launch that forwarded signals to its workload stops
+/// doing so once the workload has ended, whichever way the launch returns.
+/// After that the signals are ignored by this process rather than taking
+/// their default action: `signal-hook` keeps its handler installed with no
+/// action left (`signal_hook::low_level::unregister`, "Warning").
+#[cfg(target_os = "macos")]
+struct SignalForwarder {
+    handle: signal_hook::iterator::Handle,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 #[cfg(target_os = "macos")]
-fn spawn_resize_forwarder(sender: SessionSender) {
+impl SignalForwarder {
+    /// Register `signals` and start the thread (named `name`) that runs
+    /// `on_signal` for each delivery.
+    fn start(
+        name: &str,
+        signals: &[libc::c_int],
+        mut on_signal: impl FnMut(libc::c_int) + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let mut signals = Signals::new(signals)?;
+        let handle = signals.handle();
+        // A failed spawn drops `signals` with the closure, and `handle`
+        // below, which unregisters the handlers again.
+        let thread = std::thread::Builder::new().name(name.to_owned()).spawn(move || {
+            for signal in signals.forever() {
+                on_signal(signal);
+            }
+        })?;
+        Ok(Self {
+            handle,
+            thread: Some(thread),
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for SignalForwarder {
+    fn drop(&mut self) {
+        // `close` ends `forever()`; the handlers are unregistered once the
+        // thread's `Signals` and this guard's `handle` are both dropped.
+        self.handle.close();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Forward `SIGINT`, `SIGTERM` and `SIGQUIT` to the daemon-launched
+/// workload over its session, while the returned guard lives (`None` when the
+/// handlers could not be installed, which leaves the signals' defaults).
+#[cfg(target_os = "macos")]
+fn spawn_signal_forwarder(sender: SessionSender) -> Option<SignalForwarder> {
+    SignalForwarder::start(
+        "ah-sandbox-session-signals",
+        &[SIGINT, SIGTERM, SIGQUIT],
+        move |signal| {
+            sender.send(ah_core::task_manager_wire::TaskManagerMessage::Signal(
+                signal as u32,
+            ));
+        },
+    )
+    .inspect_err(|error| {
+        tracing::warn!(error = %error, "could not forward signals to the daemon-launched command");
+    })
+    .ok()
+}
+
+/// Forward this terminal's size to the daemon-launched workload over its
+/// session: once now, and on every `SIGWINCH` while the returned guard lives.
+#[cfg(target_os = "macos")]
+fn spawn_resize_forwarder(sender: SessionSender) -> Option<SignalForwarder> {
     // Send an initial size eagerly so the daemon can configure the PTY.
     if let Some((cols, rows)) = current_winsize() {
         sender.send(ah_core::task_manager_wire::TaskManagerMessage::PtyResize((
@@ -6387,17 +6695,17 @@ fn spawn_resize_forwarder(sender: SessionSender) {
         )));
     }
 
-    std::thread::spawn(move || {
-        if let Ok(mut signals) = Signals::new([SIGWINCH]) {
-            for _ in signals.forever() {
-                if let Some((cols, rows)) = current_winsize() {
-                    sender.send(ah_core::task_manager_wire::TaskManagerMessage::PtyResize((
-                        cols, rows,
-                    )));
-                }
-            }
+    SignalForwarder::start("ah-sandbox-session-resize", &[SIGWINCH], move |_| {
+        if let Some((cols, rows)) = current_winsize() {
+            sender.send(ah_core::task_manager_wire::TaskManagerMessage::PtyResize((
+                cols, rows,
+            )));
         }
-    });
+    })
+    .inspect_err(|error| {
+        tracing::warn!(error = %error, "could not forward terminal resizes to the daemon-launched command");
+    })
+    .ok()
 }
 
 #[cfg(target_os = "macos")]
@@ -6932,8 +7240,8 @@ const DAEMON_LAUNCH_ACCEPT_BOUND: std::time::Duration = std::time::Duration::fro
 /// `daemon_launch` blocks until the daemon-run workload has exited (it runs
 /// on the blocking pool, unbounded: the workload's duration is not this
 /// launcher's to cut short). Its exit status becomes the result: `Ok` for
-/// zero, an error naming the status otherwise — the same way the local
-/// launcher reports a failed command.
+/// zero, otherwise a [`SandboxCommandFailed`] carrying the status, the same
+/// way the local launcher reports a failed command.
 #[cfg(target_os = "macos")]
 async fn run_daemon_launch_or_fall_back<D, L, Fut>(daemon_launch: D, local_launch: L) -> Result<()>
 where
@@ -6948,9 +7256,11 @@ where
     });
     match outcome {
         DaemonLaunchOutcome::Exited(0) => Ok(()),
-        DaemonLaunchOutcome::Exited(status) => Err(anyhow::anyhow!(
-            "daemon-launched process exited with status {status}"
-        )),
+        // The daemon reports the status as a shell would
+        // (`session_exit_code`: the code, or `128 + N` for signal `N`).
+        DaemonLaunchOutcome::Exited(code) => {
+            Err(SandboxCommandFailed::from_daemon_code(code).into())
+        }
         DaemonLaunchOutcome::NotStarted(error) => {
             tracing::warn!(
                 error = %ErrorChain(&error),
@@ -6987,11 +7297,13 @@ fn launch_via_daemon(
     }
 
     // Forward terminal signals and resizes to the daemon so the child sees
-    // Ctrl+C/Ctrl+\\ and window size changes just like a local process.
-    let signal_session = session_server.clone_for_send();
-    spawn_signal_forwarder(signal_session);
-    let resize_session = session_server.clone_for_send();
-    spawn_resize_forwarder(resize_session);
+    // Ctrl+C/Ctrl+\\ and window size changes just like a local process. The
+    // guards end the forwarding when this function returns, on every path:
+    // after the workload's exit status, and before a launch the daemon
+    // refused falls back to the local launcher, whose stand-in installs its
+    // own forwarding for its own child.
+    let _signal_forwarding = spawn_signal_forwarder(session_server.clone_for_send());
+    let _resize_forwarding = spawn_resize_forwarder(session_server.clone_for_send());
 
     let stdio_mode = request.stdio_mode;
 
@@ -10820,6 +11132,14 @@ mod tests {
                 "the daemon-run workload's status was not reported: {error:#}; log={}",
                 log.display()
             );
+            assert_eq!(
+                error
+                    .downcast_ref::<SandboxCommandFailed>()
+                    .map(SandboxCommandFailed::exit_code),
+                Some(7),
+                "`ah sandbox` would not exit with the daemon-run workload's status; log={}",
+                log.display()
+            );
             assert!(
                 elapsed >= run_for,
                 "returned before the workload ended; log={}",
@@ -10981,6 +11301,194 @@ mod tests {
                 !attached,
                 "the late daemon could still attach to an abandoned session; log={}",
                 log.display()
+            );
+        }
+    }
+
+    /// The status `ah sandbox` exits with for a failed command is the
+    /// command's (`specs/CLI/sandbox.md` § Exit Codes): its code, `128 + N`
+    /// for signal `N`, and the daemon's shell-convention code as reported,
+    /// except one no process can exit with.
+    ///
+    /// @tag sandbox
+    /// @spec specs/CLI/sandbox.md
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_sandbox_command_exits_with_its_own_status() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let exited = SandboxCommandFailed::from_status(std::process::ExitStatus::from_raw(7 << 8));
+        assert_eq!(exited.exit_code(), 7, "{exited}");
+        let killed =
+            SandboxCommandFailed::from_status(std::process::ExitStatus::from_raw(libc::SIGTERM));
+        assert_eq!(killed.exit_code(), 128 + libc::SIGTERM, "{killed}");
+        assert_eq!(SandboxCommandFailed::from_daemon_code(137).exit_code(), 137);
+        assert_eq!(SandboxCommandFailed::from_daemon_code(256).exit_code(), 1);
+        assert_eq!(SandboxCommandFailed::from_daemon_code(-1).exit_code(), 1);
+        // `main` finds it under the context the workspace clean-up adds.
+        let wrapped = anyhow::Error::new(exited).context("workspace cleanup failed");
+        assert_eq!(
+            wrapped
+                .downcast_ref::<SandboxCommandFailed>()
+                .map(SandboxCommandFailed::exit_code),
+            Some(7)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    mod signal_forwarding {
+        //! The forwarders `ah sandbox`'s macOS arm installs for its workload
+        //! — the stand-in's (`run_seatbelt_stand_in`) and the daemon
+        //! session's (`launch_via_daemon`) — end with the launch.
+        //!
+        //! Each test runs in its own process (nextest), so the signals it
+        //! sends to itself reach no other test. Once a `signal-hook`
+        //! registration is gone its handler stays installed with no action,
+        //! so such a signal is then ignored rather than ending the test.
+        use super::*;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        /// Sets its flag when dropped: the forwarder's closure is dropped
+        /// only when its thread has ended.
+        struct DroppedWithThread(Arc<AtomicBool>);
+
+        impl Drop for DroppedWithThread {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        fn wait_until(bound: Duration, mut done: impl FnMut() -> bool) -> bool {
+            let started = Instant::now();
+            while started.elapsed() < bound {
+                if done() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            done()
+        }
+
+        /// A dropped [`SignalForwarder`] has joined its thread and no longer
+        /// runs its action for the signal it registered.
+        ///
+        /// Ablation: empty `SignalForwarder`'s `Drop`, and the second signal
+        /// is still handled and the thread still runs.
+        ///
+        /// @tag sandbox
+        /// @spec specs/Sandboxing/Local-Sandboxing-on-macOS.md
+        #[test]
+        fn a_dropped_signal_forwarder_is_unregistered_and_joined() {
+            let handled = Arc::new(AtomicUsize::new(0));
+            let thread_ended = Arc::new(AtomicBool::new(false));
+            let sentinel = DroppedWithThread(Arc::clone(&thread_ended));
+            let counter = Arc::clone(&handled);
+            let forwarder = SignalForwarder::start("test-forwarder", &[libc::SIGUSR2], move |_| {
+                let _ = &sentinel;
+                counter.fetch_add(1, Ordering::SeqCst);
+            })
+            .expect("register SIGUSR2");
+
+            // SAFETY: a signal to this test's own process, which handles it.
+            unsafe { libc::kill(libc::getpid(), libc::SIGUSR2) };
+            assert!(
+                wait_until(Duration::from_secs(5), || handled.load(Ordering::SeqCst)
+                    == 1),
+                "the forwarder did not handle the first signal"
+            );
+
+            drop(forwarder);
+            assert!(
+                thread_ended.load(Ordering::SeqCst),
+                "dropping the forwarder did not end its thread"
+            );
+            // SAFETY: as above; with the registration gone it is ignored.
+            unsafe { libc::kill(libc::getpid(), libc::SIGUSR2) };
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(
+                handled.load(Ordering::SeqCst),
+                1,
+                "a dropped forwarder still handled a signal"
+            );
+        }
+
+        /// A stand-in whose wait is abandoned (its future dropped, as a
+        /// library caller's timeout or `select!` does) stops forwarding to
+        /// its command: a `SIGHUP` this process receives afterwards no
+        /// longer reaches the command.
+        ///
+        /// Ablation: hold the forwarder without a guard (the thread and
+        /// handle closed only after `child.wait()` returns, as before), and
+        /// the `SIGHUP` is passed on and ends the command.
+        ///
+        /// @tag sandbox
+        /// @spec specs/Sandboxing/Local-Sandboxing-on-macOS.md
+        #[tokio::test]
+        async fn an_abandoned_stand_in_stops_forwarding_to_its_command() {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let dir = temp.path().canonicalize().expect("canonical tempdir");
+            let pid_file = dir.join("pid");
+            // The production profile of `ah sandbox`, with the test's
+            // directory as its read-write workspace.
+            let config = configure_macos_launcher(
+                vec![
+                    "/bin/sh".to_owned(),
+                    "-c".to_owned(),
+                    r#"echo $$ > "$0.tmp" && mv "$0.tmp" "$0" && exec /bin/sleep 60"#.to_owned(),
+                    pid_file.to_string_lossy().into_owned(),
+                ],
+                false,
+                Some(&dir),
+                None,
+                &[],
+                ah_macos_launcher::MmapExecPolicy::Allow,
+                &[],
+                std::slice::from_ref(&dir),
+                &[],
+                &[],
+            );
+
+            let stand_in = tokio::spawn(run_seatbelt_stand_in(config, &[]));
+            let mut pid: Option<libc::pid_t> = None;
+            let started = Instant::now();
+            while pid.is_none() && started.elapsed() < Duration::from_secs(20) {
+                pid = std::fs::read_to_string(&pid_file)
+                    .ok()
+                    .and_then(|text| text.trim().parse().ok());
+                if pid.is_none() {
+                    if stand_in.is_finished() {
+                        let result = stand_in.await;
+                        panic!("the stand-in ended before its command wrote its PID: {result:?}");
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+            let pid = pid.expect("the sandboxed command wrote its PID");
+            stand_in.abort();
+            let _ = stand_in.await;
+
+            // SAFETY: a signal to this test's own process; the stand-in's
+            // registration, gone, would have passed it on to `pid`.
+            unsafe { libc::kill(libc::getpid(), libc::SIGHUP) };
+            std::thread::sleep(Duration::from_millis(500));
+            let mut status = 0;
+            // SAFETY: `pid` is this test's own child (the abandoned
+            // command); `WNOHANG` answers 0 while it runs.
+            let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+            let still_running = waited == 0;
+            // Clean up the command this test started, by the PID it learned.
+            if still_running {
+                // SAFETY: as above.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                    libc::waitpid(pid, &mut status, 0);
+                }
+            }
+            assert!(
+                still_running,
+                "the abandoned stand-in still forwarded SIGHUP to its command \
+                 (waitpid={waited}, status={status:#x})"
             );
         }
     }
@@ -11276,6 +11784,85 @@ mod tests {
         );
     }
 
+    /// The environment `ah sandbox` hands its workload for the drain
+    /// endpoints, on every arm that hosts them (Linux, and macOS since the
+    /// Seatbelt arm hosts them too): a stale hand-off and the consumed
+    /// declaration never reach the workload, the declared session is exported
+    /// as `AH_SESSION_ID`, and each endpoint's variable is set once with the
+    /// session it is scoped to. Without a declaration an ambient
+    /// `AH_SESSION_ID` (the enclosing agent's) is left as it is.
+    ///
+    /// Fails if the macOS arm's daemon environment and its local launcher's
+    /// inherited one could diverge from the Linux arm's (they share this
+    /// function), or if a stale enclosing hand-off survives.
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    /// @tag unit
+    #[test]
+    fn the_drain_handoff_replaces_stale_names_and_exports_the_declared_session() {
+        use crate::notification_drain as drain;
+        let stale = |key: &str| (key.to_string(), "stale".to_string());
+        let base = vec![
+            stale(drain::ENV_NOTIFICATION_DRAIN_SOCKET),
+            stale(drain::ENV_NOTIFICATION_TUI_DRAIN_SOCKET),
+            stale(drain::ENV_NOTIFICATION_DRAIN_SESSION_ID),
+            stale(drain::ENV_SANDBOX_SESSION_ID),
+            ("AH_SESSION_ID".to_string(), "ses_enclosing".to_string()),
+            ("PATH".to_string(), "/bin".to_string()),
+        ];
+
+        let mut declared = base.clone();
+        drain_handoff_env(
+            Some(" ses_declared "),
+            [
+                (drain::ENV_NOTIFICATION_DRAIN_SOCKET, "/s/hook".to_string()),
+                (
+                    drain::ENV_NOTIFICATION_DRAIN_SESSION_ID,
+                    "ses_declared".to_string(),
+                ),
+                (
+                    drain::ENV_NOTIFICATION_MONITOR_SOCKET,
+                    "/s/monitor".to_string(),
+                ),
+                (
+                    drain::ENV_NOTIFICATION_DRAIN_SESSION_ID,
+                    "ses_declared".to_string(),
+                ),
+            ],
+        )
+        .apply_to(&mut declared);
+        declared.sort();
+        let mut expected = vec![
+            (
+                drain::ENV_NOTIFICATION_DRAIN_SOCKET.to_string(),
+                "/s/hook".to_string(),
+            ),
+            (
+                drain::ENV_NOTIFICATION_DRAIN_SESSION_ID.to_string(),
+                "ses_declared".to_string(),
+            ),
+            (
+                drain::ENV_NOTIFICATION_MONITOR_SOCKET.to_string(),
+                "/s/monitor".to_string(),
+            ),
+            ("AH_SESSION_ID".to_string(), "ses_declared".to_string()),
+            ("PATH".to_string(), "/bin".to_string()),
+        ];
+        expected.sort();
+        assert_eq!(declared, expected);
+
+        let mut undeclared = base;
+        drain_handoff_env(None, []).apply_to(&mut undeclared);
+        assert_eq!(
+            undeclared,
+            vec![
+                ("AH_SESSION_ID".to_string(), "ses_enclosing".to_string()),
+                ("PATH".to_string(), "/bin".to_string()),
+            ]
+        );
+    }
+
     /// Agent Notification Channel M5: for a declared session, `ah sandbox`
     /// hosts one drain endpoint per reader — the hook's, the Active Proxy
     /// note's and the session's own monitor's — each handed down under its own
@@ -11291,7 +11878,7 @@ mod tests {
     /// @tag notifications
     /// @tag agent-notification-channel
     /// @tag unit
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn a_declared_session_gets_a_drain_endpoint_for_each_reader() {
@@ -11331,5 +11918,111 @@ mod tests {
             bind_sandbox_drain_endpoints(None, Some("org_a"), Some(&database)).is_empty(),
             "no declared session, no endpoint"
         );
+    }
+
+    /// Department SaaS Connectors M3 review: a sandbox launched with no
+    /// connector, on a state root no daemon ever ran for, finds the
+    /// connector proposal directory and its approver credential already created
+    /// by its launcher, before any workload process exists, on both launch
+    /// paths (`ah agent start` builds its sandbox with
+    /// `create_sandbox_from_args_with_cgroup_root`, `ah sandbox run` with
+    /// `create_sandbox`). Before, the directory was created only at daemon start
+    /// and on a launch with a connector, so such a workload could create
+    /// `connector-proposals/approver.token` itself and the daemon would later
+    /// adopt it. Nothing is mocked: the sandboxes are built (not started) and
+    /// the directory is read from the real filesystem.
+    ///
+    /// @tag sandbox
+    /// @tag unit
+    /// @spec specs/Department-SaaS-Connectors.md
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_sandbox_without_connectors_creates_proposal_dir_before_the_workload_starts() {
+        use ah_extensions::proposal::credential::APPROVER_TOKEN_FILE;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let scratch = tempfile::tempdir().expect("tempdir");
+        let cgroup_root = scratch.path().join("cgroup");
+        let workspace = scratch.path().join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let mode_of =
+            |path: &Path| std::fs::metadata(path).expect("stat").permissions().mode() & 0o777;
+        let assert_proposal_dir = |daemon_dir: &Path, path: &str| -> String {
+            let proposal_dir = daemon_dir.join("connector-proposals");
+            assert!(
+                proposal_dir.is_dir(),
+                "{path}: the proposal directory exists before the sandbox starts"
+            );
+            assert_eq!(
+                mode_of(&proposal_dir),
+                0o700,
+                "{path}: the proposal directory is owner-only"
+            );
+            let token = proposal_dir.join(APPROVER_TOKEN_FILE);
+            assert_eq!(
+                mode_of(&token),
+                0o600,
+                "{path}: the credential is owner-only"
+            );
+            let text = std::fs::read_to_string(&token).expect("token");
+            assert!(
+                text.trim().len() >= 64,
+                "{path}: the credential is the owner's 244 bits"
+            );
+            text
+        };
+
+        // `ah sandbox run`.
+        let run_root = scratch.path().join("fresh-run-state");
+        assert!(!run_root.exists(), "a state root no daemon ever ran for");
+        let _sandbox = create_sandbox(SandboxArgs {
+            allow_network: false,
+            allow_containers: false,
+            allow_kvm: false,
+            seccomp: false,
+            seccomp_debug: false,
+            mount_rw: &[],
+            overlay: &[],
+            working_dir: Some(&workspace),
+            tmpfs_size: None,
+            cgroup: CgroupConfig {
+                cgroup_root: cgroup_root.clone(),
+                ..CgroupConfig::default()
+            },
+            static_mode: false,
+            blacklist: &[],
+            ipc_endpoint_dirs: &[],
+            data_source_hidden: &[],
+            data_source_read_only: &[],
+            agent_harbor_daemon_dir: Some(&run_root),
+        })
+        .expect("ah sandbox run builds its sandbox");
+        let first = assert_proposal_dir(&run_root, "ah sandbox run");
+
+        // `ah agent start`.
+        let start_root = scratch.path().join("fresh-start-state");
+        let _sandbox = create_sandbox_from_args_with_cgroup_root(
+            false,
+            false,
+            false,
+            false,
+            false,
+            &[],
+            &[],
+            Some(&workspace),
+            &[],
+            &[],
+            &[],
+            cgroup_root,
+            SandboxMode::Dynamic,
+            Some(&start_root),
+        )
+        .expect("ah agent start builds its sandbox");
+        assert_proposal_dir(&start_root, "ah agent start");
+
+        // A later launch (or the daemon starting) keeps the credential its
+        // owner created: it is never replaced.
+        initialize_connector_proposal_dir(Some(&run_root)).expect("again");
+        assert_eq!(assert_proposal_dir(&run_root, "a later launch"), first);
     }
 }

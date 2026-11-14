@@ -863,7 +863,9 @@ dependencies = [
  "ah-config-types",
  "ah-domain-types",
  "ah-llm-cost",
+ "ah-local-db",
  "ah-otel",
+ "ah-spend-gate",
  "anthropic-ai-sdk",
  "async-openai",
  "blake3",
@@ -873,6 +875,7 @@ dependencies = [
  "rand_core 0.6.4",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tungstenite 0.24.0",
@@ -2081,6 +2084,7 @@ dependencies = [
  "config-core",
  "data-encoding",
  "dirs 5.0.1",
+ "flate2",
  "fs2",
  "futures-util",
  "hex",
@@ -2406,12 +2410,14 @@ dependencies = [
  "fs2",
  "hex",
  "libc",
+ "nix 0.30.1",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
  "toml 0.8.2",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -3102,10 +3108,12 @@ dependencies = [
 name = "ah-manager-agent"
 version = "0.6.17"
 dependencies = [
+ "ah-config-types",
  "ah-domain-types",
  "ah-lib-loader",
  "ah-local-db",
  "ah-notification-routing",
+ "ah-process-output",
  "ah-rest-api-contract",
  "ah-running-agent",
  "async-trait",
@@ -3301,6 +3309,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "url",
  "uuid",
 ]
 
@@ -3313,8 +3322,10 @@ dependencies = [
  "ah-extensions",
  "ah-lib-loader",
  "ah-rest-api-contract",
+ "chrono",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
  "toml 0.8.2",
 ]
@@ -4440,6 +4451,19 @@ dependencies = [
  "libc",
  "tempfile",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ah-spend-gate"
+version = "0.6.17"
+dependencies = [
+ "ah-domain-types",
+ "ah-llm-cost",
+ "ah-local-db",
+ "chrono",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -12708,6 +12732,7 @@ dependencies = [
  "ah-rest-server",
  "ah-scenario-format",
  "ah-server",
+ "ah-spend-gate",
  "ah-static-inject",
  "ah-test-paths",
  "ah-third-party-sinks",
@@ -12767,6 +12792,7 @@ dependencies = [
  "tracing-subscriber",
  "unicode-normalization",
  "uuid",
+ "webpki-roots 0.26.11",
  "which 7.0.3",
  "windows-sys 0.60.2",
  "x509-parser 0.16.0",

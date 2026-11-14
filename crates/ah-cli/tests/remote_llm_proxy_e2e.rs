@@ -997,6 +997,10 @@ struct LaunchOptions<'a> {
     account: Option<&'static str>,
     /// Further `ah agent start` options (the plain launch only).
     extra_args: Vec<&'static str>,
+    /// The launcher flags a launch's `agents[]` entry carries for its account
+    /// choice (`AccountChoice::cli_args`, M13), put after `--account` (the
+    /// plain launch only).
+    launch_account_args: Vec<String>,
     /// The recorded launch keeps monitoring on (no `--no-monitoring`), so its
     /// recorder watches the agent's transcript (LRC-AREQ1's fallback).
     monitoring: bool,
@@ -1377,6 +1381,7 @@ async fn launch(
                 ])
                 .arg(&device.work)
                 .args(&account_args)
+                .args(&options.launch_account_args)
                 .args(&options.extra_args)
                 .args([
                     "--session-id",
@@ -2931,6 +2936,272 @@ async fn e2e_remote_proxy_account_resolved_on_proxy_host() {
             ),
         );
     }
+}
+
+/// The capture-session record of the launch the AH session `ah_session_id`
+/// opened, and the `account_selected` event it logged when it was issued.
+fn capture_session_of(proxy: &Proxy, ah_session_id: &str) -> (Value, Value) {
+    let record: Value = files_under(&[&proxy.state_dir.join("capture-sessions")])
+        .into_iter()
+        .filter(|path| path.file_name().is_some_and(|name| name == "session.json"))
+        .filter_map(|path| serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok())
+        .find(|record: &Value| record["ah_session_id"] == ah_session_id)
+        .unwrap_or_else(|| panic!("the proxy holds a capture session of {ah_session_id}"));
+    let id = record["capture_session_id"].as_str().expect("capture_session_id").to_string();
+    let selected = std::fs::read_to_string(
+        proxy.state_dir.join("capture-sessions").join(id).join("events.jsonl"),
+    )
+    .unwrap_or_default()
+    .lines()
+    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+    .find(|event| event["event"] == "account_selected")
+    .unwrap_or(Value::Null);
+    (record, selected)
+}
+
+/// The launcher flags the `agents[]` entry of a launch request carries for its
+/// account choice: the entry is deserialized as the REST server deserializes
+/// it, and the flags come from the one rule the REST executor and the local
+/// launch path share (`AgentChoice::account_choice`, `AccountChoice::cli_args`).
+fn account_flags_of_request(settings: Value) -> Vec<String> {
+    let entry: ah_domain_types::AgentChoice = serde_json::from_value(json!({
+        "type": "claude",
+        "version": "latest",
+        "count": 1,
+        "settings": settings,
+    }))
+    .expect("an agents[] entry");
+    entry.account_choice().expect("a valid account choice").cli_args()
+}
+
+/// ACCP-AREQ2 through the real remote proxy and the real server (the provider
+/// simulated, as in the rest of this file): a launch whose `agents[]` entry
+/// names an account in `settings.account` binds the capture session to that
+/// account (`selection_reason` `named`) and the provider sees that account's
+/// credential; a launch with no account choice binds the scored selection's
+/// account (and the default strategy, by either of its names, carries no flag, so
+/// it is that launch), which is not the named one here (the proxy host's configured default is
+/// [`HOST_CLAUDE_ACCOUNT`], which the scored selection prefers); and a named
+/// account the proxy host does not hold is refused, the session starting on
+/// no other account.
+///
+/// Vacuity guard: two enrolled accounts with different credentials, the scored
+/// selection preferring the one the named launch does not name; every
+/// assertion is on the credential the provider saw (counted outside the code
+/// under test).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_launch_account_choice() {
+    let mut log = TestLog::new("e2e_remote_proxy_launch_account_choice");
+    let (_work, _server, mut provider, proxy, mut device) = topology(&mut log).await;
+    let last_key = |provider: &mut Provider| -> Vec<String> {
+        provider
+            .seen()
+            .last()
+            .map(|seen| seen.header_values("x-api-key"))
+            .unwrap_or_default()
+    };
+
+    // The request names an account: the flags are `--account NAME`.
+    let named_flags =
+        account_flags_of_request(json!({ "model": "sonnet", "account": HOST_TEAM_ACCOUNT }));
+    log.check(
+        named_flags == ["--account", HOST_TEAM_ACCOUNT],
+        format!("the request's account becomes --account: {named_flags:?}"),
+    );
+    let named = launch(
+        &mut device,
+        &provider,
+        LaunchOptions {
+            launch_account_args: named_flags,
+            ..LaunchOptions::default()
+        },
+        &mut log,
+    )
+    .await;
+    log.check(
+        named.status.success() && named.report()["request"]["status"] == 200,
+        format!(
+            "the launch naming an account succeeds: {}",
+            named.describe()
+        ),
+    );
+    log.check(
+        last_key(&mut provider) == vec![HOST_TEAM_KEY.to_string()],
+        format!(
+            "the provider saw the named account's credential: {:?}",
+            last_key(&mut provider)
+        ),
+    );
+    let (record, selected) =
+        capture_session_of(&proxy, &format!("ses-remote-e2e-{}", device.launches));
+    log.check(
+        record["account"] == HOST_TEAM_ACCOUNT
+            && selected["account"] == HOST_TEAM_ACCOUNT
+            && selected["reason"] == "named",
+        format!(
+            "the capture session is bound to the named account, reason named: {record} {selected}"
+        ),
+    );
+
+    // The default strategy, by either of its names, adds no flag: it launches
+    // as a launch with no account choice does.
+    for (label, settings) in [
+        ("no choice", json!({ "model": "sonnet" })),
+        (
+            "balanced",
+            json!({ "model": "sonnet", "accountsStrategy": "balanced" }),
+        ),
+        (
+            "auto",
+            json!({ "model": "sonnet", "accountsStrategy": "auto" }),
+        ),
+    ] {
+        let flags = account_flags_of_request(settings);
+        log.check(flags.is_empty(), format!("{label} adds no flag: {flags:?}"));
+    }
+
+    // No account choice: the scored selection's account, which is the host's
+    // default, not the named one. (One launch is enough: the proxy counts a
+    // capture session as live load on its account for half an hour, so a third
+    // launch would move to the other account for a reason that has nothing to
+    // do with the choice.)
+    let unchosen = launch(&mut device, &provider, LaunchOptions::default(), &mut log).await;
+    log.check(
+        unchosen.status.success() && unchosen.report()["request"]["status"] == 200,
+        format!(
+            "the launch with no account choice succeeds: {}",
+            unchosen.describe()
+        ),
+    );
+    log.check(
+        last_key(&mut provider) == vec![HOST_CLAUDE_KEY.to_string()],
+        format!(
+            "the launch with no account choice ran on the scored selection's account, not the \
+             named one: {:?}",
+            last_key(&mut provider)
+        ),
+    );
+    let (record, selected) =
+        capture_session_of(&proxy, &format!("ses-remote-e2e-{}", device.launches));
+    log.check(
+        record["account"] == HOST_CLAUDE_ACCOUNT
+            && selected["account"] == HOST_CLAUDE_ACCOUNT
+            && selected["reason"] == "policy",
+        format!("that capture session is bound by the scored selection: {record} {selected}"),
+    );
+
+    // ---- negative control: a named account the proxy host does not hold ----
+    let before = provider.accepted();
+    let sessions_before = capture_session_count(&proxy);
+    let refused = launch(
+        &mut device,
+        &provider,
+        LaunchOptions {
+            launch_account_args: account_flags_of_request(
+                json!({ "model": "sonnet", "account": "nobody-on-the-proxy" }),
+            ),
+            ..LaunchOptions::default()
+        },
+        &mut log,
+    )
+    .await;
+    log.check(
+        !refused.status.success(),
+        format!(
+            "a launch naming an unknown account fails: {}",
+            refused.describe()
+        ),
+    );
+    log.check(
+        refused.stderr.contains("remote_proxy_account_not_found"),
+        format!(
+            "the refusal is remote_proxy_account_not_found: {}",
+            refused.stderr
+        ),
+    );
+    log.check(
+        refused.report.is_none() && !refused.report_path.exists(),
+        "the agent never started, on that account or another",
+    );
+    sleep(Duration::from_millis(200)).await;
+    log.check(
+        provider.accepted() == before && capture_session_count(&proxy) == sessions_before,
+        "the refused launch caused no provider request and opened no capture session",
+    );
+
+    // ---- the account as `ah accounts list` prints it (`<agent>:<name>`) ----
+    // Issue 2026-11-14 (a launch with the label `ah accounts list` prints
+    // fails with an opaque remote-proxy 400): the label reaches the proxy
+    // host as the bare name, and the capture session is bound to it.
+    let labelled = launch(
+        &mut device,
+        &provider,
+        LaunchOptions {
+            launch_account_args: vec![
+                "--account".to_string(),
+                format!("claude:{HOST_TEAM_ACCOUNT}"),
+            ],
+            ..LaunchOptions::default()
+        },
+        &mut log,
+    )
+    .await;
+    log.check(
+        labelled.status.success() && labelled.report()["request"]["status"] == 200,
+        format!(
+            "the launch naming the account by its label succeeds: {}",
+            labelled.describe()
+        ),
+    );
+    log.check(
+        last_key(&mut provider) == vec![HOST_TEAM_KEY.to_string()],
+        format!(
+            "the provider saw the labelled account's credential: {:?}",
+            last_key(&mut provider)
+        ),
+    );
+    let (record, selected) =
+        capture_session_of(&proxy, &format!("ses-remote-e2e-{}", device.launches));
+    log.check(
+        record["account"] == HOST_TEAM_ACCOUNT
+            && selected["account"] == HOST_TEAM_ACCOUNT
+            && selected["reason"] == "named",
+        format!("the capture session is bound to the bare name: {record} {selected}"),
+    );
+
+    // A label of an account that cannot serve the launched agent is refused
+    // on the device, saying why, before any capture session is opened.
+    let before = provider.accepted();
+    let sessions_before = capture_session_count(&proxy);
+    let foreign = launch(
+        &mut device,
+        &provider,
+        LaunchOptions {
+            launch_account_args: vec![
+                "--account".to_string(),
+                format!("gemini:{HOST_TEAM_ACCOUNT}"),
+            ],
+            ..LaunchOptions::default()
+        },
+        &mut log,
+    )
+    .await;
+    log.check(
+        !foreign.status.success()
+            && foreign.stderr.contains("names a gemini account")
+            && foreign.stderr.contains("needs a claude account"),
+        format!(
+            "a label of another agent's account is refused, naming both agents: {}",
+            foreign.stderr
+        ),
+    );
+    sleep(Duration::from_millis(200)).await;
+    log.check(
+        foreign.report.is_none()
+            && provider.accepted() == before
+            && capture_session_count(&proxy) == sessions_before,
+        "the refused label caused no provider request and opened no capture session",
+    );
 }
 
 /// RLP-AREQ6 (`specs/Remote-LLM-Proxy-Account-Selection.md` § The portable

@@ -104,6 +104,7 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
             ah_rest_server::state::TaskContextFileRegistry::new(),
         ),
         pdf_renderer: None,
+        browser_hosts: None,
         onboarding: None,
         sdk_tokens: Arc::new(ah_rest_server::sdk_auth::SdkTokenIssuer::new_ephemeral()),
         ui_auth: Default::default(),

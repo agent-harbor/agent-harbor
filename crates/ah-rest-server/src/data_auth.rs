@@ -7,8 +7,8 @@
 //! `/api/v1/chat-history/*`, which serves the `llm-chat-history` and
 //! `session-history` sources, `/api/v1/account-limits/*`, which serves the
 //! `account-limits` source, the reads (`GET`, `HEAD`) of
-//! `/api/v1/credentials/*`, which serve the same source (the credential
-//! registry's accounts), and the reads of the session search
+//! `/api/v1/credentials/*` and `/api/v1/account-picker`, which serve the same
+//! source (the credential registry's accounts), and the reads of the session search
 //! (`/api/v1/search/sessions`, `/api/v1/sessions/{id}/excerpt`), which serve
 //! the `session-history` source. On a single-user daemon every other REST route
 //! still takes the unauthenticated tenant-zero path when no REST credential is
@@ -166,6 +166,39 @@ pub fn is_session_tool_route(method: &Method, path: &str) -> bool {
     *method == Method::POST && SESSION_TOOL_PATHS.contains(&path)
 }
 
+/// The listing of a session's browser handoffs
+/// (`specs/Browser-Automation/Browser-Command.md` § "Handing the page to a
+/// person"; `crate::browser_handoffs`): `ah browser handoffs list` inside a
+/// session, which cannot open the notification store its sandbox hides.
+pub const SESSION_HANDOFFS_PATH: &str = "/api/v1/browser-handoffs";
+/// A session's browser runs: `ah browser` inside a session sends its script
+/// here and the daemon runs it in a browser host outside the session's
+/// sandbox (`crate::browser_hosts`).
+pub const SESSION_BROWSER_RUNS_PATH: &str = "/api/v1/browser-runs";
+/// A session's browser instances (`ah browser instance new|list|kill`
+/// inside a session; `crate::browser_hosts`).
+pub const SESSION_BROWSER_INSTANCES_PATH: &str = "/api/v1/browser-instances";
+
+/// Whether `path` is one of the session browser routes
+/// ([`SESSION_HANDOFFS_PATH`], [`SESSION_BROWSER_RUNS_PATH`],
+/// [`SESSION_BROWSER_INSTANCES_PATH`]) or under one. These routes take a
+/// session capability token and nothing else: they are an agent session's
+/// way to use a browser through the daemon, never the person's (the person
+/// answers a handoff in the inbox, `/api/v1/notifications/{id}/respond`, and
+/// opens its live page at `/api/v1/notifications/{id}/remote-view`).
+pub fn is_session_browser_route(path: &str) -> bool {
+    [
+        SESSION_HANDOFFS_PATH,
+        SESSION_BROWSER_RUNS_PATH,
+        SESSION_BROWSER_INSTANCES_PATH,
+    ]
+    .iter()
+    .any(|prefix| {
+        path.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
 /// The account limits ingest route (`POST`, milestone AL15): devices and
 /// proxies post their limit observations here
 /// (`specs/Account-Limits-Dashboard.md` § REST API).
@@ -295,7 +328,12 @@ pub fn data_endpoint_sources(method: &Method, path: &str) -> Option<&'static [&'
         ("/api/v1/account-limits", ACCOUNT_LIMITS_SOURCES),
     ];
     /// Trees that are data endpoints for `GET` and `HEAD` only.
-    const READ_ONLY_TREES: [(&str, &[&str]); 1] = [("/api/v1/credentials", ACCOUNT_LIMITS_SOURCES)];
+    const READ_ONLY_TREES: [(&str, &[&str]); 2] = [
+        ("/api/v1/credentials", ACCOUNT_LIMITS_SOURCES),
+        // The account picker's items are the account-limits data and the
+        // registry's account names, as the picker lists them (ACCP-AREQ1).
+        ("/api/v1/account-picker", ACCOUNT_LIMITS_SOURCES),
+    ];
     let under = |prefix: &str| {
         path.strip_prefix(prefix)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
@@ -1063,6 +1101,9 @@ pub async fn data_endpoint_auth_middleware(
     if is_breakage_reports_route(&path) {
         return authorize_breakage_reports_route(&state, req, next, &path).await;
     }
+    if is_session_browser_route(&path) {
+        return authorize_session_browser_route(&state, req, next, &path).await;
+    }
     let Some(required) = data_endpoint_sources(req.method(), &path) else {
         if matches!(
             presented_credential(req.headers()),
@@ -1463,6 +1504,62 @@ async fn authorize_session_tool(
     }
 }
 
+/// Admit a request to a session browser route ([`is_session_browser_route`])
+/// only with a session capability token of a live session, on a single-user
+/// daemon. The layer requires no data source: listing a session's own
+/// handoffs reads nothing else, and the browser routes check the profile's
+/// grant (`browser-profile:<name>`) themselves, because the profile is in the
+/// request body (`crate::browser_hosts`). Every other credential, and none,
+/// is refused (`401`): a UI credential has no business driving an agent's
+/// browser, and the handlers scope every call to the token's session.
+async fn authorize_session_browser_route(
+    state: &AppState,
+    mut req: Request,
+    next: Next,
+    path: &str,
+) -> Response {
+    let resolved = if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
+        Err(ServerError::DataAuthRequired(
+            "a session's browser runs through a single-user daemon only".to_string(),
+        ))
+    } else {
+        match presented_credential(req.headers()) {
+            Presented::SessionToken(token) => {
+                authorize_session_token(state, token, &[], true).await
+            }
+            _ => Err(ServerError::DataAuthRequired(
+                "a session's browser routes take the session's capability token \
+                 (AH_SESSION_TOKEN)"
+                    .to_string(),
+            )),
+        }
+    };
+    match resolved {
+        Ok(principal) => {
+            insert_single_user_context(&mut req, &principal);
+            req.extensions_mut().insert(principal);
+            next.run(req).await
+        }
+        Err(error) => {
+            tracing::warn!(
+                target: "ah_audit",
+                event = "session_browser_auth_failure",
+                path = %path,
+                reason = %error,
+                "refused a request to a session browser route"
+            );
+            let mut response = error.into_response();
+            if response.status() == StatusCode::UNAUTHORIZED {
+                response.headers_mut().insert(
+                    header::WWW_AUTHENTICATE,
+                    HeaderValue::from_static("AhSessionToken"),
+                );
+            }
+            response
+        }
+    }
+}
+
 /// Admit a request to a human-UI-only route ([`is_human_ui_route`]) only with
 /// a UI credential, and hand the handler its [`DataPrincipal`].
 async fn authorize_human_ui_route(
@@ -1540,6 +1637,7 @@ pub async fn session_listener_gate(
         Presented::SessionToken(token) => {
             if data_endpoint_sources(req.method(), req.uri().path()).is_none()
                 && !is_session_tool_route(req.method(), req.uri().path())
+                && !is_session_browser_route(req.uri().path())
             {
                 return ServerError::Forbidden(
                     "a session capability token is accepted only on data endpoints".to_string(),
@@ -1872,6 +1970,32 @@ mod tests {
             data_endpoint_sources(&Method::POST, "/api/v1/account-limits/claude%3Awork-a"),
             Some(ACCOUNT_LIMITS_SOURCES)
         );
+    }
+
+    /// The account picker's items (ACCP-AREQ1) are the account-limits data and
+    /// the registry's account names, so `GET /api/v1/account-picker` is a read
+    /// data endpoint of the `account-limits` source and nothing near it is.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_account_picker_is_a_read_data_endpoint_of_the_account_limits_source() {
+        for method in [Method::GET, Method::HEAD] {
+            assert_eq!(
+                data_endpoint_sources(&method, "/api/v1/account-picker"),
+                Some(ACCOUNT_LIMITS_SOURCES)
+            );
+        }
+        assert_eq!(
+            data_endpoint_sources(&Method::POST, "/api/v1/account-picker"),
+            None,
+            "the tree is read-only"
+        );
+        for path in [
+            "/api/v1/account-pickers",
+            "/account-picker",
+            "/api/v2/account-picker",
+        ] {
+            assert_eq!(data_endpoint_sources(&Method::GET, path), None, "{path}");
+        }
     }
 
     /// Account-Limits-Dashboard AL11: the two refresh `POST`s are data

@@ -1,4 +1,4 @@
-# UX-hunt queue: hand-off (2026-11-08, updated 2026-11-10 twice, 2026-11-12 and 2026-11-13)
+# UX-hunt queue: hand-off (2026-11-08, updated 2026-11-10 twice, 2026-11-12, 2026-11-13 and 2026-11-14 twice)
 
 State of the UX-hunt queue when its session stopped at its context limit,
 for the session that picks it up. Each item is an open issue under
@@ -413,8 +413,102 @@ ah-command-trace-shim` (a `--bin` filter drops the shim's cdylib), then
 --min-age-minutes=30`.
 - **The push** caught up by merge, as the db2b65744f issue advises, and the
   record-store race did not occur.
-- **The queue's state.** The m1 order is done. g37 stays parked. The
-  snapshot-indicator issue (2026-11-09) has all three causes resolved
-  (06e0339e7, 8f711cee81; Codex TUI is the environment) but is still open.
-  Closing it, and whether the orphan-at-pid-1 and PTY-gate issues join
-  the queue, are the manager's calls.
+- **Then, on the manager's order (2026-11-14):**
+  - **Snapshot-indicator issue closed:** b6c123e42e.
+  - **PTY-gate issue closed:** 28c4f2aca4. It was already fixed by
+    8e58d63d66, which left the issue file behind.
+  - **Orphan-at-pid-1, fixed at the root:** a587f079bf (spec), c59aa508ce
+    (fix), 91a45bbed0 (close). The tag sweep itself looked only at pid 1's
+    children, so under any child subreaper (`systemd --user`, a container
+    init) it never found an orphan. It now takes every same-user process
+    whose environment names the session and whose parent's does not.
+  - **The orphan fix's safeguards:** the scan stops with the sweep's budget,
+    because an unbounded scan of every process's environment measured up
+    to 5 s against the 250 ms startup budget. A sweep whose lease was
+    rewritten mid-scan (a resume) signals nothing. These came from
+    measuring and from the reviewer.
+- **Linux red runs from m1:** use nixos-ci-bare-001 (the manager's choice,
+  not home-pc). Put a fresh `repro branch <path> --unstable
+--projects=agent-harbor` workspace in `~/ah/fixes/`, `git apply` the
+  diff there, and run under `systemd-run --user --wait --pipe` for the
+  subreaper case. Remove the workspace and its
+  `~/.cache/ah/cargo-target/<hash>` (named in its `.ah-checkout`)
+  afterwards.
+- **Pushing from m1 needs 42 GiB free** (the cargo disk guard), and a
+  clippy commit hook leaves the target at over 20 GB. Prune with
+  `--cap=18G --min-age-minutes=0`, which removes least-recently-used
+  units first.
+- **`--account` label issue (2026-11-14, filed by mgr-fork-poc), fixed:**
+  141650eed3, pushed as e7138669cd. A label `<agent>:<name>` (what
+  `ah accounts list` prints) now names exactly that agent's account in
+  every path:
+  - the launchers check it and keep it, and send only the bare name to a
+    capture session;
+  - `ah agent start` narrows the lookup to it;
+  - placed sessions check it and project that account;
+  - `ah review` checks it in `resolve()`, before the detach decision.
+
+  Another agent's label is refused before any side effect, saying why. The
+  hub's capture-session refusal now carries its reason, cleaned of control characters. It took
+  three reviewer passes, each of which found real gaps. Red and green ran on
+  m1 and on nixos-ci-bare-001 (the Linux e2e in `remote_llm_proxy_e2e`).
+
+  Left open, pre-existing: `ah review`'s policy check matches names only, so
+  a permitted account named by its alias is refused.
+
+- **m1 moved to pin 21 (repro 0.2.24)** while that fix was in flight. This
+  checkout's git hooks had been written by repro 0.2.19, so every pre-push
+  was refused as a contract mismatch, even inside `nix develop`. `repro
+hooks ensure --vcs <checkout>` re-anchored them; any other m1 checkout
+  made before the switch needs the same.
+- **A fresh `repro branch` workspace on nixos-ci-bare-001 has no `platform`
+  submodule.** Run `git submodule update --init platform` before building,
+  or cargo fails to load the workspace manifests.
+- **The queue's state.** The manager's next order is a macOS UX hunt on pin
+  21 (m1 is switched):
+  - launch each agent through `ai --ah-lite` (claude, codex, agy, cursor,
+    grok, opencode);
+  - use the Electron app's inbox Prev/Next and the status row;
+  - file each rough edge as an issue, then fix them in queue order.
+
+  It has not started; ux-hunt10 stopped at its context limit after the
+  `--account` push. g37 stays parked.
+
+Tenth session (ux-hunt11, on m1, pin 21, 2026-11-14): the macOS UX hunt
+
+| Item                                                                                    | Commits on `agents`                                  |
+| --------------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| the sessions sidebar's stale note quotes a 5xx's problem `detail` ("The server says: ") | 48aca0948d (fix), issue closed in 070fdf4c99's range |
+| the dashboard paints its shell while the task list loads (Suspense + lazy accessors)    | 4f042b9399 (fix), issue closed after it              |
+
+- **Hunt results.** `ai --ah-lite` launched claude, codex, agy, grok and
+  opencode and each ran a task. `ai` has **no cursor launcher** ("Unknown
+  agent: cursor", its list is agy amp claude codex gemini grok muse
+  opencode) although `ah cursor` exists; it lives in `~/dotfiles/bin/ai`,
+  so it is for the dotfiles owner. `ah cursor` stops at "Press any key to
+  log in..." on m1 (not logged in; left alone).
+- **Filed, not fixed.**
+  - `issues/2026-11-14-get-api-v1-tasks-projects-every-task-before-it-takes-the-page.org`:
+    `GET /api/v1/tasks?limit=50` took 5 to 9 s (sessions: 69 ms) because
+    `list_tasks` projects the whole tenant history before `offset`/`limit`.
+    Measure first. It is the cause of the slow dashboard.
+  - Addendum to `2026-11-13-most-short-remote-proxy-launches-...`: a long
+    interactive remote-relay claude session (7 min, ~20 requests) also has
+    no `llm_usage` event, and the status row stays `$0.00` / `0% ctx` on
+    every agent. The row cannot tell "silent source" from zero.
+- **Not done.** The Electron app's inbox Prev/Next was not driven (only the
+  WebUI's, which has the same buttons; Next opened a task page). Cards on the
+  dashboard all read "ah claude: claude session", so sessions of one agent
+  are indistinguishable there (not filed).
+- **The WebUI chat-history routes return 503 on m1**: the macOS Keychain has
+  not been asked to approve this ah build (`ah chat-history status` in a
+  terminal, "Always Allow"). That is the operator's step; I did not run it.
+- **How to run WebUI unit tests here:** `yarn install --immutable` once
+  (30 s, inside `nix develop`), `just webui-build-libs`, then
+  `nix develop -c bash -c "cd webui/app && yarn vitest run <file>"`. macOS
+  `sed -i` needs `''`; use the Edit tool. `local-mode-shell.test.tsx` fails
+  on unchanged code.
+- **Pushes** went through `$TMPDIR/push.sh` (fetch, merge, platform
+  submodule update, push, retry) under `nix develop`; no record-store trouble
+  this time. The tmux session I used is gone.
+- **Next:** the tasks-listing issue, then the usage-feed gap; g37 stays parked.

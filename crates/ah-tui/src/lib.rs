@@ -52,6 +52,7 @@ pub mod shell_completion;
 /// boundary, its per-session budget and the verdict it ends with.
 /// @spec specs/Halt-Discovery.md
 pub mod silence_investigation;
+pub mod status_widgets;
 pub mod switchable;
 pub mod task;
 pub mod terminal;

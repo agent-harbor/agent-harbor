@@ -27,10 +27,11 @@ use std::net::SocketAddr;
 
 use ah_plugin_protocol::container::Scope;
 use ah_plugin_protocol::messages::{
-    ContributionEventParams, ContributionResizeParams, SlotFrameParams,
+    ContributionEventParams, ContributionResizeParams, SlotFrameParams, SlotUpsertParams,
 };
 use ah_plugin_protocol::relay::{
-    SLOT_FRAME_EVENT, SlotFramePayload, TUI_FRAME_EVENT, TuiFramePayload,
+    HOST_STATE_EVENT, HostStatePayload, SLOT_FRAME_EVENT, SLOT_UPSERT_EVENT, SlotFramePayload,
+    TUI_FRAME_EVENT, TuiFramePayload,
 };
 use ah_plugin_protocol::slot::place_slot;
 use crossbeam_channel as chan;
@@ -62,6 +63,11 @@ enum FeedMsg {
     },
     /// A `slot/frame`: a host-managed inline slot to place + clamp.
     Slot(SlotFrameParams),
+    /// A `slot/upsert` (protocol 1.1): a status row widget's typed content.
+    SlotUpsert(SlotUpsertParams),
+    /// The plugin host's state: up with its plugins' declared widgets, or
+    /// down.
+    HostState(HostStatePayload),
 }
 
 /// The live plugin surface feed. Owns the background SSE subscription task and the
@@ -132,6 +138,9 @@ impl PluginSurfaceFeed {
                         changed = true;
                     }
                 }
+                // The session viewer's status row widgets are not the
+                // dashboard's ([`StatusWidgetFeed`]).
+                FeedMsg::SlotUpsert(_) | FeedMsg::HostState(_) => {}
             }
         }
         changed
@@ -308,7 +317,120 @@ fn dispatch_event(name: &str, data: &str, tx: &chan::Sender<FeedMsg>) {
                 let _ = tx.send(FeedMsg::Slot(params));
             }
         }
+        SLOT_UPSERT_EVENT => {
+            if let Ok(params) = serde_json::from_str::<SlotUpsertParams>(data) {
+                let _ = tx.send(FeedMsg::SlotUpsert(params));
+            }
+        }
+        HOST_STATE_EVENT => {
+            if let Ok(state) = serde_json::from_str::<HostStatePayload>(data) {
+                let _ = tx.send(FeedMsg::HostState(state));
+            }
+        }
         _ => {}
+    }
+}
+
+/// One message of a [`StatusWidgetFeed`].
+#[derive(Debug, Clone)]
+pub enum StatusFeedEvent {
+    /// The plugin host is up with these plugins' declared widgets, or down.
+    HostState(HostStatePayload),
+    /// A status row widget's typed content (`slot/upsert`), boxed: it is
+    /// several times the size of the other events.
+    SlotUpsert(Box<SlotUpsertParams>),
+    /// A plugin panel's latest ANSI frame, for a widget's panel popup.
+    PanelFrame {
+        contribution_id: String,
+        ansi: String,
+    },
+}
+
+/// The session viewer's live feed of the status row widgets Extensions
+/// contribute (`specs/Session-Viewer-Status-Bar.md` § Contributed widgets):
+/// the same `GET /api/v1/plugin/tui-frames` stream the dashboard reads, of
+/// which it takes the host's state, the `slot/upsert`s and the panel frames
+/// (a widget's action may open its plugin's panel as a popup). Like the
+/// dashboard's feed it exists only behind `experimental.plugins` with a host
+/// address configured.
+pub struct StatusWidgetFeed {
+    rx: chan::Receiver<FeedMsg>,
+    addr: SocketAddr,
+    tenant: Option<String>,
+    _task: tokio::task::JoinHandle<()>,
+}
+
+impl StatusWidgetFeed {
+    /// Subscribe to the stream on `addr` for `tenant` (omitted when `None`).
+    /// Must be called within a tokio runtime.
+    pub fn connect(addr: SocketAddr, tenant: Option<String>) -> Self {
+        let (tx, rx) = chan::unbounded::<FeedMsg>();
+        let stream_tenant = tenant.clone();
+        let task = tokio::spawn(async move {
+            if let Err(err) = stream_tui_frames(addr, stream_tenant, tx).await {
+                tracing::debug!(target: "plugin_feed", "status widget stream ended: {err}");
+            }
+        });
+        Self {
+            rx,
+            addr,
+            tenant,
+            _task: task,
+        }
+    }
+
+    /// The feed the environment configures, as the dashboard's
+    /// (`AH_EXPERIMENTAL_PLUGINS`, `AH_PLUGIN_TUI_FRAMES_ADDR`,
+    /// `AH_PLUGIN_TENANT`); `None` when the framework is off, no host
+    /// address is set, or there is no tokio runtime to run it on.
+    pub fn from_env() -> Option<Self> {
+        let enabled = std::env::var("AH_EXPERIMENTAL_PLUGINS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if !enabled {
+            return None;
+        }
+        let addr: SocketAddr = std::env::var("AH_PLUGIN_TUI_FRAMES_ADDR").ok()?.parse().ok()?;
+        tokio::runtime::Handle::try_current().ok()?;
+        let tenant = std::env::var("AH_PLUGIN_TENANT").ok().filter(|t| !t.is_empty());
+        Some(Self::connect(addr, tenant))
+    }
+
+    /// Every message that arrived since the last call, in order.
+    pub fn drain(&self) -> Vec<StatusFeedEvent> {
+        let mut events = Vec::new();
+        while let Ok(msg) = self.rx.try_recv() {
+            events.push(match msg {
+                FeedMsg::TuiFrame {
+                    contribution_id,
+                    ansi,
+                } => StatusFeedEvent::PanelFrame {
+                    contribution_id,
+                    ansi,
+                },
+                FeedMsg::SlotUpsert(params) => StatusFeedEvent::SlotUpsert(Box::new(params)),
+                FeedMsg::HostState(state) => StatusFeedEvent::HostState(state),
+                FeedMsg::Slot(_) => continue,
+            });
+        }
+        events
+    }
+
+    /// Tell the host a panel's popup box (`contribution/resize`), so its
+    /// plugin renders the panel for it (`specs/Plugin-Framework.md`
+    /// § Box size). Fire-and-forget.
+    pub fn post_resize(&self, contribution_id: &str, width: u16, height: u16) {
+        let body = serde_json::json!({
+            "contributionId": contribution_id,
+            "surface": "tui",
+            "boxW": width,
+            "boxH": height,
+        });
+        let addr = self.addr;
+        let tenant = self.tenant.clone();
+        tokio::spawn(async move {
+            let _ = http_post(addr, RESIZE_PATH, &body.to_string(), tenant.as_deref()).await;
+        });
     }
 }
 

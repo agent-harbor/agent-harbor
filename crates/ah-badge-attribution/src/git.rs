@@ -541,17 +541,17 @@ pub fn patch_id(repo: &Path, sha: &str) -> Result<Option<String>, GitError> {
 /// documented to take (<https://git-scm.com/docs/git-patch-id>).
 ///
 /// The patches are relayed from one process to the other through this one
-/// ([`relay_patches`]) rather than piped directly, for two reasons. First,
-/// the relay sees which commits printed a non-blank patch, so a patch Git
-/// printed but `patch-id` gave no id for is an error rather than a silent
-/// `None`. Second, it passes each line through
-/// [`String::from_utf8_lossy`], as reading a whole patch into a `String`
-/// before writing it to `patch-id` did: a patch of non-UTF-8 text keeps the
-/// id it was always given, so a session finalized before and after this
-/// batching matches its own commits in the ledger. (The lossy conversion of
-/// a whole patch equals that of its lines: a newline byte is never part of
-/// an invalid UTF-8 sequence.) Patches stream through and are never held
-/// whole.
+/// ([`relay_patches`]) rather than piped directly, so the relay sees which
+/// commits printed a non-blank patch, and a patch Git printed but
+/// `patch-id` gave no id for is an error rather than a silent `None`. The
+/// relay copies the patch bytes unchanged: `patch-id` hashes exactly the
+/// bytes Git wrote, so a patch of non-UTF-8 text (a Latin-1 source file,
+/// say) gets the id `git patch-id --stable` gives the commit, as
+/// `specs/Public-Telemetry-Badges.md` § "Session-Level Git & PR Attribution
+/// in `.ahr` Recordings", item 4, requires. (Ids recorded before 2026-11-14
+/// came from a lossily converted patch for such commits; fixed in
+/// 59b30bd00ea.)
+/// Patches stream through and are never held whole.
 fn patch_ids(repo: &Path, shas: &[&str]) -> Result<HashMap<String, String>, GitError> {
     let io = |command: &str| {
         let command = command.to_string();
@@ -668,11 +668,13 @@ fn patch_ids(repo: &Path, shas: &[&str]) -> Result<HashMap<String, String>, GitE
 }
 
 /// Copy `diff-tree --stdin -p` output from `source` to `patch-id`'s `sink`
-/// line by line, each line through [`String::from_utf8_lossy`] (see
-/// [`patch_ids`]), and return the commits whose patch holds a non-blank
-/// line. A line that is exactly one of `requested` starts that commit's
-/// patch: no patch line can be one, as every patch line starts with a
-/// marker (`diff`, `index`, `@@`, ` `, `+`, `-`, …).
+/// byte for byte (no text conversion; see [`patch_ids`]), and return the
+/// commits whose patch holds a non-blank line (one holding anything but
+/// ASCII whitespace). A line that is exactly one of `requested`, without its
+/// newline, starts that commit's patch: no patch line can be one, as every
+/// patch line starts with a marker (`diff`, `index`, `@@`, ` `, `+`, `-`,
+/// …). The comparison is on bytes, so a patch line that is not UTF-8 is
+/// simply not a commit line.
 fn relay_patches(
     source: Option<std::process::ChildStdout>,
     sink: Option<std::process::ChildStdin>,
@@ -684,23 +686,25 @@ fn relay_patches(
     let mut source = BufReader::new(source);
     let mut sink = BufWriter::new(sink);
     let mut line = Vec::new();
-    let mut current: Option<String> = None;
+    let mut current: Option<&str> = None;
     let mut with_patch = HashSet::new();
     loop {
         line.clear();
         if source.read_until(b'\n', &mut line)? == 0 {
             break;
         }
-        let text = String::from_utf8_lossy(&line);
-        let bare = text.strip_suffix('\n').unwrap_or(&text);
-        if requested.contains(bare) {
-            current = Some(bare.to_string());
-        } else if !text.trim().is_empty() {
-            if let Some(commit) = &current {
-                with_patch.insert(commit.clone());
+        let bare = line.strip_suffix(b"\n").unwrap_or(&line);
+        // A requested id is ASCII, so a line equal to it as bytes is valid
+        // UTF-8; checking that first keeps the lookup hashed.
+        let commit = std::str::from_utf8(bare).ok().and_then(|bare| requested.get(bare).copied());
+        if let Some(commit) = commit {
+            current = Some(commit);
+        } else if !line.iter().all(u8::is_ascii_whitespace) {
+            if let Some(commit) = current {
+                with_patch.insert(commit.to_string());
             }
         }
-        sink.write_all(text.as_bytes())?;
+        sink.write_all(&line)?;
     }
     // Flushing and dropping the pipe is `patch-id`'s end of input.
     sink.flush()?;

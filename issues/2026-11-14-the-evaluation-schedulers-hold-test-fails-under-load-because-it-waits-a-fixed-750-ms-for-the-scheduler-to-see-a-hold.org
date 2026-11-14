@@ -1,0 +1,37 @@
+#+TITLE: The evaluation scheduler's hold test fails under load, because it waits a fixed 750 ms for the scheduler to see a hold
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ 26d847506 (agents), nixos-ci-bare-003
+  :area: crates/ah-rest-server/tests/evaluation_scheduler_rest.rs (=e2e_scheduler_holds_the_item_while_the_operator_has_it_open=)
+  :END:
+
+* Observed
+
+  In a full run of the =evaluation_scheduler_rest= binary on a loaded host, the test
+  failed at its last assertion: "delivered half an hour later: []". Three runs of the
+  test alone, straight after, passed in about 4 s each. The test reaches no code that
+  the commit under test changed, since it uses =Fixture::start= with a
+  =ScriptedManagerLlm=, not a spawned session.
+
+  The test moves the manual clock to 30 min, takes the hold, and then sleeps =QUIET=
+  (750 ms of real time) so the scheduler sees the hold before the clock moves to
+  60 min. The release gets the same wait. If the scheduler's tick does not run within
+  that window, it never sees the hold at 30 min, the held half hour is not counted,
+  and the item's acting point stays at 54 min. Past the release, the delivery then
+  comes before the test starts waiting for it at 84 min, so the final wait sees
+  nothing.
+
+* Expected
+
+  =specs/Manager-Agent.md= § The evaluation scheduler: while the operator has the
+  item open nothing fires, and the elapsed schedule resumes with the time already
+  elapsed. The test should prove this however slowly the host runs. It could wait
+  for the scheduler to report that it saw the hold and the release, rather than for
+  a fixed time. The scheduler exposes no such signal yet.
+
+* Found by
+
+  The Manager-mechanism seam work (2026-11-14), while running the binary's suite.

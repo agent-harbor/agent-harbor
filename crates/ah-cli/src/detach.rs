@@ -2013,6 +2013,20 @@ impl LaunchSettlement {
         self.recorder_status.clone()
     }
 
+    /// Make this process the owner of the launch's run directory: its owner
+    /// marker names this process, not the runner that handed the session over
+    /// (`ah review cleanup` reads a marker that names a dead process as a
+    /// finished run, and would reclaim a live session's workspace).
+    pub fn own_run_directory(&self) {
+        if let Some(run_dir) = self.run_dir.as_deref() {
+            if let Err(error) = write_owner_marker_for_process(run_dir, std::process::id()) {
+                tracing::warn!(
+                    "could not claim the run directory for the adopting runner: {error:#}"
+                );
+            }
+        }
+    }
+
     /// `Some` when this process is the detached child of a [`run_detachable`]
     /// launch, and `None` in every other process — including the launcher
     /// itself and a foreground invocation, which settles through
@@ -2083,6 +2097,18 @@ impl LaunchSettlement {
     /// Settle the session the launcher registered, whichever way the work
     /// ended.
     pub async fn settle(self, result: &Result<()>) {
+        // The recorder's agent ended as a hand-over to a new runner (or a
+        // rollback onto one): the session did not end, and what this
+        // settlement writes (the row's status, the report, `session.finished`,
+        // the release of the run directory) belongs to the runner that ends it
+        // (`specs/Live-Upgrades.md` § Stop and resume, step 3).
+        if self.recorder_status.handed_over() {
+            tracing::info!(
+                session_id = %self.session_id,
+                "the session went on under another runner; this launch settles nothing"
+            );
+            return;
+        }
         let SettledRun {
             outcome,
             failure,
@@ -4066,6 +4092,66 @@ mod tests {
         settlement.recorder_status().record(SessionStatus::Completed);
         settlement.settle(&Ok(())).await;
         assert_eq!(status_and_end(&database, session_id).await.0, "completed");
+    }
+
+    /// LU-M6 slice 3c: a launch whose recorder handed the session to a new
+    /// runner (an eager agent upgrade, or its rollback) settles nothing: the
+    /// session did not end, and the row keeps running for the runner that
+    /// carries it on. The old runner's exit is `Ok` after a confirmed
+    /// hand-over and `EX_TEMPFAIL` after a rollback; neither writes the row.
+    /// Without the hand-over mark the same settlement ends the row (the
+    /// control case, which is what every other recorder end does).
+    ///
+    /// Real SQLite, read back through a second connection, as the test above.
+    ///
+    /// @tag live-upgrades
+    /// @tag unit
+    /// @spec specs/Live-Upgrades.md#stop-and-resume
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn a_launch_whose_recorder_handed_the_session_over_settles_nothing() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let _database_path =
+            RestoredEnv::set("AH_DAEMON_DB_PATH", &directory.path().join("daemon.sqlite"));
+        let cases: [(&str, bool, Result<()>); 3] = [
+            ("a confirmed hand-over", true, Ok(())),
+            (
+                "a rollback, which ends the old runner EX_TEMPFAIL",
+                true,
+                Err(ah_tui::runner_handover::RunnerExit {
+                    code: ah_tui::runner_handover::EX_TEMPFAIL,
+                    reason: "successor-exited".to_string(),
+                }
+                .into()),
+            ),
+            ("an agent that simply ended", false, Ok(())),
+        ];
+        for (n, (what, handed_over, result)) in cases.into_iter().enumerate() {
+            let session_id = format!("6f1e5b0e-0000-4000-8000-0000000000e{n}");
+            let (sessions, database) = launch_row(&directory, &session_id).await;
+            let settlement = LaunchSettlement {
+                session_id: session_id.clone(),
+                unit: "claude",
+                run_dir: None,
+                started: Instant::now(),
+                sessions: Some(sessions),
+                final_message: None,
+                report_store: None,
+                report_path: None,
+                recorder_status: ah_tui::record::RecorderTerminalStatus::default(),
+            };
+            if handed_over {
+                settlement.recorder_status().mark_handed_over();
+            }
+            settlement.settle(&result).await;
+            let (status, ended, _) = status_and_end(&database, &session_id).await;
+            if handed_over {
+                assert_eq!(status, "running", "{what} leaves the session running");
+                assert!(ended.is_none(), "{what} ends nothing: {ended:?}");
+            } else {
+                assert_eq!(status, "completed", "{what} settles the session");
+            }
+        }
     }
 
     /// NI-M7 (2): a failure the launch observed itself stays `failed`, even

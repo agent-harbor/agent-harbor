@@ -267,6 +267,11 @@ pub struct AgentSessionViewModel {
 
     /// The live recorder's relay notice, shown at the left of the footer while
     /// the relay is degraded (`specs/ah-agent-record.md` § "Relay guarantees").
+    /// The status row's configured template and drop order
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ8).
+    status_template: crate::view::status_bar::StatusTemplateState,
+    /// The widgets Extensions contribute to the status row (SVSB-AREQ9).
+    contributed_widgets: crate::view_model::contributed_widgets::ContributedWidgets,
     relay_notice: Option<String>,
 
     /// Whether the `?` keyboard-shortcut help modal is open. The footer no longer
@@ -299,6 +304,11 @@ pub enum AgentSessionMouseAction {
     /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ6, SVSB-AREQ10), which
     /// the switchable session draws over either view.
     OpenCostPopup,
+    /// Click on a contributed status row widget with an action (SVSB-AREQ9):
+    /// the index of its name among the template's contributed widgets
+    /// ([`crate::view::status_bar::StatusTemplate::contributed_names`]). The
+    /// switchable session runs the action the widget's plugin declared.
+    ContributedWidget(usize),
 }
 
 /// Minor-mode table for the Agent Activity timeline. Public so the runtime
@@ -390,6 +400,8 @@ impl AgentSessionViewModel {
             fs_snapshot_mode: Default::default(),
             acp_info_label: String::new(),
             relay_notice: None,
+            status_template: Default::default(),
+            contributed_widgets: Default::default(),
             show_shortcut_help: false,
         }
     }
@@ -451,6 +463,36 @@ impl AgentSessionViewModel {
     /// Set the live recorder's relay notice (`None` clears it).
     pub fn set_relay_notice(&mut self, notice: Option<String>) {
         self.relay_notice = notice;
+    }
+
+    /// Apply the status row's configured layout (`tui.status-bar.template`,
+    /// `template-activity`, `drop-order`; SVSB-AREQ8).
+    /// The announcement of a rejected template survives setting the same
+    /// layout again.
+    pub fn set_status_bar_layout(&mut self, layout: crate::view::status_bar::StatusBarLayout) {
+        if self.status_template.layout() != &layout {
+            self.status_template = crate::view::status_bar::StatusTemplateState::new(layout);
+        }
+    }
+
+    /// The status row's template state.
+    pub fn status_template(&self) -> &crate::view::status_bar::StatusTemplateState {
+        &self.status_template
+    }
+
+    /// Set the contributed widgets the status row may show (SVSB-AREQ9).
+    pub fn set_contributed_widgets(
+        &mut self,
+        widgets: crate::view_model::contributed_widgets::ContributedWidgets,
+    ) {
+        self.contributed_widgets = widgets;
+    }
+
+    /// The contributed widgets the status row may show.
+    pub fn contributed_widgets(
+        &self,
+    ) -> &crate::view_model::contributed_widgets::ContributedWidgets {
+        &self.contributed_widgets
     }
 
     /// The live recorder's relay notice, if the relay is degraded.
@@ -1517,9 +1559,10 @@ impl AgentSessionViewModel {
                 self.usage.open_context();
                 None
             }
-            // The cost popup belongs to the switchable session, which takes
-            // the click before the model sees it.
-            OpenCostPopup => None,
+            // The cost popup and the contributed widgets' actions belong to
+            // the switchable session, which takes the click before the model
+            // sees it.
+            OpenCostPopup | ContributedWidget(_) => None,
         }
     }
 

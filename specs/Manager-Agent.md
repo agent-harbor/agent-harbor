@@ -339,12 +339,18 @@ the premise of an in-flight worker session, the Manager can halt the task or rew
 the session to a clean checkpoint (`ah session rewind`) and inject the updated
 context rather than letting the worker continue on a dead branch.
 
-\1 Refined the same day: "all the proxy has to do is launch a
+### FM-AREQ32: The proxy holds a Manager session's journal feed and forwards only its forks' real turns
+
+Operator requirement (2026-11-13), verbatim: "the novelty of this task is about the
+selective forwarding to the upstream provider while the proxy takes control of the
+journal processing session", and "there should be no difference between using a local
+instance of the LLM proxy and a remote one. The difference is only about where the
+connection goes to." Refined the same day: "all the proxy has to do is launch a
 monitor following the journal changes and to react. This will result in the
 third-party agent processing the added journal entries and asking the proxy to
 act/think on them. The proxy then just has to stay put producing no action, so
 the resulting session contains only the journal and other notification events,
-ready to be forked at any time.\"
+ready to be forked at any time."
 
 Stated as an outcome: a running Manager baseline session is fed Manager Journal entries
 as turns that the LLM API proxy answers itself with fixed replies, so the baseline's
@@ -368,6 +374,24 @@ yet): per agent, a fork started from a TUI baseline appears as a multiplexer pan
 its first request's prefix is recorded in the fork matrix
 ([Persistent Agents → How a fork is made](Persistent-Agents.md#how-a-fork-is-made),
 item 3).
+
+### FM-AREQ34: Each agent's Manager session mechanism is the most efficient one buildable
+
+Operator decision (2026-11-14), as relayed by the Manager's upgrade agent:
+"ManagerSessionHost is PER-AGENT, and each agent's mechanism must be the most efficient
+one we can build, using every technique in our toolbox. Your table is a starting point,
+not the final answer for the 'problematic' agents."
+
+Stated as an outcome: the server's `ManagerSessionHost` picks its mechanism per agent,
+and for each agent it is the cheapest one in cache writes, uncached input and start-up
+that Agent Harbor can build, combining the options and techniques of
+§ How a Manager Session Is Made (forks, proxy feeding, proxy prefix normalization,
+account pinning) rather than settling for the agent's native behaviour. An agent whose
+measured mechanism still rewrites its seed per event is an open problem, not an
+accepted result. Observed (☐ not yet): the per-agent recommendation table of
+§ How a Manager Session Is Made lists, for every agent, live cache figures for each
+technique that applies to it, and no agent's recommendation is "A" while a technique
+that could keep its prefix is unmeasured.
 
 ## Manager Roles
 
@@ -481,7 +505,13 @@ responsibilities, in priority order:
 5. **Keeping the fleet used.** When the capacity signals say there is room or token
    surplus and ready work exists, it starts more work, or tells the campaign
    managers they may widen. When the backlog outgrows the fleet, it tells the
-   operator which resource is the bottleneck.
+   operator which resource is the bottleneck. It acts on the
+   [fleet balance](Fleet-Balance/Fleet-Balance.md): it carries out the remedies
+   its grants allow, which include growing the backlog when ready work is the
+   short side ([Backlog-Remedies.md](Fleet-Balance/Backlog-Remedies.md)), and
+   offers the operator the rest, such as adding accounts, renting executors and,
+   when the fleet economics favour it, buying a machine
+   ([Remedies.md](Fleet-Balance/Remedies.md)).
 6. **Reorganizing management.** It may assign a campaign manager to several sibling
    plans, merge or split campaigns between managers, retire a manager whose campaign
    ended, and start **ad-hoc oracles**: persistent agents that build expertise in
@@ -663,12 +693,27 @@ last**, and only ever appends to it between two rolling restarts.
 **The seed says what the prefix holds, not how a session gets it.** A spawned
 session may be a fresh session given the seed, a native fork of a session already
 holding it, a reconstructed session, one made through an agent's RPC, or one forked
-from a baseline the LLM proxy holds in memory. Which one is the
-`ManagerSessionHost`'s choice (`crates/ah-rest-server/src/manager_session.rs`), and
-the mechanisms are under evaluation, with their proofs of concept and live results,
-in [How a Manager Session Is Made: Candidates Under
-Evaluation](#how-a-manager-session-is-made-candidates-under-evaluation). The order and the append-only rule below hold for every mechanism:
-they define the prefix each must produce.
+from a baseline the LLM proxy holds in memory. **The mechanism is chosen per agent**
+(`FM-AREQ34`, operator decision 2026-11-14): each agent gets the most efficient mechanism that can be
+built for it, using every technique, so the Manager's agent decides which mechanism
+makes its sessions. The candidates and their measurements are in [How a Manager
+Session Is Made: Candidates Under
+Evaluation](#how-a-manager-session-is-made-candidates-under-evaluation), where the
+mechanism each agent gets is to be recorded. The order and
+the append-only rule below hold for every mechanism: they define the prefix each must
+produce.
+
+☐ Proposed: **how a mechanism gets its seed** (`crates/ah-rest-server/src/manager_session.rs`,
+`crates/ah-manager-agent/src/spawn.rs`). For every spawn the server reads the journal and builds
+the seed and the event part (part 7) itself, the same way whatever the mechanism, and
+hands both to the `ManagerSessionHost` registered for the Manager's agent. A mechanism
+decides only how a session comes to hold that prefix: given whole, forked from a
+session that holds part of it, or fed by the proxy. The seed's journal plan (its
+baseline and its count of resets) tells a mechanism that keeps a baseline when a
+rolling restart has started the prefix over. An agent with no registered mechanism
+cannot run the Manager: its spawns fail with an error that names the agent, and no
+other agent's mechanism stands in for it, since that one could not produce this
+agent's prefix.
 
 ☐ Proposed, for the operator: **the order.**
 
@@ -685,19 +730,47 @@ they define the prefix each must produce.
 4. The Workspace Index.
 5. The journal, from the baseline (§ Zero-Compaction Rolling Session Restart) on,
    one entry after another in the order the entries were added to the workspace
-   root repository's history, then entries not yet committed, by file name. That
-   order is append-only on a direct-push `latest` branch and the same on every host
-   that shares it, where file-name order would put an entry pulled late from
-   another workspace in the middle. Each entry is copied verbatim with its path as
-   its heading.
+   root repository's history. That order is append-only on a direct-push `latest`
+   branch and the same on every host that shares it, where file-name order would
+   put an entry pulled late from another workspace in the middle. Each entry is
+   copied verbatim with its path as its heading. Only committed work is in the
+   seed; the working tree's is in part 7.
 6. Edits to the Workspace Index or a Behavior File made since the baseline,
    appended to the journal part as unified diff hunks in the order they were made
    (`[WORKSPACE-INDEX-DELTA]`, `[MANAGER-BEHAVIOR-DELTA]`), rather than rewriting
    parts 3 and 4 in place. The rolling restart folds them into parts 3 and 4.
+   Edits made before the journal's first entry are folded from the start: until
+   there is an entry no journal part's cache depends on them, and folding them puts
+   the files in parts 3 and 4 rather than as creation diffs in part 6.
 7. What changes on every spawn, after the seed and outside the shared prefix:
-   `standing-state.org`, which is rewritten in place, and the event's own prompt
+   `standing-state.org`, which is rewritten in place; the Manager context's
+   uncommitted work, its new entries by file name and then each edited index or
+   Behavior File as one diff against the last commit; and the event's own prompt
    (the evaluation prompt, the operator's message, the wake or the distillation
-   step).
+   step), less the shared role prompt at its start, which part 2 already holds.
+   Uncommitted work is not append-only: a diff against the last commit
+   changes in place when the file is edited again, and a commit of some of it
+   reorders the rest. Once committed, it reaches the seed as part 5 and 6
+   items.
+
+☐ Proposed, for the operator: **how the journal is read** (implemented in
+`crates/ah-manager-agent/src/seed_source.rs`; the seed itself in `seed.rs`). The
+history of `HEAD` is walked along its first parents, oldest first, and each
+commit that changes the Manager context against its first parent yields the
+entries it added, by path, then its edit to the Workspace Index, then its edits to
+the Behavior Files in part 3's order. A merge is one change, its first parent's
+tree to its own, so an index edited on both sides reaches the seed as the merged
+file, and an entry merged in lands at the merge. That order is the same on every
+host sharing the history; a host that rewrites its own commits (a rebase onto
+newly pulled ones) changes its seed from the first rewritten commit on, a cache
+reset that moves no baseline. An entry is copied as the commit that added it holds
+it, as a blob without filters, so an edit the append-only rule forbids cannot
+rewrite a cached prefix. Diffs are git's plumbing diffs, which no diff setting of
+the host changes. An entry is a file at `<manager-journal-dir>/<YYYY>/<MM>/*.org`;
+`standing-state.org` is not one, and no file under `<manager-journal-dir>` is a
+Behavior File, even when a `manager-behavior-paths` entry covers it. The configured
+paths are literal, not patterns. Uncommitted work (part 7) is what `git status`
+lists, ignored files excepted.
 
 **Append-only.** An entry, once written, is never edited: a correction is a new
 entry that names the one it corrects. ☐ Proposed: `ah lint` refuses an edit to a
@@ -756,16 +829,26 @@ prefix; at a restart the next spawn pays one uncached read of the new seed.
 
 1. **The trigger.** A spawn whose seed's journal part (parts 5 and 6 of [The seed](#the-seed-fixed-order-append-only))
    would exceed `manager-journal-window-tokens` (default `40000`) restarts. Tokens are
-   estimated as the part's bytes divided by four, so every host computes the same
-   point. A change to parts 1 or 2 (an agent or Agent Harbor upgrade) breaks the
+   estimated as the bytes of the part's rendered items divided by four, rounded up,
+   so every host computes the same point; the retain budget is estimated the same
+   way. A change to parts 1 or 2 (an agent or Agent Harbor upgrade) breaks the
    prefix too, a cache reset that moves no baseline: the next spawn pays one
    uncached read of the same seed, and the restart point stays where the journal
    puts it.
-2. **The new baseline.** The server re-reads the Workspace Index and the Behavior
-   Files from disk, folding their deltas in, and moves the baseline to the oldest
-   entry such that the entries from it on fit in `manager-journal-retain-tokens`
-   (default `20000`, half the window). The new seed is parts 1 to 4 as they are now,
-   then the journal from the new baseline, with no deltas yet.
+2. **The new baseline.** The journal is replayed item by item (an entry or a
+   delta), and the restart happens at the item that takes the journal part past
+   the window. Every delta up to and including that item is folded into parts 3
+   and 4, which become each file as it was after its last folded delta. The
+   baseline moves to the oldest entry such that the entries from it on fit in
+   `manager-journal-retain-tokens` (default `20000`, half the window); when even
+   the newest entry does not fit, no entry is kept, and it is reachable as in
+   item 5. The new seed is parts 1 and 2, parts 3 and 4 as folded, then the kept
+   entries, then every item after the restart's. The baseline never moves back:
+   an entry that left did not fit the retain budget with the entries after it,
+   and they are all still there. The retain budget must be less than the
+   window: a configuration with it at or above the window is refused, since
+   the journal a restart kept would cross the window again within an item or
+   two, and nearly every spawn would restart.
 3. **How often.** Retaining half the window leaves the other half for new entries,
    so a restart comes once per about 20000 tokens of new journal: with entries of
    2 to 6 lines (FM-AREQ26), every 100 to 200 entries. Edits to the index or the
@@ -2161,7 +2244,9 @@ track-concurrent-sessions = true
 
 ## How a Manager Session Is Made: Candidates Under Evaluation
 
-☐ **Under evaluation; no option is chosen.** The operator decided on
+☐ **Under evaluation; no option is chosen.** The mechanism is chosen **per
+agent**, and for each agent it is the most efficient one buildable (`FM-AREQ34`,
+operator decision 2026-11-14). The operator decided on
 2026-11-13 that the Manager has no long-lived session. Every event spawns a
 session seeded from the Manager Journal, the seed has a fixed order and is
 only ever appended to, and the rolling restart moves the seed's baseline
@@ -2239,9 +2324,12 @@ made](Persistent-Agents.md#how-a-fork-is-made)):
 
 - **As a process.** Claude Code `--resume <seed> --fork-session
 --no-session-persistence -p`; Codex `codex exec fork --ephemeral <id>`.
-- **In process**, inside the seed's running agent. This is ACP
+- **Inside the seed's running agent**, over its control protocol. This is ACP
   `session/fork` (claude-code-acp, goose, opencode), and the Codex
-  app-server's `thread/fork`.
+  app-server's `thread/fork`. For claude-code-acp the fork is still a process:
+  0.52.0 answers `session/fork` by starting a Claude Code process with the
+  Agent SDK's `resume` and `forkSession` options, so it pays Claude Code's
+  start-up and resume but not an `ah` launch.
 
 - **Prefix.** The fork replays the seed's own recorded history, so the
   loader's additions are the seed's, not new ones. The measured matrix shows
@@ -2279,6 +2367,15 @@ journal as many turns with fixed replies, at no token cost.
   versions.
 - **Agents.** Claude Code, Gemini CLI and Qwen Code (one session file per
   session ID). Codex, goose and opencode are never reconstructed.
+- **On the agent's own file.** The file need not be written from nothing. A
+  real first turn makes the agent write its file, with every environment
+  record it would replay. Each journal entry is then appended to that file as a
+  user turn with the fixed reply, cloned from the file's own records, at no
+  token cost, and each event is a process fork of the file, as in B. This is
+  option E without the proxy's feed stage: the feeds never reach the
+  provider, because they are never sent. When the first turn carries only
+  the preamble and the seed is appended too (**C-seed**), the first fork
+  writes the seed once (measured 2026-11-14, § Results, part 2).
 
 ### D. agy over its language-server RPC
 
@@ -2356,8 +2453,9 @@ baseline**, and its LLM requests go through Agent Harbor's
      the other agents it is to be measured.
   3. Does the instance stay stable across many fed turns and forks: memory,
      the agent's own compaction, and its limit on concurrent sessions?
-- **Agents.** Those with an in-process fork: claude-code-acp, goose,
-  opencode, the Codex app-server, and agy if its ACP server or RPC forks.
+- **Agents.** Those whose running instance forks on request: claude-code-acp
+  (with a Claude Code process per fork, see B), goose, opencode, the Codex
+  app-server, and agy if its ACP server or RPC forks.
   With the process-fork variant, also Claude Code's CLI.
 
 ### F. Hybrids
@@ -2371,9 +2469,61 @@ The proxy checks or normalizes the prefix of A's or B's requests. Examples:
   with the previous one and reports the first difference. That reduces a
   silent cache bust to a recorded event, and turns the matrix's checks into a
   production monitor.
-- **The proxy normalizes the prefix.** It rewrites known variable content,
-  such as the date entry, to the baseline's value. This changes what the
-  agent sent, so it needs the same care as any request rewrite.
+- **The proxy normalizes the prefix.** This is technique G below.
+
+### G. Proxy prefix normalization
+
+The operator's technique (2026-11-14). The proxy rewrites the **unstable
+details** that a forked or resumed session puts early in its requests back to
+the values its baseline sent, so the fork's prefix equals the baseline's and
+reads the baseline's cache. G is not a way of making a session: it is applied
+on top of B, D or E, for every agent whose fork or resume diverges early.
+
+- **What it rewrites.** A closed list of known details, each recognized by its
+  shape, extended only by measurement:
+  1. **agy's conversation identity.** The system instruction of an agy
+     conversation ends with `Conversation ID: <id>` and the conversation's
+     artifact directory, which names the same ID. A `ForkConversation` fork
+     carries its own ID there, and Gemini's prefix starts with the system
+     instruction, so a fork shares nothing with its parent. G puts the
+     baseline's ID back.
+  2. **Claude Code's first-request environment message.** Claude Code 2.1.322
+     ends a session's first request with a `system`-role `# Environment`
+     message whose content is a list of text blocks, and puts its cache
+     breakpoint there. Its later requests, resumes and forks carry the same
+     text at the same position, but as a plain string, so their bytes differ
+     there (measured 2026-11-14 on the live request bodies). G gives every
+     later request of that conversation the first request's form back. A
+     request that dropped the message would get it inserted in place. That the
+     first fork then stops writing the seed again was measured once and did
+     not reproduce: in seven later runs the first fork wrote the same ~7,400
+     tokens with G as without it (§ Results, part 2). The re-encoding is
+     real, but it is not what makes the first fork miss.
+  3. **Dates and other early-varying fields** that a fork or resume made on a
+     later day carries: Claude Code's environment date, Codex's environment
+     context, Gemini CLI's first message. Each one found is added to this
+     list with the measurement that found it.
+- **How the proxy finds the baseline.** By content, not identity: the proxy
+  remembers each conversation's first request and maps a later request to it
+  when the two are equal except for the listed details. An in-process fork
+  shares its parent's credentials, and a process fork has a new session ID,
+  so identity alone cannot tell them apart. The proxy instance that saw the
+  baseline must see the forks, which the account pinning already requires.
+- **Prefix.** Equal to the baseline's by construction, for the listed
+  details. A divergence G does not know is reported as in F's prefix check.
+- **Cache reach.** As for the option G is applied to.
+- **Costs.** One parse and compare per request; no extra provider call.
+- **Risks.**
+  - The model sees the baseline's value, not its own. An agy fork is told the
+    parent's conversation ID and artifact directory, so a fork that writes
+    artifacts may write them into the parent's directory. The Manager's forks
+    answer questions and write no artifacts; a fork that must is not
+    normalized.
+  - A rewrite of the request may conflict with a signature or hash the agent
+    puts in the request. Measured per agent.
+  - The list is tied to agent versions, as the fork matrix is, and is
+    re-measured with them.
+- **Agents.** Every agent whose requests pass through the proxy.
 
 ### Operator rulings for the evaluation (2026-11-13)
 
@@ -2401,6 +2551,24 @@ for the evaluation.
   evaluation records whether its TUI can make an in-process fork (a slash
   command or the agent's own control surface) and whether the TUI's fork
   reproduces the prefix as its ACP or process fork does.
+
+### Operator decisions (2026-11-14)
+
+- **Per agent, the most efficient mechanism** (`FM-AREQ34`). The 2026-11-13
+  recommendation table below is a starting point. For the agents it leaves
+  on A or with a seed rewrite, every technique that could keep the prefix is
+  measured before a recommendation stands.
+- **G is measured** as a proof of concept on the locally run proxy, in the
+  same test-only build as E's feed stage: for agy's option D, both the
+  `ForkConversation` fork and the rewind mode (`RevertToCascadeStep`), and for
+  Claude Code's first-fork seed rewrite. The prefix is proved on the scenario
+  mock, the cache only against the live provider.
+- **agy runs live with the vault's agy account**, launched through `ah` with
+  `--account`, not with a native login on the measuring host. If that account
+  cannot be used from the host, the report says exactly why.
+- **Account pinning.** Until the fleet proxy keeps a continuation on its
+  conversation's account in every case, every live launch names its account
+  with `--account`.
 
 ### What is measured
 
@@ -2490,8 +2658,10 @@ What the rows show:
   launch. These rows were measured before Q119.
 - **The first fork of a baseline writes the seed again**: 3,600 tokens in
   the fleet run and 7,400 locally. Claude Code 2.1.322 ends a session's first
-  request with a `system`-role `# Environment` message, which later requests
-  do not have, so they diverge from it once. This happens with B and with E.
+  request with a `system`-role `# Environment` message as a list of text
+  blocks; later requests carry the same text as a plain string, so they diverge
+  from it once (corrected 2026-11-14: the message was first reported as
+  missing from later requests). This happens with B and with E.
 - **E costs nothing per feed upstream.** Each fork then writes what was fed
   since the previous fork, about 1,200 tokens for two entries and their replies.
   That makes E the cheapest in total at this cadence: 37,773 against B's
@@ -2544,6 +2714,222 @@ decide.**
 
 Every mechanism that reuses a cache needs the account to stay fixed across the
 baseline and its forks.
+
+### Results (2026-11-14): technique G and agy's option D
+
+These are the measurements the operator asked for on 2026-11-14 (§ Operator
+decisions (2026-11-14)). The same journal and events were used as on
+2026-11-13, and each cell is one run. G ran as a TEST-ONLY stage of the locally
+run proxy (`crates/llm-api-proxy/src/manager_prefix_norm_poc.rs`, feature
+`manager-feed-poc`).
+
+**Mock proof of the prefix.** Two tests apply the stage to the requests the
+real agents sent to the scenario mock:
+
+- `e2e_agy_fork_conversation_prefix` uses agy 1.5.5 and `ForkConversation`;
+- `e2e_g_restores_the_first_requests_environment_in_a_claude_fork` uses
+  Claude Code's process fork.
+
+With G, the parent's last request is a prefix of the fork's first request,
+part for part ([Prompt-Caching.md](3rd-Party-Agents/Prompt-Caching.md#manager-fork-rows-2026-11-13)).
+This is the same check the fork matrix uses. Claude Code 2.1.300, the version
+the dev shell pins, puts its environment in the first user message. Its fork
+already keeps the prefix there, and G leaves it unchanged, which the same test
+asserts.
+
+**agy, live.** agy 1.5.5 on its default model (it reports the model as
+`MODEL_PLACEHOLDER_M437`), with the vault's agy account, ran as
+`ah agy --account <name> --home-isolation host --no-sandbox -- acp`. The
+fleet proxy served it with a held login. `ah` ran the driver in agy's place
+(`AH_ANTIGRAVITY_BINARY`), and the driver put the local proxy between agy and
+`ah`'s relay with agy's `--cloud_code_endpoint`. The baseline is fed with
+real model turns, because the feed stage reads only Anthropic's wire format.
+Token figures are agy's own per-call `ModelUsageStats`, read from the
+conversation trajectory. ACP's `session/prompt` result reports the same
+figures. agy reported no cache writes. The equivalent column prices cache
+reads at 0.1× of uncached input, an assumption taken from Gemini's
+implicit-cache discount; agy's own quota ratios are not published.
+
+| Mode                              | Events: read / uncached | Read share | Upkeep: read / uncached | Equivalent, total | Wall per event |
+| --------------------------------- | ----------------------- | ---------- | ----------------------- | ----------------- | -------------- |
+| D, `ForkConversation`             | 0 / 46,552              | 0%         | 53,071 / 24,611         | 76,470            | 13.9 s         |
+| D, `ForkConversation` with G      | 36,553 / 10,611         | 78%        | 53,195 / 25,373         | 44,959            | 17.3 s         |
+| D, rewind (`RevertToCascadeStep`) | 35,958 / 8,918          | 80%        | 53,246 / 24,527         | 42,366            | 10.2 s         |
+
+- **Without G, an agy fork reads nothing from cache.** Every fork sends its
+  whole conversation uncached. This is what the mock row predicted: the
+  system instruction names the fork's own conversation.
+- **G makes a fork about as cheap as a rewind.** G replaced the ID on all four
+  forks. The forks then read 78% of their prompt from cache, against 80% for
+  rewinding the baseline. The rest is the event's own text and the cache
+  granularity: Gemini's implicit cache read stayed at multiples of about
+  8,600 tokens.
+- **A rewind keeps the conversation's own steps.** `RevertToCascadeStep`
+  keeps every step up to and including `stepIndex`, so the question is undone
+  with the index of the last step before it. A rewind serializes events on the
+  one conversation; forks with G can run concurrently.
+- **Latency** includes the fork, `session/load` and the deletion of the fork,
+  on top of the model call.
+
+**Claude Code 2.1.322, live, option B on the local proxy.** Both runs were
+made on 2026-11-14, one after the other, and are priced as in the 2026-11-13
+results.
+
+| Option   | Events: read / written | Read share | First fork: read / written | Equivalent, events | Equivalent, total |
+| -------- | ---------------------- | ---------- | -------------------------- | ------------------ | ----------------- |
+| B        | 100,042 / 7,903        | 93%        | 16,506 / 7,370             | 20,824             | 72,543            |
+| B with G | 110,048 / 4,856        | 96%        | 23,836 / 1,966             | 15,224             | 62,097            |
+
+- **G removes the seed rewrite.** Claude Code's first request sends its
+  `# Environment` message as text blocks; every later request sends the same
+  text as a string. G restored the first form on all ten later requests. The
+  first fork then read the seed instead of writing it again (1,966 tokens
+  written against 7,370), and the run cost 14% less.
+- **Two corrections to G found by the live runs.** The 2026-11-13 statement
+  that later requests lack the message was wrong. They carry it in another
+  form, and § G and the 2026-11-13 findings now say so. In addition, a resumed
+  request may end in a `system`-role message of its own (Claude Code announces
+  newly available tools). The stage therefore matches a continuation before
+  it treats a request as a new baseline.
+- **E with G, live (2026-11-14, local proxy, one run each, E first):**
+
+  | Option   | Events: read / written | Read share | First fork: read / written | Equivalent, total |
+  | -------- | ---------------------- | ---------- | -------------------------- | ----------------- |
+  | E        | 78,230 / 28,498        | 73%        | 0 / 26,045                 | 60,922            |
+  | E with G | 83,570 / 14,501        | 85%        | 10,763 / 13,117            | 33,196            |
+
+  E with G is the cheapest Claude Code row measured. Most of the gap is not G,
+  however. The E run went first and found even the 10,763-token system prompt
+  cold, and E with G then read it warm. With a warm system prompt E would cost
+  about 40,000, close to the 2026-11-13 E run (37,773). G's own share is
+  smaller:
+  - the first fork wrote 13,117 tokens against about 15,300 for E;
+  - later forks wrote 466 tokens against 1,535.
+
+  A Manager that runs continuously keeps the system prompt warm, so E with G
+  at about 33,000 is the expected steady state.
+
+- **Wall time of the B with G run** (18 s per event) is not comparable. A
+  build was running on the same host during that run.
+
+**Recommended `ManagerSessionHost` mechanism per agent (2026-11-14), for the
+operator to decide.** Each mechanism is the most efficient one measured for
+the agent (`FM-AREQ34`). Every one keeps its baseline and forks on one account.
+
+| Agent                            | Recommendation                                                                                                                                              | Fallback                                                             |
+| -------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| Claude Code                      | **E with G**: feeds answered by the proxy, process forks, the environment message normalized. 33,196 equivalents over four events, the cheapest Claude row. | **B with G** (14% below B; G removes the first fork's seed rewrite). |
+| Codex                            | **B**: `exec fork --ephemeral` (forks read 94%; the fork matches its parent on the mock, so G has nothing to rewrite yet).                                  | A                                                                    |
+| agy                              | **D, `ForkConversation` with G**: 78% read, forks can run concurrently. Risk: the fork is told the parent's conversation ID and artifact directory.         | **D, rewind**: 80% read, no rewriting, one event at a time.          |
+| goose, opencode, claude-code-acp | B over ACP `session/fork` (prefix verified on the mock), pending a live run.                                                                                | A                                                                    |
+
+Still not measured live: the ACP agents (goose, opencode and claude-code-acp),
+option C, Codex with E, and agy with A or with a Claude model.
+
+### Results (2026-11-14, part 2): the ACP agents, option C, agy on Claude and agy's option A
+
+The same journal and events as above, each cell one run, Claude priced as in
+the 2026-11-13 results. Drivers: `scripts/measure_manager_fork_acp.py` (ACP
+`session/fork`), `scripts/measure_manager_fork_live.py` (options C and
+C-seed), `scripts/measure_manager_fork_agy.py` (option A, `--model`).
+
+**claude-code-acp 0.52.0** (it runs Claude Code 2.1.312), on the local proxy
+with Claude Code's own login and `claude-sonnet-5-5`. Token figures are the
+`usage` of each ACP `session/prompt` result. A fork is a new Claude Code
+process (§ B), 2.6–4.1 s per event including the model call.
+
+| Option   | Events: read / written | Read share | First fork: read / written | Equivalent, total |
+| -------- | ---------------------- | ---------- | -------------------------- | ----------------- |
+| B        | 95,523 / 8,725         | 92%        | 16,416 / 7,365             | 66,020            |
+| B with G | 95,530 / 8,313         | 92%        | 16,417 / 7,366             | 65,203            |
+| E        | 86,825 / 17,415        | 83%        | 10,765 / 13,014            | 39,181            |
+| E with G | 88,354 / 16,093        | 85%        | 10,765 / 14,709            | 36,620            |
+
+- **E works over ACP.** The proxy answers each feed in about 0.4 s, against
+  1.3 s for a real feed turn, and E costs 41% less than B.
+- **G does not remove the first fork's seed rewrite here.** With G the
+  fork's prefix equals the baseline's first request (bodies compared after
+  the rewrite: only `cache_control` and `metadata.user_id` differ, and the
+  headers only in `X-Claude-Code-Session-Id`), yet it reads the same
+  16,417 tokens. A 10 s and a 45 s pause before the fork changed nothing. The
+  cause is not found.
+
+**Claude Code 2.1.322, option C on its own file** (§ C), local proxy:
+
+| Option          | Events: read / written | Read share | First fork: read / written | Upkeep: read / written | Equivalent, total |
+| --------------- | ---------------------- | ---------- | -------------------------- | ---------------------- | ----------------- |
+| C               | 89,308 / 8,755         | 91%        | 16,507 / 7,371             | 10,763 / 13,071        | 48,674            |
+| C with G        | 89,336 / 8,759         | 91%        | 16,511 / 7,375             | 10,763 / 13,079        | 48,699            |
+| C-seed          | 101,310 / 4,117        | 96%        | 22,992 / 2,721             | 10,763 / 12,229        | 38,314            |
+| B with G, rerun | 90,606 / 9,276         | 91%        | 16,512 / 7,376             | 157,054 / 14,344       | 59,663            |
+
+- **Appended feeds replay as the agent's own.** Each later fork wrote about
+  460 tokens: the two appended entries, their replies and the question.
+- **C-seed is as cheap as E without the proxy stage.** Its first fork read the
+  preamble-only baseline's entry, the environment message included, and wrote
+  the journal once. 38,314 equivalents against E's 37,773 (2026-11-13) and
+  39,181 (claude-code-acp). Its forks took 7.2–8.1 s, against 3.4–4.0 s for C
+  in the run before it. Each run is one sample.
+- **G's first-fork gain did not reproduce.** The rerun of B with G wrote
+  7,376 tokens on its first fork, as B does, and so did C with G and all
+  three claude-code-acp runs with G. The 1,966 of the first B-with-G run is
+  a single unexplained result. G's only repeated effect for Claude is under
+  E: the second fork wrote about 466 tokens with G against 1,535 and 2,657
+  without (one pair of runs each, Claude Code and claude-code-acp).
+
+**agy 1.5.5 on Claude Sonnet 5.5** (`claude-sonnet-5-5-medium`, set with ACP
+`session/set_model`; agy reports it as `MODEL_PLACEHOLDER_M404`), as in the
+2026-11-14 agy runs. A conversation opened with `session/load` starts on
+agy's default model, so the driver sets the model on every fork too. agy
+reports no cache writes on Claude either. The equivalent column keeps the
+0.1× read assumption.
+
+| Mode                              | Events: read / uncached | Read share | Upkeep: read / uncached | Equivalent, total | Wall per event |
+| --------------------------------- | ----------------------- | ---------- | ----------------------- | ----------------- | -------------- |
+| D, `ForkConversation`             | 26,964 / 41,586         | 39%        | 100,562 / 15,024        | 69,362            | 3.3 s          |
+| D, `ForkConversation` with G      | 62,323 / 6,289          | 91%        | 104,169 / 11,536        | 34,474            | 3.6 s          |
+| D, rewind (`RevertToCascadeStep`) | 62,519 / 4,272          | 94%        | 97,722 / 18,326         | 38,622            | 2.3 s          |
+
+On Claude a fork reads 39% without G, the part of the system prompt before
+the conversation ID, and both G and rewinding read more than on Gemini (91%
+and 94%, against 78% and 80%).
+
+**agy, option A, default model.** One `agy -p --output-format json` per
+event, through `ah agy --account`. The four spawns read nothing from cache
+(43,406 uncached input in total, 15–22 s per event with the `ah` launch).
+Every one-shot conversation names its own conversation ID in its system
+instruction, as a fork does. A with G needs the local proxy in each spawn
+and was not run.
+
+**goose and opencode could not be run live on this host.**
+
+- goose 1.50.1 has no provider here. `ah goose` launches it as a direct
+  agent with no credentials. `ah goose --account <a Claude account>` launched
+  Claude Code instead of goose, and `ah goose --acp` launched an interactive
+  Claude Code.
+- opencode 1.14.31: the hub refuses each of the vault's opencode accounts
+  (`403 remote_proxy_unsupported_credential`), and the host has no opencode
+  login.
+
+Their rows stay the mock's. The driver lists both agents, with an Anthropic
+provider through the local proxy, for a host where they have one.
+
+**Not measured:** Codex with E (the feed stage still reads only the
+Anthropic Messages wire, and this host has no Codex login), agy A with G
+or on Claude.
+
+**Recommended `ManagerSessionHost` mechanism per agent (2026-11-14, part 2),
+for the operator to decide.** This replaces the table above. Every mechanism
+keeps its baseline and forks on one account.
+
+| Agent           | Recommendation                                                                                                                                                                                                                                                           | Fallback                                     |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------- |
+| Claude Code     | **C-seed** (38,314) or **E** (37,773–39,181): equal on tokens. C-seed needs no proxy stage and no process per feed, but it writes Claude Code's private session format. E leaves the file to the agent, but needs the proxy's feed stage. G adds no reproducible saving. | B (about 60,000–66,000)                      |
+| claude-code-acp | **E** (39,181; 36,620 with G).                                                                                                                                                                                                                                           | B (66,020)                                   |
+| Codex           | **B**: `exec fork --ephemeral` (forks read 94%). E is not measured.                                                                                                                                                                                                      | A                                            |
+| agy, Gemini     | **D, `ForkConversation` with G** (44,959) or **D, rewind** (42,366).                                                                                                                                                                                                     | A reads nothing from cache                   |
+| agy, Claude     | **D, `ForkConversation` with G** (34,474, 91%), which allows concurrent forks.                                                                                                                                                                                           | D, rewind (38,622, 94%, one event at a time) |
+| goose, opencode | B over ACP `session/fork`, verified only on the mock.                                                                                                                                                                                                                    | A                                            |
 
 ## Comparison with OpenClaw
 

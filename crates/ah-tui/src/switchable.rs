@@ -553,6 +553,10 @@ pub struct SwitchableSession {
     /// Where the cost popup and its checkbox were drawn by the last render,
     /// for the checkbox's click and click-outside.
     cost_popup_rects: Option<CostPopupRects>,
+    /// The status row widgets Extensions contribute, and the popup of the
+    /// one whose panel is open (`specs/Session-Viewer-Status-Bar.md`
+    /// SVSB-AREQ9).
+    status_widgets: crate::status_widgets::StatusWidgetHost,
     /// The attached inbox order (LRK-AREQ7); `None` until `ah inbox` ships.
     inbox: Option<Box<dyn InboxSource>>,
 
@@ -687,6 +691,9 @@ impl SwitchableSession {
         // The native views' gutter is measured or configured
         // (`tui.status-bar.gutter`, SVSB-AREQ5).
         native.set_status_row_gutter_setting(settings.status_bar_gutter());
+        // The configured templates and drop order (SVSB-AREQ8).
+        native.set_status_bar_layout(settings.status_bar_layout.clone());
+        activity.set_status_bar_layout(settings.status_bar_layout.clone());
         let mut session = Self {
             active,
             native,
@@ -729,6 +736,7 @@ impl SwitchableSession {
             context_popup_rect: None,
             cost_popup: false,
             cost_popup_rects: None,
+            status_widgets: crate::status_widgets::StatusWidgetHost::from_env(),
             inbox: None,
             frame_cursor: FrameCursor::default(),
             cursor_shape: CursorShapeSync::default(),
@@ -740,6 +748,10 @@ impl SwitchableSession {
         // Seed the native footer's `N% ctx` from the co-owned Agent Activity
         // model so both views render the identical spine from the first frame.
         session.sync_native_context_percent();
+        // Both views know from the first frame whether a plugin host feeds
+        // the contributed widgets: with one, a template naming a widget is
+        // not rejected before the host has said which plugins it runs.
+        session.sync_status_widgets();
         session
     }
 
@@ -878,6 +890,83 @@ impl SwitchableSession {
             }
         }
         self.sync_native_usage();
+    }
+
+    /// The contributed status row widgets and their popup (SVSB-AREQ9).
+    pub fn status_widgets(&self) -> &crate::status_widgets::StatusWidgetHost {
+        &self.status_widgets
+    }
+
+    /// See [`Self::status_widgets`]; replace the host (a test's own feed).
+    pub fn set_status_widgets(&mut self, host: crate::status_widgets::StatusWidgetHost) {
+        self.status_widgets = host;
+        self.sync_status_widgets();
+    }
+
+    /// See [`Self::status_widgets`].
+    pub fn status_widgets_mut(&mut self) -> &mut crate::status_widgets::StatusWidgetHost {
+        &mut self.status_widgets
+    }
+
+    /// Apply what the plugin host sent since the last frame and give both
+    /// views the widgets their rows may show. Returns whether anything
+    /// changed.
+    pub fn pump_status_widgets(&mut self) -> bool {
+        let changed = self.status_widgets.pump(std::time::Instant::now());
+        if changed {
+            self.sync_status_widgets();
+        }
+        changed
+    }
+
+    fn sync_status_widgets(&mut self) {
+        let widgets = self.status_widgets.widgets().clone();
+        self.native.set_contributed_widgets(widgets.clone());
+        self.activity.set_contributed_widgets(widgets);
+    }
+
+    /// Run the action of the contributed widget at `index` of the active
+    /// view's template, drawn at `anchor` (SVSB-AREQ9).
+    fn activate_contributed_widget(&mut self, index: usize, anchor: Rect) {
+        let now = std::time::Instant::now();
+        let template = match self.active {
+            ActiveUi::Native => {
+                self.native
+                    .status_template()
+                    .resolve(
+                        self.native.status_view(),
+                        self.native.contributed_widgets(),
+                        now,
+                    )
+                    .0
+            }
+            ActiveUi::Activity => {
+                self.activity
+                    .status_template()
+                    .resolve(
+                        crate::view::status_bar::StatusView::Activity,
+                        self.activity.contributed_widgets(),
+                        now,
+                    )
+                    .0
+            }
+        };
+        let outcome = self.status_widgets.activate(&template, index, anchor);
+        if let crate::status_widgets::WidgetActionOutcome::CommandUnavailable(command) = outcome {
+            tracing::debug!(
+                %command,
+                "status row widget: input commands are not implemented; nothing to run"
+            );
+        }
+    }
+
+    /// Keys while a widget's panel popup is open (§ Popups): it takes every
+    /// key; `Esc` closes it.
+    fn handle_widget_popup_key(&mut self, key: KeyEvent) -> LiveKeyOutcome {
+        if key.code == ratatui::crossterm::event::KeyCode::Esc {
+            self.status_widgets.close_popup();
+        }
+        LiveKeyOutcome::Consumed
     }
 
     /// Keys while the cost popup is open (§ Popups): it takes every key;
@@ -1578,6 +1667,8 @@ impl SwitchableSession {
     pub fn render<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> io::Result<()> {
         self.refresh_live_status();
         self.sync_native_usage();
+        self.pump_status_widgets();
+        let status_widgets = &mut self.status_widgets;
         // The cost popup's content (SVSB-AREQ6), from the Activity model's
         // usage source in either view.
         let cost_popup = self
@@ -1672,6 +1763,11 @@ impl SwitchableSession {
                         cursor = FrameCursor::resolve(Some(OverlayCursor::hidden()), None);
                         apply_frame_cursor(f, cursor);
                     }
+                    if status_widgets.popup_open() {
+                        status_widgets.render_popup(f, area, theme);
+                        cursor = FrameCursor::resolve(Some(OverlayCursor::hidden()), None);
+                        apply_frame_cursor(f, cursor);
+                    }
                     if let Some(palette) = palette {
                         let (rect, palette_cursor) =
                             render_command_palette(f, area, palette, theme);
@@ -1717,6 +1813,10 @@ impl SwitchableSession {
                             .find(|z| matches!(z.action, SessionViewerMouseAction::OpenCostPopup))
                             .map(|z| z.rect);
                         *cost_popup_rects = Some(render_cost_popup(f, area, anchor, model, theme));
+                        cursor = FrameCursor::resolve(Some(OverlayCursor::hidden()), None);
+                    }
+                    if status_widgets.popup_open() {
+                        status_widgets.render_popup(f, area, theme);
                         cursor = FrameCursor::resolve(Some(OverlayCursor::hidden()), None);
                     }
                     if let Some(palette) = palette {
@@ -1981,6 +2081,10 @@ impl SwitchableSession {
             self.handle_cost_popup_key(key);
             return Ok(SwitchKeyOutcome::Composited);
         }
+        if self.status_widgets.popup_open() {
+            self.handle_widget_popup_key(key);
+            return Ok(SwitchKeyOutcome::Composited);
+        }
         // M5: a click-to-open disambiguation popup captures keys first (arrow
         // navigation, activate, dismiss) before they reach the primary view.
         if self.disambig.is_some() {
@@ -2183,6 +2287,10 @@ impl SwitchableSession {
             self.handle_cost_popup_click(col, row);
             return Ok(SwitchMouseOutcome::Composited);
         }
+        // A contributed widget's panel popup: a click outside closes it.
+        if self.status_widgets.click(col, row) {
+            return Ok(SwitchMouseOutcome::Composited);
+        }
         // The command palette (§6.0.5 LRK-AREQ4): a click outside it closes
         // it; a click inside does nothing else.
         if self.palette.is_some() {
@@ -2219,6 +2327,10 @@ impl SwitchableSession {
                     }
                     if hit.action == AgentSessionMouseAction::OpenCostPopup {
                         self.open_cost_popup();
+                        return Ok(SwitchMouseOutcome::Composited);
+                    }
+                    if let AgentSessionMouseAction::ContributedWidget(index) = hit.action {
+                        self.activate_contributed_widget(index, hit.rect);
                         return Ok(SwitchMouseOutcome::Composited);
                     }
                     let msg = self.activity.handle_mouse_action(hit.action);
@@ -2262,6 +2374,12 @@ impl SwitchableSession {
                         // popup (SVSB-AREQ6, SVSB-AREQ10).
                         SessionViewerMouseAction::OpenCostPopup => {
                             self.open_cost_popup();
+                            return Ok(SwitchMouseOutcome::Composited);
+                        }
+                        // A contributed widget runs its plugin's action
+                        // (SVSB-AREQ9).
+                        SessionViewerMouseAction::ContributedWidget(index) => {
+                            self.activate_contributed_widget(index, hit.rect);
                             return Ok(SwitchMouseOutcome::Composited);
                         }
                         _ => {}
@@ -2470,6 +2588,9 @@ impl SwitchableSession {
         if self.cost_popup {
             return Ok(self.handle_cost_popup_key(key));
         }
+        if self.status_widgets.popup_open() {
+            return Ok(self.handle_widget_popup_key(key));
+        }
         if self.palette.is_some() {
             return self.handle_palette_key(key, switch);
         }
@@ -2644,6 +2765,7 @@ impl SwitchableSession {
         let left_click = matches!(event.kind, MouseEventKind::Down(MouseButton::Left));
         if self.context_popup
             || self.cost_popup
+            || self.status_widgets.popup_open()
             || self.palette.is_some()
             || self.active.is_activity()
         {

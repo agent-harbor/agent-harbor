@@ -2944,6 +2944,11 @@ impl HomeIsolationMode {
 /// (`RAR4`; see [`crate::agent::session_affinity`]).
 #[derive(Clone, Debug, Default)]
 pub struct LaunchAffinityState {
+    /// The agent of an `--account <agent>:<name>` label, which `run` reduced
+    /// to the bare name in `account`: it narrows the local lookup to that
+    /// agent's account, and a remote proxy launch refuses it unless its
+    /// account can serve the launched agent. `None` for a bare name.
+    pub explicit_account_agent: Option<AgentSoftware>,
     /// Live AH-managed sessions per account, for scored selection.
     pub live_session_counts: ah_credentials::LiveSessionCounts,
     /// The accounts' usage windows from the daemon database's account limits
@@ -3039,9 +3044,13 @@ pub struct AgentStartArgs {
 
     /// Credential account to use for authentication
     ///
-    /// Specifies which stored credential account to use when starting the agent.
-    /// The account name implies the agent type (e.g., an account stored for Claude
-    /// will automatically select the Claude agent unless --agent is explicitly specified).
+    /// Specifies which stored credential account to use when starting the agent:
+    /// its name or alias, or the `<agent>:<name>` label `ah accounts list` prints,
+    /// which names only that agent's account. The account implies the agent type
+    /// (e.g., an account stored for Claude will automatically select the Claude
+    /// agent unless --agent is explicitly specified). Through a remote LLM proxy
+    /// or on a server, whose side resolves the bare name for the launched agent,
+    /// a label must be the launched agent's (pass --agent).
     ///
     /// Account resolution follows this priority chain:
     /// 1. Explicit --account flag (this option)
@@ -7920,9 +7929,19 @@ impl AgentStartArgs {
         // Self-Hosted-Fleet M7: an `--account` on a placed session is delivered to
         // the executor by launcher projection, sealed for that machine, so the
         // server relays ciphertext only.
-        if let Some(account) = self.account.as_deref() {
-            self.attach_credential_projection(&mut request, account, target.rest_client())
-                .await?;
+        if let Some(name) = self.account.clone() {
+            // The projection reads exactly the account the label names (its
+            // agent was checked against `self.agent` at the top of `run`).
+            let account = super::account_resolution::LaunchAccount {
+                agent: self.launch_affinity.explicit_account_agent,
+                name,
+            };
+            self.attach_credential_projection(
+                &mut request,
+                &account.lookup_key(),
+                target.rest_client(),
+            )
+            .await?;
         }
         target
             .rest_client()
@@ -8259,6 +8278,32 @@ impl AgentStartArgs {
 
     /// Run the agent start command.
     pub async fn run(mut self) -> anyhow::Result<()> {
+        // `--account` as `ah accounts list` prints it (`<agent>:<name>`) or
+        // bare: reduced to the bare name every reader below takes, or refused
+        // with the reason, before any side effect (a remote proxy would
+        // otherwise refuse the label after a round trip). The label's agent
+        // is kept beside it: it narrows the local lookup to that agent's
+        // account (`select_launch_account`), and a remote proxy launch, whose
+        // host resolves the name for the launched agent, refuses a label of
+        // an account that cannot serve it. It never rewrites `--agent`: the
+        // launch's agent follows the resolved account exactly as it does for
+        // a bare name (`effective_agent_for_account` below). The ACP client's
+        // bridged agent, when known, must be served by the label's account.
+        if let Some(given) = self.account.take() {
+            let account = super::account_resolution::LaunchAccount::parse(&given)?;
+            // The ACP client's bridged agent, and a placed session's agent
+            // (a server's executor runs `self.agent`, and the projection reads
+            // the label's account), must be the label's: checked here, before
+            // the Direct API dispatch builds its REST client.
+            let account =
+                if self.agent == AgentSoftware::Acp || self.direct_remote_base_url().is_some() {
+                    account.for_agent(&given, self.credential_agent())?
+                } else {
+                    account
+                };
+            self.launch_affinity.explicit_account_agent = account.agent;
+            self.account = Some(account.name);
+        }
         // FC10: what a re-made launch needs if the agent meets a usage limit at
         // start (`crate::agent::limit_rollover`): the moves made so far, and
         // the environment before the scrub below and anything the launch sets
@@ -9674,7 +9719,24 @@ impl AgentStartArgs {
                 // `HOME`, which the profile grants (`configure_macos_launcher`
                 // and the agent's home below).
                 std::env::remove_var(ah_logging::AH_LOG_FILE_ENV);
+                // The private directory of every endpoint the agent is
+                // handed, carried in read-only (`LauncherConfig::deny_write`)
+                // as the Linux arm carries it: the agent connects to the
+                // socket, but cannot unlink it and bind a listener of its own
+                // in its place, which the `TMPDIR` write allowance the
+                // sockets sit under would otherwise permit.
+                let mut endpoint_dirs_read_only: Vec<PathBuf> = Vec::new();
+                let mut carry_read_only = |socket: &Path| {
+                    if let Some(dir) = socket.parent() {
+                        for form in crate::sandbox::seatbelt_path_forms(dir) {
+                            if !endpoint_dirs_read_only.contains(&form) {
+                                endpoint_dirs_read_only.push(form);
+                            }
+                        }
+                    }
+                };
                 if let Some(endpoint) = supervisor_notify_endpoint.as_ref() {
+                    carry_read_only(endpoint.socket_path());
                     let socket = endpoint.socket_path().to_path_buf();
                     tracing::info!(
                         socket = %socket.display(),
@@ -9717,6 +9779,7 @@ impl AgentStartArgs {
                         socket = %socket.display(),
                         "macOS sandbox: admitting a connect to a notification channel endpoint"
                     );
+                    carry_read_only(&socket);
                     for form in crate::sandbox::seatbelt_path_forms(&socket) {
                         if !unix_socket_allow.contains(&form) {
                             unix_socket_allow.push(form);
@@ -9861,6 +9924,10 @@ impl AgentStartArgs {
                     launcher_config =
                         launcher_config.deny_read(path.to_string_lossy().into_owned());
                 }
+                for dir in &endpoint_dirs_read_only {
+                    launcher_config =
+                        launcher_config.deny_write(dir.to_string_lossy().into_owned());
+                }
                 // MACSB-AREQ2: the loopback carve-outs (ignored when the
                 // network is allowed).
                 for port in loopback_tcp_ports {
@@ -9943,7 +10010,7 @@ impl AgentStartArgs {
                         "Failed to remove the sandboxed launch's private temporary directory"
                     );
                 }
-                let code = crate::sandbox::stand_in_exit_code(status?);
+                let code = ah_proc_contain::forward_signals::stand_in_exit_code(status?);
                 std::process::exit(code);
             }
 
@@ -12476,6 +12543,8 @@ impl AgentStartArgs {
             &root,
             config,
             &option_overrides,
+            // Recorded on every approval proposal a connector's gateway holds.
+            self.session_id.as_deref(),
             |config| self.inject_launch_credentials(config, &resolved),
         )?;
 
@@ -13539,6 +13608,24 @@ impl AgentStartArgs {
                 let persisted = session_record.as_ref().map(|record| record.account_affinity());
                 let llm_policy = self.resolve_remote_llm_policy(persisted.as_ref()).await?;
                 let hint = persisted.and_then(|persisted| persisted.associated_account);
+                // The host serves only `balanced`: an unserved strategy is
+                // refused before a capture session is opened, not run as it.
+                super::remote_llm_proxy::refuse_unserved_strategy(
+                    self.accounts_strategy,
+                    self.account.as_deref(),
+                )?;
+                // The proxy host resolves the bare name for the launched
+                // agent, so a label of an account that cannot serve it is
+                // refused here, naming both agents, instead of binding a
+                // same-named account of the launched agent on the host.
+                if let Some(name) = &self.account {
+                    let account = super::account_resolution::LaunchAccount {
+                        agent: self.launch_affinity.explicit_account_agent,
+                        name: name.clone(),
+                    };
+                    let given = account.lookup_key();
+                    account.for_agent(&given, self.credential_agent())?;
+                }
                 // RAR-AREQ6, decision Q119: a passthrough `--resume <id>` (or
                 // `--fork-session`, `codex exec resume|fork <id>`) is a new AH
                 // session, which neither the proxy's AH-session record nor the
@@ -14347,7 +14434,7 @@ impl AgentStartArgs {
         if host_home_implicit
             && credentials_config.selection_strategy == ah_credentials::SelectionStrategy::Default
         {
-            credentials_config.selection_strategy = ah_credentials::SelectionStrategy::Auto;
+            credentials_config.selection_strategy = ah_credentials::SelectionStrategy::Balanced;
         }
 
         let resolution_config = AccountResolutionConfig {
@@ -14356,6 +14443,13 @@ impl AgentStartArgs {
             explicit_account: self
                 .account
                 .clone()
+                .map(|name| {
+                    super::account_resolution::LaunchAccount {
+                        agent: self.launch_affinity.explicit_account_agent,
+                        name,
+                    }
+                    .lookup_key()
+                })
                 .or_else(|| self.launch_affinity.rebound_account.clone()),
             agent: self.credential_agent(),
             // Allow interactive prompts in interactive (non-batch) mode, never
@@ -17902,7 +17996,7 @@ impl AgentStartArgs {
             .map(PathBuf::from)
             .map(Ok)
             .unwrap_or_else(|| std::env::current_exe().context("locating current ah executable"))?;
-        let log_file = ah_logging::get_standard_log_path_for_component("daemon");
+        let log_file = ah_logging::daemon_log_path();
         if let Some(parent) = log_file.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating daemon log directory {}", parent.display()))?;

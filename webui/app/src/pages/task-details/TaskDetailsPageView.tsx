@@ -857,7 +857,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     data-testid="sessions-list-stale"
                     class="mb-2 flex items-center justify-between gap-2 rounded-lg border border-bdr bg-surface-card px-3 py-2 text-xs text-secondary"
                   >
-                    <span>{staleMessage(sidebarListStale()!.reason)}</span>
+                    <span>
+                      {staleMessage(sidebarListStale()!.reason, sidebarListStale()!.error)}
+                    </span>
                     <button
                       type="button"
                       data-testid="sessions-list-retry"

@@ -60,6 +60,9 @@ ah-proxy-ca-custody = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-scenario-format = { workspace = true }
 ah-server = { workspace = true }
+# Spend circuit-breaker: the per-session turn gate the proxy admits and settles
+# turns through (`src/spend_gate.rs`).
+ah-spend-gate = { workspace = true }
 # SBI-M4b: LD_PRELOAD-immunity ELF sniff to gate the ptrace execve-supervisor
 # for static-pie agents (grok) launched under this wrapper.
 ah-static-inject = { workspace = true }
@@ -151,6 +154,10 @@ tokio-util = { version = "0.7", features = ["rt"] }
 toml = { workspace = true }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "request-id"] }
+# The public roots of the upstream WebSocket's TLS connector, as reqwest's
+# rustls client has them (`src/mitm.rs`, `websocket_connector`). Already in the
+# lock through tokio-tungstenite's webpki-roots feature.
+webpki-roots = "0.26"
 
 # Logging and tracing
 tracing = "0.1"

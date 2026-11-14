@@ -2409,6 +2409,14 @@ pub struct AppState {
     /// `pdfExport: false`.
     pub pdf_renderer: Option<Arc<dyn ConversationPdfRenderer>>,
 
+    /// The browser hosts the daemon runs for agent sessions, outside their
+    /// sandboxes (`crate::browser_hosts`;
+    /// `specs/Browser-Automation/Browser-Command.md` § "From inside a
+    /// sandbox"). `ah-rest-server` cannot start an `ah browser` host itself:
+    /// the embedding daemon (`ah daemon`) installs its implementation. When
+    /// absent, the session browser routes answer 503.
+    pub browser_hosts: Option<Arc<dyn crate::browser_hosts::SessionBrowserHosts>>,
+
     /// The shared onboarding backend (Fleet-Connect M6).
     ///
     /// `ah-rest-server` cannot reach the autostart engine, the enrollment

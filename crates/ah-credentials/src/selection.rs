@@ -744,7 +744,7 @@ pub fn select_assignments_with_tiers(
 // M11 — Horizon-aware capacity planning (usage-limit resets)
 // ============================================================================
 //
-// Layered on top of `SelectionStrategy::Auto`. Two joint decisions fall out of
+// Layered on top of `SelectionStrategy::Balanced`. Two joint decisions fall out of
 // one objective ("maximize usable capacity over the horizon"):
 //
 //   1. WHICH account to spend a reset on — [`plan_reset_spend`].

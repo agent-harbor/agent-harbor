@@ -1,0 +1,23 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Spawned Manager sessions (specs/Manager-Agent.md, The seed and Verifying the
+# cached prefix), served to a real agent binary by
+# `tests/e2e-tests/acp-client-runs-scenario/tests/manager_seed_prefix.rs`.
+#
+# Each spawn is a fresh conversation: the seed, the standing state, then its
+# event `MANAGER-EVENT-<n>:`. Every `<n>` is its own instance with its own
+# cursor, routed by what the request says, never by arrival order; its answer
+# names it. The mock supplies no caching signal the tests rely on: they
+# assert on the requests the agent sent, not on cache-read tokens.
+name: manager_seed
+server:
+  roles:
+    manager_event:
+      promptContains: 'MANAGER-EVENT-${match:n}:'
+timeline:
+  - role: manager_event
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'MANAGER-DECISION-${match:n}'

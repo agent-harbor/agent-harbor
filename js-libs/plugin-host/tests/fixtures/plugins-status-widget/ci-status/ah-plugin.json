@@ -1,0 +1,12 @@
+{
+  "id": "ci-status",
+  "version": "0.1.0",
+  "experimental": true,
+  "main": "index.mjs",
+  "surfaces": ["tui"],
+  "contributes": {
+    "panels": [{ "id": "ci-detail", "title": "CI", "minSize": { "w": 30, "h": 4 } }],
+    "slots": [{ "id": "ci", "location": "session-viewer.status-bar" }]
+  },
+  "capabilities": {}
+}

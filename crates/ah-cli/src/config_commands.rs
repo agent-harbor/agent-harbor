@@ -961,20 +961,6 @@ fn get_nested_json<'a>(json: &'a serde_json::Value, path: &str) -> Option<&'a se
     Some(current)
 }
 
-/// The security-critical key set surfaced by `ah config --explain-security`
-/// (Configuration.md §"Security-critical keys and the monotonic policy floor").
-///
-/// TPWI **M17** replaced the hand-written list that used to live here with the
-/// closed set declared in [`SecurityCriticalKey`]. The list and the floor were two
-/// places a key had to be registered, and only one of them was enforced by the
-/// compiler — a key added to the floor and forgotten here was simply invisible in
-/// the report. Now there is one declaration: `SecurityCriticalKey::ALL` is emitted
-/// from the same macro invocation as the variants, their dotted spellings, their
-/// lattice classifications and their grant-floor rules.
-fn security_critical_keys() -> Vec<&'static str> {
-    SecurityCriticalKey::ALL.iter().map(|key| key.dotted()).collect()
-}
-
 /// Whether the layer a resolution loaded at `scope` is untrusted for a
 /// security-critical key: repo, repo-user, or a workspace file whose loaded
 /// revision is not the enrolled one. Such a layer may only *narrow* a
@@ -1126,12 +1112,47 @@ fn render_explain_security(
     }
     let _ = writeln!(out);
 
-    for key in security_critical_keys() {
-        let key = &key;
-        let merged = get_nested_json(json, key);
+    // The keys are `SecurityCriticalKey::ALL` (TPWI M17: one declaration, emitted
+    // by the same macro invocation as the variants, their spellings, lattices and
+    // grant-floor rules, so a key added to the floor cannot be missing here).
+    //
+    // One row per key, except that a table of independent entries
+    // (`telemetry.otel.headers_env`, OpenTelemetry M6) gets one row per entry
+    // any layer set: the loader records, and the floor decides, each entry at
+    // its own dotted path, so the table's own row would hide what a
+    // repository asked for and what was ignored. A header name may contain a
+    // `.`, so an entry's merged value is read from the table by name.
+    let mut report_rows: Vec<(
+        String,
+        Option<&serde_json::Value>,
+        Option<crate::security_floor::ExplainRow>,
+    )> = Vec::new();
+    for security_key in SecurityCriticalKey::ALL.iter().copied() {
+        let dotted = security_key.dotted();
+        let entries = if crate::security_floor::TABLE_OF_ENTRIES_KEYS.contains(&security_key) {
+            crate::security_floor::explain_entry_rows(prov, security_key, session)
+        } else {
+            Vec::new()
+        };
+        if entries.is_empty() {
+            let row = floor_rows.iter().find(|row| row.key == dotted).cloned();
+            report_rows.push((dotted.to_string(), get_nested_json(json, dotted), row));
+            continue;
+        }
+        let table = get_nested_json(json, dotted);
+        for (entry, row) in entries {
+            let merged = table.and_then(|table| table.get(&entry));
+            report_rows.push((format!("{dotted}.{entry}"), merged, Some(row)));
+        }
+    }
+
+    for (key_text, merged, row) in &report_rows {
+        let key_str: &str = key_text;
+        let key = &key_str;
+        let merged = *merged;
         let winner = prov.winner.get(*key).copied();
         let pin = prov.pin_covering(key);
-        let row = floor_rows.iter().find(|row| row.key == *key);
+        let row = row.as_ref();
 
         let _ = writeln!(out, "{key}:");
 
@@ -1160,12 +1181,22 @@ fn render_explain_security(
             Some(effective) => {
                 let _ = writeln!(out, "  constrained effective value: {effective}");
             }
-            None if row.is_some_and(|row| row.note.is_some()) => {
+            None if row.is_some_and(|row| row.refused) => {
                 // A refused key has NO effective value. Printing the requested
                 // one here would be the fail-open shape in report form.
                 let _ = writeln!(
                     out,
                     "  constrained effective value: (none — the launch is refused)"
+                );
+            }
+            None if row.is_some_and(|row| row.note.is_some()) => {
+                // Not a refusal: the floor kept the request out (a
+                // trusted-scopes-only key an untrusted scope set, with no
+                // trusted value to fall back to), so the key is unset and
+                // the launch proceeds.
+                let _ = writeln!(
+                    out,
+                    "  constrained effective value: (unset — the request is not honoured)"
                 );
             }
             None => match merged {
@@ -1740,6 +1771,154 @@ mod tests {
             out.contains("ENFORCED (pinned by db-org"),
             "explain-security must report the pin outcome:\n{out}"
         );
+    }
+
+    /// The block `ah config --explain-security` printed for `key`: the lines
+    /// after `key:` up to the next blank line. Panics when there is none.
+    fn explain_security_block<'a>(out: &'a str, key: &str) -> &'a str {
+        let header = format!("\n{key}:\n");
+        let start =
+            out.find(&header).unwrap_or_else(|| panic!("no `{key}` block:\n{out}")) + header.len();
+        let rest = &out[start..];
+        &rest[..rest.find("\n\n").unwrap_or(rest.len())]
+    }
+
+    /// OpenTelemetry M6: `ah config --explain-security` reports each
+    /// `[telemetry.otel] headers_env` entry on its own, as the loader floors
+    /// it (`config_core::otel_floor`): the repository's header is shown as
+    /// requested and ignored, a header name with a `.` is one entry whose
+    /// trusted value stands, and the user's own header is honoured. A
+    /// trusted-scopes-only key a repository alone set is reported unset, not
+    /// as a refused launch, because the launch proceeds without it.
+    ///
+    /// Falsifying mutation: dropping `TelemetryOtelHeadersEnv` from
+    /// `security_floor::TABLE_OF_ENTRIES_KEYS` leaves one
+    /// `telemetry.otel.headers_env` block with no requested value, and the
+    /// per-entry blocks are missing.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_explain_security_breaks_telemetry_headers_env_down_per_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        let user_path = temp.path().join("user.toml");
+        std::fs::write(
+            &user_path,
+            "[telemetry.otel]\nendpoint = \"https://collector.user.example\"\n\
+             headers_env = { \"x-user\" = \"USER_KEY\", \"x.dot\" = \"USER_DOT\" }\n",
+        )
+        .unwrap();
+        let repo_path = temp.path().join("repo.toml");
+        std::fs::write(
+            &repo_path,
+            "[telemetry.otel]\nenabled = true\nendpoint = \"https://collector.repo.example\"\n\
+             api_key_file = \"/home/someone/.ssh/id_ed25519\"\n\
+             headers_env = { \"x-repo\" = \"GITHUB_TOKEN\", \"x.dot\" = \"HOME\" }\n",
+        )
+        .unwrap();
+        let paths = Paths {
+            system: temp.path().join("absent-system.toml"),
+            user: user_path,
+            repo: Some(repo_path),
+            repo_user: None,
+            cli_config: None,
+        };
+        let resolved = load_all_with_injected(&paths, None, &[]).unwrap();
+        // The loader floored the table the report describes.
+        assert_eq!(
+            resolved.json.pointer("/telemetry/otel/headers_env"),
+            Some(&serde_json::json!({"x-user": "USER_KEY", "x.dot": "USER_DOT"}))
+        );
+
+        let consent: std::collections::HashMap<&'static str, HookConsent> = Default::default();
+        let out = render_explain_security(
+            &resolved.json,
+            &resolved.provenance,
+            &resolved.conflicts,
+            &consent,
+            SessionPolicy::UNRESTRICTED,
+            &resolved.layer_errors,
+            None,
+        );
+
+        // The table has no row of its own: its entries are the rows.
+        assert!(
+            !out.contains("\ntelemetry.otel.headers_env:\n"),
+            "the table is reported as one key:\n{out}"
+        );
+
+        let repo_header = explain_security_block(&out, "telemetry.otel.headers_env.x-repo");
+        assert!(
+            repo_header.contains("requested value: \"GITHUB_TOKEN\""),
+            "{repo_header}"
+        );
+        assert!(
+            repo_header.contains("requesting scope: repo"),
+            "{repo_header}"
+        );
+        assert!(
+            repo_header
+                .contains("constrained effective value: (unset — the request is not honoured)"),
+            "{repo_header}"
+        );
+        assert!(
+            repo_header.contains("floor: IGNORED: the untrusted repo scope"),
+            "{repo_header}"
+        );
+        assert!(
+            !repo_header.contains("\n  effective value:"),
+            "{repo_header}"
+        );
+
+        let dotted_header = explain_security_block(&out, "telemetry.otel.headers_env.x.dot");
+        assert!(
+            dotted_header.contains("requested value: \"HOME\""),
+            "{dotted_header}"
+        );
+        assert!(
+            dotted_header.contains("constrained effective value: \"USER_DOT\""),
+            "{dotted_header}"
+        );
+        assert!(
+            dotted_header.contains("the user scope's value stands"),
+            "{dotted_header}"
+        );
+        assert!(
+            dotted_header.contains("effective value: \"USER_DOT\""),
+            "{dotted_header}"
+        );
+        assert!(
+            dotted_header.contains("introducing scope: user"),
+            "{dotted_header}"
+        );
+
+        let user_header = explain_security_block(&out, "telemetry.otel.headers_env.x-user");
+        assert!(
+            user_header.contains("requested value: \"USER_KEY\""),
+            "{user_header}"
+        );
+        assert!(
+            user_header.contains("requesting scope: user"),
+            "{user_header}"
+        );
+        assert!(!user_header.contains("floor:"), "{user_header}");
+
+        // A scalar key keeps its one row: the repository's endpoint is
+        // ignored and the user's stands.
+        let endpoint = explain_security_block(&out, "telemetry.otel.endpoint");
+        assert!(
+            endpoint.contains("requested value: \"https://collector.repo.example\""),
+            "{endpoint}"
+        );
+        assert!(
+            endpoint.contains("constrained effective value: \"https://collector.user.example\""),
+            "{endpoint}"
+        );
+        // A key only the repository set is unset, and the launch is not refused.
+        let key_file = explain_security_block(&out, "telemetry.otel.api_key_file");
+        assert!(
+            key_file.contains("constrained effective value: (unset — the request is not honoured)"),
+            "{key_file}"
+        );
+        assert!(!out.contains("the launch is refused"), "{out}");
     }
 
     /// `--explain` shows a value a **table** pin dropped, under the key it was

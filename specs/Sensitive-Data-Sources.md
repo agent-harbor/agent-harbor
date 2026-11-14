@@ -490,6 +490,12 @@ A session `S` can read source `D` only when all three hold:
   entries inside Agent Harbor's directories, not the directories, so the
   daemon socket under `$AH_HOME` stays reachable, and a session's own
   read-write `recordings/<session>/artifacts` carve-out stays writable.
+  With the daemon database hidden, a session's notification readers (its
+  hook, Active Proxy note, own monitor and TUI injection) reach its queue
+  only through the drain endpoints the launcher binds outside the sandbox:
+  `ah agent start`'s sandbox arms and `ah sandbox --session-id` do so on
+  Linux and macOS alike ([Agent-Notification-Channel.md § "Who hosts
+  it"](Agent-Notification-Channel.md)).
 - The local stores of the mail and chat clients the adapters use.
   ✓ Delivered by SDS9 in the same set (`crates/ah-domain-types/src/client_stores.rs`,
   joined in `agent_harbor_sensitive_paths_on_host`), and the exports and
@@ -722,8 +728,12 @@ loopback REST API still takes the tenant-zero path, so exposing the daemon's
 main port to a sandbox would expose all of it (the defect the
 `test_sandbox_reaches_only_the_host_loopback_ports_it_names` test records). The
 daemon therefore serves the same application on a second loopback port that
-accepts only `AhSessionToken` (on data endpoints) and `AhSdkToken` (on SDK
-routes) and refuses every other request with `401`. Its gate verifies each
+accepts only `AhSessionToken` (on data endpoints, the live chat tools and
+the browser handoff routes of
+[Browser-Command.md § From inside a sandbox](Browser-Automation/Browser-Command.md#handing-the-page-to-a-person))
+and `AhSdkToken` (on SDK routes) and refuses every other request with `401`.
+Behind the gate every route takes the main port's layers, the notification
+routes included, so an SDK token there is held to the SDK route allowlist. Its gate verifies each
 token's signature, expiry and scope itself rather than only its scheme, so
 what the port admits never depends on a later layer recognizing the header;
 a scheme with no token after it is no token. `AH_DAEMON_SESSION_URL` names
@@ -1281,7 +1291,10 @@ switcher), `crates/ah-cli/src/agent/data_source_grant.rs` and `start.rs`
 above. A source is a history kind (`llm-chat-history`, `session-history`,
 `messages`, `email`), a partition of one (`<kind>:<partition>`), or
 `directory:<name>` (lowercase letters, digits, `.`, `_`, `-`; no partition).
-`endpoint:<name>` (accepted since SDS10; see [as implemented](#authenticated-endpoints-as-implemented-sds10)); an unknown kind or key is an error,
+`endpoint:<name>` (accepted since SDS10; see [as implemented](#authenticated-endpoints-as-implemented-sds10)), or
+`browser-profile:<name>`, an Agent Browser Profile a session may drive
+through the daemon's browser host (only `agent-access` applies; see
+[Browser-Command § From inside a sandbox](Browser-Automation/Browser-Command.md#handing-the-page-to-a-person)); an unknown kind or key is an error,
 and so is a key that does not apply to the kind: `human-access`, `masking`
 and `read-budget` on a directory (the sandbox serves it, so its reads do not
 pass through the daemon), `path` and `writable` on anything else. Names are

@@ -2,9 +2,9 @@
 
 * Document
 :PROPERTIES:
-:next_steps: AQ1, AQ2 and AQ3 are completed; AQ4 (home-pc) and AQ5 (nixos-ci-bare-004) are next. The operator decided on 2026-11-12: session capabilities with notify-and-delay (APR-AREQ4), vault payments (APR-AREQ5), a granted captcha-solver provider and per-site modes (BRW-AREQ3), and DMI-AREQ1 approved with D6 (always launchd). AQ6 then AQ7 run on m3 once the operator restores its tmux server's macOS Local Network access (Agent Harbor launches there cannot reach the hub). AQ8 waits on agent-harbor#690. AQ7 waits on two operator decisions (confirm DMI-AREQ1; decision D6 in specs/Computer-Use/Computer-Use.md). AQ8 waits on the Fleet Balance spec pull request (branch specs/fleet-capacity-balance) reaching agents. BRW-AREQ3 is proposed and waits on the operator.
-:last_updated: 2026-11-13
-:current_milestone: AQ5
+:next_steps: AQ1-AQ5 completed (the product pieces AQ1-AQ5 are on agents). Running: AQ6 then AQ7 (m3). home-pc: AQ8 (unblocked 2026-11-14, #690 merged) then AQ9 (APR-AREQ6, must land before any payment capability is granted).
+:last_updated: 2026-11-14
+:current_milestone: AQ6
 :executive_summary: Close the six Agent Harbor gaps that keep an agent from conducting a compute purchase end to end: email with outside parties, approval requests, tracked correspondence, real-site browsing, macOS desktop from tmux, and prepared orders.
 :manager: @ah-acq-gaps-mgr
 :END:
@@ -24,7 +24,7 @@ with the milestones that implement them.
 
 | Host              | Queue, in order | Why there                                        |
 |-------------------+-----------------+--------------------------------------------------|
-| nixos-ci-bare-004 | AQ1, AQ3, AQ5   | Email chain; Linux, Mailpit tests                |
+| nixos-ci-bare-004 | AQ1, AQ3, AQ5, AQ9 | Email chain; Linux, Mailpit tests                |
 | home-pc           | AQ2, AQ4, AQ8   | Approval chain; Linux                            |
 | m3                | AQ6, AQ7        | Browser and desktop on a real Mac (macOS)        |
 
@@ -372,7 +372,7 @@ Serves APR-AREQ3 and APR-AREQ5.
 
 ** AQ5: Tracked correspondence and follow-ups
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: AQ1 AQ3
 :complexity: large
 :END:
@@ -380,27 +380,78 @@ Serves APR-AREQ3 and APR-AREQ5.
 Serves EML-AREQ3 and the =at= trigger in Scheduled-Tasks.md.
 
 *** Deliverables
-- [ ] A thread record per external thread (counterparty, what was asked,
+- [X] A thread record per external thread (counterparty, what was asked,
   last sent, whose turn, next follow-up, outcome, recorded summary of each
-  reply), with REST, CLI and an inbox view.
-- [ ] A reply is new until recorded; recording it stores the summary.
-- [ ] The one-shot =at= Scheduled Tasks trigger; a follow-up is such a task,
+  reply), with REST, CLI and an inbox view. The record is =email_threads=
+  (migration =20261114000100_email_correspondence=), made when an agent
+  sends the first message of a thread; REST is =GET /api/v1/email/threads=
+  (=turn=, =needsAttention=, =limit=), =GET|PATCH .../threads/{id}=,
+  =PUT|DELETE .../threads/{id}/follow-up=,
+  =POST .../threads/{id}/replies/{messageId}/record= and
+  =POST .../threads/{id}/close=; the CLI is =ah inbox threads ...= for a
+  person and =ah agent email-thread ...= for an agent (SDK token); the inbox
+  view is =ah inbox threads list --needs-attention= and the same query.
+- [X] A reply is new until recorded; recording it stores the summary. One
+  =email_thread_replies= row per =Message-ID= (a redelivery is the same row),
+  =new= until =record= stores the summary; the state is the row's, so it
+  survives restarts.
+- [X] The one-shot =at= Scheduled Tasks trigger; a follow-up is such a task,
   cancelled by a reply; when it fires the agent prepares a reminder that goes
-  out under AQ3's rules.
+  out under AQ3's rules. =ScheduleTrigger::At= (RFC 3339 with an explicit
+  offset), the new task status =Completed=; the follow-up's task carries the
+  sentinel payload =system.email_follow_up=, run in process by
+  =EmailFollowUpHandler=, which raises an AQ3-style approval request
+  (=publication.approve=) for a message in the thread, under the owning
+  session so its grants cover it; the server sends it once when the request
+  is decided.
 
 *** Verification
 - test_name: scheduled_task_at_trigger_fires_once
   description: An at task fires once at its instant and ends completed; a restart before the instant still fires it once.
-  status: pending
+  file: crates/ah-scheduled-tasks-runtime/tests/at_trigger_integration.rs
+  status: passing 2026-11-14; just test-rust-package-focused ah-scheduled-tasks-runtime -E 'binary(at_trigger_integration)': 4 passed (also: downtime fires once, a Forbid skip and a hold through the instant still complete the task). Reverted-fix check: with the completion write disabled the test fails.
 - test_name: correspondence_reply_cancels_follow_up
   description: A reply on a tracked thread deletes its pending follow-up task and shows the thread as waiting on us with one new reply.
-  status: pending
+  file: crates/ah-rest-server/tests/email_correspondence.rs
+  status: passing 2026-11-14; just test-rust-package-focused ah-rest-server -E 'binary(email_correspondence)': 6 passed (Mailpit). Reverted-fix check: with the follow-up deletion removed from the reply path the test fails.
 - test_name: correspondence_overdue_follow_up_prepares_reminder
   description: With no reply by the follow-up instant, a reminder is prepared and, without the messaging capability, waits on an approval request.
-  status: pending
+  file: crates/ah-rest-server/tests/email_correspondence.rs
+  status: passing 2026-11-14; same run (a real Runner fires the task; approval then sends the reminder once, in the thread). Reverted-fix check: with the reminder skipped the test fails.
 - test_name: correspondence_reply_new_until_recorded
   description: The reply stays new across restarts until a summary is recorded, then is shown with that summary.
-  status: pending
+  file: crates/ah-rest-server/tests/email_correspondence.rs
+  status: passing 2026-11-14; same run (two restarts over one database file). Reverted-fix check: with replies stored as recorded the test fails.
+
+*** Notes
+- Tests beyond the four: =correspondence_reminder_covered_by_a_grant_is_sent_without_a_person=,
+  =correspondence_reply_withdraws_a_reminder_waiting_on_approval=,
+  =correspondence_input_is_validated_and_threads_are_scoped= (same file);
+  =email_correspondence_stores_sqlite= and =email_correspondence_stores_postgres=
+  (=crates/ah-local-db/tests/email_correspondence.rs=); parser, domain and CLI
+  unit tests of the =at= trigger.
+- The =at= trigger (Scheduled-Tasks.md § One-shot trigger): past instants, an
+  instant beyond 3650 days and jitter are refused at creation; an instant
+  passed during downtime fires once through the misfire policy; a hold through
+  the instant completes the task at resume without a fire. A =Completed= task
+  cannot be paused, resumed, triggered or edited (409).
+- Security: threads are organization-scoped in every query; an agent sees only
+  threads it owns (its task, one of the task's sessions, or itself) and another's
+  is "not found"; follow-up instants, texts and summaries are validated and
+  capped; a reminder is raised under the server's own agent identity, so it
+  cannot approve itself; a reminder approved before a reply is refused at send
+  time, and one still waiting is withdrawn by the reply.
+- Scope of the inbox view: EML-AREQ3 asks for a record the person can read in
+  the inbox, and the plan for "an inbox view"; that is =ah inbox threads= and
+  =GET /api/v1/email/threads?needsAttention=true=. A thread is not an item of the
+  session-ranked =GET /inbox= (Inbox-Prioritization.md § Inbox Items lists what a
+  stopped or working session waits on, ranked by its prompt cache; a thread has
+  no session waiting), and the plan names no WebUI card. A reminder it prepares
+  is an approval request, which is an inbox item (AQ2). Closing the thread of an
+  approved-but-unsent reminder relies on the send check, not on a withdrawal of
+  an already decided request.
+- Closes =issues/2026-11-12-email-threads-an-agent-conducts-have-no-state-or-follow-up-timer.org=
+  (deleted).
 
 ** AQ6: Real-site browsing and the measured handoff
 :PROPERTIES:
@@ -462,9 +513,9 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
   (same file): a handoff that expires and one the person declines reject
   with =HANDOFF_TIMEOUT= / =HANDOFF_DECLINED= and are recorded as not
   completed.
-- Not done: reaching the view from another machine (the daemon's proxy), and
-  showing the measurements in the WebUI inbox card (they are in the
-  notification's extras the inbox reads).
+- Not done: showing the measurements in the WebUI inbox card (they are in
+  the notification's extras the inbox reads). Reaching the view from
+  another machine is done (follow-up 3).
 - Follow-up (2026-11-14): the run-script script runs in a sandboxed renderer
   process (no Node.js, no network) instead of =node:vm=; a handoff is
   person-answered (only the view's token-gated Done/Decline or =/respond=
@@ -476,9 +527,63 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
   =browser_handoff_is_answered_only_by_the_person=,
   =browser_durable_instance_handoff_records_timings= (ah-cli),
   =notification_person_answer= (ah-rest-server), the person-answer cases of
-  =request_attention_integration= (ah-notification-routing). Still open: a
-  sandboxed agent cannot raise a handoff (the store is hidden),
-  issues/2026-11-14-a-sandboxed-agent-cannot-hand-off-because-the-notification-store-is-hidden.org.
+  =request_attention_integration= (ah-notification-routing).
+- Follow-up 2 (2026-11-14): inside an agent session =ah browser= raises and
+  follows a handoff through the daemon (=/api/v1/browser-handoffs= on the
+  session listener, session token plus a per-handoff broker key), never the
+  hidden store; the notification routes now take the daemon's auth layers,
+  a route cannot take a person-answered request out of the inbox and
+  =/acknowledge= of one needs the person; =browser.fetch= sends a validated,
+  null-prototype init passed as JSON data. Tests:
+  =browser_handoff_inside_a_session_goes_through_the_daemon=,
+  =browser_handoff_under_the_seatbelt_hidden_state_rules= (macOS),
+  =browser_fetch_checks_the_init_the_page_sends= (ah-cli),
+  =notification_session_handoff= and the new =notification_person_answer=
+  cases (ah-rest-server), =page-fetch.test.ts= (Electron). Still open: =ah
+  browser= does not run under the macOS Seatbelt profiles,
+  issues/2026-11-14-ah-browser-cannot-run-inside-the-macos-agent-sandbox.org;
+  the daemon checks only the shape of a session's view URL, so a session can
+  name a loopback page of its own,
+  issues/2026-11-14-a-session-can-raise-a-handoff-whose-view-is-its-own-loopback-server.org.
+- Follow-up 3 (2026-11-14): inside an agent session the daemon runs the
+  browser. The session's =ah browser= starts no Electron and opens no
+  store; it sends its script to =/api/v1/browser-runs= on the session
+  listener, and the daemon runs it in an =ah browser internal-run= helper
+  outside every sandbox (site modes, the script sandbox with Chromium's
+  sandbox on, the durable instance, the remote view and the handoff broker
+  as for a person at the terminal). A session drives a profile only when
+  the configuration offers =browser-profile:<name>= to agents and its
+  launch grants it (the Sensitive-Data-Sources grant model; a new source
+  kind). A session cannot raise a handoff (the raise route and its
+  broker-key protocol are gone); the helper raises it with its own view
+  and names the session. The person opens the view through the daemon,
+  =/api/v1/notifications/{id}/remote-view= and =/ws=, behind the UI
+  credential with Host, Origin and CSP checks; the WebUI dashboard lists
+  open handoffs (=?recipient_role=operator=) and links them there.
+  =browser.setInputFiles= is refused in a daemon-hosted run. Closes
+  issues/2026-11-14-ah-browser-cannot-run-inside-the-macos-agent-sandbox.org
+  (the process-info hardening no longer matters: nothing in the sandbox
+  spawns or inspects a host) and
+  issues/2026-11-14-a-session-can-raise-a-handoff-whose-view-is-its-own-loopback-server.org;
+  opens issues/2026-11-14-a-sessions-daemon-hosted-browser-instances-outlive-the-session.org.
+  Tests: =browser_handoff_inside_the_real_macos_agent_sandbox= (a default
+  sandboxed =ah claude=, replacing the hidden-state Seatbelt cell),
+  =browser_handoff_inside_a_session_goes_through_the_daemon= (ah-cli);
+  =notification_session_handoff= (no raise, profile grants, cancellation,
+  the authenticated proxy; ah-rest-server); the =browser-profile= case of
+  ah-config-types; the =fileInputs= case of =automation-rpc.test.ts=; the
+  WebUI handoff card's view-model and hook tests.
+  Review: the helper's browser could load the daemon's own REST port
+  (unauthenticated on loopback) and read or drive the daemon; it now
+  refuses the daemon's ports on every local address
+  (=a_session_browser_never_reaches_the_daemons_own_ports=,
+  =daemon-ports.test.ts=). A session runs at most four helpers at once and
+  the daemon reads at most 64 MiB of a helper's output. Added
+  =a_session_run_whose_session_goes_away_is_stopped= and
+  =a_sessions_instances_are_its_own=. Opens
+  issues/2026-11-14-a-sessions-daemon-hosted-browser-reaches-the-hosts-loopback-and-local-network.org
+  and
+  issues/2026-11-14-a-directly-launched-sandboxed-agent-gets-no-session-token-so-ah-browser-still-fails-in-its-sandbox.org.
 
 ** AQ7: macOS desktop control from tmux (DMI-AREQ1)
 :PROPERTIES:
@@ -516,13 +621,12 @@ through it. Issue:
 
 ** AQ8: Compute purchase remedy
 :PROPERTIES:
-:status: blocked
+:status: planned
 :depends_on: AQ2 AQ4
 :complexity: medium
 :END:
 
-Serves FBAL-AREQ9. Blocked until the Fleet Balance specs (branch
-=specs/fleet-capacity-balance=) are on =agents=.
+Serves FBAL-AREQ9 (the Fleet Balance specs are on =agents= since agent-harbor#690, merge ba78580ef).
 
 *** Deliverables
 - [ ] An acquisition review's recommendation becomes a prepared order: vendor,
@@ -540,3 +644,44 @@ Serves FBAL-AREQ9. Blocked until the Fleet Balance specs (branch
 - test_name: compute_acquire_verified_by_enrollment
   description: The request completes on the person's confirmation and is marked verified when an executor matching the order enrolls.
   status: pending
+
+** AQ9: Only the person decides a request or drives its surface
+:PROPERTIES:
+:status: planned
+:depends_on: AQ2 AQ4
+:complexity: large
+:END:
+
+Serves APR-AREQ6 (operator, 2026-11-14). Closes
+=issues/2026-11-13-an-agent-on-the-host-can-reach-an-approval-surface-through-the-novnc-proxy-and-its-devtools-port-and-type-the-fields-the-guard-refuses.org=
+and
+=issues/2026-11-12-an-unauthenticated-local-server-cannot-tell-an-agent-from-the-person-on-the-approval-decision-route.org=.
+Must land before any session is granted the payment capability.
+
+*** Deliverables
+- [ ] A person credential, confirmed by the OS (Touch ID / Windows Hello /
+  the user's password through the platform's authentication API), bound to
+  one request, held where an agent's sandbox cannot read it; required by the
+  approval decision route, the surface handle and heartbeat routes, and the
+  request-scoped noVNC proxy, also on a local server with REST authentication
+  off.
+- [ ] The surface browser is a child of the server-side driver and driven over
+  =--remote-debugging-pipe=; no debugging port, no =DevToolsActivePort= file
+  readable by the agent's user.
+- [ ] Granting the payment capability is refused on a deployment that does
+  not meet APR-AREQ6, with a message naming it.
+
+*** Verification
+- test_name: approval_decision_refused_without_person_credential_on_local_server
+  description: On a local server with REST authentication off, a decision call from a process of the same user without the person credential is refused and audited; with it, it succeeds.
+  status: pending
+- test_name: novnc_proxy_refuses_agent_for_approval_surface
+  description: The request-scoped noVNC proxy refuses a connection without the person credential bound to that request.
+  status: pending
+- test_name: approval_surface_browser_has_no_debugging_port
+  description: The surface browser's command line has --remote-debugging-pipe and no --remote-debugging-port, and no DevToolsActivePort file exists in its profile.
+  status: pending
+- test_name: payment_capability_refused_without_aprareq6
+  description: Granting the payment capability on a deployment without the person credential is refused with a message naming APR-AREQ6.
+  status: pending
+

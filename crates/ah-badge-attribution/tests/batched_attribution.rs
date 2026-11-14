@@ -7,7 +7,7 @@
 //! A session that fetches and merges a busy upstream used to have every
 //! commit of its `start..end` range diffed and patch-id'd — four Git
 //! processes per commit — before the ones committed before the session were
-//! dropped (`issues/2026-11-13-badge-commit-attribution-spawns-four-git-processes-per-commit-of-a-fetched-range.org`).
+//! dropped (fixed in b2905301fb2).
 //! This test builds that session for real: an upstream of hundreds of
 //! commits made before the session, fetched and merged during it, around
 //! session commits that cover every edge the attribution handles (empty,
@@ -21,6 +21,15 @@
 //!    algorithm is kept below, verbatim apart from its imports, as the
 //!    test-only [`reference`] module: an oracle computed independently of
 //!    the code under test, by the code that defined the expected output.
+//!    One field is the exception, by design: the reference converted each
+//!    patch lossily to UTF-8 before `git patch-id` hashed it, and the
+//!    crate now relays the patch byte for byte
+//!    (59b30bd00ea, operator decision of 2026-11-14).
+//!    So the non-UTF-8 commit's patch id must instead equal what the real
+//!    `git diff-tree ... -p <commit> | git patch-id --stable` pipeline
+//!    prints ([`git_patch_id`]), and must differ from the reference's lossy
+//!    id; every other commit, and every other field, must equal the
+//!    reference exactly ([`expect_reference`]).
 //! 2. **Process count.** Each call starts a small, fixed number of Git
 //!    processes, while the reference starts four per listed commit.
 //!
@@ -39,8 +48,9 @@
 
 #![cfg(unix)]
 
-use ah_badge_attribution::{CommitStats, git};
-use ah_process_output::ReliableOutput;
+use ah_badge_attribution::{CommitStats, git, patch_id_digest};
+use ah_process_output::{ReliableOutput, ReliableWaitWithOutput};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -438,6 +448,81 @@ impl Shim {
     }
 }
 
+/// What the real Git prints for `sha`'s patch, blinded as the badge records
+/// it: `git diff-tree --no-commit-id -r -M --root -p <sha> -- | git patch-id
+/// --stable`, the patch bytes relayed unchanged by this test.
+fn git_patch_id(repo: &Path, sha: &str) -> String {
+    let git = |args: &[&str]| {
+        let mut command = Command::new("git");
+        command
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        command
+    };
+    let patch = git(&[
+        "diff-tree",
+        "--no-commit-id",
+        "-r",
+        "-M",
+        "--root",
+        "-p",
+        sha,
+        "--",
+    ])
+    .reliable_output()
+    .expect("diff-tree");
+    assert!(patch.status.success(), "diff-tree failed");
+    let mut id_command = git(&["patch-id", "--stable"]);
+    id_command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = ah_process_output::spawn(&mut id_command).expect("spawn patch-id");
+    {
+        let mut stdin = child.stdin.take().expect("patch-id stdin");
+        stdin.write_all(&patch.stdout).expect("write the patch");
+    }
+    let printed = child.reliable_wait_with_output().expect("patch-id");
+    assert!(printed.status.success(), "patch-id failed");
+    let printed = String::from_utf8(printed.stdout).expect("patch-id prints hex");
+    patch_id_digest(printed.split_whitespace().next().expect("a patch id"))
+}
+
+/// Assert `batched` equals the reference's `per_commit` output, except that
+/// the non-UTF-8 commit `latin1` (when listed) carries Git's own patch id
+/// `git_id` where the reference carries its lossy one, which must differ.
+/// Returns how many listed commits were `latin1`.
+fn expect_reference(
+    batched: &[CommitStats],
+    mut per_commit: Vec<CommitStats>,
+    latin1: &str,
+    git_id: &str,
+    context: &str,
+) -> usize {
+    let mut reconciled = 0;
+    for (ours, theirs) in batched.iter().zip(per_commit.iter_mut()) {
+        if ours.sha == latin1 && theirs.sha == latin1 {
+            assert_eq!(
+                ours.patch_id_sha256.as_deref(),
+                Some(git_id),
+                "{context}: the non-UTF-8 patch id is Git's"
+            );
+            assert_ne!(
+                theirs.patch_id_sha256.as_deref(),
+                Some(git_id),
+                "{context}: the old lossy id differs from Git's"
+            );
+            theirs.patch_id_sha256 = ours.patch_id_sha256.clone();
+            reconciled += 1;
+        }
+    }
+    assert_eq!(batched, per_commit.as_slice(), "{context} differs");
+    reconciled
+}
+
 fn shas(commits: &[CommitStats]) -> Vec<&str> {
     commits.iter().map(|commit| commit.sha.as_str()).collect()
 }
@@ -521,7 +606,8 @@ fn batched_reads_match_the_per_commit_reads_in_a_constant_number_of_git_processe
         "src/latin1.txt",
         b"caf\xe9 cr\xe8me\n\xff\xfe\n".as_slice(),
     );
-    sandbox.commit(&repo, tick(), "Non-UTF-8 text\n", &[]);
+    let latin1 = sandbox.commit(&repo, tick(), "Non-UTF-8 text\n", &[]);
+    let latin1_id = git_patch_id(&repo, &latin1);
     std::fs::rename(repo.join("docs/guide.md"), repo.join("docs/moved.md")).expect("rename");
     sandbox.write(&repo, "docs/moved.md", "# Guide\n\ntext\nmore\n");
     sandbox.commit(&repo, tick(), "Move the guide\n", &[]);
@@ -590,7 +676,17 @@ fn batched_reads_match_the_per_commit_reads_in_a_constant_number_of_git_processe
         reference::range_commits(&repo, &end_head, &exclude, Some(SESSION_START))
             .expect("reference range")
     });
-    assert_eq!(batched, per_commit, "the batched range differs");
+    assert_eq!(
+        expect_reference(
+            &batched,
+            per_commit,
+            &latin1,
+            &latin1_id,
+            "the batched range"
+        ),
+        1,
+        "the range holds the non-UTF-8 commit"
+    );
 
     // Independent sanity checks on what both agree on.
     let listed = sandbox.git(
@@ -682,9 +778,12 @@ fn batched_reads_match_the_per_commit_reads_in_a_constant_number_of_git_processe
             shim.count(|| git::commits_created_since(&repo, since).expect("batched trace"));
         let (per_commit, per_commit_spawns) =
             shim.count(|| reference::commits_created_since(&repo, since).expect("reference trace"));
-        assert_eq!(
-            batched, per_commit,
-            "the batched trace differs (since {since})"
+        expect_reference(
+            &batched,
+            per_commit,
+            &latin1,
+            &latin1_id,
+            &format!("the batched trace (since {since})"),
         );
         eprintln!(
             "trace since {since}: {} commits, batched {} git processes, per-commit {}",
@@ -717,10 +816,14 @@ fn batched_reads_match_the_per_commit_reads_in_a_constant_number_of_git_processe
     }
 
     // One commit read on its own, as the other callers do, agrees too.
-    for sha in [&root, &skewed, &end_head, &traced_last] {
-        assert_eq!(
-            git::commit_stats(&repo, sha).expect("batched one"),
-            reference::commit_stats(&repo, sha).expect("reference one")
+    for sha in [&root, &skewed, &end_head, &traced_last, &latin1] {
+        let reconciled = expect_reference(
+            &[git::commit_stats(&repo, sha).expect("batched one")],
+            vec![reference::commit_stats(&repo, sha).expect("reference one")],
+            &latin1,
+            &latin1_id,
+            "one commit",
         );
+        assert_eq!(reconciled, usize::from(*sha == latin1));
     }
 }

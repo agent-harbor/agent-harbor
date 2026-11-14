@@ -23,8 +23,9 @@
 //! - Where the Manager evaluates in a spawned Manager session, the session is
 //!   made by a `ScriptedSpawnHost` behind the server's `ManagerSessionHost`
 //!   seam: it makes the session in the real store and plays its reply, in
-//!   place of launching an agent by one of the spawn mechanisms under
-//!   evaluation, none of which this test is about.
+//!   place of launching an agent by one of the per-agent mechanisms, none
+//!   of which this test is about. The seed it is handed is real: the
+//!   server reads it from a git repository the test commits a journal to.
 //! - Time is the server's injectable clock, a `ManualWarmthClock`, so the
 //!   two-hour elapsed schedule passes without waiting. A negative check waits
 //!   [`QUIET`] of real time for a delivery that must not come; its positive
@@ -39,7 +40,12 @@ use std::io::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ah_config_types::manager::ManagerContextConfig;
+use ah_domain_types::AgentSoftware;
 use ah_manager_agent::decision::{ManagerSituation, ScriptedManagerLlm};
+use ah_manager_agent::seed::{JournalWindow, build_seed};
+use ah_manager_agent::seed_source::read_seed_source;
+use ah_manager_agent::spawn::{ManagerContextSource, ManagerSpawn};
 use ah_rest_api_contract::{
     SessionAgentQuestionKind, SessionDeliverer, SessionEvent, SessionStatus,
 };
@@ -47,7 +53,7 @@ use ah_rest_server::cache_warmth::{ManualWarmthClock, WarmthClock as _};
 use ah_rest_server::config::ServerConfig;
 use ah_rest_server::evaluation_scheduler::{EvaluationHolds, ManagerEvaluationSetup};
 use ah_rest_server::inbox_claims::InboxClaims;
-use ah_rest_server::manager_session::{self, ManagerSessionHost};
+use ah_rest_server::manager_session::{self, ManagerMechanisms, ManagerSessionHost};
 use ah_rest_server::models::SessionStore as _;
 use ah_rest_server::test_harness::test_controller::{InjectedFrame, TestTaskController};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -108,6 +114,9 @@ struct Fixture {
     /// The Manager LLM, kept to read which decisions it was asked for.
     llm: Arc<ScriptedManagerLlm>,
     now: DateTime<Utc>,
+    /// The workspace root repository spawned Manager sessions are seeded
+    /// from, when the Manager evaluates in them.
+    workspace: Option<tempfile::TempDir>,
 }
 
 impl Fixture {
@@ -187,6 +196,7 @@ impl Fixture {
             holds,
             llm,
             now,
+            workspace: None,
         }
     }
 
@@ -1417,7 +1427,10 @@ struct ScriptedSpawnHost {
     /// The server's clock, which the session's events are stamped by.
     clock: std::sync::OnceLock<Arc<ManualWarmthClock>>,
     turn: SpawnTurn,
+    /// Each spawned session, with the whole prompt it was given.
     spawns: std::sync::Mutex<Vec<(String, String)>>,
+    /// What each spawn was handed, the seed apart from the event part.
+    handed: std::sync::Mutex<Vec<ManagerSpawn>>,
     ended: std::sync::Mutex<Vec<String>>,
     spawned: tokio::sync::Semaphore,
     /// When set, each end waits for a permit before it stops its session,
@@ -1433,6 +1446,7 @@ impl ScriptedSpawnHost {
             clock: std::sync::OnceLock::new(),
             turn,
             spawns: std::sync::Mutex::default(),
+            handed: std::sync::Mutex::default(),
             ended: std::sync::Mutex::default(),
             spawned: tokio::sync::Semaphore::new(0),
             end_gate: None,
@@ -1483,7 +1497,7 @@ impl ScriptedSpawnHost {
 
 #[async_trait::async_trait]
 impl ManagerSessionHost for ScriptedSpawnHost {
-    async fn spawn(&self, prompt: &str) -> anyhow::Result<String> {
+    async fn spawn(&self, spawn: &ManagerSpawn) -> anyhow::Result<String> {
         let store = self.store()?;
         let mut request = RestHarness::sample_task_request();
         request.labels.insert(
@@ -1499,7 +1513,8 @@ impl ManagerSessionHost for ScriptedSpawnHost {
         let mut session = store.get_session(&spawned).await?.expect("the session exists");
         session.session.status = SessionStatus::Running;
         store.update_session(&spawned, &session).await?;
-        self.spawns.lock().unwrap().push((spawned.clone(), prompt.to_string()));
+        self.spawns.lock().unwrap().push((spawned.clone(), spawn.prompt()));
+        self.handed.lock().unwrap().push(spawn.clone());
         let at = millis(self.clock.get().map_or_else(Utc::now, |clock| clock.now()));
         match &self.turn {
             SpawnTurn::Reply(reply) => {
@@ -1579,11 +1594,35 @@ impl ManagerSessionHost for ScriptedSpawnHost {
 /// A server whose Manager evaluates in sessions spawned by `host`, with claims
 /// lasting `claims`.
 async fn start_with_spawn_host(host: Arc<ScriptedSpawnHost>, claims: InboxClaims) -> Fixture {
-    let manager = Arc::new(manager_session::SessionSpawnManagerLlm::new(
+    let workspace = journal_workspace();
+    let manager = manager_session::SessionSpawnManagerLlm::new(
         host.clone(),
         claims.clone(),
-    ));
-    let fixture = Fixture::start_configured(
+        context_of(&workspace),
+    );
+    start_with_manager(manager, workspace, &[&host], claims).await
+}
+
+/// Where a Manager seeded from `workspace` reads its seed.
+fn context_of(workspace: &tempfile::TempDir) -> Arc<ManagerContextSource> {
+    Arc::new(ManagerContextSource {
+        root: workspace.path().to_path_buf(),
+        context: ManagerContextConfig::default(),
+        role_prompt: role_prompt(),
+        window: JournalWindow::default(),
+    })
+}
+
+/// A server whose Manager is `manager`, seeded from `workspace`, with each
+/// of `hosts` wired to the server's store and clock.
+async fn start_with_manager(
+    manager: manager_session::SessionSpawnManagerLlm,
+    workspace: tempfile::TempDir,
+    hosts: &[&Arc<ScriptedSpawnHost>],
+    claims: InboxClaims,
+) -> Fixture {
+    let manager = Arc::new(manager);
+    let mut fixture = Fixture::start_configured(
         manager,
         Arc::new(ScriptedManagerLlm::new()),
         None,
@@ -1591,11 +1630,130 @@ async fn start_with_spawn_host(host: Arc<ScriptedSpawnHost>, claims: InboxClaims
         claims,
     )
     .await;
-    host.store
-        .set(fixture.harness.session_store.clone())
-        .unwrap_or_else(|_| panic!("one server"));
-    host.clock.set(fixture.clock.clone()).unwrap_or_else(|_| panic!("one server"));
+    fixture.workspace = Some(workspace);
+    for host in hosts {
+        host.store
+            .set(fixture.harness.session_store.clone())
+            .unwrap_or_else(|_| panic!("one server"));
+        host.clock.set(fixture.clock.clone()).unwrap_or_else(|_| panic!("one server"));
+    }
     fixture
+}
+
+/// The shared Manager role prompt the evaluation prompt starts with.
+fn role_prompt() -> String {
+    ah_lib_loader::AhLib::embedded()
+        .agent_prompt("Manager-Agent")
+        .expect("the embedded Manager role prompt")
+}
+
+/// The journal entry [`journal_workspace`] commits.
+const JOURNAL_ENTRY: &str = "* The release train left on time\n";
+
+/// A workspace root repository with one committed journal entry, made with
+/// the `git` binary as an operator's would be.
+fn journal_workspace() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("a temporary workspace");
+    let root = dir.path();
+    let entry = root.join(".ah/manager-journal/2026/11/2026-11-14T08-00-00Z-train.org");
+    std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+    std::fs::write(&entry, JOURNAL_ENTRY).unwrap();
+    for args in [
+        &["init", "-q", "-b", "latest"][..],
+        &["add", "-A"],
+        &["commit", "-q", "-m", "journal"],
+    ] {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args([
+                "-c",
+                "user.name=Manager Test",
+                "-c",
+                "user.email=manager@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .status()
+            .expect("git runs");
+        assert!(status.success(), "git {args:?} failed");
+    }
+    dir
+}
+
+/// The Manager's sessions are made by its agent's mechanism: with one
+/// registered for Claude Code and another for Codex, a Manager on Codex
+/// spawns through Codex's, and Claude Code's makes nothing
+/// (`specs/Manager-Agent.md` § The seed, "how a mechanism gets its seed").
+///
+/// @tag inbox-prioritization
+/// @spec specs/Manager-Agent.md#the-seed-fixed-order-append-only
+#[tokio::test]
+async fn e2e_the_manager_spawns_through_its_agents_mechanism() {
+    let mut log = TestLog::new("per-agent-mechanism");
+    let decision = format!(r#"{{"action":"continue","message":"{CONTINUE}"}}"#);
+    let claude = Arc::new(ScriptedSpawnHost::replying(decision.clone()));
+    let codex = Arc::new(ScriptedSpawnHost::replying(decision));
+    let mechanisms = ManagerMechanisms::default()
+        .with(AgentSoftware::Claude, claude.clone())
+        .with(AgentSoftware::Codex, codex.clone());
+    let claims = InboxClaims::default();
+    let workspace = journal_workspace();
+    let Ok(manager) = manager_session::SessionSpawnManagerLlm::for_agent(
+        &mechanisms,
+        AgentSoftware::Codex,
+        claims.clone(),
+        context_of(&workspace),
+    ) else {
+        panic!("Codex has a mechanism");
+    };
+    let fixture = start_with_manager(manager, workspace, &[&claude, &codex], claims).await;
+    let (session_id, _item) = fixture.ended_turn().await;
+
+    fixture.at(ChronoDuration::minutes(54));
+    let delivered = fixture.delivered_within(&session_id, DUE, &mut log).await;
+    assert_eq!(delivered.len(), 1, "the reply is delivered: {delivered:?}");
+    assert_eq!(
+        codex.spawns().len(),
+        1,
+        "Codex's mechanism spawned the session"
+    );
+    assert!(
+        claude.spawns().is_empty(),
+        "Claude Code's made nothing: {:?}",
+        claude.spawns()
+    );
+}
+
+/// An agent with no mechanism cannot run the Manager, and no other agent's
+/// mechanism stands in for it: that one could not produce this agent's
+/// prefix. The refusal names the agent.
+#[test]
+fn an_agent_without_a_mechanism_cannot_run_the_manager() {
+    let claude = Arc::new(ScriptedSpawnHost::replying("{}"));
+    let mechanisms = ManagerMechanisms::default().with(AgentSoftware::Claude, claude);
+
+    let refused = mechanisms
+        .for_agent(AgentSoftware::Codex)
+        .err()
+        .expect("no mechanism for Codex");
+
+    assert_eq!(refused.agent, AgentSoftware::Codex);
+    assert!(refused.to_string().contains("codex"), "{refused}");
+    assert!(mechanisms.for_agent(AgentSoftware::Claude).is_ok());
+
+    let workspace = journal_workspace();
+    let refused = match manager_session::SessionSpawnManagerLlm::for_agent(
+        &mechanisms,
+        AgentSoftware::Codex,
+        InboxClaims::default(),
+        context_of(&workspace),
+    ) {
+        Ok(_) => panic!("a Manager on Codex was made without a Codex mechanism"),
+        Err(refused) => refused,
+    };
+    assert_eq!(refused.agent, AgentSoftware::Codex);
 }
 
 /// An evaluation runs in a spawned Manager session: the session is given the
@@ -1629,10 +1787,29 @@ async fn e2e_an_evaluation_runs_in_a_spawned_session_that_is_then_ended() {
         1,
         "one session per evaluation: {spawned_sessions:?}"
     );
-    let (spawned, prompt) = &spawned_sessions[0];
+    let (spawned, _prompt) = &spawned_sessions[0];
+    let handed = host.handed.lock().unwrap()[0].clone();
+    let workspace = fixture.workspace.as_ref().expect("a seeded Manager");
+    let read = read_seed_source(
+        workspace.path(),
+        &ManagerContextConfig::default(),
+        role_prompt(),
+    )
+    .expect("the workspace's Manager context");
+    assert_eq!(
+        handed.seed,
+        build_seed(&read, JournalWindow::default()),
+        "the session is seeded from the journal"
+    );
     assert!(
-        !prompt.is_empty(),
-        "the session is given the evaluation's prompt"
+        handed.seed.text.contains(JOURNAL_ENTRY),
+        "{}",
+        handed.seed.text
+    );
+    assert!(
+        !handed.event_part.is_empty() && !handed.event_part.contains(&role_prompt()),
+        "the event part is the evaluation's prompt less the role prompt the seed holds: {}",
+        handed.event_part
     );
     assert_eq!(
         host.ended_within(1, DUE).await,

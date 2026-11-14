@@ -471,6 +471,12 @@ pub struct ListNotificationsQuery {
     /// integration tests can list a different user's inbox without an
     /// auth handshake.
     pub recipient_user: Option<String>,
+    /// List the inbox of a role of the caller's organization instead of a
+    /// user's (`operator`: where browser handoffs and the other
+    /// operator-facing requests are addressed). The person's signed-in WebUI
+    /// lists the handoffs it shows this way; the rows are redacted as for
+    /// any other caller without the person's credential.
+    pub recipient_role: Option<String>,
 }
 
 /// Optional body for `POST /api/v1/notifications/{id}/acknowledge`.
@@ -539,13 +545,32 @@ async fn list_notifications(
     // Resolve recipient: prefer explicit ?recipient_user= query param;
     // else fall back to the calling user; else fail with 400 (we don't
     // surface a tenant-wide inbox at A.2's scope — would leak rows).
-    let recipient_id =
-        q.recipient_user.clone().or_else(|| caller.user_id.clone()).ok_or_else(|| {
-            HandlerError::BadRequest(
-                "no recipient: supply ?recipient_user=<id> or authenticate as a user".to_string(),
-            )
-        })?;
-    let recipient = NotificationRecipient::User(recipient_id);
+    let recipient = match (q.recipient_role.as_deref(), q.recipient_user.clone()) {
+        (Some(_), Some(_)) => {
+            return Err(HandlerError::BadRequest(
+                "supply ?recipient_role= or ?recipient_user=, not both".to_string(),
+            ));
+        }
+        (Some(role), None) => {
+            if role.is_empty() || role.len() > 64 || role.chars().any(char::is_control) {
+                return Err(HandlerError::BadRequest(format!("invalid role: {role:?}")));
+            }
+            NotificationRecipient::Role {
+                org_id: tenant.0.clone(),
+                role: role.to_string(),
+            }
+        }
+        (None, user) => {
+            let recipient_id = user.or_else(|| caller.user_id.clone()).ok_or_else(|| {
+                HandlerError::BadRequest(
+                    "no recipient: supply ?recipient_user=<id>, ?recipient_role=<role> or \
+                     authenticate as a user"
+                        .to_string(),
+                )
+            })?;
+            NotificationRecipient::User(recipient_id)
+        }
+    };
 
     let state_filter = match q.state.as_deref() {
         None => None,
@@ -619,6 +644,7 @@ async fn get_notification_deliveries(
 async fn acknowledge_notification(
     Extension(tenant): Extension<TenantId>,
     caller: Option<Extension<CallingUser>>,
+    person: Option<Extension<PersonCredential>>,
     State(state): State<NotificationApiState>,
     Path(id_str): Path<String>,
     body: Option<Json<AcknowledgeBody>>,
@@ -626,11 +652,25 @@ async fn acknowledge_notification(
     let id = parse_notification_id(&id_str)?;
     let caller = caller.map(|Extension(c)| c).unwrap_or_default();
     // Existence check first so we don't ack a missing row silently.
-    state
+    let notif = state
         .store
         .get_notification(&tenant.0, id)
         .await?
         .ok_or_else(|| HandlerError::NotFound(format!("notification {id} not found")))?;
+    // Acknowledging moves a delivery to a terminal state: on a request only
+    // the person answers, that would take it out of the person's inbox, so
+    // it is the person's to do.
+    if requires_person_answer(&notif) && person.is_none() {
+        tracing::warn!(
+            target: "ah_audit",
+            event = "person_answer_acknowledge_refused",
+            notification_id = %id,
+            "refused to acknowledge a person-answered request without the person's credential"
+        );
+        return Err(HandlerError::Forbidden(
+            "this request is the person's: acknowledge it from the signed-in inbox".to_string(),
+        ));
+    }
     let hint = body.and_then(|Json(b)| b.sink_id_hint);
     state
         .store

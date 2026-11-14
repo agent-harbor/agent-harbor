@@ -1,0 +1,43 @@
+#+TITLE: =ah sandbox= on Linux exits 1 for a failed command, where the CLI spec propagates the command's status
+
+* Issue
+  :PROPERTIES:
+  :status: open (needs a product decision)
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ 11987c7 (agents), by reading the code while making the macOS arm propagate the status
+  :area: crates/ah-cli/src/sandbox.rs (Linux arm, =exec_process= / =exec_process_status=), crates/ah-cli/src/main.rs, crates/ah-rest-server/src/sandbox_jobs
+  :END:
+
+* Expected
+
+  =specs/CLI/sandbox.md= § Exit Codes, the authoritative CLI contract for
+  every platform: "When =<COMMAND>= exits with non-zero status =N=,
+  =ah sandbox= propagates =N= verbatim", and a command killed by signal =N=
+  gives =128 + N=. The macOS arm does this since 2026-11-14
+  (=SandboxCommandFailed=, =crates/ah-cli/tests/macos_sandbox_exit_status.rs=).
+
+* Observed
+
+  The Linux arm returns =sandbox_core::error::Error::Execution= for a failed
+  command (=exec_process=, or =exec_process_status= when
+  =--command-status-file= is given), so =ah= exits =1=. The delegated-scope
+  relaunch reproduces the inner launcher's =1=.
+
+  =specs/REST-Service/Direct-Sandbox-Launch.md= § Exit codes documents this
+  =0=/=1= status as what a =local-sandbox= job's =exitCode= reports on
+  Linux, with the command's own status in =commandExitCode= /
+  =commandSignal=, and =crates/ah-cli/tests/sandbox_jobs_rest.rs= pins it.
+  Until 2026-11-14 that section called =0=/=1= =ah sandbox='s "stable CLI
+  contract" on every platform; it now scopes it to Linux and states the
+  macOS status. So the two specs disagree on Linux: § Exit Codes of
+  =specs/CLI/sandbox.md= propagates =N=, § Exit codes of
+  =Direct-Sandbox-Launch.md= reports =1=.
+
+* Decision needed
+
+  Whether the Linux arm should propagate the command's status as
+  =specs/CLI/sandbox.md= says and as macOS now does (return
+  =SandboxCommandFailed::from_status= from the Linux arm, always through
+  =exec_process_status=; =main= already exits with its code), changing the
+  =local-sandbox= job's =exitCode= on Linux and the REST spec with it; or
+  whether the CLI spec should keep =0=/=1= on Linux.

@@ -13689,7 +13689,7 @@ async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_ag
 
     for behaviour in [
         VersionProbeBehaviour::Reports("2.1.139"),
-        VersionProbeBehaviour::Reports("2.1.301"),
+        VersionProbeBehaviour::Reports("2.1.313"),
         VersionProbeBehaviour::Fails,
     ] {
         let agent = VersionProbeAgent::new(behaviour);

@@ -866,6 +866,39 @@ pub async fn open_capture_session(
     }
 }
 
+/// Refuses a remote-mode launch that chose an automatic strategy the proxy
+/// host does not serve.
+///
+/// The proxy host chooses the account of a remote-mode launch, and today it
+/// serves only the scored selection (`balanced`, with `auto` as its alias): the
+/// capture-session request has no `selection_strategy` and a host advertises no
+/// `selection_strategies` (`specs/Remote-LLM-Proxy-Account-Selection.md`
+/// ASTR-AREQ1, "How a strategy name travels"; the gap is recorded in
+/// `issues/2026-11-12-remote-proxy-hosts-serve-no-selection-strategies-so-a-launch-choice-of-highest-limit-or-round-robin-never-reaches-the-proxy.org`).
+/// `--accounts-strategy highest-limit` or `round-robin` would otherwise run on
+/// the scored selection's account without saying so, so the launch is refused
+/// naming the strategy and what the host serves, like the host's own
+/// `remote_proxy_unknown_strategy`. A named account (`--account`) is step 1 of
+/// the selection and takes no strategy, and `default` is the device's own
+/// prompting rule, which remote mode never runs.
+pub(crate) fn refuse_unserved_strategy(
+    strategy: Option<ah_credentials::SelectionStrategy>,
+    account: Option<&str>,
+) -> anyhow::Result<()> {
+    use ah_credentials::SelectionStrategy;
+    match strategy {
+        Some(unserved @ (SelectionStrategy::HighestLimit | SelectionStrategy::RoundRobin))
+            if account.is_none() =>
+        {
+            anyhow::bail!(
+                "remote_proxy_unknown_strategy: --accounts-strategy {} cannot be served by the                  remote LLM proxy host, which serves only: balanced (auto is its alias); name an                  account with --account or choose balanced",
+                unserved.as_cli_str()
+            )
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Log the account the proxy host bound the launch's capture session to, once,
 /// when the session is opened (`specs/Remote-LLM-Proxy-Account-Selection.md`
 /// § Affinity, the operator's log). The launch runs in this `ah` process, so
@@ -1459,7 +1492,7 @@ pub fn continued_native_session(agent: AgentSoftware, args: &[String]) -> Option
 fn refused_as_invalid_request(error: &crate::llm_proxy_client::RemoteProxyClientError) -> bool {
     matches!(
         error,
-        crate::llm_proxy_client::RemoteProxyClientError::ProxyRefused { status: 400, code }
+        crate::llm_proxy_client::RemoteProxyClientError::ProxyRefused { status: 400, code, .. }
             if code == INVALID_CAPTURE_SESSION_REQUEST_CODE
     )
 }
@@ -2639,6 +2672,41 @@ mod tests {
     use super::*;
     use ah_config_types::llm_proxy::LlmProxyConfig;
 
+    /// ASTR-AREQ1: a strategy the proxy host does not serve is refused, never
+    /// run as `balanced`; a named account, `balanced`, its alias `auto` and no
+    /// strategy at all pass.
+    #[test]
+    fn a_strategy_the_proxy_host_does_not_serve_is_refused() {
+        use ah_credentials::SelectionStrategy as S;
+        for (strategy, name) in [
+            (S::HighestLimit, "highest-limit"),
+            (S::RoundRobin, "round-robin"),
+        ] {
+            let error = refuse_unserved_strategy(Some(strategy), None)
+                .expect_err("an unserved strategy must be refused")
+                .to_string();
+            assert!(
+                error.starts_with("remote_proxy_unknown_strategy:"),
+                "{error}"
+            );
+            assert!(
+                error.contains(&format!("--accounts-strategy {name}")),
+                "{error}"
+            );
+            assert!(error.contains("balanced"), "{error}");
+            // A named account is step 1 and takes no strategy.
+            refuse_unserved_strategy(Some(strategy), Some("work")).unwrap();
+        }
+        for served in [
+            None,
+            Some(S::Balanced),
+            Some(S::Default),
+            "auto".parse::<S>().ok(),
+        ] {
+            refuse_unserved_strategy(served, None).unwrap();
+        }
+    }
+
     fn section(url: &str) -> LlmProxyConfig {
         LlmProxyConfig {
             url: Some(url.to_string()),
@@ -3069,6 +3137,7 @@ mod tests {
         let refused = |code: &str| RemoteProxyClientError::ProxyRefused {
             status: 502,
             code: code.to_string(),
+            message: None,
         };
         assert!(falls_back_when_unserved(&refused(NO_ACCOUNT_CODE)));
         for code in [
@@ -3842,6 +3911,7 @@ mod tests {
         let refused = |status: u16, code: &str| RemoteProxyClientError::ProxyRefused {
             status,
             code: code.to_string(),
+            message: None,
         };
         assert!(refused_as_invalid_request(&refused(
             400,

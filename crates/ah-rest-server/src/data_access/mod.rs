@@ -318,6 +318,18 @@ impl Default for DataAccess {
 }
 
 impl DataAccess {
+    /// The default state (factors in memory, the host's user presence,
+    /// log-only alerts) under `policy`: for embedders and tests that only
+    /// configure which sources are offered.
+    pub fn with_policy(policy: DataAccessPolicy) -> Self {
+        Self::new(
+            policy,
+            StepUpFactorStore::in_memory(),
+            ah_user_presence::SystemUserPresence::shared(),
+            Arc::new(LogAlerts),
+        )
+    }
+
     pub fn new(
         policy: DataAccessPolicy,
         factors: StepUpFactorStore,

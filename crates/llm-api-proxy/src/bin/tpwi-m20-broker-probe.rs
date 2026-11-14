@@ -831,6 +831,7 @@ mod probe {
             capture_attribution: Default::default(),
             account_cache: Default::default(),
             monitor_bootstrap: None,
+            spend_gate: None,
             notification_injector: None,
             task_tracker: None,
             collection_mode: None,
@@ -854,6 +855,10 @@ mod probe {
 
         let client = match reqwest::Client::builder()
             .use_rustls_tls()
+            // The MITM listener is local: an ambient HTTPS_PROXY (a corporate
+            // proxy, or the shell's) would take the CONNECT and present its own
+            // CA, so the probe would measure the proxy, not the broker.
+            .no_proxy()
             .add_root_certificate(match reqwest::Certificate::from_pem(ca_pem.as_bytes()) {
                 Ok(cert) => cert,
                 Err(err) => {

@@ -2323,6 +2323,69 @@ test.describe('modern browser automation path', () => {
     });
   });
 
+  // A run of the daemon's browser host for an agent session runs outside the
+  // session's sandbox: a file path its script named would be read with the
+  // daemon's rights, so the host refuses file inputs for it
+  // (`specs/Browser-Automation/Browser-Command.md` § "From inside a sandbox").
+  test('sessionEvalScript refuses setInputFiles when fileInputs is refused', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer }) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('file-inputs-refused-profile');
+      const file = join(tmpdir(), `ah-file-input-${process.pid}.txt`);
+      fs.writeFileSync(file, 'outside the session sandbox');
+      try {
+        const openResponse = rpcResponse(
+          await invokeRpc(
+            server,
+            'sessionOpen',
+            { profile: profilePath, options: { startUrl: 'about:blank', headless: true } },
+            201,
+          ),
+          201,
+        );
+        const script = `
+          try { await browser.setInputFiles('#upload', ${JSON.stringify(file)}); return 'attached'; }
+          catch (e) { return { code: e.code, message: String(e.message) }; }`;
+        const refused = rpcResponse(
+          await invokeRpc(
+            server,
+            'sessionEvalScript',
+            {
+              instance_id: openResponse.result,
+              profile: { name: 'file-inputs-refused-profile', root: profilePath },
+              script,
+              options: { timeoutMs: 5000, fileInputs: 'refused' },
+            },
+            202,
+          ),
+          202,
+        );
+        expect(refused.result).toMatchObject({
+          result: { code: 'FILE_INPUT_REFUSED' },
+        });
+        expect((refused.result as Record<string, unknown>).error ?? null).toBeNull();
+        const invalid = rpcResponse(
+          await invokeRpc(
+            server,
+            'sessionEvalScript',
+            {
+              instance_id: openResponse.result,
+              profile: { name: 'file-inputs-refused-profile', root: profilePath },
+              script: 'return 1;',
+              options: { timeoutMs: 5000, fileInputs: 'sometimes' },
+            },
+            203,
+          ),
+          203,
+        );
+        expect(invalid.error).toMatchObject({ code: -32602 });
+      } finally {
+        fs.rmSync(file, { force: true });
+        await shutdownServer(server);
+      }
+    });
+  });
+
   test('sessionEvalScript captures offscreen screenshots from paint frames', async () => {
     await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
       const server = new AutomationRpcServer();
@@ -2909,10 +2972,19 @@ test.describe('modern browser automation path', () => {
         await shutdownServer(server);
       }
 
-      const fetchCalls = state.executeJavaScriptCalls.filter(source =>
-        source.includes('fetch({"url":"https://example.com/api"'),
+      // The page receives the URL and the validated init as JSON data it
+      // parses (`browser-automation/page-fetch.ts`), never as object-literal
+      // source.
+      const fetchCalls = state.executeJavaScriptCalls.filter(
+        source =>
+          source.includes('fetch(payload.url, payload.init)') &&
+          source.includes('https://example.com/api'),
       );
       expect(fetchCalls).toHaveLength(2);
+      for (const call of fetchCalls) {
+        expect(call).toContain('JSON.parse(');
+        expect(call).not.toContain('{"url":"https://example.com/api"');
+      }
       expect(fetchCalls[0]).not.toContain('await response.text()');
       expect(fetchCalls[1]).toContain('result.body = await response.text()');
     });

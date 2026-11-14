@@ -264,6 +264,11 @@ channel's lifecycle and outcome, the operations settlement, the TUI's
 cards), except the session view and the inbox, which this section
 changes; giving an interrupted session's parent task, notification and
 operation outcome a meaning of their own is not part of this decision.
+One reader differs by a later operator decision (2026-11-13): a scheduled
+task's run fails when a session of its task ends `interrupted`, so
+`notify_on_failure` still alerts for a crash, while a `stopped` session
+ends the run `Cancelled` and silent
+([Scheduled-Tasks.md § Run history](Scheduled-Tasks.md#run-history)).
 
 **Neither ends a wait.** In every channel (the session list and detail,
 `ah session list` / `show`, a hub's projection of an uploaded recording,
@@ -535,22 +540,47 @@ that publishes no state at all.
    that predate them keep working.
 
 4. **`PtyExit` gets an optional signal, versioned so that old peers ignore
-   it.** A recorder that reads its agent from a remote PTY source then reads
-   a remote signal death as a local one (`interrupted`, decision 2 and
-   NI-OD5) instead of `failed`. The signal travels in a new frame appended to
-   the task-manager union (so every existing selector keeps its tag), which
-   carries a version byte and the signal number and is sent immediately
-   before `PtyExit` on the same connection. A peer that predates it fails to
-   decode the selector, drops that frame as an unknown payload without
-   closing the connection, and reads the `PtyExit` that follows exactly as
-   before, so it keeps today's `failed`. A sender never omits `PtyExit`, and
-   a reader that sees no signal frame reads the exit as before.
-   _Why:_ a remote session read `failed` for the same event a local session
-   reads as `interrupted`, so the same crash showed differently depending on
-   where the agent ran. Changing `PtyExit`'s own payload would make every
-   older peer fail to decode the exit itself, and a follower that cannot
-   decode the exit waits for the socket to close. An appended frame costs an
-   old peer one dropped payload and nothing else.
+   it.** A recorder that reads its agent from a remote PTY source (the
+   remote-session daemon's command-exec channel,
+   [SSH-Remote-Sessions.md](SSH-Remote-Sessions.md) §4.5) then reads a
+   remote signal death as a local one. The signal travels in a new frame,
+   `PtyExitSignal`, appended to the task-manager union (so every existing
+   selector keeps its tag). It carries a version byte (`1`), whether the
+   child died by a signal, and the signal number (`0` when the platform
+   does not say which: the remote daemon's PTY backend reports only that
+   it was a signal). The daemon sends it on every exit, immediately
+   **after** `PtyExit` on the same connection, and then closes the
+   connection. A recorder that predates the frame stops reading at
+   `PtyExit`, as it always did, so it never sees the frame and reads the
+   exit exactly as before. A recorder that knows the frame reads one more
+   frame after `PtyExit`, for at most a second: the signal frame gives it
+   the signal, and the connection closing or anything else means no signal
+   is known (a daemon that predates the frame), so it reads the exit as
+   before. A sender never omits `PtyExit`. A reader ignores a signal frame
+   whose version it does not know, as if none had come.
+
+   What it changes: since decision 2 a remote agent's bare non-zero exit is
+   `interrupted` already, and so is a remote signal death, whose exit code
+   the PTY backend reports as `1`. The signal decides what kind of
+   `interrupted` it is. Without it a remote signal death counts as a crash
+   (`RecorderTerminalStatus::is_crash`): a launch that observed its agent
+   never start settles it `failed`, and a parent's `session.finished`
+   quotes the exit as the cause. With it, a remote signal death is a lost
+   execution, as a local one is: it stays `interrupted` and quotes no
+   cause.
+
+   _Why:_ a remote session read a signal death differently from a local
+   session reading the same event, so the same end showed differently
+   depending on where the agent ran. Changing `PtyExit`'s own payload would
+   make every older peer fail to decode the exit itself, and a follower
+   that cannot decode the exit waits for the socket to close. The frame
+   comes after `PtyExit`, not before it, because the recorder's remote
+   reader ends at the first frame it cannot decode: a frame before
+   `PtyExit` would cost a recorder one version older the exit itself,
+   while one after it is never read by that recorder (amended 2026-11-13
+   when building it: the decision first placed the frame before
+   `PtyExit`, and said the change turns a remote signal death from
+   `failed` into `interrupted`, which decision 2 had already done).
 
 5. **The IDE plugins show `Stopped` and `Interrupted` as their own states,
    each marked resumable where that applies**, not as a failure. In VS Code's
@@ -681,7 +711,9 @@ the main one) and keeps one ledger of tasks, keyed by task id:
   only its own class. A fresh launch that has not yet written its
   transcript (Claude Code writes it with the first prompt) is therefore
   unobservable until then; it reaches no checkpoint either way, since no
-  hook has yet made its turn observable.
+  hook has yet made its turn observable. A runner that continues a
+  recording also needs the ledger rebuilt from it (T10) before its classes
+  are known.
 
   > **Manager decision, 2026-11-12 (gates pin 21).** NI-M6's BEFORE sample
   > found every ledger-sourced session waiting on the operator with all
@@ -757,6 +789,91 @@ the main one) and keeps one ledger of tasks, keyed by task id:
   ends a turn with input queued starts the next turn at once, so an item
   still queued 60 s after a `Stop` was taken without a record naming it, and
   counts as taken: a lost record cannot hide a session.
+- **T10. A runner that continues a recording rebuilds the ledger from it**
+  (operator decision, 2026-11-13). The recorder records in the session's
+  AHR the **ledger projection** of every transcript line it applies to the
+  ledger (§ The ledger projection): what the ledger reads from the line,
+  not the line itself. A runner that continues a recording (the new runner
+  of a live upgrade, a rollback's runner; Live-Upgrades.md § Stop and
+  resume, step 5) reads the projections its predecessors recorded and
+  replays them, in recorded order, through its ledger before the ledger
+  takes a line from its own watcher. Each projection is replayed at its
+  line's own time, or at the time the predecessor applied it for a line
+  without one. It then records `session.activity.ledger-rebuilt` with the number of
+  projections replayed. The ledger's classes stay unobservable until the
+  rebuild is complete, and once it is, they are known when T0 holds. A
+  recording made before this rule holds no projections, and it rebuilds an
+  empty ledger.
+
+  A recording whose projections cannot all be read (a projection whose
+  payload does not decode, a read error, a tail cut inside a block) leaves
+  the rebuild incomplete, as does a session with no recording. The runner
+  logs why, records no `ledger-rebuilt`, and never reads the classes as
+  empty. They stay unobservable only until the transcript the watcher
+  follows reaches a quiescent point (manager's answer, 2026-11-14), never
+  for the session's whole life: the first moment, once T0 holds, at which
+  the session's turn has ended and the ledger, fed only this runner's own
+  lines and the turn's boundaries, reports every class empty (no tool call,
+  sub-agent, background command, Monitor or wakeup open, and nothing
+  queued) makes them known, from then on. A turn end with any of them still
+  open leaves them unobservable until it ends or expires (T3, T7, T9) while
+  the turn stays ended, or until a later turn end. What
+  the unread projections held cannot change a count from there: the tasks
+  they described were the earlier agent's, which T6 ended, and the
+  runner's own agent starts none that the ledger does not read.
+
+  What the rebuild restores is the ledger's own memory, not tasks: the tool
+  calls by id, so a result read after the restart is read as its call's.
+  The tasks of the agent those lines describe are not restored into the
+  record. In a live upgrade that agent has exited before the new runner
+  starts its own (§ Stop and resume, step 3), so T6 has ended them all:
+  none of Claude Code's tasks survives its process. For the same reason the
+  rebuilt ledger forgets the calls that agent was still waiting on and the
+  wakeups it had scheduled, so the next process's wakeup is the one its
+  fire takes. The counts after a live upgrade are therefore zero, and they
+  are known at
+  once because the new runner's watcher follows the resumed transcript from
+  its launch (the adopted runner names the session it resumes,
+  AHR-Event-Fusion.md § Native Session Ownership Invariant, rule 4), so T0
+  holds as soon as the rebuild is complete.
+
+#### The ledger projection
+
+The projection of a transcript line keeps what the ledger reads from it
+and drops the rest. A projected line gives the ledger the same signals as
+the line it was made from, whatever the ledger's state, with two
+differences that change no count: a queued item's text is its reduction
+(below), the same in the `enqueue` and in the `remove` that names it, and
+a background command or a Monitor is described by its tool's name rather
+than its command. That is the rule the projection is tested
+against (`crates/ah-agent-activity/tests/ledger_projection.rs`, and every
+session-state scenario). It is a JSON object
+with the line's `type`, `timestamp` and `isSidechain`, and:
+
+| Line                                  | Kept                                                                                                                                                                                                                                                                                                            |
+| ------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `assistant`                           | `isApiErrorMessage`; `message.model` only when it is `<synthetic>`; each `tool_use` block's `id` and `name`, and of its `input` only `task_id` and `shell_id` (a command is not kept: a heredoc can hold a file or a secret)                                                                                    |
+| `user` with tool results              | each `tool_result` block's `tool_use_id`, and its content only when it records an interrupt (reduced to `[Request interrupted by user`); of `toolUseResult` only `status`, `agentId`, `backgroundTaskId`, `resumedAgentId`, `revivedAgentId`, `taskId`, `timeoutMs`, `persistent`, `scheduledFor` and `stopped` |
+| `user` prompt                         | `origin.kind`, `isMeta`, `isCompactSummary`, `isVisibleInTranscriptOnly`, and the text reduced to the prefix the ledger tells it by (a local command's record, an interrupt, a `Stop` hook's feedback), or to nothing                                                                                           |
+| `queue-operation`                     | `operation`, and the `content` reduced to its notifications                                                                                                                                                                                                                                                     |
+| `system`                              | `subtype`                                                                                                                                                                                                                                                                                                       |
+| `attachment` of type `queued_command` | its `prompt`, reduced as a queue `content` is                                                                                                                                                                                                                                                                   |
+
+A queue `content` or a queued command's `prompt` is reduced to one
+`<task-notification>` block per block that names a task, with only its
+`<task-id>` and `<status>`, and nothing of the rest: a prompt typed while
+the agent works reduces to nothing. Two queued items whose reductions are
+equal are one to a `remove` that names either, which takes the first: the
+count is the same (T9). A line that gives the ledger nothing
+in any state is not recorded: one of another type, a `system` line of
+another subtype, an attachment other than a queued command.
+
+The projection holds no prompt text, tool output, command or file content, so the
+recording keeps no second copy of what the session's other events already
+carry. The AHR records it as a `SessionActivityObservation` named
+`session.activity.ledger-line`, whose payload is the projected line. It is
+written to the AHR only: it is neither sent to the daemon nor relayed to
+viewers, and a reader that does not know the name skips it.
 
 #### Turn starts
 
@@ -862,7 +979,9 @@ gains a sub-agent report moves that agent onto the full rule.
   watcher, both in the passthrough recorder and in the native (TUI)
   recorder. It feeds the ledger every line the watcher reads, from the main
   and the sub-agent transcripts (a sub-agent's lines carry
-  `isSidechain: true`), and the clock once a second. While it runs, the
+  `isSidechain: true`), and the clock once a second. It records each line's
+  ledger projection in the AHR, and a runner that continues the recording
+  rebuilds its ledger from those projections (T10). While it runs, the
   ledger alone keeps `sub_agents`, by agent id (T1): the `PreToolUse` /
   `SubagentStop` hooks of Live-Upgrades.md report the same sub-agents by
   call id and are not applied, or each sub-agent would count twice. Every

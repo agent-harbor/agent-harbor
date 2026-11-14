@@ -1625,6 +1625,67 @@ References:
 
 - **RPC:** custom framed messages (see §6).
 
+#### 4.2.1 Hello refusals and their close codes
+
+<!-- cspell:ignore HRCS HRRD HRNH HRID HRIM HRTN HRGH HRGU -->
+
+The gateway answers an executor's `Hello` with a `HelloAck`. When it refuses
+the `Hello`, it also **closes the QUIC connection** with an application error
+code that names the refusal and a short, fixed reason phrase
+([RFC 9000 §10.2.3, §20.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-20.2);
+`access_point::refuse_hello`). A refused connection used to be dropped instead,
+which closed it with code 0 and no reason whatever the cause. An executor that
+failed its handshake over and over could then not say which refusal it was
+meeting.
+
+Ordering: when a refusal has a `HelloAck{authorized: false}` to send, the
+gateway sends it, finishes the stream, and waits up to 2 s for the executor to
+acknowledge it. Only then does it close the connection. The executor reads the
+`HelloAck` first and the close second.
+
+Each code is four ASCII bytes read big-endian, the convention the SVID close
+code set. The `Hello` refusals share the `HR` ("Hello refused") prefix. The
+codes and reasons are defined once, in
+`ah_connectivity::control_messages::HelloRefusal`. The reasons never carry a
+tenant, a serial or anything else the executor did not send itself.
+
+| Code (hex)   | ASCII  | Name                                      | `HelloAck` sent | Reason phrase                                         | Retried          |
+| ------------ | ------ | ----------------------------------------- | --------------- | ----------------------------------------------------- | ---------------- |
+| `0x48524353` | `HRCS` | `hello_refused_no_control_stream`         | no              | `hello refused: control stream not opened`            | yes              |
+| `0x48525244` | `HRRD` | `hello_refused_unreadable`                | no              | `hello refused: unreadable control message`           | backing off      |
+| `0x48524e48` | `HRNH` | `hello_refused_not_hello`                 | no              | `hello refused: first control message is not a Hello` | backing off      |
+| `0x48524944` | `HRID` | `hello_refused_identity_unreadable`       | no              | `hello refused: no executor identity in the SVID`     | backing off      |
+| `0x4852494d` | `HRIM` | `hello_refused_impersonation`             | yes             | `hello refused: executor id does not match the SVID`  | backing off      |
+| `0x53564944` | `SVID` | `svid_not_active`                         | yes             | `executor SVID is unknown, expired, or revoked`       | re-mint (§2.4.1) |
+| `0x4852544e` | `HRTN` | `hello_refused_tenant_mismatch`           | yes             | `hello refused: tenant mismatch`                      | backing off      |
+| `0x48524748` | `HRGH` | `hello_refused_gateway_claim_held`        | yes             | `hello refused: executor is owned by another gateway` | yes              |
+| `0x48524755` | `HRGU` | `hello_refused_gateway_claim_unavailable` | yes             | `hello refused: gateway ownership is unavailable`     | yes              |
+
+`SVID` is also the code a gateway closes a **live** connection with once the
+SVID it answers for stops being active (§3.1.1, "A live connection follows its
+SVID"). Its reason is the `HELLO_ACK_SVID_NOT_ACTIVE` marker, so both closes say
+the same thing about the identity.
+
+What the executor does with them (`enrollment_pool`):
+
+- **Reporting.** The handshake failure recorded as the enrollment's
+  `last_error` (`ah login status`) and logged carries the `HelloAck` message
+  followed by the close, with a known code named, for example
+  `HelloAck rejected enrollment: tenant validation failed: …: quic application_closed code=0x4852544e (hello_refused_tenant_mismatch) reason="hello refused: tenant mismatch"`.
+  After a refusing `HelloAck`, the executor waits up to 2 s for the close that
+  names it.
+- **Retrying.** "Backing off" marks a refusal that every retry with the same
+  identity and the same `Hello` meets again (`HelloRefusal::is_persistent`).
+  Consecutive refusals of that kind walk the §6.7.1 reconnect schedule to its
+  60 s cap, as a connect that keeps failing does. A configuration reload still
+  wakes the wait early. "Yes" means a refusal about the attempt: the executor
+  reconnects at the schedule's first step, because another replica, an expired
+  lease or a recovered database can admit it.
+- **Re-minting.** `svid_not_active` takes the §2.4.1 revocation recovery when
+  the executor reads the `HelloAck` marker. If it sees only the close, it
+  treats the close as a failed handshake and retries. The next attempt renews
+  an SVID that merely expired (§3.1.1) before it reconnects.
+
 ### 4.3 Fallback plan (future)
 
 If UDP/QUIC is blocked, provide an alternate TCP transport (e.g., TLS + HTTP/2 with a stream multiplexer). Same control/RPC semantics over a different carrier.
@@ -2073,7 +2134,7 @@ Keep **control** traffic on its own stream (or a tiny control service) and invok
 
 - Periodic `Heartbeat` (default every 5 seconds) reports dynamic state:
   - `timestamp` and monotonic `uptime_ms`.
-  - `ResourceUsage`: 1-minute CPU load average per core, memory used/free (RSS + cache breakdown), ephemeral disk usage, GPU utilization per device (core % + memory %), and current network throughput. Nomad clients expose similar deltas; we mirror that model so scheduling heuristics like bin packing behave predictably.
+  - `ResourceUsage`: cumulative CPU counters (per-mode CPU time across all cores, the time all cores were saturated, and on Linux PSI `cpu some` and `io some` totals for the sessions' cgroup and for the host) plus the 1-, 5- and 15-minute load averages where the OS has them, memory used/free (RSS + cache breakdown), ephemeral disk usage, GPU utilization per device (core % + memory %), and current network throughput. Nomad clients expose similar deltas; we mirror that model so scheduling heuristics like bin packing behave predictably. The executor reports counters and does not judge them; whether it has room is [Fleet-Capacity.md → Signal 1](Fleet-Capacity.md#signal-1-host-room)'s verdict, computed by the server over a window.
   - `Sessions`: list of active `executor_session_id`, their states (`running`, `pausing`, `stopped`), and cumulative resource reservations.
   - `HealthChecks`: results of executor-local probes (SSH loopback, workspace mount availability, container runtime health). Each probe records `name`, `status`, `latency_ms`, and optional `details`.
   - `alerts`: optional array of warning strings for transient conditions (disk pressure, GPU ECC errors, etc.).

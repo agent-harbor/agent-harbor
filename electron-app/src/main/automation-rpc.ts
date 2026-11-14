@@ -131,6 +131,17 @@ import {
   type SiteModeRefusal,
   type SitePolicy,
 } from './browser-automation/site-modes';
+import {
+  pageFetchScript,
+  validatePageFetchInit,
+  type PageFetchRequest,
+} from './browser-automation/page-fetch';
+import {
+  DAEMON_PORTS_ENV,
+  namesDaemonPort,
+  parseDaemonPorts,
+  refusesDaemonPort,
+} from './browser-automation/daemon-ports';
 
 // ============================================================================
 // JSON-RPC 2.0 Types
@@ -551,6 +562,14 @@ export interface SessionEvalScriptRequest {
      * fails at once with HANDOFF_UNAVAILABLE when the CLI did not list it.
      */
     hostRequests?: string[];
+    /**
+     * `refused`: `browser.setInputFiles` fails with FILE_INPUT_REFUSED. The
+     * daemon's browser host for an agent session runs outside the session's
+     * sandbox, so a path its script named would be read with the daemon's
+     * rights (`specs/Browser-Automation/Browser-Command.md` § "From inside a
+     * sandbox"). Absent: `allowed`.
+     */
+    fileInputs?: 'allowed' | 'refused';
   };
 }
 
@@ -604,6 +623,7 @@ type BrowserErrorCode =
   | 'HANDOFF_CANCELLED'
   | 'HANDOFF_UNAVAILABLE'
   | 'INVALID_ARGUMENT'
+  | 'FILE_INPUT_REFUSED'
   | 'INTERNAL';
 
 /**
@@ -904,6 +924,14 @@ export class AutomationRpcServer {
    * (`specs/Chat-History-Sync-State.md` §5 "One host per sweep").
    */
   private syncSessions: Map<string, Promise<ChatHistorySyncHost>> = new Map();
+  /**
+   * The daemon's listener ports, refused on every local address when the
+   * daemon hosts this browser for an agent session
+   * (`browser-automation/daemon-ports.ts`); empty otherwise.
+   */
+  private readonly daemonPorts: ReadonlySet<number> = parseDaemonPorts(
+    process.env[DAEMON_PORTS_ENV],
+  );
   private cdpBrowser: Browser | null = null;
   private readline: Interface | null = null;
   private isShuttingDown = false;
@@ -2594,6 +2622,7 @@ export class AutomationRpcServer {
         recordArtifact,
         request.options?.includeBody === true,
         scriptDeadlineMs,
+        request.options?.fileInputs === 'refused',
       );
       const ah = this.createAhGlobal(
         instance,
@@ -2703,6 +2732,16 @@ export class AutomationRpcServer {
     );
 
     if (
+      options.fileInputs !== undefined &&
+      options.fileInputs !== 'allowed' &&
+      options.fileInputs !== 'refused'
+    ) {
+      throw new RpcError(
+        JsonRpcErrorCode.InvalidParams,
+        "options.fileInputs must be 'allowed' or 'refused'",
+      );
+    }
+    if (
       options.hostRequests !== undefined &&
       (!Array.isArray(options.hostRequests) ||
         !options.hostRequests.every(method => typeof method === 'string'))
@@ -2723,6 +2762,7 @@ export class AutomationRpcServer {
         includeBody: (options.includeBody as boolean | undefined) ?? false,
         memoryCapBytes: (options.memoryCapBytes as number | undefined) ?? 256 * 1024 * 1024,
         hostRequests: (options.hostRequests as string[] | undefined) ?? [],
+        fileInputs: options.fileInputs === 'refused' ? 'refused' : 'allowed',
       },
     };
   }
@@ -2761,7 +2801,10 @@ export class AutomationRpcServer {
     // per session, so this one also feeds the network log.
     // https://www.electronjs.org/docs/latest/api/web-request#webrequestonbeforerequestfilter-listener
     const enforcedFilter = { urls: [...filter.urls, 'ws://*/*', 'wss://*/*'] };
-    instance.electronSession.webRequest.onBeforeRequest(enforcedFilter, (details, callback) => {
+    const decideRequest = (
+      details: Electron.OnBeforeRequestListenerDetails,
+      callback: (response: Electron.CallbackResponse) => void,
+    ): void => {
       // Decided for the session, not for this instance: the listener is the
       // session's only one, and other instances (agent- or person-driven)
       // may share the session (sessionRequestSiteModeRefusal).
@@ -2786,6 +2829,31 @@ export class AutomationRpcServer {
         startedAt: Date.now(),
       });
       callback({});
+    };
+    instance.electronSession.webRequest.onBeforeRequest(enforcedFilter, (details, callback) => {
+      // A browser the daemon hosts for an agent session never reaches the
+      // daemon's own ports (`browser-automation/daemon-ports.ts`). Only a
+      // request naming one of them waits for the name's resolution.
+      if (!namesDaemonPort(details.url, this.daemonPorts)) {
+        decideRequest(details, callback);
+        return;
+      }
+      const session = instance.electronSession;
+      void refusesDaemonPort(details.url, this.daemonPorts, async host => {
+        const resolved = await session.resolveHost(host);
+        return resolved.endpoints.map(endpoint => endpoint.address);
+      })
+        .catch(() => true)
+        .then(refused => {
+          if (!refused) {
+            decideRequest(details, callback);
+            return;
+          }
+          const text = `refused ${details.method} ${details.url}: the daemon's own port`;
+          writeProtocolSafeDiagnostic(`[ah browser daemon-port] ${text}`);
+          instance.runEventSink?.({ type: 'daemon_port_refused', url: details.url, text });
+          callback({ cancel: true });
+        });
     });
     instance.electronSession.webRequest.onCompleted(filter, details => {
       const started = instance.pendingRequests.get(details.id.toString());
@@ -3008,6 +3076,7 @@ export class AutomationRpcServer {
     recordArtifact: (name: string, body: Buffer, mimeType?: string) => { path: string },
     includeBody: boolean,
     scriptDeadlineMs: number,
+    refuseFileInputs = false,
   ): Record<string, unknown> {
     const webContents = instance.window.webContents;
     const operationDeadline = (timeoutMs: number | undefined): number =>
@@ -3171,20 +3240,24 @@ export class AutomationRpcServer {
           );
         }
       },
-      fetch: async (url: string, init?: RequestInit) => {
+      fetch: async (url: string, init?: unknown) => {
         const approvedUrl = validateAutomationFetchUrl(url);
-        assertSiteModePermits(instance.sitePolicy, approvedUrl, init?.method ?? 'GET');
-        const payload = JSON.stringify({ url: approvedUrl, init: init ?? {}, includeBody });
-        const responseBodySnippet = includeBody ? 'result.body = await response.text();' : '';
-        return runInPage<unknown>(
-          `fetch(${payload}.url, ${payload}.init).then(async response => {
-            const headers = {};
-            response.headers.forEach((value, key) => { headers[key] = value; });
-            const result = { status: response.status, headers };
-            ${responseBodySnippet}
-            return result;
-          })`,
-        );
+        // The site modes are checked against the very init the page sends: a
+        // validated, null-prototype copy, handed to the page as JSON data
+        // (`browser-automation/page-fetch.ts`).
+        let request: PageFetchRequest;
+        try {
+          request = validatePageFetchInit(init);
+        } catch (error) {
+          throw browserError(
+            'INVALID_ARGUMENT',
+            error instanceof Error ? error.message : String(error),
+          );
+        }
+        for (const method of request.methods) {
+          assertSiteModePermits(instance.sitePolicy, approvedUrl, method);
+        }
+        return runInPage<unknown>(pageFetchScript(approvedUrl, request, includeBody));
       },
       network: async () => instance.network.map(entry => ({ ...entry })),
       clearNetwork: () => {
@@ -3233,6 +3306,13 @@ export class AutomationRpcServer {
         return outcome.selected;
       },
       setInputFiles: async (selector: string, paths: string | string[]) => {
+        if (refuseFileInputs) {
+          throw browserError(
+            'FILE_INPUT_REFUSED',
+            'browser.setInputFiles is not available to a run the daemon hosts for an agent ' +
+              'session: the host reads files outside the session sandbox',
+          );
+        }
         const files = await readInputFiles(Array.isArray(paths) ? paths : [paths]);
         const ok = await runInPage<boolean>(setInputFilesScript(selector, files));
         if (!ok) {

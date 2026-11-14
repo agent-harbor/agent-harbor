@@ -193,6 +193,7 @@ async fn context_breakdown_local_capture_holds_the_request_and_answers_on_its_ch
         telemetry: None,
         shield_event_tx: None,
         pattern_event_tx: None,
+        spend_gate: None,
         allowlist: None,
         plaintext_artifacts: None,
         credential_broker: None,

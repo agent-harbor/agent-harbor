@@ -604,6 +604,32 @@ Configuration keys are therefore split into two classes:
     into a repository, so a repository or workspace layer may only set
     `notify` (see
     [`[anti_halting.proxy_silence]`](#anti_haltingproxy_silence-section)).
+  - the `[telemetry.otel]` export settings — `preset`, `protocol`,
+    `endpoint`, every credential reference (`public_key_env`,
+    `public_key_file`, `secret_key_env`, `secret_key_file`, `api_key_env`,
+    `api_key_file` and each `headers_env` entry), and the routing keys
+    `tenant_id` and `dataset` — are honoured only from trusted scopes, the
+    rule `breakage-reports.endpoint` follows: a repository's value is
+    ignored, because it would choose where the sessions run in it export
+    and which of the user's environment variables and files the exporter
+    sends there. The content switches `include_prompts`,
+    `include_tool_arguments`, `include_command_args` and
+    `include_command_output` may only be turned off, and
+    `hash_account_names` only on, by a repository. `enabled` stays an
+    ordinary preference: a repository may turn export on or off, and on
+    exports only to an endpoint a trusted layer configured (see
+    [`[telemetry]`](#telemetry-section)). Approved 2026-11-12 by the
+    operator, relayed by fm-mgr (OpenTelemetry-Observability-Export M6).
+  - `servers.<name>.trust` and `servers.<name>.allow-non-tee-managed` — a hub's
+    trust level decides who may vouch for executors that receive the user's
+    credentials, so only the user and org scopes are read, a lower scope may
+    only lower trust or turn the allowance off, and the commercial Agent Harbor
+    hub cannot be raised to `trusted` (see [Hub-Trust.md](Hub-Trust.md)).
+  - `[fleet.remedies.rent]` — automatic renting spends money, so it is read
+    from the user scope and the DB workspace and org scopes. A repository,
+    environment or command-line scope may only lower `policy` or narrow the
+    caps, classes, pools and providers, never enable renting or raise a cap
+    (see [Compute-Remedies.md → Rental policy](Fleet-Balance/Compute-Remedies.md#rental-policy)).
 
 **Monotonic evaluation.** For a security-critical key, the effective value is the
 **most restrictive** value across the scopes that are permitted to set it, and then
@@ -2178,7 +2204,7 @@ key named.
 [credentials]
 storage-path = "credentials"     # registry directory
 default-accounts = { codex = "work", claude = "personal" }  # agent type -> account
-selection-strategy = "default"   # default | round-robin | highest-limit | auto
+selection-strategy = "default"   # default | round-robin | highest-limit | balanced (alias: auto)
 proxy-auto-switch = false        # proxy retries another account on 401/403/429
 
 [credentials.auto-verify]
@@ -2210,7 +2236,10 @@ on-demand-accounts = []          # accounts this device's daemon may mint in una
   ([Credentials-Management.md](Credentials-Management.md) § Account Resolution
   Algorithm).
 - **`selection-strategy`** is a closed set; a misspelling fails the layer rather than
-  reading as `default`. `--accounts-strategy` overrides it for one invocation.
+  reading as `default`. `balanced` is the scored selection, and `auto` is accepted as
+  its alias
+  ([Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md) ASTR-AREQ1).
+  `--accounts-strategy` overrides it for one invocation.
 - **`[credentials.minting] on-demand-accounts`** entries are `<agent>:<name>` or a bare
   `<name>` ([Vault-Account-Credentials-Operations.md](Vault-Account-Credentials-Operations.md)).
 - Every `[credentials.auto-verify]`, `[credentials.crypto]` and
@@ -2877,15 +2906,50 @@ layers decide the table depends on the process:
   (its organization's and team's database layers over its workspace's file
   layers, with their pins), and never the daemon's.
 
-The table is an ordinary preference, not a
-[security-critical key](#security-critical-keys-and-the-monotonic-policy-floor):
-a repository's `.agents/config.toml` may set it for its own sessions,
-credential references included. Whether its endpoint, credential references
-and content switches should be, as `breakage-reports.endpoint` is, is an open
-policy question
-(`issues/2026-11-10-a-repository-telemetry-otel-table-chooses-where-its-sessions-export-and-which-secrets-they-send.org`).
-Until it is settled, an organization that must control the export route pins
-the table (`enforced = ["telemetry.otel"]`) in a trusted layer.
+The export settings are
+[security-critical keys](#security-critical-keys-and-the-monotonic-policy-floor)
+(OpenTelemetry-Observability-Export M6; approved 2026-11-12 by the operator,
+relayed by fm-mgr). They are honoured only from **trusted layers** — the
+system and user files, the organization, team, workspace and repository
+database layers, a workspace file at its enrolled revision, and the invoking
+user's own `AH_*` variables, `--config` and flags — never from a
+repository's in-tree `.agents/config.toml` or `.agents/config.user.toml`, or
+an unenrolled workspace file:
+
+| Keys                                                                                                                              | Lattice             | A repository may              |
+| --------------------------------------------------------------------------------------------------------------------------------- | ------------------- | ----------------------------- |
+| `preset`, `protocol`, `endpoint`                                                                                                  | `TrustedScopesOnly` | nothing: its value is ignored |
+| `public_key_env`, `public_key_file`, `secret_key_env`, `secret_key_file`, `api_key_env`, `api_key_file`, each `headers_env` entry | `TrustedScopesOnly` | nothing: its value is ignored |
+| `tenant_id`, `dataset`                                                                                                            | `TrustedScopesOnly` | nothing: its value is ignored |
+| `include_prompts`, `include_tool_arguments`, `include_command_args`, `include_command_output`                                     | `BoolSafe(false)`   | turn a switch off, never on   |
+| `hash_account_names`                                                                                                              | `BoolSafe(true)`    | turn hashing on, never off    |
+| `enabled`, `service_name`, `environment`, queue and timing keys                                                                   | ordinary preference | set it                        |
+
+`preset` and `protocol` are in the first row because the preset chooses the
+default endpoint and the environment variables read as credentials
+(`LANGFUSE_SECRET_KEY`, `DD_API_KEY`, `HONEYCOMB_API_KEY`, …), and `tenant_id`
+and `dataset` route the data within a collector. `service_name` and
+`environment` only label what the trusted endpoint receives, so they stay a
+repository's to set.
+
+Unlike most security-critical keys, the rule is applied by the configuration
+loader itself (`config_core::otel_floor`), at the end of every resolution, so
+every reader of the merged table gets it: `ah` at startup, the daemon's host
+layers, the REST executor's per-session resolution (with its organization's
+and team's database layers), and the trusted pins re-applied over an
+inherited `AH_TELEMETRY_OTEL`. A repository's `enabled = true` with no
+endpoint left (none set by a trusted layer, and no trusted preset with a
+canonical one) is turned off there and exports nothing. An ignored value is
+never an error: the loader writes a warning naming the key and the layer
+(never the value) to standard error once per process, the daemon's executor
+logs the keys per session, and `ah config --explain-security` lists each
+key with its requested and effective value — `headers_env` one entry per
+header (`telemetry.otel.headers_env.<header>`), since each entry is decided
+on its own — and reports a key whose only value came from a repository as
+unset, not as a refused launch. A repository may not pin these keys
+(`PinRefusal::SecurityCritical`). An organization that must also keep a
+repository from switching export on pins `telemetry.otel.enabled` in a
+trusted layer.
 
 ### `[plugin-host]` Section
 
@@ -3134,11 +3198,18 @@ The session viewer's status row (`TuiSection`, `crates/ah-config-types/src/ui.rs
 specified in [Session-Viewer-Status-Bar.md § Configuration](Session-Viewer-Status-Bar.md#configuration):
 `tui.status-bar.cost` (`"real"` | `"api-equivalent"`, default `"real"`; the cost
 popup's **Show real cost** checkbox writes it), `tui.status-bar.cost-rate-window`
-(`"1m"` to `"5m"`, default `"5m"`) and `tui.status-bar.gutter` (`"auto"` |
+(`"1m"` to `"5m"`, default `"5m"`), `tui.status-bar.gutter` (`"auto"` |
 `<n>` | `[<left>, <right>]`, each count 0 to 4, default `"auto"`: the native
 views' gutter measured from the third-party agent's own screen,
-[SVSB-AREQ5](Session-Viewer-Status-Bar.md#svsb-areq5)). The viewer reads them
-from the user file only.
+[SVSB-AREQ5](Session-Viewer-Status-Bar.md#svsb-areq5)), the templates
+`tui.status-bar.template`, `template-native-live`, `template-post-record` and
+`template-activity` (strings of widget names in braces; unset: each view's
+default template) and `tui.status-bar.drop-order` (an array of widget names),
+[SVSB-AREQ8](Session-Viewer-Status-Bar.md#svsb-areq8). A template naming an
+unknown widget, naming `{spacer}` twice or with text outside braces, and a
+`drop-order` entry naming no widget, are faults of their layer, reported with
+the key, the file and the widget ([A layer that does not load](#a-layer-that-does-not-load)).
+The viewer reads them from the user file only.
 
 ### Behavior
 

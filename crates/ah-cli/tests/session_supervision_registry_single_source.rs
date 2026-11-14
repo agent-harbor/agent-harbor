@@ -8,8 +8,11 @@
 //! The test lives in `ah-cli` because this is where the consumers meet:
 //! `ah-core`'s session forker, `ah-rest-server`'s executor relaunch, `ah-cli`'s
 //! live-upgrade resume and archived-session resume, `ah-agents`' process
-//! fork, `ah-session-supervision`'s capability report and the e2e harness's
-//! resume matrix cells. For every registry entry with a native resume recipe,
+//! fork, `ah-session-supervision`'s capability report and launch admission
+//! (`admission_capability`, which the REST first launch records from), and
+//! the e2e harness's resume matrix cells (generated from the registry by its
+//! `build.rs`, launched with argv and environment rendered from the
+//! registry's recipe). For every registry entry with a native resume recipe,
 //! each surface is driven through its public function and must produce
 //! exactly the argv (or answer) the registry renders; agents the registry
 //! does not resume must be refused by every surface (fail closed).
@@ -87,15 +90,31 @@ fn words(list: &[&str]) -> Vec<String> {
     list.iter().map(|word| word.to_string()).collect()
 }
 
-/// Registry resume cells that `tests/resume_from_ahr_matrix.rs` does not run
-/// yet, each with its reason. The native resume history matrix
-/// (`test_session_supervision_native_resume_history_matrix`, M2) adds them;
-/// until then they are listed here so the gap is visible instead of silent.
+/// Registry resume cells that `tests/resume_from_ahr_matrix.rs` has no
+/// per-installed-version arm for, each with its reason, so the gap is visible
+/// instead of silent. Every cell, these included, has a cell of the native
+/// resume history matrix (`test_session_supervision_native_resume_history_matrix`),
+/// which fails a cell it has no production-path arm for.
 const CELLS_WITHOUT_A_RESUME_TEST: &[(&str, &str)] = &[(
     "grok",
     "the registry resumes Grok natively (`grok --resume <id>` over its production \
-     writer), but the resume matrix has no Grok arm yet",
+     writer), but the resume matrix has no per-version Grok arm \
+     (`e2e_grok_resume_from_checkpoint` runs the dev shell's grok only)",
 )];
+
+/// String literals that spell the words an agent's resume recipe uses to
+/// select a conversation (`claude --resume <id>`, `codex resume <id>`,
+/// `qwen -r <id>`, `opencode --session <id>`, `agy --conversation=<id>`).
+/// The resume matrix test renders them from the registry and spells none.
+const RECIPE_SELECTION_LITERALS: &[&str] = &[
+    "\"--resume\"",
+    "\"--resume=",
+    "\"resume\"",
+    "\"-r\"",
+    "\"--session\"",
+    "\"--conversation\"",
+    "\"--conversation=",
+];
 
 /// @tag session-supervision
 /// @spec specs/Agent-Session-Supervision.md#6-versioned-recovery-capability-contract
@@ -334,6 +353,161 @@ fn test_session_supervision_registry_is_single_source() {
         );
     }
 
+    // (7b) The native resume history matrix is generated from the same cells:
+    // one test per cell, dispatching that cell's own software, included by
+    // the resume test under the verification entry's name.
+    let generated = cells
+        .as_ref()
+        .map(|cells| resume_cells::native_history_matrix_source(cells))
+        .unwrap_or_default();
+    for cell in cells.as_deref().unwrap_or_default() {
+        let dispatch = format!(
+            "async fn {}() -> anyhow::Result<()> {{\n    \
+             super::run_native_resume_history_cell(ah_domain_types::AgentSoftware::{:?}).await",
+            cell.tool_ident, cell.software
+        );
+        check(
+            generated.contains(&dispatch),
+            format!(
+                "native resume history cell {} runs {:?}",
+                cell.tool_ident, cell.software
+            ),
+            &mut log,
+        );
+    }
+    check(
+        generated.matches("#[tokio::test").count() == idents.len() && !idents.is_empty(),
+        format!(
+            "native resume history matrix has {} tests for {} cells",
+            generated.matches("#[tokio::test").count(),
+            idents.len()
+        ),
+        &mut log,
+    );
+    check(
+        compact_source(&matrix_test).contains(
+            "modtest_session_supervision_native_resume_history_matrix{\
+             include!(concat!(env!(\"OUT_DIR\"),\"/native_resume_history_matrix.rs\"));",
+        ),
+        "the resume test includes the generated native resume history matrix".to_string(),
+        &mut log,
+    );
+
+    // (7c) The cells launch through the registry's recipe: the helpers the
+    // resume test renders every launch with produce exactly the registry's
+    // words, and the only credential they place is the mocked endpoint's,
+    // redacted in every printed form.
+    for cell in cells.as_deref().unwrap_or_default() {
+        let software = cell.software;
+        let resume = registry.seeded_resume(software).expect("a cell resumes natively");
+        let passthrough = resume.passthrough_args(NATIVE_ID).expect("the id renders");
+        check(
+            resume_cells::launcher_selection_args(software, NATIVE_ID).ok()
+                == Some(passthrough.clone()),
+            format!(
+                "{}: the cell's launcher selection is the registry's",
+                cell.tool_ident
+            ),
+            &mut log,
+        );
+        let settings = resume_cells::ResumeSettings {
+            store_root: Some(PathBuf::from("/ws/.store")),
+            ..Default::default()
+        };
+        let credential = resume_cells::MockLlmCredential::new(software, "mock-llm-key");
+        let rendered = resume_cells::render_resume_launch(
+            software,
+            NATIVE_ID,
+            Path::new("/ws"),
+            &settings,
+            &credential,
+        );
+        let input = ah_recovery_capability::RenderInput {
+            native_id: Some(NATIVE_ID.to_string()),
+            cwd: PathBuf::from("/ws"),
+            paths: [(
+                ah_recovery_capability::PathRole::NativeStoreRoot,
+                PathBuf::from("/ws/.store"),
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let expected_argv = resume.render_argv(&input).ok();
+        let ok = rendered.as_ref().is_ok_and(|launch| {
+            let words: Vec<String> =
+                launch.argv.iter().map(|word| word.to_string_lossy().into_owned()).collect();
+            let secret_names: Vec<&str> = launch
+                .env
+                .iter()
+                .filter(|(_, value)| {
+                    matches!(value, ah_recovery_capability::RenderedEnvValue::Secret(_))
+                })
+                .map(|(name, _)| name.as_str())
+                .collect();
+            let printed = format!("{launch:?} {launch}");
+            Some(&launch.argv) == expected_argv.as_ref()
+                && words.windows(passthrough.len()).any(|window| window == passthrough.as_slice())
+                && launch.program == resume.program()
+                && secret_names.len() <= 1
+                && !printed.contains("mock-llm-key")
+        });
+        check(
+            ok,
+            format!(
+                "{}: the cell's rendered launch {rendered:?} is the registry's",
+                cell.tool_ident
+            ),
+            &mut log,
+        );
+    }
+    // A credential reference of another agent is not resolved.
+    let foreign = resume_cells::MockLlmCredential::new(AgentSoftware::Claude, "k");
+    check(
+        ah_recovery_capability::SecretResolver::resolve(
+            &foreign,
+            &ah_recovery_capability::SecretRef {
+                id: "agent-credential:codex".to_string(),
+            },
+        )
+        .is_none(),
+        "the mocked endpoint's credential resolves only its own agent's reference".to_string(),
+        &mut log,
+    );
+
+    // (7d) ... and the resume test spells no conversation-selection word
+    // itself: every launch renders it, and every agent arm checks that the
+    // argv it spawns carries the registry's selection of the exact id the
+    // production import reported.
+    for (number, line) in matrix_test.lines().enumerate() {
+        let code = line.split("//").next().unwrap_or("");
+        if let Some(literal) =
+            RECIPE_SELECTION_LITERALS.iter().find(|literal| code.contains(**literal))
+        {
+            check(
+                false,
+                format!(
+                    "resume_from_ahr_matrix.rs:{} spells the resume word {literal}: {}",
+                    number + 1,
+                    line.trim()
+                ),
+                &mut log,
+            );
+        }
+    }
+    let compact = compact_source(&matrix_test);
+    for software in [
+        "Claude", "Codex", "Goose", "Opencode", "Gemini", "Qwen", "Grok",
+    ] {
+        check(
+            compact.contains(&format!(
+                "assert_resumes_exact_id(AgentSoftware::{software},"
+            )),
+            format!("the {software} arm checks its argv against the registry's selection"),
+            &mut log,
+        );
+    }
+
     // (8) Fail closed: no registry entry, no resume anywhere.
     let unknown = AgentType::Unknown("custom-agent".to_string());
     let config = AgentLaunchConfig::for_resumed_fork(
@@ -375,7 +549,77 @@ fn test_session_supervision_registry_is_single_source() {
         &mut log,
     );
 
+    // (10) Admission records the registry's own decision: a probe inside an
+    // entry's tested range selects that entry's revision and exact version;
+    // an entry that cannot be planned records the refusal and its classified
+    // revision, never another entry's.
+    for entry in registry.entries() {
+        let key = entry.key.to_string();
+        let (software, backend) = (entry.key.software, entry.key.backend);
+        let decided = match registry.probe_plan(software, backend) {
+            Ok(_) => {
+                let ah_recovery_capability::VersionRange::Tested { min, .. } = &entry.key.versions
+                else {
+                    check(
+                        false,
+                        format!("{key}: planned without a tested range"),
+                        &mut log,
+                    );
+                    continue;
+                };
+                let probe = ah_recovery_capability::ProbeOutcome::Succeeded {
+                    version_output: format!("agent {min}"),
+                    executable_digest: format!("sha256:{}", "0".repeat(64)),
+                };
+                let decided = ah_session_supervision::admission_capability(
+                    software,
+                    backend,
+                    Ok(&probe),
+                    "latest",
+                );
+                check(
+                    decided.as_ref().is_ok_and(|decided| {
+                        decided.selection == "selected"
+                            && decided.agent_version_constraint == format!("={min}")
+                    }),
+                    format!("{key}: admission of an in-range probe {decided:?}"),
+                    &mut log,
+                );
+                decided
+            }
+            Err(refusal) => {
+                let decided = ah_session_supervision::admission_capability(
+                    software,
+                    backend,
+                    Err(&refusal),
+                    "latest",
+                );
+                check(
+                    decided.as_ref().is_ok_and(|decided| {
+                        decided.selection.starts_with("refused:")
+                            && decided.agent_version_constraint == "latest"
+                    }),
+                    format!("{key}: admission of an unplanned entry {decided:?}"),
+                    &mut log,
+                );
+                decided
+            }
+        };
+        check(
+            decided
+                .as_ref()
+                .is_ok_and(|decided| decided.capability_revision == entry.revision_id()),
+            format!("{key}: admission records the entry's own revision"),
+            &mut log,
+        );
+    }
+
     log.finish(&failures);
+}
+
+/// `source` without whitespace, so a check does not depend on formatting.
+fn compact_source(source: &str) -> String {
+    source.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
 /// Files allowed to carry a resume flag literal, each with its reason. Paths

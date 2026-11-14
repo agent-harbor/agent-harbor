@@ -1299,25 +1299,39 @@ pub async fn list_account_limits(
     Query(view): Query<AccountLimitsViewQuery>,
 ) -> ServerResult<Json<AccountLimitsList>> {
     let mode = read_mode(&view)?;
+    Ok(Json(read_limits_list(&state, &tenant, &query, mode).await?))
+}
+
+/// The list `GET /api/v1/account-limits` answers for `query`: on a device
+/// daemon with a hub the hub's view (or its marked fallback), otherwise this
+/// server's own store and registry. Shared with the account picker
+/// (`handlers::account_picker`), whose items are this data, so both show the
+/// same figures and the same freshness.
+pub(crate) async fn read_limits_list(
+    state: &AppState,
+    tenant: &TenantContext,
+    query: &AccountLimitsQuery,
+    mode: ReadMode,
+) -> ServerResult<AccountLimitsList> {
     let org_id = tenant.org_id().as_str();
-    let answering = answering(&state, org_id);
+    let answering = answering(state, org_id);
     if let Answering::Relay(relay) = &answering {
         let list = relay
             .reader()
-            .list(&query, mode)
+            .list(query, mode)
             .await
             .map_err(crate::account_limits::relay::read_error)?
             // This device's own synchronization, whatever the origin.
-            .map_value(|list| list.sync_status = sync_status_of(&state, org_id));
-        return Ok(Json(list.into_inner()));
+            .map_value(|list| list.sync_status = sync_status_of(state, org_id));
+        return Ok(list.into_inner());
     }
-    let accounts = read_accounts(&state, org_id).await?;
+    let accounts = read_accounts(state, org_id).await?;
     let now = now_ms();
-    let mut list = list_view(&accounts, &query, now);
-    mark_refreshing(&state, org_id, &mut list.accounts);
-    list.sync_status = sync_status_of(&state, org_id);
+    let mut list = list_view(&accounts, query, now);
+    mark_refreshing(state, org_id, &mut list.accounts);
+    list.sync_status = sync_status_of(state, org_id);
     list.view = Some(answering.own_store_view(now));
-    Ok(Json(list))
+    Ok(list)
 }
 
 #[utoipa::path(

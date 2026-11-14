@@ -509,7 +509,7 @@ _Amended in LU-M4:_
   the session reports `RunnerReplacing` (the message arrives with LU-M6).
   Until then a check that overlaps an agent upgrade can fail, and that viewer
   keeps its build until the next current build. _Amendment (LU-M6 viewer gap,
-  proposed by the LU-M6 session; awaiting approval):_ the wait is built for a
+  approved by the operator (Zahary) on 2026-11-14, via the manager agent-upgrades):_ the wait is built for a
   viewer that sees the frame: while the placeholder of an agent upgrade
   stands, the viewer starts no upgrade of its own. A check that began before
   the frame can still fail, and then the rule above applies.
@@ -1239,7 +1239,14 @@ The daemon recomputes what a **new** launch of each running session's agent
 would resolve now when it lists or shows the session: at most every 10
 minutes per session, and at once after the activation store's current
 version changes. (A recheck that runs without a read, which the `eager`
-policy needs, comes with it.) It uses the resolution every agent launch uses
+policy needs, comes with it.) _Amendment (LU-M6 slice 3c, approved by the operator (Zahary) on 2026-11-14, via the manager agent-upgrades):_
+the `eager` trigger looks at each running
+session every 30 s and acts on the judgement the daemon holds. A judgement
+stands for 10 minutes, whoever asked for it (a session list or `ah upgrade
+status` read judges the session too), so an agent installed after the last
+judgement is acted on within 10 minutes and one tick of the install, not at
+once; a test that installs an agent must do so before anything reads the
+session through the daemon. It uses the resolution every agent launch uses
 (`crates/ah-agents/src/binary_resolver.rs`: `launch_resolution`, through
 which every executor resolves its binary), fed the recorded `resolution`
 rather than the daemon's own environment: the override when one was set,
@@ -1406,8 +1413,8 @@ from, to }`. From this frame on, viewers draw the placeholder
    step 3 does about it is for that step to say. `RunnerReplacing` goes to the
    followers connected at the fence and is not kept in the backlog replayed to
    later attachers.
-   _Amendment (LU-M6 viewer gap, proposed by the LU-M6 session; awaiting
-   approval):_ the viewer's side of the fence, for a viewer of the runner's own
+   _Amendment (LU-M6 viewer gap, approved by the operator (Zahary) on 2026-11-14, via the manager agent-upgrades):_ the viewer's side of the
+   fence, for a viewer of the runner's own
    session socket (the local route), is this:
    - **Placeholder.** On `RunnerReplacing` it holds the agent's output off the
      terminal (the screen model keeps following it) and draws the placeholder
@@ -1496,6 +1503,30 @@ from, to }`. From this frame on, viewers draw the placeholder
    - **The exit is the hand-over.** The agent's exit while the stop is under way
      sends the followers no `PtyExit`, the daemon no `ExitStatus` or terminal
      status, and records no exit state: the followers keep the placeholder.
+     _Amendment (LU-M6 slice 3c, proposed by the LU-M6 session; awaiting approval):_
+     the launch that hosts the old runner (`ah <agent> --detach`, or a recorded
+     `ah <agent>`) settles the session when its recorder returns: the row's
+     status, the stored report, `session.finished` and the release of the run
+     directory. A recorder whose agent's exit was the hand-over leaves the
+     launch **nothing to settle**, whether the runner ends 0 (the new runner
+     confirmed its resume) or 75 (the rollback's runner did, § Failure and
+     rollback): the session did not end, and its row stays `running` for the
+     runner that carries it on. A rollback that failed leaves the launch the
+     terminal status `interrupted`, which it keeps as it keeps any recorder's.
+     Found by `eager_upgrade_resumes_conversation_claude`, where the old runner's
+     exit ended the row `completed`: `ah upgrade status` and `ah session list
+--running` lost the session, and `ah session prompt` tried to resume it by
+     forking its workspace. The runner that ends the session settles it
+     instead: a runner that adopted a session (the new runner, or the rollback
+     runner) takes over the launch's settlement. It writes the run directory's
+     owner marker with its own pid, so the marker names a runner that lives, and
+     when its agent ends the session it finishes the launch's report, publishes
+     `session.finished` and ends the row; a runner that stands down, or hands
+     over again, settles nothing. What is not built: the agent's final message
+     of a detached run is recovered from the launch's log, which the adopting
+     runner does not write, and a run whose adopting runner dies leaves its
+     report `running` (the daemon still ends the row `interrupted`):
+     `issues/2026-11-12-the-final-runner-of-an-upgraded-detached-launch-settles-no-report-or-finished-notification.org`.
    - **Runners that cannot be replaced** answer the daemon `aborted`, before
      the fence, with a reason: `quit-unknown` (the declaration names no quit),
      `resume-unsupported` (the runner's command is not an `ah <agent>
@@ -1620,6 +1651,14 @@ from, to }`. From this frame on, viewers draw the placeholder
      names where the successor writes its generation manifest. `ah agent record --adopt
 <file>` applies them before it builds its monitor, so a flag the file
      carries needs no command line.
+   - **Its ledger** (operator decision, 2026-11-13). Before it takes a
+     transcript line of its own, the successor rebuilds Claude Code's task
+     ledger from the ledger projections its predecessors recorded in the
+     `.ahr` (Session-Activity-States.md T10). The ledger's classes are
+     unobservable until the rebuild is complete and the watcher follows the
+     resumed transcript (above), and they block the next checkpoint until
+     then. A rebuild that cannot be read keeps them unobservable until the
+     first quiescent turn end of the resumed transcript (T10).
 5. **Hand over the files.** The old runner flushes and closes the `.ahr`,
    writes its manifest's final state, and releases the session socket by
    closing its listener without unlinking the path (the
@@ -2856,6 +2895,23 @@ test-server`), and every agent, runner, viewer and daemon is the real binary.
 | `viewer_upgrade_in_place_windows` / `viewer_upgrade_falls_back_to_previous_build_windows`          | Windows: the viewer host replaces its child behind the placeholder; a broken build leaves the previous viewer                                                                                                                                                                                                                                                                                                                   | LU-W2     |
 | `eager_upgrade_resumes_conversation_<agent>_windows` / `checkpoint_not_blocked_by_watcher_windows` | Windows: the agent upgrade and checkpoint rules hold under a Job object                                                                                                                                                                                                                                                                                                                                                         | LU-W3     |
 | `upgrade_apply_end_to_end`                                                                         | fleet pin N → N+1 with three `ai --ah-lite`-shaped sessions, `ah upgrade apply`: the daemon and every viewer upgraded, an agent restarted only where its own version changed, the other runners `runner behind`                                                                                                                                                                                                                 | LU-M7     |
+
+_Amendment (LU-M6 slice 3c, proposed by the LU-M6 session; awaiting approval):_
+`eager_upgrade_resumes_conversation_claude` is built end to end against the
+real daemon (`crates/ah-cli/tests/eager_upgrade_real_daemon_lu_m6.rs`): the
+daemon's own eager trigger asks the runner of a session started by a real `ah
+claude --detach`, and the test reads the result where a consumer reads it (the
+runner manifests, the agent's launches, the native session file, the daemon's
+recording and durable epoch, `ah upgrade status`, an attached viewer, `ah
+session prompt`). It differs from the row above in one respect: the agent is a
+stand-in whose transcript plays the model's request body (no provider is
+reachable from the test world), so "the earlier turns reach the first request
+after the upgrade" is read from what the stand-in sends in place of a request;
+the scenario mock of the row arrives with the real agents. Its companion
+`eager_upgrade_rolls_back_when_the_new_agent_cannot_resume` is the same world
+with a new agent that migrates the native session file and exits: the
+session stays on the agent it had, running, with the file restored, the epoch
+advanced twice and the profile change in its rollback form.
 
 ## Fleet Test Plan
 
