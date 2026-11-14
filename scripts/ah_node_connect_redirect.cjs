@@ -12,7 +12,9 @@
 //
 // Every TCP client in Node core ends in `net.Socket.prototype.connect`:
 // `net.connect`/`net.createConnection` (which pass it one pre-normalized
-// argument array), `tls.connect` (its TLSSocket inherits the method),
+// argument array), `tls.connect` (its TLSSocket inherits the method; a
+// `socket:` option wraps a socket whose own connect was already checked, and
+// connects nothing itself),
 // `http`/`https` agents, `http2.connect` and the global `fetch` (undici, which
 // calls `net.connect`/`tls.connect`; checked against Node 24.14 / undici 7.24).
 // `tls.connect` is patched as well only so that a redirect keeps the original
@@ -166,9 +168,12 @@ function buildLocalAddresses() {
 
 // Whether a connect to `host` stays on this host (see the header comment).
 // BlockList checks an IPv4-mapped IPv6 address against the IPv4 rules.
+// The host is matched exactly as Node will use it, not trimmed and not
+// stripped of a trailing dot: Node passes `localhost.` or ` 127.0.0.1` to a
+// DNS lookup, which may leave the host.
 function isLocalHost(host) {
-  const text = String(host).trim().replace(/\.$/, '').toLowerCase();
-  if (text === 'localhost') return true;
+  const text = String(host);
+  if (text.toLowerCase() === 'localhost') return true;
   const family = net.isIP(text);
   if (family === 0) return false;
   try {
@@ -210,16 +215,15 @@ function connectDecision(args) {
 // or Unix-domain `path`) or its arguments are not a form Node accepts, which
 // the original connect then rejects itself. Three forms reach this method:
 // `connect(options[, cb])`, `connect(port[, host][, cb])`, and the single
-// pre-normalized `[options, cb]` array that `net.connect` and `tls.connect`
-// pass (Node marks it with an internal symbol and skips re-normalizing it).
+// pre-normalized `[options, cb]` array that `net.connect`/`net.createConnection`
+// pass (`tls.connect` passes `(options, cb)`).
 function connectTarget(args) {
   const { positional, callback } = splitTrailingCallback(args);
   if (positional.length === 0) return null;
 
   const first = positional[0];
-  if (Array.isArray(first)) {
+  if (Array.isArray(first) && isPreNormalized(first)) {
     const options = first[0];
-    if (!options || typeof options !== 'object') return null;
     const normalizedCallback = typeof first[1] === 'function' ? first[1] : undefined;
     return optionsTarget(options, normalizedCallback);
   }
@@ -232,6 +236,31 @@ function connectTarget(args) {
     return { options: null, host, port: first, callback };
   }
   return null;
+}
+
+// Whether `connect` receives `array` as its own normalized `[options, cb]`.
+// Node marks that array with an internal symbol (`normalizedArgsSymbol` in
+// lib/internal/net.js, description `normalizedArgs`) and reads `array[0]` as
+// the options; any other array it reads as the options object itself. The
+// symbol is not exported, so it is matched by description. Should a Node
+// release rename it, an array whose element 0 is an object and which carries
+// no destination of its own is still taken as normalized: read as options,
+// it would name `localhost` port 0, which no caller means, so a renamed
+// marker cannot turn a redirected or refused connect into an allowed one.
+// An array that does carry its own destination is read as Node reads it.
+function isPreNormalized(array) {
+  const marked = Object.getOwnPropertySymbols(array).some(
+    symbol => symbol.description === 'normalizedArgs' && array[symbol],
+  );
+  if (marked) return Boolean(array[0]) && typeof array[0] === 'object';
+  return (
+    Boolean(array[0]) &&
+    typeof array[0] === 'object' &&
+    !array.path &&
+    !array.host &&
+    !array.hostname &&
+    array.port === undefined
+  );
 }
 
 function optionsTarget(options, callback) {
@@ -264,15 +293,18 @@ function redirectedConnectArgs(target, redirected) {
 // Fail `socket`'s connect the way Node fails a refused one: asynchronously,
 // through destroy(), which emits 'error' then 'close'. The error carries the
 // fields of Node's own (`exceptionWithHostPort`): code, errno, syscall,
-// address, port.
+// address, port. A port Node would reject (`ERR_SOCKET_BAD_PORT`, thrown
+// from connect) is refused here like any other, asynchronously; a missing
+// port is reported as 0, the port Node would dial.
 function refuseConnect(socket, host, port) {
   const errno = os.constants.errno.ECONNREFUSED;
-  const err = new Error(`connect ECONNREFUSED ${host}:${port}`);
+  const reportedPort = port === undefined ? 0 : Number(port);
+  const err = new Error(`connect ECONNREFUSED ${host}:${reportedPort}`);
   err.errno = -errno;
   err.code = 'ECONNREFUSED';
   err.syscall = 'connect';
   err.address = String(host);
-  err.port = Number(port);
+  err.port = reportedPort;
   process.nextTick(() => socket.destroy(err));
 }
 

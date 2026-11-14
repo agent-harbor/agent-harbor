@@ -188,6 +188,16 @@ async fn fail_closed_refuses_unmatched_hostnames_without_resolving_them() {
         .await;
         assert_refused(&result, OFF_HOST_NAME, 443);
     }
+    // Spellings that only look local: Node hands each to a DNS lookup as
+    // written, so the shim must not trim or strip them into a local name.
+    for host in ["localhost.", "127.0.0.1.", " 127.0.0.1"] {
+        let result = run_probe(
+            &env,
+            json!({ "api": "net.connect(port, host)", "host": host, "port": 443 }),
+        )
+        .await;
+        assert_refused(&result, host, 443);
+    }
     for api in ["fetch", "https.get"] {
         let result = run_probe(
             &env,
