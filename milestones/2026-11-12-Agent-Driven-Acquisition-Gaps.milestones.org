@@ -25,7 +25,7 @@ with the milestones that implement them.
 | Host              | Queue, in order | Why there                                        |
 |-------------------+-----------------+--------------------------------------------------|
 | nixos-ci-bare-004 | AQ1, AQ3, AQ5   | Email chain; Linux, Mailpit tests                |
-| home-pc           | AQ2, AQ4, AQ8   | Approval chain; Linux                            |
+| home-pc           | AQ2, AQ4, AQ8, AQ9 | Approval chain; Linux                            |
 | m3                | AQ6, AQ7        | Browser and desktop on a real Mac (macOS)        |
 
 Before starting a milestone, pull this file and check its =:depends_on:=
@@ -555,3 +555,44 @@ Serves FBAL-AREQ9. Blocked until the Fleet Balance specs (branch
 - test_name: compute_acquire_verified_by_enrollment
   description: The request completes on the person's confirmation and is marked verified when an executor matching the order enrolls.
   status: pending
+
+** AQ9: Only the person decides a request or drives its surface
+:PROPERTIES:
+:status: planned
+:depends_on: AQ2 AQ4
+:complexity: large
+:END:
+
+Serves APR-AREQ6 (operator, 2026-11-14). Closes
+=issues/2026-11-13-an-agent-on-the-host-can-reach-an-approval-surface-through-the-novnc-proxy-and-its-devtools-port-and-type-the-fields-the-guard-refuses.org=
+and
+=issues/2026-11-12-an-unauthenticated-local-server-cannot-tell-an-agent-from-the-person-on-the-approval-decision-route.org=.
+Must land before any session is granted the payment capability.
+
+*** Deliverables
+- [ ] A person credential, confirmed by the OS (Touch ID / Windows Hello /
+  the user's password through the platform's authentication API), bound to
+  one request, held where an agent's sandbox cannot read it; required by the
+  approval decision route, the surface handle and heartbeat routes, and the
+  request-scoped noVNC proxy, also on a local server with REST authentication
+  off.
+- [ ] The surface browser is a child of the server-side driver and driven over
+  =--remote-debugging-pipe=; no debugging port, no =DevToolsActivePort= file
+  readable by the agent's user.
+- [ ] Granting the payment capability is refused on a deployment that does
+  not meet APR-AREQ6, with a message naming it.
+
+*** Verification
+- test_name: approval_decision_refused_without_person_credential_on_local_server
+  description: On a local server with REST authentication off, a decision call from a process of the same user without the person credential is refused and audited; with it, it succeeds.
+  status: pending
+- test_name: novnc_proxy_refuses_agent_for_approval_surface
+  description: The request-scoped noVNC proxy refuses a connection without the person credential bound to that request.
+  status: pending
+- test_name: approval_surface_browser_has_no_debugging_port
+  description: The surface browser's command line has --remote-debugging-pipe and no --remote-debugging-port, and no DevToolsActivePort file exists in its profile.
+  status: pending
+- test_name: payment_capability_refused_without_aprareq6
+  description: Granting the payment capability on a deployment without the person credential is refused with a message naming APR-AREQ6.
+  status: pending
+

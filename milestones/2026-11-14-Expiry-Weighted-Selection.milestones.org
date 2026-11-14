@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :manager: @expiry-weighted-selection
-  :next_steps: Running since 2026-11-14. Manager: the window `management:account-selection-issues` on m4 (session m4:claude:06bd36cf). Drivers: `ews-a@account-selection-issues` on nixos-ci-bare-004 (EWS3, then EWS4, EWS5) and `ews-b@account-selection-issues` on nixos-ci-bare-002 (EWS2, then EWS6 once EWS4 is completed on agents). EWS2 first reads the Prometheus snapshot the manager copied to ~/.local/state/ews-b/prom-export/ on nixos-ci-bare-002 and re-exports fresh data too, before the proxy's 15-day Prometheus retention ages out the earliest of it (2026-11-17). Both drivers stop after EWS6; EWS7 is the manager's and needs the operator's approval.
+  :next_steps: Running since 2026-11-14. Manager: the window `management:expiry-weighted-selection` on m4 (session m4:claude:06bd36cf). Drivers: `ews-a@expiry-weighted-selection` on nixos-ci-bare-004 (EWS3, then EWS4, EWS5) and `ews-b@expiry-weighted-selection` on nixos-ci-bare-002 (EWS2, then EWS6 once EWS4 is completed on agents). EWS2 first reads the Prometheus snapshot the manager copied to ~/.local/state/ews-b/prom-export/ on nixos-ci-bare-002 and re-exports fresh data too, before the proxy's 15-day Prometheus retention ages out the earliest of it (2026-11-17). Both drivers stop after EWS6; EWS7 is the manager's and needs the operator's approval.
   :last_updated: 2026-11-14
   :current_milestone: EWS2 EWS3
   :executive_summary: Accounts whose weekly limit resets sooner are used first, almost always, bounded by admission (MAS-AREQ7, proposed 2026-11-14 after the operator approved MAS-AREQ1..MAS-AREQ6). The shipped scored policy leaves the fleet's load flat across days-to-reset (6.9 live sessions per account-hour with under a day left against 6.4 with four to seven days left, Prometheus 2026-11-02..14, proxy-hosted sessions only). This plan adds the exponential overdue boost (the OD-26 boost, grown exponentially with the time past the N-day depletion target on a scale that dominates the other score terms, so that it yields the weekly-reset order) and the load-fallback tie-break behind one library used by the local launcher and the proxy host, and proves them against the recorded series. Each mechanism ships enforcing; there is no off or advise ladder.
@@ -36,7 +36,7 @@
 
   EWS7 (landing the pin bump and applying it to macbook-2012) is the manager's. Both
   drivers stop after EWS6 and hand over to the manager window
-  (management:account-selection-issues), which performs EWS7 on its own authority;
+  (management:expiry-weighted-selection), which performs EWS7 on its own authority;
   they do not ask the operator.
 
 * Milestones

@@ -83,6 +83,10 @@
       "then": { "properties": { "params": { "$ref": "#/$defs/SlotFrameParams" } } }
     },
     {
+      "if": { "properties": { "method": { "const": "slot/upsert" } }, "required": ["method"] },
+      "then": { "properties": { "params": { "$ref": "#/$defs/SlotUpsertParams" } } }
+    },
+    {
       "if": { "properties": { "method": { "const": "service/invoke" } }, "required": ["method"] },
       "then": { "properties": { "params": { "$ref": "#/$defs/ServiceInvokeParams" } } }
     },
@@ -113,7 +117,15 @@
         "version": { "type": "string" },
         "experimental": { "type": "boolean" },
         "surfaces": { "type": "array", "items": { "type": "string", "enum": ["web", "tui"] } },
-        "contributes": { "type": "object" },
+        "contributes": {
+          "type": "object",
+          "properties": {
+            "slots": {
+              "description": "Protocol 1.1: the slots the plugin fills, each naming the host location it targets. Untyped beyond its entries' fields, as 1.0 left contributes free-form.",
+              "items": { "$ref": "#/$defs/SlotContribution" }
+            }
+          }
+        },
         "consumes": { "type": "array" },
         "provides": { "type": "array" },
         "capabilities": { "type": "object" }
@@ -429,6 +441,50 @@
         "web": { "type": "string" },
         "tui": { "type": "string" },
         "box": { "$ref": "#/$defs/Size" }
+      },
+      "additionalProperties": true
+    },
+    "SlotContribution": {
+      "description": "Protocol 1.1: one slot a plugin contributes (contributes.slots[]). location names the host-managed location; for session-viewer.status-bar the slot is a status row widget a template names <plugin-id>.<id>, and its content arrives as slot/upsert. No field is required: a 1.0 manifest's slots carried no location and must stay valid (V1 Contract Freeze: a minor adds no required field); a slot without an id or a location targets no location.",
+      "properties": {
+        "id": { "type": "string" },
+        "location": { "type": "string" },
+        "scope": { "$ref": "#/$defs/TenancyScope" }
+      },
+      "additionalProperties": true
+    },
+    "SlotForm": {
+      "type": "object",
+      "description": "Protocol 1.1: one form of a slot/upsert widget: a short text and an optional theme role. Unknown roles are drawn as text.",
+      "required": ["text"],
+      "properties": {
+        "text": { "type": "string" },
+        "style": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "SlotAction": {
+      "type": "object",
+      "description": "Protocol 1.1: what a click on a slot/upsert widget does. kind panel opens the plugin's panel contribution `panel` as a popup above the widget, command runs its input command `command`, link opens the http(s) URL `href`.",
+      "required": ["kind"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["panel", "command", "link"] },
+        "panel": { "type": "string" },
+        "command": { "type": "string" },
+        "href": { "type": "string" }
+      },
+      "additionalProperties": true
+    },
+    "SlotUpsertParams": {
+      "type": "object",
+      "description": "Protocol 1.1, Host -> Core: a slot's typed content for a host location that fits and degrades it like its own widgets (session-viewer.status-bar): its forms widest first, whether it is shown, and its action. contributionId is <plugin-id>:<slot-id>. The host sanitizes the text and drops a plugin's updates beyond 4 per second.",
+      "required": ["contributionId", "visible", "forms"],
+      "properties": {
+        "contributionId": { "type": "string" },
+        "viewer": { "type": "string" },
+        "visible": { "type": "boolean" },
+        "forms": { "type": "array", "items": { "$ref": "#/$defs/SlotForm" } },
+        "action": { "$ref": "#/$defs/SlotAction" }
       },
       "additionalProperties": true
     },

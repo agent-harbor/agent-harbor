@@ -1,7 +1,7 @@
 ---
 title: Plugin Framework
 status: Draft (Experimental)
-last_updated: 2026-11-11
+last_updated: 2026-11-13
 ---
 
 # Plugin Framework
@@ -159,8 +159,15 @@ back-compatibility promise.
 
 **What is frozen at v1.**
 
-- The **Plugin Protocol** at `1.0` (`PROTOCOL_MAJOR`/`PROTOCOL_MINOR`), including
-  the shared JSON Schema and the golden packet set.
+- The **Plugin Protocol** at `1.1` (`PROTOCOL_MAJOR`/`PROTOCOL_MINOR`), including
+  the shared JSON Schema and the golden packet set. Minor 1 is the `slot/upsert`
+  method and the manifest's slot `location` ([Extension Points](#extension-points));
+  the conformance kit checks it against the recorded `1.0` schema
+  (`fixtures/v1-baseline/plugin-protocol-1.0.schema.json`, pinned by the SHA-256
+  the `1.0` baseline carried) with its own compatibility checker, which finds it
+  additive. The schema requires no field of a slot contribution: `1.0` left
+  `contributes` free-form, so a `1.0` manifest's slots, which carried no
+  `location`, stay valid; a slot without one targets no location.
 - The four **extension-point contracts** — `panel`, `inbox-item`,
   `activity-feed`, `slot`.
 - The two promoted **service interfaces** — `forge.provider@1` and
@@ -891,7 +898,12 @@ The host defines four kinds. They share the frame/compositing model and differ i
   ([Session-Viewer-Status-Bar.md § Contributed widgets](Session-Viewer-Status-Bar.md#contributed-widgets)).
   The method and the manifest's `location` field are an additive minor of the
   frozen v1 contract ([V1 Contract Freeze](#v1-contract-freeze)): protocol
-  `1.1`, with a deliberate re-freeze of the baseline.
+  `1.1`, with a deliberate re-freeze of the baseline. The deployed host
+  (`serve.ts`) says `hello` with the manifests of each tenant's enabled
+  plugins before any plugin runs, and relays a `slot/upsert` only for a slot
+  the plugin's own manifest declares, under its own plugin id; the server
+  relays both, and whether the host is up, on the TUI frame stream the session
+  viewer reads.
 
 **Targeting is explicit.** Because each extension point declares its tier, a
 plugin's **manifest makes plain what it targets** — and a plugin that contributes
@@ -1344,7 +1356,8 @@ Host → Core
   activity/item         { contributionId, item: { kind, sortKey, ts, title, body, links, frame? } }  // → activity feed (commercial)
   inbox/upsert          { contributionId, item: { kind, title, body, urgency, actions, state, links, ts } }  // → dashboard inbox
   inbox/retract         { contributionId, itemId }
-  slot/upsert           { contributionId, viewer, visible, forms: [{ text, style? }], action? }  // → a host slot, e.g. the session viewer status bar
+  slot/upsert           { contributionId, viewer?, visible, forms: [{ text, style? }], action? }  // → a host slot, e.g. the session viewer status bar (1.1)
+                        // action: { kind: "panel", panel } | { kind: "command", command } | { kind: "link", href }
   data/subscribe        { scope: "session" | "project" | "global", id?, metrics: [...] }
   data/query            { ... }                          // one-shot rollup read
   timeseries/append     { series, points: [{ labels, value, unit?, ts }] }
@@ -1368,9 +1381,8 @@ one **additive minor** of the frozen v1 contract
 the enablement projection, and the new `plugin/options` notification. No
 existing field is removed, retyped or made required, and `contribution/resize`
 and `contribution/open` are unchanged (only now sent with the real TUI box).
-It is the protocol minor after the one in effect when they land (`1.2` after
-the slot method's `1.1`, or `1.1` if they land first), with a deliberate
-re-freeze of the baseline. A host or core of an older minor ignores `span` (one
+It is protocol `1.2`, the minor after the slot method's `1.1`, with a
+deliberate re-freeze of the baseline. A host or core of an older minor ignores `span` (one
 grid cell), passes no options (the plugin finds no `ctx.options` and shows
 its unconfigured state) and drops `plugin/options` as an unknown method.
 
@@ -1572,12 +1584,11 @@ item is called out at the end.
    structured **cell buffer** is an equivalent wire alternative. Agent Harbor owns
    all layout — `Rect` allocation, tabs, the scope strip, focus — the plugin owns
    only its box's content.
-3. **Extension packaging / manifest location.** _Resolved (superseded):_ the extension
+3. **Extension packaging / manifest location.** _Resolved:_ the extension
    manifest is the unified `extension.toml` superset defined in [Extensions](Extensions.md),
    which lists the extension's parts — `[[skills]]` / `[[mcp_servers]]` /
    `[[credentials]]` / `[[plugins]]` and `[[ui_plugins]]` (each referencing a
-   per-plugin `ah-plugin.json` directory). The earlier standalone `ah-extra.json`
-   envelope is folded into that superset, so a plugin and its agent pieces share
+   per-plugin `ah-plugin.json` directory), so a plugin and its agent pieces share
    ONE install/enable path; enablement is the `extensions` config fragment model in
    [Extensions](Extensions.md) (`extensions.<name>.enabled` keys across scopes), not a bare
    npm package and not a second manifest format.

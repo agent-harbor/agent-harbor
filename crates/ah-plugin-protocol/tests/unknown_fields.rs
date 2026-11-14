@@ -13,14 +13,14 @@ fn test_unknown_protocol_fields_preserved() {
     let raw = common::load_golden("hello_newer_minor");
     let msg: Message = serde_json::from_value(raw.clone()).unwrap();
 
-    // The peer advertises protocol "1.3"; this host implements 1.0.
+    // The peer advertises protocol "1.3"; this host implements 1.1.
     let hello: HelloParams = msg.params_as().unwrap();
     assert_eq!(hello.protocol, "1.3");
 
     // Negotiation succeeds and steps DOWN to the host's minor.
     let negotiated = negotiate(&hello.protocol);
-    assert_eq!(negotiated, Negotiation::Agreed { major: 1, minor: 0 });
-    assert_eq!(negotiated.as_version_string().as_deref(), Some("1.0"));
+    assert_eq!(negotiated, Negotiation::Agreed { major: 1, minor: 1 });
+    assert_eq!(negotiated.as_version_string().as_deref(), Some("1.1"));
 
     // Top-level unknown field survived deserialization into `extra`.
     assert!(
