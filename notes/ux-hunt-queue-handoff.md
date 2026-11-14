@@ -1,4 +1,4 @@
-# UX-hunt queue: hand-off (2026-11-08, updated 2026-11-10 twice, 2026-11-12 and 2026-11-13)
+# UX-hunt queue: hand-off (2026-11-08, updated 2026-11-10 twice, 2026-11-12, 2026-11-13 and 2026-11-14)
 
 State of the UX-hunt queue when its session stopped at its context limit,
 for the session that picks it up. Each item is an open issue under
@@ -438,4 +438,38 @@ ah-command-trace-shim` (a `--bin` filter drops the shim's cdylib), then
   clippy commit hook leaves the target at over 20 GB. Prune with
   `--cap=18G --min-age-minutes=0`, which removes least-recently-used
   units first.
-- **The queue's state.** Nothing is left in the m1 order. g37 stays parked.
+- **`--account` label issue (2026-11-14, filed by mgr-fork-poc), fixed:**
+  141650eed3, pushed as e7138669cd. A label `<agent>:<name>` (what
+  `ah accounts list` prints) now names exactly that agent's account in
+  every path:
+  - the launchers check it and keep it, and send only the bare name to a
+    capture session;
+  - `ah agent start` narrows the lookup to it;
+  - placed sessions check it and project that account;
+  - `ah review` checks it in `resolve()`, before the detach decision.
+
+  Another agent's label is refused before any side effect, saying why. The
+  hub's capture-session refusal now carries its reason, cleaned of control characters. It took
+  three reviewer passes, each of which found real gaps. Red and green ran on
+  m1 and on nixos-ci-bare-001 (the Linux e2e in `remote_llm_proxy_e2e`).
+
+  Left open, pre-existing: `ah review`'s policy check matches names only, so
+  a permitted account named by its alias is refused.
+
+- **m1 moved to pin 21 (repro 0.2.24)** while that fix was in flight. This
+  checkout's git hooks had been written by repro 0.2.19, so every pre-push
+  was refused as a contract mismatch, even inside `nix develop`. `repro
+hooks ensure --vcs <checkout>` re-anchored them; any other m1 checkout
+  made before the switch needs the same.
+- **A fresh `repro branch` workspace on nixos-ci-bare-001 has no `platform`
+  submodule.** Run `git submodule update --init platform` before building,
+  or cargo fails to load the workspace manifests.
+- **The queue's state.** The manager's next order is a macOS UX hunt on pin
+  21 (m1 is switched):
+  - launch each agent through `ai --ah-lite` (claude, codex, agy, cursor,
+    grok, opencode);
+  - use the Electron app's inbox Prev/Next and the status row;
+  - file each rough edge as an issue, then fix them in queue order.
+
+  It has not started; ux-hunt10 stopped at its context limit after the
+  `--account` push. g37 stays parked.

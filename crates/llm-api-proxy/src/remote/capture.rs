@@ -1142,9 +1142,28 @@ impl CaptureSessions {
         if request.agent.parse::<AgentSoftware>().is_err() {
             return Err(CaptureSessionError::InvalidRequest("unknown agent"));
         }
-        for account in [&request.account, &request.associated_account].into_iter().flatten() {
-            ah_credentials::validation::validate_account_name(account)
-                .map_err(|_| CaptureSessionError::InvalidRequest("invalid account name"))?;
+        // Each refusal names its field and the form it takes: the message
+        // reaches the operator whose launch was refused (the client repeats
+        // it after the code), and "invalid" alone does not say what to send
+        // instead. An `<agent>:<name>` label (what `ah accounts list` prints)
+        // is the usual mistake; the client reduces it to the name first.
+        for (account, refusal) in [
+            (
+                &request.account,
+                "invalid account: an account name is 1-64 letters and digits, with single `-` \
+                 or `_` between them, and has no `<agent>:` prefix (send the bare account name)",
+            ),
+            (
+                &request.associated_account,
+                "invalid associated_account: an account name is 1-64 letters and digits, with \
+                 single `-` or `_` between them, and has no `<agent>:` prefix (send the bare \
+                 account name)",
+            ),
+        ] {
+            if let Some(account) = account {
+                ah_credentials::validation::validate_account_name(account)
+                    .map_err(|_| CaptureSessionError::InvalidRequest(refusal))?;
+            }
         }
         let mut request = request;
         if let Some(conversation) = request.continues_native_session.take() {
@@ -1735,6 +1754,29 @@ mod tests {
         let oversized = vec![b' '; MAX_CAPTURE_SESSION_REQUEST_BYTES + 1];
         assert!(CaptureSessions::parse_request(&oversized).is_err());
         assert_eq!(request(Some("work")).account.as_deref(), Some("work"));
+    }
+
+    /// A refused account names its field and the form to send instead: the
+    /// message is what the refused launch shows its operator, and an
+    /// `<agent>:<name>` label is the mistake it has to explain.
+    #[test]
+    fn an_invalid_account_refusal_names_the_field_and_the_form() {
+        for (field, body) in [
+            (
+                "invalid account:",
+                r#"{"ah_session_id": "s", "agent": "agy", "account": "agy:agy-20261020173213"}"#,
+            ),
+            (
+                "invalid associated_account:",
+                r#"{"ah_session_id": "s", "agent": "agy", "associated_account": "agy:a"}"#,
+            ),
+        ] {
+            let error = CaptureSessions::parse_request(body.as_bytes()).unwrap_err().to_string();
+            assert!(
+                error.contains(field) && error.contains("bare account name"),
+                "{body}: {error}"
+            );
+        }
     }
 
     #[test]

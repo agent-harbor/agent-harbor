@@ -746,6 +746,8 @@ pub struct TaskCreateArgs {
     ///   * 5-field POSIX cron, e.g. `"0 * * * *"`
     ///   * `every:<SECS>` for an ISO 8601 interval trigger
     ///   * `rrule:<RULE>` for an RFC 5545 RRULE subset
+    ///   * `at:<RFC3339>` for a one-shot at an instant with an explicit
+    ///     offset, e.g. `at:2026-12-01T09:00:00+01:00`
     ///
     /// When present, the CLI POSTs to `/api/v1/scheduled-tasks` and
     /// the local sandbox / workspace plumbing is skipped (the task
