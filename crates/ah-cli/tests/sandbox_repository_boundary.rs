@@ -2600,7 +2600,9 @@ fn e2e_sandboxed_agent_reaches_granted_source_only_through_daemon() {
         let bound = server.bind().await.unwrap();
         let gui_addr = bound.local_addr();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let session_url = format!("http://{}", listener.local_addr().unwrap());
+        // The value a launched session really gets (`SessionCapabilities`).
+        let session_url =
+            ah_rest_server::data_auth::session_listener_url(listener.local_addr().unwrap());
         let bound = bound.with_session_listener(listener);
         tokio::spawn(async move {
             let _ = bound.serve().await;

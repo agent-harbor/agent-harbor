@@ -172,6 +172,22 @@ The production-grade path is transparent capture:
    legitimately reach hosts outside the capture; a hermetic test turns it on so
    that a host the redirect does not cover fails the run instead of being
    reached ([SSH-Remote-Sessions.md](SSH-Remote-Sessions.md) SRS-AREQ1).
+   Node agents redirected by the `NODE_OPTIONS` connect shim
+   (`scripts/ah_node_connect_redirect.cjs`) honour the same variable: the
+   shim fails such a connect with an `ECONNREFUSED` socket error before
+   Node opens a socket. A hostname no redirect names is refused too, except
+   `localhost`, since only a DNS lookup, which already leaves the host,
+   could show that it names this host. The Node shim sees only TCP connects
+   made through `net.Socket` (`net`, `tls`, `http`/`https`, `http2` and the
+   global `fetch`); UDP, sockets wrapped around inherited descriptors and
+   native addons do not pass through it. A non-Node subprocess of such an
+   agent carries the native shim instead, which propagates to it from the
+   capture wrapper. The hermetic remote agent matrix does not rely on the
+   hooks alone: it also samples the internet sockets of the processes a cell
+   started and fails the cell on any that is neither loopback nor
+   unspecified (`crates/ah-cli/tests/common/socket_watcher.rs`). Sampling
+   misses a connection that opens and closes between two samples, so the
+   watcher is a backstop to the hooks, not a replacement for them.
 3. The agent trusts the MITM leaf certificate through process-scoped trust
    injection when supported by the runtime.
 4. The MITM terminates TLS, observes plaintext HTTP/1.1 or HTTP/2 traffic, and
@@ -2365,15 +2381,14 @@ compaction delivers each record once, live.
   `UsageBreakdown` category derivable from it), `estimated`, `source`
   (`local-proxy`, `remote-proxy`, `transcript`), `account`, `windowHeaders` (the
   response's `anthropic-ratelimit-unified-*` and `x-codex-*` headers), `sessionId`,
-  `providerHost`, `startedAtMs`, `completedAtMs`, `timestamp` and, from M4,
-  `contextWindowTokens` (below). The local capture
-  writes it beside the call's `LlmRequest`, which is unchanged. The `ah-llm-usage`
+  `providerHost`, `startedAtMs`, `completedAtMs`, `timestamp` and
+  `contextWindowTokens` (below). The `ah-llm-usage`
   crate builds and reads it; consumers read records through its `UsageLedger`
   (from `ah_llm_cost::live_usage`), which counts each request
   id once (a proxy's record replaces the transcript's, an exact one an estimated
   one) and says whether the figures are partial (some record is the transcript's)
   or estimated.
-- **The effective context window** (operator-approved 2026-11-11; M4). The
+- **The effective context window** (operator-approved 2026-11-11). The
   record carries `contextWindowTokens`, optional and appended last in the
   record: the window the request ran with, which the holder of the request
   decides. A request that asked for the 1M window, whether by a `context-1m-*`
@@ -2381,10 +2396,13 @@ compaction delivers each record once, live.
   1,000,000, even for a model whose default window is 200K (Claude Sonnet 4.5
   and 4 with the 1M beta), since the record names the bare model. Otherwise
   the holder sets the model's window from the price table's `context_window`
-  column when it has one, and leaves the field absent when it has none. A
-  reader measures occupancy (LRC-AREQ3) against the field when present and
-  against the price table, then 200K, when absent (an older record, the
-  transcript's). `model` is unchanged and still prices the request. The
+  column when it has one, and leaves the field absent when it has none. The
+  field travels as JSON only: the shipped SSZ layout of `llm_usage` has no such
+  key, so a reader of the SSZ union, and the local capture's recorder, which
+  builds its records from the notification socket's `LlmApiCall` (that layout has
+  no window either), get it absent (`issues/2026-11-13-the-local-capture-cannot-read-the-effective-context-window-so-its-views-measure-against-the-price-table.org`). A reader measures occupancy (LRC-AREQ3)
+  against the field when present and against the price table, then 200K, when
+  absent (an older record, the transcript's). `model` is unchanged and still prices the request. The
   variant is not yet in a deployed fleet release (M2 awaits its deploy), so
   the field joins it without a compatibility step; once a release carries the
   variant, a further field needs the fleet-compatibility handling of LU-AREQ7.
@@ -2685,7 +2703,7 @@ request differ shows the last request.
 - **The window** is the price table's `context_window` column (filled for
   every Anthropic row from the provider's "Context window sizes by model",
   retrieved 2026-11-09), the price table being the model catalog the code
-  has; a model id ending in `[1m]` has 1M; any other model 200K. From M4 the
+  has; a model id ending in `[1m]` has 1M; any other model 200K. The
   record's own `contextWindowTokens` (LRC-AREQ1, "The effective context
   window") comes first when present, so a request that asked for the 1M
   window by a beta header on a 200K model is measured against 1M; the
@@ -2797,12 +2815,12 @@ no tokenizer data is fetched at run time. The tokenizer data is vendored or
 fetched by the build (a Nix fixed-output fetch with a pinned hash, or a crate
 that embeds it), never from the network while counting. By model family:
 
-| Family                                                                       | Tokenizer                                                                                                                                                         | Answer marked                                                                                                                                    |
-| ---------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| OpenAI models with a published tiktoken encoding                             | tiktoken, locally: `o200k_base` or `cl100k_base` as tiktoken's model table names for the model                                                                    | exact for the tokenizer's own tokens (still reconciled to the provider's total)                                                                  |
-| Gemini models                                                                | the SentencePiece model Google publishes for local counting (the Gemma tokenizer that the Vertex AI SDK's local tokenizer uses), loaded by a SentencePiece reader | proportional, not exact (the Gemini tokenizer is not the Gemma one), so `estimated`; and only once the license question below is settled         |
-| Claude models                                                                | the best offline tokenizer available, the legacy Claude BPE vocabulary                                                                                            | always `estimated`: Anthropic publishes no tokenizer for current Claude models, so the per-part counts are **proportional estimates, not exact** |
-| Any other model, or a model of a family above with no tokenizer in the build | the scaled estimate: the text's characters divided by 4, rounded up                                                                                               | `estimated`                                                                                                                                      |
+| Family                                                                       | Tokenizer                                                                                                                                                                    | Answer marked                                                                                                                                    |
+| ---------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| OpenAI models with a published tiktoken encoding                             | tiktoken, locally: `o200k_base` or `cl100k_base` as tiktoken's model table names for the model                                                                               | exact for the tokenizer's own tokens (still reconciled to the provider's total)                                                                  |
+| Gemini models                                                                | none bundled, by operator decision (2026-11-11): Gemini 2.0 and 2.5 share the Gemma 3 tokenizer, distributed under the Gemma Terms of Use, and nothing from Gemma is bundled | scaled estimate (see the next paragraph), so `estimated`, reason `no_tokenizer`                                                                  |
+| Claude models                                                                | the best offline tokenizer available, the legacy Claude BPE vocabulary                                                                                                       | always `estimated`: Anthropic publishes no tokenizer for current Claude models, so the per-part counts are **proportional estimates, not exact** |
+| Any other model, or a model of a family above with no tokenizer in the build | the scaled estimate: the text's characters divided by 4, rounded up                                                                                                          | `estimated`                                                                                                                                      |
 
 Counting is the same for every family in one respect: a fragment (the system
 prompt, the tool definitions, a file's content) is tokenized as text, framing
@@ -2816,17 +2834,37 @@ not the provider's own. A count is never `exact` for a Claude model.
 **Tokenizer sources** (verified 2026-11-11; the build pins each by version or
 revision and hash, and a change of source or license is a spec change):
 
-| Tokenizer                            | Source and version                                                                                                                                                                                                                                  | License                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| tiktoken `o200k_base`, `cl100k_base` | the `tiktoken-rs` crate 0.12.1 (crates.io), which carries the encodings of OpenAI's `tiktoken`; M4 confirms the crate embeds the data, else fetches OpenAI's published encoding files through a Nix fixed-output derivation                         | `tiktoken-rs` MIT (crates.io metadata); OpenAI `tiktoken` MIT, Copyright 2022 OpenAI, S. Jain (its `LICENSE`). Both compatible with bundling                                                                                                                                                                                                                                                                                                                                         |
-| Legacy Claude BPE                    | `@anthropic-ai/tokenizer`, the `claude.json` vocabulary of `anthropics/anthropic-tokenizer-typescript`, fetched through a Nix fixed-output derivation at a pinned revision                                                                          | MIT, Copyright 2023 Anthropic, PBC (its `LICENSE`). Its README states that "as of the Claude 3 models, this algorithm is no longer accurate, but can be used as a very rough approximation", which is why Claude's counts are proportional estimates                                                                                                                                                                                                                                 |
-| Gemma SentencePiece model            | `tokenizer/tokenizer.model` of `google/gemma_pytorch`, at the revision and SHA-256 the Vertex AI SDK pins for its local tokenizer (`33b652c4`); read with a SentencePiece implementation (Apache-2.0; the `sentencepiece` in nixpkgs is Apache-2.0) | The `gemma_pytorch` repository is Apache-2.0 (its `LICENSE`). Google's [Gemma Terms of Use](https://ai.google.dev/gemma/terms) separately define "Distribution" of Gemma and Model Derivatives and incorporate a prohibited-use policy, and neither text says whether the tokenizer file is "Gemma" under them. **Not settled**: until the operator (or counsel) confirms that bundling the file is permitted, no Gemma tokenizer ships and Gemini is counted by the scaled estimate |
-| Counting libraries                   | the `tokenizers` crate 0.22.2 (Apache-2.0) is already in `Cargo.lock` and may serve as the reader of any of the above it supports; no tokenizer crate is a direct dependency of the workspace at this date                                          | Apache-2.0                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| Tokenizer                            | Source and version                                                                                                                                                                                                                                                                                                                                                 | License                                                                                                                                                                                                                                                                                                                                                  |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| tiktoken `o200k_base`, `cl100k_base` | the `tiktoken-rs` crate 0.12.1 (crates.io, `Cargo.lock` checksum `2aeff724…4cfa`), which carries the encodings of OpenAI's `tiktoken` compiled in (its `assets/*.tiktoken` are `include_str!`ed, so nothing is fetched)                                                                                                                                            | `tiktoken-rs` MIT (crates.io metadata); OpenAI `tiktoken` MIT, Copyright 2022 OpenAI, S. Jain (its `LICENSE`). Both compatible with bundling                                                                                                                                                                                                             |
+| Legacy Claude BPE                    | `@anthropic-ai/tokenizer` 0.0.4 (npm, archive SHA-256 `197ba0ae…768f`), the `claude.json` vocabulary of `anthropics/anthropic-tokenizer-typescript`, vendored in `crates/ah-llm-cost/data/tokenizers/claude-legacy-bpe/` (file SHA-256 `58dad83d…62ad`) with its licence beside it; no fetch step exists, at build time or at run time                             | MIT, Copyright 2023 Anthropic, PBC (its `LICENSE` file; the package's `package.json` names `Apache-2.0` for it, and both are compatible with bundling). Its README states that "as of the Claude 3 models, this algorithm is no longer accurate, but can be used as a very rough approximation", which is why Claude's counts are proportional estimates |
+| Counting libraries                   | `tiktoken-rs` 0.12.1 (direct dependency of `llm-api-proxy`) reads the OpenAI encodings and, through its `CoreBPE`, the legacy Claude vocabulary (NFKC-normalised first, as the npm package does); `rustc-hash` 2 supplies its map type. The counting code uses no `tokenizers` crate (the build holds one through `fastembed`, see the paragraph after this table) | MIT (`tiktoken-rs`), MIT (`rustc-hash`: MIT or Apache-2.0)                                                                                                                                                                                                                                                                                               |
 
 A family whose tokenizer cannot be bundled under a compatible license falls
-back to the scaled estimate and is marked so. A model of a family above with no
-entry in tiktoken's model table (an OpenAI model newer than the pinned crate)
-is estimated, with the reason `unsupported_model`.
+back to the scaled estimate and is marked so. **Gemini** falls back by operator
+decision (2026-11-11): Google's Gemma 3 technical
+report (arXiv 2503.19786) states that Gemma 3 uses the Gemini 2.0 tokenizer, and
+the `google-genai` SDK's local tokenizer maps the Gemini 2.0 and 2.5 models to
+the Gemma 3 tokenizer (`gemma_pytorch` revision `33b652c4`). That tokenizer is
+distributed under Google's Gemma Terms of Use, which define "Distribution" of
+Gemma and Model Derivatives and incorporate a prohibited-use policy, and the
+operator chose not to bundle it. So no Gemma or SentencePiece file is in the
+counting crates' data, and neither `ah-llm-cost` nor `llm-api-proxy` declares a
+SentencePiece reader in its manifest (`tokenizer_data_tests` checks both); every
+Gemini model is counted by the scaled estimate, reconciled to the provider's
+total and marked `estimated`. The build contains a SentencePiece-capable reader
+through `ah-semantic-index`: `llm-api-proxy` reaches it via `ah-server` and
+`ah-rest-server`, and it reaches `fastembed` and `tokenizers`, which depend on
+`spm_precompiled`. That crate is a generic SentencePiece normalizer (Apache-2.0),
+not Gemma tokenizer data; no Gemma tokenizer file is bundled, and the tokenizer
+verification above checks the bundled data. Operator decision (2026-11-13): the transitive reader stays in the build,
+through `fastembed` and `ah-semantic-index`, and the restriction of 2026-11-11
+covers only shipping Gemma tokenizer data. The gate checks the counting crates'
+data and manifests, as stated above; the transitive reader is not a counting
+path and is not a Gemma tokenizer.
+A model of a family above with no entry in tiktoken's model table (an OpenAI
+model newer than the pinned crate) is estimated, with the reason
+`unsupported_model`.
 
 A computation counts the five whole-request fragments (the whole prompt,
 system, tools, memory, messages), then each tool set, then every file and
@@ -2847,8 +2885,9 @@ is visible, and the provider's total is always the authority.
 
 **Where it is computed, and what is held.** The plaintext lives at the proxy
 that serves the request: the remote proxy for a remote-relay session (the
-device never sees it) and the local capture inside the recorder for a
-local-MITM session. Only that component computes. It keeps, per live capture
+device never sees it) and the local capture wrapper (`llm-api-proxy`, the
+process that runs the MITM) for a local-MITM session. The recorder and the
+daemon are not holders: they ask the wrapper's owner-only channel. Only that component computes. It keeps, per live capture
 session, in memory only, the body of the
 latest completed `main` request and of the `main` request in flight: at most two
 bodies of at most 16 MiB each per session, at most 256 MiB per proxy (the least
@@ -2872,6 +2911,29 @@ holds no inbound channel from the hub: it long-polls the hub for pending
 requests and answers them, with its service token ([REST API § Remote LLM
 Proxy](REST-Service/API.md#remote-llm-proxy)). The hub does not store the
 answer or log it.
+
+**Implementation.**
+
+- Local carrier: the capture wrapper serves an owner-only Unix socket at the path
+  derived from the capture session id (`ah-context-channel`), the daemon's
+  endpoint and the recorder's viewer ask it directly, and a wrapper that is gone
+  answers `body_unavailable` with the reason `session_ended`.
+- Hub carrier: the hub holds a bounded queue of asks per capture session; the
+  proxy's long poll (`GET /api/v1/llm-proxy/context-requests`, at most 30 s)
+  takes them and answers on `POST /api/v1/llm-proxy/context-requests/{id}`.
+  Identical asks of one session are joined into one. An ask waits 60 s, and a
+  hub that has seen no poll from a proxy for 45 s answers `503` at once.
+- Limits: 4 outstanding asks per owner and 256 per organisation answer `429`;
+  `refresh` is honoured once a minute per session, inside which the holder
+  serves its cached answer.
+- The `404` and `401` carry the problem `code` (`session_not_found`,
+  `unauthorized`) like every other error of the endpoint.
+- Counting: the tiktoken encoders count with `encode_ordinary` (special-token
+  text in a prompt counts as text); an attached image is estimated from its
+  declared dimensions; a total of zero counted characters yields `scale` 0.
+- The window is decided where the request's headers are: the proxy puts the
+  effective window on the usage record (`contextWindowTokens`), the breakdown
+  reports it with `source` `record`.
 
 **Cost.** An answer may take seconds, so the viewer shows a loading state and
 the figures it already has (the occupancy, the cache shares and the
@@ -2905,7 +2967,7 @@ refused; no body, summary or path is in the recording or the hub's store.
 | Provider-reported dollars                                                          | OpenRouter `usage.cost`; Codex's server-side thread estimates                                                                                                                               | Used verbatim as the API-equivalent cost where present. Anthropic and OpenAI return no dollar amount                                                                                                                                                                                                         |
 | Price table × usage                                                                | API-equivalent cost                                                                                                                                                                         | Exact for API-key accounts, given the multipliers below                                                                                                                                                                                                                                                      |
 | The agent's own counters (Claude Code `total_cost_usd`, Codex `total_token_usage`) | client-side totals                                                                                                                                                                          | A cross-check only (LRC-AREQ2)                                                                                                                                                                                                                                                                               |
-| Tokenizer counts (offline: tiktoken, legacy Claude BPE, SentencePiece)             | sizes of prompt parts and files                                                                                                                                                             | Never billed; scaled to the provider's total (LRC-AREQ4); a cut stream's output is estimated from characters (LRC-AREQ1)                                                                                                                                                                                     |
+| Tokenizer counts (offline: tiktoken, legacy Claude BPE, the scaled estimate)       | sizes of prompt parts and files                                                                                                                                                             | Never billed; scaled to the provider's total (LRC-AREQ4); a cut stream's output is estimated from characters (LRC-AREQ1)                                                                                                                                                                                     |
 | Agent transcripts                                                                  | provider usage per `requestId`                                                                                                                                                              | Trusted counts, incomplete; the fallback of LRC-AREQ1                                                                                                                                                                                                                                                        |
 | Window headers (`anthropic-ratelimit-unified-*`, `x-codex-*`)                      | per-account `used_percent`                                                                                                                                                                  | Ground truth for limits, per account, not per session ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md))                                                                                                                                                                                           |
 

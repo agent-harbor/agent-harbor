@@ -20,6 +20,13 @@ function M.setup()
   vim.api.nvim_set_hl(0, "AgentHarborPreviewBanner", { default = true, link = "DiagnosticWarn" })
   vim.api.nvim_set_hl(0, "AgentHarborTaskEntryField", { default = true, link = "Identifier" })
   vim.api.nvim_set_hl(0, "AgentHarborTaskEntryEditable", { default = true, link = "String" })
+  -- Task status words. A stopped or interrupted session is dormant and
+  -- resumable, not failed, so it has its own groups rather than the failure
+  -- one (operator decision 2026-11-12, specs/Session-Activity-States.md
+  -- § How an execution ends, decision 5).
+  vim.api.nvim_set_hl(0, "AgentHarborStatusFailed", { default = true, link = "DiagnosticError" })
+  vim.api.nvim_set_hl(0, "AgentHarborStatusStopped", { default = true, link = "Comment" })
+  vim.api.nvim_set_hl(0, "AgentHarborStatusInterrupted", { default = true, link = "DiagnosticWarn" })
 end
 
 function M.group_for_state(state)

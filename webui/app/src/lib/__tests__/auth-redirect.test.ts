@@ -16,7 +16,9 @@ import {
   LIVE_SESSION_ANSWER_TTL_MS,
   LOGIN_ROUTE,
   PASSWORD_SIGN_IN_ROUTE,
+  checkWebSession,
   createAuthAwareFetch,
+  handleUnauthorized,
   enableSingleUserLoginRedirect,
   getLoginRedirectPolicy,
   isSafeRedirectPath,
@@ -494,6 +496,38 @@ describe('single-user hub: a 401 sends to sign-in only when the session is gone'
     await settle();
 
     expect(replace).not.toHaveBeenCalled();
+  });
+
+  it('shares one session request between a replayed 401 and the start-up check', async () => {
+    // PlatformContext enables the hub redirect and then asks for the session
+    // itself; a 401 seen before that replays through the same check. They must
+    // ask the hub once, not twice.
+    resetLoginRedirectLatch();
+    stubLocation('/tasks/01JHUBTASK');
+    const authAwareFetch = createAuthAwareFetch(async () => jsonResponse(401, {}));
+    await authAwareFetch('/api/v1/sessions/s-1/viewing', { method: 'PUT' });
+
+    let release: (status: WebSessionStatus) => void = () => undefined;
+    const checkSession = vi.fn(() => new Promise<WebSessionStatus>(resolve => (release = resolve)));
+    enableSingleUserLoginRedirect(PASSWORD_SIGN_IN_ROUTE, checkSession);
+    const startUp = checkWebSession();
+    release(signedIn);
+
+    await expect(startUp).resolves.toEqual(signedIn);
+    expect(checkSession).toHaveBeenCalledTimes(1);
+  });
+
+  it('tells its caller whether the session was found live', async () => {
+    resetLoginRedirectLatch();
+    const replace = stubLocation('/tasks/01JHUBTASK');
+    enableSingleUserLoginRedirect(PASSWORD_SIGN_IN_ROUTE, async () => signedIn);
+    await expect(handleUnauthorized()).resolves.toBe(true);
+    expect(replace).not.toHaveBeenCalled();
+
+    resetLoginRedirectLatch();
+    enableSingleUserLoginRedirect(PASSWORD_SIGN_IN_ROUTE, async () => ({ kind: 'signed-out' }));
+    await expect(handleUnauthorized()).resolves.toBe(false);
+    expect(replace).toHaveBeenCalledTimes(1);
   });
 
   it('leaves hosted sign-in as it was: a 401 navigates without a session check', async () => {

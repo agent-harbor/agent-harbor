@@ -196,6 +196,62 @@ impl<'a> ManagedLaunchCoordinator<'a> {
             .admit_start(&admission)
             .await
             .context("persist managed launch admission")?;
+        self.pin_admitted_payloads(admission, resolved_payloads).await
+    }
+
+    /// Commit the obligation of a launch that allocates its own workspace
+    /// *before* that allocation (SS-1; section 3.1, rule 7).
+    ///
+    /// `provisional` carries the branch the workspace will be created as, the
+    /// launch's identity and runtime payload, and a provisional capsule
+    /// ([`crate::capsule_is_provisional`]) whose working directory is the
+    /// directory the workspace is derived from. Nothing is pinned and nothing
+    /// is allocated here; the call is idempotent for the same admission.
+    /// [`Self::admit_bound_launch`] later replaces the capsule.
+    pub async fn admit_workspace_intent(
+        &self,
+        provisional: &NewSessionObligation,
+    ) -> Result<SessionObligation> {
+        if !crate::capsule_is_provisional(&provisional.launch_capsule)
+            || provisional.branch_id.is_none()
+            || provisional.owner_id != provisional.branch_id
+        {
+            anyhow::bail!(
+                "a workspace intent is a provisional capsule that names the branch it will own"
+            );
+        }
+        self.obligations
+            .admit_start(provisional)
+            .await
+            .context("persist workspace intent before allocation")
+    }
+
+    /// [`Self::admit_launch`] for a launch whose obligation was committed
+    /// earlier by [`Self::admit_workspace_intent`]: the final admission (the
+    /// same obligation, the capsule naming the realized workspace) replaces
+    /// the provisional capsule `provisional_revision` by compare-and-swap, and
+    /// the payloads are then pinned exactly as for any other launch.
+    pub async fn admit_bound_launch(
+        &self,
+        provisional_revision: &str,
+        admission: NewSessionObligation,
+        resolved_payloads: &[ActivationPayloadIdentity],
+    ) -> Result<ManagedLaunchCapability> {
+        if crate::capsule_is_provisional(&admission.launch_capsule) {
+            anyhow::bail!("the final launch capsule of a bound workspace cannot be provisional");
+        }
+        self.obligations
+            .bind_launch_capsule(provisional_revision, &admission)
+            .await
+            .context("bind the workspace to its launch capsule")?;
+        self.pin_admitted_payloads(admission, resolved_payloads).await
+    }
+
+    async fn pin_admitted_payloads(
+        &self,
+        admission: NewSessionObligation,
+        resolved_payloads: &[ActivationPayloadIdentity],
+    ) -> Result<ManagedLaunchCapability> {
         let payload_receipt = match &admission.launch_capsule.runtime_payload {
             ah_local_db::RuntimePayloadClassification::InstalledManaged => {
                 Some(self.pin_persisted_payloads(&admission.session_id, resolved_payloads).await?)
@@ -262,6 +318,34 @@ impl<'a> ManagedLaunchCoordinator<'a> {
         executor_id: &str,
     ) -> Result<AttestedManagedLaunch> {
         let capability = self.admit_launch(admission, resolved_payloads).await?;
+        self.allocate_and_attest_local(capability, prepared, executor_id).await
+    }
+
+    /// [`Self::admit_local_launch`] for a launch whose obligation was
+    /// committed before its workspace existed
+    /// ([`Self::admit_workspace_intent`]): the provisional capsule
+    /// `provisional_revision` is replaced by the final one
+    /// ([`Self::admit_bound_launch`]), and the sequence continues unchanged.
+    pub async fn admit_local_launch_bound(
+        &self,
+        provisional_revision: &str,
+        admission: NewSessionObligation,
+        resolved_payloads: &[ActivationPayloadIdentity],
+        prepared: &PreparedLaunchAttestation,
+        executor_id: &str,
+    ) -> Result<AttestedManagedLaunch> {
+        let capability = self
+            .admit_bound_launch(provisional_revision, admission, resolved_payloads)
+            .await?;
+        self.allocate_and_attest_local(capability, prepared, executor_id).await
+    }
+
+    async fn allocate_and_attest_local(
+        &self,
+        capability: ManagedLaunchCapability,
+        prepared: &PreparedLaunchAttestation,
+        executor_id: &str,
+    ) -> Result<AttestedManagedLaunch> {
         let executor_id = executor_id.to_string();
         self.authorize_first_allocation(&capability, |effect_id| async move {
             Ok((

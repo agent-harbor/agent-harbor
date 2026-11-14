@@ -235,6 +235,16 @@ pub struct CommonAgentFlags {
     #[arg(long, value_parser = crate::agent::start::parse_bool)]
     pub allow_network: Option<bool>,
 
+    /// SDS7: grant this session a sensitive data source (repeatable), as
+    /// `ah agent start --data-source` does: `browser-profile:<name>`,
+    /// `llm-chat-history`, `directory:<name>`, … A source is usable only
+    /// when the configuration also offers it to agents. A sandboxed launch
+    /// granted a browser profile gets a session of the local daemon for its
+    /// agent's `ah browser` (`specs/Browser-Automation/Browser-Command.md`
+    /// § "From inside a sandbox").
+    #[arg(long = "data-source", value_name = "SOURCE")]
+    pub data_sources: Vec<String>,
+
     /// Allow container access in sandbox
     #[arg(long, value_parser = crate::agent::start::parse_bool)]
     pub allow_containers: Option<bool>,
@@ -944,6 +954,14 @@ impl CommonAgentFlags {
             || ah_agents::passthrough_args::disables_native_sandbox(agent, extra_args)
     }
 
+    /// Whether this launch runs its agent in a sandbox: on unless
+    /// `--no-sandbox` or a native bypass flag turns it off, as
+    /// `AgentLaunch::run` and [`Self::into_agent_start_args`] decide it.
+    #[must_use]
+    pub fn launches_sandboxed(&self, agent: AgentSoftware, extra_args: &[String]) -> bool {
+        !self.no_sandbox && !self.disables_native_sandbox(agent, extra_args)
+    }
+
     pub fn into_agent_start_args(self, agent: AgentSoftware) -> anyhow::Result<AgentStartArgs> {
         // 1. Resolve --cloud first: map to cloud variant of the agent
         let agent_after_cloud = if self.cloud {
@@ -1076,7 +1094,7 @@ impl CommonAgentFlags {
             without_extras: self.without_extras,
             role_with_extras: self.role_with_extras,
             role_without_extras: self.role_without_extras,
-            data_sources: Vec::new(),
+            data_sources: self.data_sources,
             data_sources_write: Vec::new(),
             directory_exposure: Default::default(),
             ah_lib: ah_lib_loader::AhLib::default(),
@@ -2517,7 +2535,19 @@ mod tests {
             sandbox_mode: None,
             mount_rw: Vec::new(),
             read_only_workspace: false,
+            data_sources: Vec::new(),
         }
+    }
+
+    /// AQ6: `ah claude --data-source browser-profile:<name>` reaches the
+    /// launch's grant, as `ah agent start --data-source` does.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_data_source_grant_reaches_the_launch() {
+        let mut flags = default_flags();
+        flags.data_sources = vec!["browser-profile:shop".to_string()];
+        let args = flags.into_agent_start_args(AgentSoftware::Claude).expect("claude");
+        assert_eq!(args.data_sources, vec!["browser-profile:shop".to_string()]);
     }
 
     #[test]

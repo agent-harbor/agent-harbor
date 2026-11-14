@@ -122,8 +122,12 @@ impl LaunchFence {
     /// Hold the fence: no stop or cancel can be recorded until the guard is
     /// dropped. The launch holds it from its last check across the spawn and
     /// the registration of the agent process.
-    pub(crate) async fn hold(&self) -> tokio::sync::MutexGuard<'_, Option<Withdrawal>> {
-        self.slot.lock().await
+    ///
+    /// The guard owns its lock, so the launch can move it into the task that
+    /// performs the spawn and the registration and that outlives the future
+    /// that started it (`TaskExecutor::start_task_inner`).
+    pub(crate) async fn hold(&self) -> tokio::sync::OwnedMutexGuard<Option<Withdrawal>> {
+        Arc::clone(&self.slot).lock_owned().await
     }
 }
 
@@ -145,6 +149,10 @@ pub enum LaunchStage {
     Queued,
     /// Claimed (`provisioning`), before the workspace is provisioned.
     Claimed,
+    /// The supervision obligation that will own the session's workspace is
+    /// committed and the workspace does not exist yet: the last point at which
+    /// a crash leaves an obligation with nothing allocated under it.
+    WorkspaceIntentCommitted,
     /// The workspace is provisioned; the session is still `provisioning`.
     Provisioned,
     /// The session is `running` and its launch is prepared; the agent process

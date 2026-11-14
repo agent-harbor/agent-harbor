@@ -104,6 +104,7 @@ Keybindings on a task row (set via `keymap` text property):
 - `o` — open this task in a _new instance_, do not touch the current frame. The "new instance" target is chosen by `agent-harbor-new-instance-target` (default `auto`): in GUI Emacs, `make-frame` is called with `default-directory` set to the branch path and `agent-harbor` is invoked in it; in terminal Emacs running under a multiplexer, the action routes through the [AH multiplexer adapter](../Terminal-Multiplexers/TUI-Multiplexers-Overview.md) to spawn a new pane/tab/window with `emacsclient -t` (or `emacs -nw`) rooted at the branch; in a bare terminal, the AH terminal-emulator adapter spawns a new OS terminal window. The command `agent-harbor-open-in-new-instance` is bound to `C-c h O` by default.
 - `g r` — refresh the daemon's view of this task.
 - `D` — open the task's branch in a Dired buffer (without switching focus).
+- `R` — resume the task's stopped or interrupted session (`agent-harbor-sidebar-resume-session`, `POST /api/v1/sessions/{id}/resume`); refused with a `user-error` and no request when the task has no resumable session. A stopped or interrupted task's status is written in `agent-harbor-status-stopped` / `agent-harbor-status-interrupted`, not the failure face `agent-harbor-status-failed`, followed by `(resumable)` ([Editor-Support.md](Editor-Support.md), shared feature 3). [status:implemented]
 
 ### Focused-task header [status:proposed]
 

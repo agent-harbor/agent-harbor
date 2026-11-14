@@ -387,6 +387,11 @@ pub struct LlmUsageRecord {
     /// request's cost.
     #[serde(default)]
     pub first_usage_at_ms: u64,
+    /// The context window the request ran with, in tokens, as the holder of
+    /// the request decided (LRC-AREQ1, "The effective context window");
+    /// `None` when it did not say (an older record, the transcript's).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_tokens: Option<u64>,
 }
 
 /// Session event types corresponding to SSE events and in-process activity

@@ -24,10 +24,29 @@ They settle the two "needs a decision" points of
 it, so a process carrying the native shim cannot open a TCP connection
 (`connect(2)` and its macOS extended variant) to a host the redirect does not cover.
 UDP, a Linux TCP Fast Open `sendto(2)` and direct system calls are outside
-those hooks. Not yet done: the same refusal for the Node connect shim and
-for agents outside the native shim (the static grok, macOS images the shim is
-withheld from), the macOS trust path for platform-verifier agents, the
-in-test socket poller, and the per-agent runs that would extend
+those hooks. The Node connect shim honours the same variable, so a Node agent
+(qwen, gemini, cursor) cannot open a `net.Socket` TCP connection to such a host
+either; UDP and native addons are outside it. A non-Node subprocess of a Node
+agent carries the native shim, which propagates from the capture wrapper to
+every descendant. The Node shim's tests pass on macOS (m3, 2026-11-14); Linux
+not run. The in-test socket poller is in place: every real-agent cell and
+every native-TUI cell runs its `ah agent record` chain under
+`crates/ah-cli/tests/common/socket_watcher.rs`, which samples, every 200 ms,
+the internet sockets of that process and its descendants, and of the cell's
+remote side: the loopback sshd and the session daemon, which detaches from
+its ssh session and runs the agent's forwarded commands. Processes are found
+by walking the process table from those root PIDs, never by name (`lsof` on
+macOS, `/proc/<pid>/fd` and `/proc/<pid>/net/{tcp,udp}[6]` on Linux). The
+cell fails on any socket with an endpoint that is neither loopback nor
+unspecified, naming the process, the endpoint and the time, and on any
+sample that could not be taken. It polls, so a connection
+opened and closed between two samples is not seen, nor is the destination of
+an unconnected UDP `sendto(2)`: the fail-closed redirect is the primary guard
+and the poller a backstop. Its Linux path is covered by unit tests on fixture
+text only (not run on Linux yet). Not yet done: the refusal for processes
+outside both shims (the static grok, and images that drop the preload, such
+as SIP-protected macOS binaries), the macOS trust path for platform-verifier
+agents, and the per-agent runs that would extend
 `real_agent_launch_is_hermetic`. Each `remote_agent_matrix` cell that runs a real
 third-party agent reaches the scripted model backend through the production
 transparent request capture: the capture wrapper's connect redirect and its
@@ -52,7 +71,8 @@ use without the login keychain.
 Observed when it holds: a real-agent cell that passes shows the agent's
 model requests in the capture log, answered by the scripted backend; the
 agent's environment carries no provider base-URL override; and a poller on
-the cell's process tree sees no non-loopback socket. Until then the cells
+the cell's process tree sees no non-loopback socket (`socket_watcher.rs`,
+above). Until then the cells
 stay gated by `real_agent_launch_is_hermetic` and record a tracked skip that
 names the issue.
 

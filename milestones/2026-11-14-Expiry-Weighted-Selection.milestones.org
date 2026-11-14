@@ -5,7 +5,7 @@
   :manager: @expiry-weighted-selection
   :next_steps: Running since 2026-11-14. Manager: the window `management:expiry-weighted-selection` on m4 (session m4:claude:06bd36cf). Drivers: `ews-a@expiry-weighted-selection` on nixos-ci-bare-004 (EWS3, then EWS4, EWS5) and `ews-b@expiry-weighted-selection` on nixos-ci-bare-002 (EWS2, then EWS6 once EWS4 is completed on agents). EWS2 first reads the Prometheus snapshot the manager copied to ~/.local/state/ews-b/prom-export/ on nixos-ci-bare-002 and re-exports fresh data too, before the proxy's 15-day Prometheus retention ages out the earliest of it (2026-11-17). Both drivers stop after EWS6; EWS7 is the manager's and needs the operator's approval.
   :last_updated: 2026-11-14
-  :current_milestone: EWS2 EWS3
+  :current_milestone: EWS3
   :executive_summary: Accounts whose weekly limit resets sooner are used first, almost always, bounded by admission (MAS-AREQ7, proposed 2026-11-14 after the operator approved MAS-AREQ1..MAS-AREQ6). The shipped scored policy leaves the fleet's load flat across days-to-reset (6.9 live sessions per account-hour with under a day left against 6.4 with four to seven days left, Prometheus 2026-11-02..14, proxy-hosted sessions only). This plan adds the exponential overdue boost (the OD-26 boost, grown exponentially with the time past the N-day depletion target on a scale that dominates the other score terms, so that it yields the weekly-reset order) and the load-fallback tie-break behind one library used by the local launcher and the proxy host, and proves them against the recorded series. Each mechanism ships enforcing; there is no off or advise ladder.
   :END:
 
@@ -64,103 +64,332 @@
 
 ** EWS2: Export the recorded weekly series and the backtest baseline (X14 input)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: EWS1
    :complexity: medium
    :requires: os.linux
    :END:
 
 *** Deliverables
-    - [ ] The proxy's =ah_llm_proxy_account_window_utilization_ratio=,
+    - [X] The proxy's =ah_llm_proxy_account_window_utilization_ratio=,
       =ah_llm_proxy_account_window_reset_timestamp_seconds=,
       =ah_llm_proxy_account_live_sessions= and =ah_llm_proxy_account_limited= series
       (labels =account=, =agent=, =window=) from 2026-11-02 on, queried from the
       fleet's Prometheus (=high-mem-server=, 15-day retention) and stored as a
       metadata-only fixture with invented account names (MAS-CON2): no credential
       and no content. Run it before 2026-11-17, when the earliest samples age out.
-    - [ ] A reader in the simulator's replay layer (=#sel-replay= of the test
+      Exported on 2026-11-14 (=_healthy= too), merged with the manager's snapshot of the same
+      morning, and sanitized; committed at
+      =crates/ah-credentials/tests/fixtures/ews/proxy-account-series-2026-11-02.jsonl.gz= (the
+      decision of 2026-11-14 in the Notes).
+    - [X] A reader in the simulator's replay layer (=#sel-replay= of the test
       strategy) that feeds the series as limit readings and live loads.
-    - [ ] The baseline numbers of MAS-AREQ7 recomputed from the fixture by a
+      =ah_credentials::replay= (feature =test-support=).
+    - [X] The baseline numbers of MAS-AREQ7 recomputed from the fixture by a
       script in the repository, so the measures (b) and (d) have a checked baseline
       (47 completed weekly windows, 7 unlimited below 100%, 6.9 against 6.4).
+      The recording differs from these numbers in part; see the Notes of 2026-11-14.
 
 *** Verification
     - test_name: test_ews2_replay_reproduces_the_recorded_baseline
       file: crates/ah-credentials/tests/expiry_backtest_baseline.rs
       description: Replaying the fixture reproduces the baseline counts and the live-session ratio of the spec within the stated tolerance.
-      status: pending
+      status: passing
       allowed_mocks: none (a recorded fixture, no live Prometheus)
       falsifying_mutation: the reader drops the =window= label and merges the 5-hour and weekly series: the completed-window count is wrong.
+      evidence: 2026-11-14 on nixos-ci-bare-002, review of the implementation, with the fixture
+        committed at its default path and =AH_EWS_RECORDED_FIXTURE= unset:
+        =just test-rust-package-focused ah-credentials -E 'test(/replay::|test_ews2/)'= passed, exit 0,
+        15 tests (the test and the 14 reader unit tests, =replay::tests=). =just test-rust-package ah-credentials=
+        ran 766 tests, 760 passed; the 6 failures are the =enrollment_m17= tests that launch
+        Chromium ("Target.getTargets: the browser exited"), and the same 6 fail the same way on a
+        clean =origin/agents= (829ddd3e93) worktree on this host
+        (=just test-rust-package-focused ah-credentials -E 'binary(enrollment_m17)'=: 14 run, 8
+        passed, 6 failed). =types::tests::test_usage_record_schema_round_trip=, which failed in
+        the implementation run, passed in this one. The pre-commit clippy hook (=--all-targets
+        --all-features -D warnings= over =ah-credentials= and its dependents), =cargo fmt= and
+        =prek run --files= over the changed files passed. An independent
+        computation from the merged raw export, with the real account names (a throwaway
+        Python script, not committed), gives the same numbers: 51 completed windows (47 observed a
+        day), 44/40 at 100% and limited, 7 below and never limited, 0.69 to 0.99, 0.84
+        account-weeks, 6.896 against 5.608 sessions per account-hour over 46.7 and 2,184.9
+        account-hours, ratio 1.2297, so sanitizing changed nothing. Mutations, applied and
+        reverted (the file compared byte for byte with its copy): =window_readings= merging the
+        =rolling_5h= samples over the =weekly= ones gives 779 completed windows against 51 (red,
+        and two reader unit tests red); the same merge with the weekly samples winning changes
+        nothing on the recording, because every 5-hour sample time also carries a weekly sample,
+        so the reader test =a_five_hour_sample_never_fills_a_gap_in_the_weekly_series= was added
+        on invented data and is red under it (four weekly readings against two). The implementation
+        run also reported, not re-run in review, that dropping the =window= label when the
+        fixture is parsed fails to read it (two values for one series and time, red).
+      tolerances: window counts exact; end utilizations and unspent account-weeks ± 0.005; live
+        sessions per account-hour ± 0.05; the load ratio 1.23 ± 0.01, and below 2.
+
+*** Implementation Details
+    - Export: =python3 -I scripts/ews-proxy-series-fixture.py export --prometheus <url> --start
+      2026-10-30T00:00:00Z --out <dir>= (=query_range= GETs, 5-minute step on the grid of the
+      manager's snapshot, 3-day chunks). The data begins on 2026-11-02 08:50:30 UTC. Raw exports:
+      =~/.local/state/ews-b/prom-export/= (manager, to 06:55:30 UTC) and
+      =~/.local/state/ews-b/prom-export-fresh/20261114T085735Z/= and =20261114T090228Z/= (to
+      09:00:30 UTC). The union has no conflicting sample.
+    - Sanitize: =python3 -I scripts/ews-proxy-series-fixture.py sanitize --map <private map> --out
+      <fixture> <raw dirs…>=. 35 accounts become =acct-001= … in a random order; only the
+      =agent=, =window= and =scope= labels are kept (=scope= is needed: the =weekly= window has an
+      =overage_included= series beside the account-wide one); an unknown label is refused. The
+      fixture is gzip JSON lines, run-length encoded (153 kB, 741 kB uncompressed). The mapping
+      is at =~/.local/state/ews-b/private/account-id-map.json= (mode 600), never committed.
+    - Baseline: =cargo run -p ah-credentials --features test-support --example ews_baseline [--
+      <fixture>]= prints the numbers under both definitions below; the test asserts the same
+      computation (=ah_credentials::replay::compute_baseline=).
+    - Definitions (=compute_baseline=): a weekly window is an instance of the account-wide
+      =weekly= series (scope ""), one per reported reset (resets within 5 minutes are one
+      window); only readings whose reset is after their own sample time count, so the stale
+      readings the proxy keeps exporting just after a reset are dropped, and so are all Codex
+      weekly readings (each reports a reset at or before its sample time). Completed with a
+      known end: the reset is at or before the recording's last sample. End utilization: the
+      last reading before the reset. Limited: =_limited= was 1 at any sample from the window's
+      first reading to its reset. "At 100%": end utilization at least 1.0. Load: at every
+      5-minute sample where a Claude account has a current weekly reading under 0.5, its live
+      sessions (all session agents; no sample means 0, because the proxy exports the gauge only
+      for bound accounts) go to the bucket of its time to reset (under 1 day; 4 to 7 days); the
+      average per account-hour is the mean over those samples.
+
+*** Key Source Files
+    - crates/ah-credentials/src/replay.rs - the replay reader, the fixture format and the baseline computation
+    - crates/ah-credentials/tests/expiry_backtest_baseline.rs - the EWS2 verification test
+    - crates/ah-credentials/examples/ews_baseline.rs - recomputes and prints the baseline
+    - scripts/ews-proxy-series-fixture.py - the Prometheus export and the sanitizer
 
 *** Notes
-    - 2026-11-14 (ews-b, nixos-ci-bare-002): question for the manager. The first deliverable
-      stores the recorded series as a committed fixture, but the test strategy's replay layer
-      (Account-Selection-Test-Strategy.md#sel-replay) says recorded traces are sanitized (ids
-      replaced, units scaled by a secret factor) and "kept in a private location, never
-      committed". The series hold no units (shares, timestamps, session counts), and the account
-      names are replaced. Until the manager decides, the raw export and the sanitized fixture are
-      kept outside the repository (=~/.local/state/ews-b/=), the reader, the baseline script and
-      the test are written against them, and nothing recorded is committed. Decision needed:
-      commit the sanitized fixture under =crates/ah-credentials/tests/=, or keep it private and
-      say how the test finds it (and whether it may run only where the fixture exists).
+    - 2026-11-14 (manager-side driver of ews-b; decision): the sanitized fixture is committed at
+      =crates/ah-credentials/tests/fixtures/ews/proxy-account-series-2026-11-02.jsonl.gz=, so the
+      test runs with no variable set. This answers the question the implementation raised the
+      same day: the first deliverable asks for a committed metadata-only fixture with invented
+      account names, while the test strategy's replay layer
+      (Account-Selection-Test-Strategy.md#sel-replay) keeps recorded traces "in a private
+      location, never committed". The purposes of that rule are met here: every account name is
+      replaced by an opaque id (=acct-001= to =acct-035=, in a random order); the series carry
+      no absolute units to scale (shares, timestamps and session counts only); and the
+      repository is internal to the organization. Before the commit the review checked the
+      decompressed fixture against every name of the private map (no name appears; the only
+      shared fragments are the label values =agent=, =codex= and =grok=), found no =@= in it, and
+      found no label besides =agent=, =window= and =scope=. The private map
+      (=~/.local/state/ews-b/private/account-id-map.json=) and the raw exports stay outside the
+      repository. The manager may reverse this decision; the fixture then moves to a private
+      location and the test reads it through =AH_EWS_RECORDED_FIXTURE=, failing (not skipping)
+      where that is unset.
+    - 2026-11-14 (ews-b): the test and the example find the fixture through
+      =ah_credentials::replay::recorded_fixture_path()=: =$AH_EWS_RECORDED_FIXTURE= when set,
+      else the committed default path above (152,957 bytes, sha256 =332f7b19…f4ef84=).
+    - 2026-11-14 (ews-b, for the manager): the recorded baseline differs from the spec's in part
+      (Credentials-Management.md#mas-areq7, _Baseline_). The spec numbers are the manager's to
+      amend; this plan does not change the spec. Under the definitions in Implementation Details, over 2026-11-02 08:50 to
+      2026-11-14 09:00 UTC:
+      | measure                                          | spec      | recording                       |
+      |--------------------------------------------------+-----------+---------------------------------|
+      | completed weekly windows with a known end        | 47        | 51 (47 if observed at least 1 day) |
+      | ended at 100% and limited                        | 40        | 44 (40 if observed at least 1 day) |
+      | ended below 100%, never limited                  | 7         | 7                               |
+      | ended at 100% never limited / below and limited  | -         | 0 / 0                           |
+      | end utilization of those 7                       | 0.70-0.99 | 0.69-0.99                       |
+      | account-weeks unspent                            | 0.83      | 0.84                            |
+      | sessions per account-hour, under a day to reset  | 6.9       | 6.90 (46.7 account-hours)       |
+      | sessions per account-hour, 4 to 7 days left      | 6.4       | 5.61 (2,185 account-hours)      |
+      | ratio                                            | 1.08      | 1.23                            |
+      The four extra windows reset in the recording's first day and were observed for 0.9, 6.0,
+      21.2 and 21.2 hours (counting any reading of the window; 0.1, 5.1, 16.1 and 18.1 hours
+      counting only readings that carry both a share and a reset); the next-shortest was observed
+      33.6 hours (31.1), so any minimum observation between those gives 47 and 40 (the test checks
+      24 hours). 0.69 against 0.70: the window's last reading before its reset is 0.69,
+      and a reading 30 seconds after the reset that still carries the passed reset says 0.70.
+      The 6.4 was not reproduced by any variant tried (hourly means, per-account means, the
+      limited or unhealthy samples excluded, other utilization cut-offs, shorter ranges). The
+      conclusion of the spec stands: the load is flat across days-to-reset, far below measure
+      (d)'s factor 2.
+    - 2026-11-14 (ews-b review): every Codex weekly reading in the recording (three accounts,
+      2026-11-03 06:50 to about 20:00 UTC) has utilization 0 and a reset a few minutes before
+      its sample time, which the baseline drops. The likely cause is that the Codex readers of
+      =ah-account-limits= take a =reset_after_seconds= of 0, the generated model's default, as
+      a reset at the observation instant. It is recorded as
+      =issues/2026-11-14-a-codex-reset-after-seconds-of-0-is-read-as-a-reset-at-the-observation-instant.org=
+      and is not fixed here. It matters for EWS6 only in that the backtest has no Codex weekly
+      windows to replay.
 
 ** EWS3: The exponential overdue boost in the scored selection
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: EWS1
    :complexity: medium
    :requires: os.linux
    :END:
 
 *** Deliverables
-    - [ ] The overdue boost =B * (exp(o / τ) - 1) / (exp(O / τ) - 1)= for an account
+    - [X] The overdue boost =B * (exp(o / τ) - 1) / (exp(O / τ) - 1)= for an account
       past its N-day depletion target (default 2 days of the 7-day weekly window,
       set per account or per agent) while it still holds unspent quota (above the
       2% floor), in =crates/ah-credentials/src/selection.rs=; =B= in
       =PolicyWeights= above the combined spread of the other score terms over the
       admitted candidates, and finite (MAS-INV10, MAS-INV28).
-    - [ ] The boost ranks only the candidates the earlier stages of MAS-INV1
+    - [X] The boost ranks only the candidates the earlier stages of MAS-INV1
       admitted. It is neutral with no weekly reading, before the target and below
       the floor (MAS-INV4). An account with no 5-hour limit is neither refused nor
       given an invented 5-hour window: admission reads its weekly window as the
       binding one, as AL48-SEL does, and the boost orders it by its weekly reset.
-    - [ ] No fixed concurrency ceiling is added: the shipped cap of 2 stays as the
+    - [X] No fixed concurrency ceiling is added: the shipped cap of 2 stays as the
       no-telemetry fallback and the admission stage determines the dynamic cap.
-    - [ ] The existing =weekly_pressure=, =new_window_bonus= and =five_hour_risk=
+    - [X] The existing =weekly_pressure=, =new_window_bonus= and =five_hour_risk=
       tests keep passing unchanged (AL-AREQ8).
 
 *** Verification
     - test_name: test_overdue_boost_orders_by_reset_is_exponential_dominant_and_never_adds_a_candidate
       file: crates/ah-credentials/src/selection.rs
       description: SEL-T-515, SEL-T-516, SEL-T-517, SEL-T-521 and SEL-T-523 over the fixtures of the test strategy (acct-a, acct-b, acct-c, acct-d): the earlier reset has the larger boost, the boost is exponential, zero before the target and bounded by B, it exceeds the other terms' spread, a candidate refused by admission is never chosen however large its boost, a missing reading and a window with no 5-hour limit behave as specified.
-      status: pending
+      status: passed
       allowed_mocks: none (pure functions)
       falsifying_mutation: MUT-89, MUT-90, MUT-92 and MUT-93 of the test strategy each turn one of these red.
 
+*** Notes
+    - 2026-11-14 (implementation agent): =PolicyWeights= are the per-agent
+      weights, so the depletion target =N= (=overdue_target_seconds=, default 2
+      days), =τ= (=overdue_tau_seconds=, default 1 day), =B= (=w_overdue=) and the
+      2% floor are set per agent. A per-account override of =N= is not read
+      by =overdue_boost=. The deliverable and the specification say "per
+      account or per agent", so the per-agent setting satisfies them. No
+      configuration reads these settings yet (the proxy's =weights()= takes the
+      defaults), so the operator-facing setting, per agent and per account, is
+      tracked as a residual deliverable of EWS5 below (review, 2026-11-14).
+    - =admission_min_headroom= (default: the shipped at-limit fraction) stands
+      in for the lowest headroom MAS-AREQ2 admission accepts, which has not
+      shipped; =other_terms_spread= uses it for the spread =B= must exceed.
+      =overdue_scale= raises a configured =B= below that spread (or not
+      finite) to just above it.
+    - Evidence (host nixos-ci-bare-004, CARGO_BUILD_JOBS=4 NEXTEST_TEST_THREADS=4):
+      =just test-rust-package-focused ah-credentials test_overdue_boost=: 1 passed.
+      Mutations, each applied alone to =selection.rs=, the focused test run, then
+      the file restored: MUT-89 (the held-limit filter disabled, so a boosted
+      held account is chosen) red; MUT-90 (the boost grows with the time left)
+      red; MUT-92 (a missing weekly reading scores =B=) red; MUT-93 (the
+      exponent uncapped at the reset) red, and MUT-93 (=B= clamped to 1, under
+      the other terms' spread) red.
+    - Full crate run =just test-rust-package ah-credentials=: 745 passed, 7
+      failed. Six failures are in =tests/enrollment_m17.rs= and are environmental
+      (=launch Chromium over CDP: ... the browser exited=, no browser on this
+      loaded host), unrelated to selection. The seventh,
+      =test_al9_rewritten_fixtures_keep_their_scores=, pinned total scores that
+      predate the boost; the boost legitimately raises the 6-hour-reset fixture,
+      so that test builds its weights with the target beyond the window
+      (boost neutral) and keeps every pinned expectation unchanged; the review
+      added assertions that with the shipped weights the five neutral fixtures
+      still score as pinned and the 6-hour one scores the pinned value plus
+      exactly its boost. After that
+      =just test-rust-package-focused ah-credentials selection::=: 30 passed.
+      The three term tests (=weekly_pressure=, =new_window_bonus=,
+      =five_hour_risk=) pass unchanged.
+    - =cargo fmt -p ah-credentials -- --check= clean and =cargo clippy --locked -p
+      ah-credentials --all-targets -- -D warnings= clean inside =nix develop=.
+
+
 ** EWS4: The load-fallback tie-break and the proxy site, through the same library
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: EWS3
    :complexity: medium
    :requires: os.linux
    :END:
 
 *** Deliverables
-    - [ ] Step 5 of the proxy's selection breaks ties among the least-loaded
+    - [X] Step 5 of the proxy's selection breaks ties among the least-loaded
       accounts by preference tier, then earliest weekly reset, then name, where no boost applies.
-    - [ ] The proxy host's scored selection (step 4) and the local launcher call
+    - [X] The proxy host's scored selection (step 4) and the local launcher call
       the one ranking entry point (MAS-INV7, MAS-CON1); the capture-session answer's
       =selection_reason= is unchanged and the decision reason says when the reset
       ordering decided.
-    - [ ] A configured preference tier still ranks above the boost, as shipped.
+    - [X] A configured preference tier still ranks above the boost, as shipped.
 
 *** Verification
     - test_name: test_load_fallback_ties_break_by_tier_then_reset_then_name
       file: crates/llm-api-proxy/tests/remote_account_selection_expiry.rs
       description: SEL-T-518, SEL-T-519 and SEL-T-520: spill in reset order when the cap is reached, the tie-break order, and the same decision and reason from the local launcher and the proxy host on one fixture.
-      status: pending
+      status: passed
       allowed_mocks: none (the real proxy selection over a recorded registry and limit book)
       falsifying_mutation: MUT-91 (the name before the reset) turns the tie-break test red.
+
+*** Notes
+    - 2026-11-14 (implementation agent): the load-fallback order is one library
+      function, =ah_credentials::rank_load_fallback= (new, in =selection.rs=):
+      limited last, fewest live sessions, preference tier, earliest weekly reset,
+      then name. A weekly reset counts only while the account holds unspent
+      weekly quota (at or above the overdue floor); an account with no reading or
+      no unspent quota has none and ranks after every account with a reset
+      (neutral, MAS-INV4). The proxy's =candidate_order= (step 5) calls it, and
+      each entry carries a =LoadFallbackDecider=. The wire =selection_reason= is
+      unchanged (=load_fallback=); no field was added to the answer. Step 4
+      already reaches the one ranking entry point (=select_assignments_biased=,
+      by =select_assignments_with_tiers= at the proxy and
+      =select_assignments_with_repo_policy= at the local launcher), so the
+      selection itself needed no change there.
+    - 2026-11-14 (review agent): the decision reason. The implementation first
+      only logged =decided_by= and returned it from =candidate_order_explained=;
+      the local launcher produced no reason at all, so SEL-T-520's "same decision
+      and reason from the local launcher and the proxy host" was not met. Now one
+      library question serves both sites,
+      =ah_credentials::reset_ordering_decided= (=_with_tiers= for the proxy's
+      tiers): the reset ordering decided a scored pick when the same selection
+      with the overdue boost neutral would pick another account. The proxy's
+      =RankedAccount.reset_ordering_decided= (also true for a load-fallback
+      account decided by =LoadFallbackDecider::WeeklyReset=, with =decided_by=
+      carrying the key) and the local launcher's
+      =SelectionReason::Policy { reset_ordering_decided }= (shown in its
+      display text and logged) both answer it. It is off the wire: the
+      capture-session answer's =selection_reason= is unchanged. EWS5 exports it
+      as a metric and in the status surfaces; nothing is exported here.
+    - SEL-T-520 and the local fallback: the local launcher's own every-account-
+      at-the-cap fallback stays =PolicyFallbackMostRecentlyUsed= (=Credentials-
+      Management.md= and step 5 of the proxy spec call the two fallbacks the same
+      fail-open rule in kind, not the same ordering, and the design of
+      Expiry-weighted ordering changes only the proxy's step 5). So the parity
+      check compares the shared ranking (step 4) on one fixture, for the account
+      bound and the decision reason, with and without a configured tier, with
+      the boost deciding, not deciding and refused by the cap; the fallback
+      ordering is tested at the proxy (SEL-T-518/519) and at the library
+      (=test_rank_load_fallback_orders_by_limited_load_tier_reset_then_name=).
+    - 2026-11-14 spec note for the manager (not edited here):
+      =specs/Remote-LLM-Proxy-Account-Selection.md=, "Which account a session
+      gets", step 5 (Load fallback) still reads "(ties: preference tier, then
+      name)". It should read "(ties: preference tier, then earliest weekly reset,
+      then name)", as =Credentials-Management.md= (Expiry-weighted ordering,
+      "Where no boost applies") says, and may add that the decision reason says
+      when the reset decided (not on the wire). The code and tests follow the
+      design; the step 5 sentence is the one place that disagrees. This does not
+      block EWS4.
+
+    - Evidence (review agent, host nixos-ci-bare-004, CARGO_BUILD_JOBS=4
+      NEXTEST_TEST_THREADS=4, tree rebased on origin/agents c8403858946):
+      =just test-rust-package-focused llm-api-proxy test_load_fallback_ties_break_by_tier_then_reset_then_name=:
+      1 passed. MUT-91 (the name compared before the weekly reset in
+      =rank_load_fallback=) applied alone: the test is red (=zed and mid at the
+      cap: amy, then reset order=, left =[amy, mid, zed]=, right
+      =[amy, zed, mid]=). A second mutation (the unused-share floor removed from
+      the counted reset): red as well (left =[aaa, zed]=, right =[zed, aaa]=).
+      Each time the file was restored byte-identically (sha256 =9ec56224...=
+      before and after).
+    - =just test-rust-package llm-api-proxy=: 1420 run, 1420 passed, 1 skipped
+      (a nextest skip, not this milestone's), including the new test and
+      =t_m20_credential_broker_process::t_a_granted_session_runs_the_broker_under_its_own_account=.
+      =just test-rust-package ah-credentials=: 768 run, 762 passed, 6 failed:
+      the six =enrollment_m17= Chromium-launch tests, which fail the same way on
+      a clean origin/agents; the new
+      =test_rank_load_fallback_orders_by_limited_load_tier_reset_then_name=
+      passes. =cargo fmt -p ah-credentials -p llm-api-proxy -- --check=,
+      =cargo clippy --locked -p llm-api-proxy -p ah-credentials --all-targets -- -D warnings=
+      and =cargo check --locked -p ah-cli --all-targets= (the local launcher's
+      =SelectionReason::Policy= gained a field) all exit 0.
+    - The implementation run's one failure, the M20 broker-process test
+      ("ah-credential-broker-isolation-probe is not built"), is already recorded
+      as =issues/2026-10-21-the-m20-broker-process-test-needs-an-isolation-probe-no-recipe-builds.org=.
+      On a clean origin/agents (d7d781a4160) the focused recipe still fails on
+      it (evidence added to that issue); the full package recipe passed it on
+      the rebased tree.
 
 ** EWS5: Metrics and the status surfaces for the reset ordering
    :PROPERTIES:
@@ -176,6 +405,11 @@
       which the 2026-11-14 analysis could not do without).
     - [ ] =ah credentials status= and the WebUI show the weekly reset, the unspent
       share and whether the ordering decided a binding.
+    - [ ] The operator can set the overdue boost's depletion target =N=, time
+      constant =τ= and scale =B= per agent, and =N= per account, in the
+      configuration (residual of EWS3, which carries them in =PolicyWeights= per
+      agent only; the proxy's =weights()= and the local launcher use the
+      defaults today). Defaults stay 2 days, 1 day and the dominant scale.
 
 *** Verification
     - test_name: test_binding_metrics_count_by_days_to_reset_bucket

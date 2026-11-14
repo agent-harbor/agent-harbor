@@ -37,6 +37,7 @@ fn record(
         started_at_ms: completed_at_ms.saturating_sub(1),
         completed_at_ms,
         first_usage_at_ms: 0,
+        context_window_tokens: None,
     }
 }
 
@@ -274,4 +275,127 @@ fn percent_rounds_and_saturates() {
     assert_eq!(occupancy_percent(199_000, 200_000), 100);
     assert_eq!(occupancy_percent(500_000, 200_000), 100);
     assert_eq!(occupancy_percent(5, 0), 0);
+}
+
+// ---------------------------------------------------------------------------
+// The effective window (LRC-AREQ1, "The effective context window"; M4)
+// ---------------------------------------------------------------------------
+
+/// `just test-rust-package ah-llm-cost effective_window`: a record that carries
+/// `contextWindowTokens` is measured against it before the price table, and the
+/// holder's rule for setting it follows the spec.
+#[test]
+fn effective_window_a_record_of_1m_on_a_200k_model_is_measured_against_1m() {
+    let table = table();
+    let tokens = [10, 150_000, 0, 5_000];
+    // Claude Sonnet 4.5's price-table window is 200K.
+    let mut with_field = record("req_1m", RequestRole::Main, "claude-sonnet-4-5", tokens, 10);
+    with_field.context_window_tokens = Some(1_000_000);
+    let without = record(
+        "req_200k",
+        RequestRole::Main,
+        "claude-sonnet-4-5",
+        tokens,
+        10,
+    );
+
+    let occupancy = |record: UsageRecord| {
+        context_occupancy(&ledger([record]), &table).expect("a main request was measured")
+    };
+    let wide = occupancy(with_field);
+    let narrow = occupancy(without);
+    // 155,010 tokens: 16% of 1M, 78% of 200K. Ignoring the field fails here.
+    assert_eq!(
+        wide.window,
+        ContextWindow {
+            tokens: 1_000_000,
+            basis: WindowBasis::Record
+        }
+    );
+    assert_eq!(wide.percent, 16);
+    assert_eq!(
+        narrow.window,
+        ContextWindow {
+            tokens: 200_000,
+            basis: WindowBasis::Catalog
+        }
+    );
+    assert_eq!(narrow.percent, 78);
+    assert_ne!(
+        wide.percent, narrow.percent,
+        "the field must change the figure"
+    );
+
+    // A record without the field and a model the table lacks: the 200K default.
+    let unknown = occupancy(record(
+        "req_u",
+        RequestRole::Main,
+        "some-new-model",
+        tokens,
+        10,
+    ));
+    assert_eq!(unknown.window.basis, WindowBasis::Default);
+    assert_eq!(unknown.window.tokens, DEFAULT_CONTEXT_WINDOW_TOKENS);
+
+    // A zero is no window (a divide-by-zero guard), not a decision.
+    let mut zero = record("req_z", RequestRole::Main, "claude-sonnet-4-5", tokens, 10);
+    zero.context_window_tokens = Some(0);
+    assert_eq!(occupancy(zero).window.basis, WindowBasis::Catalog);
+
+    // Compactions measure their neighbours the same way.
+    let mut before = record("req_a", RequestRole::Main, "claude-sonnet-4-5", tokens, 10);
+    before.context_window_tokens = Some(1_000_000);
+    let compaction = record(
+        "req_c",
+        RequestRole::Compaction,
+        "claude-sonnet-4-5",
+        tokens,
+        20,
+    );
+    let listed = compactions(&ledger([before, compaction]), &table);
+    assert_eq!(listed[0].before.as_ref().map(|o| o.percent), Some(16));
+}
+
+#[test]
+fn effective_window_the_holder_sets_1m_for_the_beta_or_the_variant_then_the_catalog() {
+    let table = table();
+    let beta = "context-1m-2025-08-07";
+    // The beta header asks for 1M on a model whose default is 200K.
+    assert_eq!(
+        effective_context_window(&table, "claude-sonnet-4-5", [beta]),
+        Some(1_000_000)
+    );
+    // ... among other comma-separated values, whatever their case or spacing.
+    assert_eq!(
+        effective_context_window(
+            &table,
+            "claude-sonnet-4-5",
+            ["claude-code-20250219, Context-1M-2025-08-07 ,interleaved-thinking-2025-05-14"]
+        ),
+        Some(1_000_000)
+    );
+    // A `[1m]` model id is 1M with no header.
+    assert_eq!(
+        effective_context_window(&table, "claude-sonnet-4-5[1m]", []),
+        Some(1_000_000)
+    );
+    // No ask: the price table's window, even where it is 200K ...
+    assert_eq!(
+        effective_context_window(&table, "claude-sonnet-4-5", ["claude-code-20250219"]),
+        Some(200_000)
+    );
+    assert_eq!(
+        effective_context_window(&table, "claude-opus-5-5", []),
+        Some(1_000_000)
+    );
+    // ... and absent, never a made-up 200K, for a model the table lacks.
+    assert_eq!(
+        effective_context_window(&table, "some-new-model", ["claude-code-20250219"]),
+        None
+    );
+    // A header that merely mentions the beta in another position is not it.
+    assert_eq!(
+        effective_context_window(&table, "claude-sonnet-4-5", ["not-context-1m-2025"]),
+        Some(200_000)
+    );
 }

@@ -51,6 +51,23 @@
 //! rights, outside the session's sandbox, so a path the script named would
 //! be a way out of it. A profile the daemon's host does not have is never
 //! created.
+//!
+//! **What network it has.** The session's own ([`SESSION_NETWORK_ENV`]): a
+//! session without the network drives no browser (the routes refuse it), and
+//! one with it gets the public network only, which the helper's Electron host
+//! enforces by the address it connects to
+//! (`electron-app/src/main/browser-automation/egress-proxy.ts`).
+//!
+//! **When it ends.** A run stops as soon as its session ends (the route
+//! watches the session), and the instances a session kept are stopped when
+//! it ends ([`SessionBrowserHosts::end_session`], called by the daemon's
+//! reaper). The sessions that keep instances are remembered in a ledger
+//! beside the daemon's database, so a restarted daemon still stops them.
+//!
+//! **Which handoffs the person is shown through the daemon.** Each helper is
+//! registered with the daemon's `ah_rest_server::handoff_hosts` and given a
+//! key of its own; the requests it raises carry its attestation, and the
+//! daemon's proxy of a view serves only an attested one.
 
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -59,7 +76,7 @@ use std::time::Duration;
 
 use ah_rest_server::browser_hosts::{
     BrowserHostCaller, BrowserHostError, BrowserInstanceRequest, BrowserRunRequest,
-    BrowserViewportSize, SessionBrowserHosts,
+    BrowserViewportSize, SessionBrowserHosts, SessionBrowserNetwork,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -104,6 +121,12 @@ const MAX_HELPER_OUTPUT_BYTES: u64 = 64 * 1024 * 1024;
 /// host, which refuses every request to them on a local address
 /// (`electron-app/src/main/browser-automation/daemon-ports.ts`).
 pub const DAEMON_PORTS_ENV: &str = "AH_BROWSER_DAEMON_PORTS";
+/// The variable naming the session's network to the helpers' Electron host
+/// (`public` or `none`; `ah_rest_server::browser_hosts::SessionBrowserNetwork`),
+/// which routes every request of the profile through its filtering egress
+/// proxy and, absent or malformed in a daemon-hosted run, allows none
+/// (`electron-app/src/main/browser-automation/egress-proxy.ts`).
+pub const SESSION_NETWORK_ENV: &str = "AH_BROWSER_SESSION_NETWORK";
 /// Variables of the daemon's own environment a helper must not see: a
 /// session's credentials (a helper is not a session), a test or debugging
 /// switch that turns Chromium's sandbox off, and the targeting and backend
@@ -116,6 +139,9 @@ const HELPER_REMOVED_ENV: &[&str] = &[
     "AH_BROWSER_INSTANCE",
     "AH_BROWSER_SCRIPT_BACKEND",
     DAEMON_PORTS_ENV,
+    SESSION_NETWORK_ENV,
+    ah_rest_server::handoff_hosts::HELPER_ID_ENV,
+    ah_rest_server::handoff_hosts::HELPER_KEY_ENV,
 ];
 
 // ---------------------------------------------------------------------------
@@ -232,16 +258,11 @@ impl std::fmt::Debug for SessionBrowserClient {
     }
 }
 
-/// The root of the daemon listener `base` names: `AH_DAEMON_SESSION_URL`
-/// is the listener's `…/api/v1`, and a bare origin is accepted too.
+/// The root of the daemon listener `base` names
+/// ([`ah_rest_server::data_auth::session_listener_root`]).
 fn listener_root(base: &str) -> Result<String> {
-    let mut url = url::Url::parse(base).context("the daemon session listener URL")?;
-    let path = url.path().trim_end_matches('/').to_string();
-    let path = path.strip_suffix("/api/v1").unwrap_or(&path).to_string();
-    url.set_path(&format!("{path}/"));
-    url.set_query(None);
-    url.set_fragment(None);
-    Ok(url.to_string())
+    ah_rest_server::data_auth::session_listener_root(base)
+        .context("the daemon session listener URL")
 }
 
 /// A refused or failed call, with the code a command reports it under.
@@ -662,6 +683,23 @@ pub struct DaemonBrowserHosts {
     /// The helpers each session has running ([`MAX_HELPERS_PER_SESSION`]),
     /// by organization and session.
     running: Arc<std::sync::Mutex<std::collections::HashMap<(String, String), usize>>>,
+    /// The daemon's registry of the helpers it runs, which the proxy of a
+    /// handoff's view checks (`ah_rest_server::handoff_hosts`).
+    handoff_hosts: Option<Arc<ah_rest_server::handoff_hosts::HandoffHosts>>,
+    /// The sessions that may have kept instances, by organization and
+    /// session ([`SessionBrowserHosts::sessions_with_instances`]), mirrored
+    /// in [`Self::ledger`] so a restarted daemon still stops them.
+    kept: Arc<std::sync::Mutex<std::collections::BTreeMap<(String, String), KeptSession>>>,
+    /// Where [`Self::kept`] is saved (beside the daemon's database).
+    ledger: Option<PathBuf>,
+}
+
+/// A session that may still have instances it kept.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeptSession {
+    org_id: String,
+    session_id: String,
 }
 
 /// One running helper of a session, counted in
@@ -694,6 +732,81 @@ impl DaemonBrowserHosts {
             store: None,
             daemon_ports: Vec::new(),
             running: Arc::default(),
+            handoff_hosts: None,
+            kept: Arc::default(),
+            ledger: None,
+        }
+    }
+
+    /// Register every helper in `hosts`, the registry the daemon's proxy of a
+    /// handoff's view checks: a handoff a helper raises carries its
+    /// attestation (`ah_rest_server::handoff_hosts`).
+    pub fn with_handoff_hosts(
+        mut self,
+        hosts: Arc<ah_rest_server::handoff_hosts::HandoffHosts>,
+    ) -> Self {
+        self.handoff_hosts = Some(hosts);
+        self
+    }
+
+    /// Keep the sessions that may have kept instances in `path`, and load
+    /// the ones a previous daemon left there: their instances are stopped
+    /// once their sessions are found ended.
+    pub fn with_ledger(mut self, path: PathBuf) -> Self {
+        let loaded: Vec<KeptSession> = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        {
+            let mut kept = self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for session in loaded {
+                kept.insert(
+                    (session.org_id.clone(), session.session_id.clone()),
+                    session,
+                );
+            }
+        }
+        self.ledger = Some(path);
+        self
+    }
+
+    /// Record that `caller`'s session may keep instances. Called while the
+    /// caller holds one of the session's [`HelperSlot`]s, before the helper
+    /// that may create an instance starts: [`SessionBrowserHosts::end_session`]
+    /// forgets a session only while none of its helpers runs, so an instance
+    /// created after the reaper looked is still stopped at its next look, and
+    /// one a daemon that dies mid-run leaves behind is in the ledger.
+    fn note_kept(&self, caller: &BrowserHostCaller) {
+        let mut kept = self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (caller.org_id.clone(), caller.session_id.clone());
+        if kept.contains_key(&key) {
+            return;
+        }
+        kept.insert(
+            key,
+            KeptSession {
+                org_id: caller.org_id.clone(),
+                session_id: caller.session_id.clone(),
+            },
+        );
+        self.save_ledger(&kept);
+    }
+
+    /// Write `kept` to the ledger, atomically (a temporary file renamed over
+    /// it). A failure is logged: the in-memory record still serves this
+    /// daemon.
+    fn save_ledger(&self, kept: &std::collections::BTreeMap<(String, String), KeptSession>) {
+        let Some(path) = &self.ledger else {
+            return;
+        };
+        let rows: Vec<&KeptSession> = kept.values().collect();
+        let written = serde_json::to_vec(&rows).map_err(std::io::Error::other).and_then(|bytes| {
+            let partial = path.with_extension("json.partial");
+            std::fs::write(&partial, bytes)?;
+            std::fs::rename(&partial, path)
+        });
+        if let Err(error) = written {
+            tracing::warn!(path = %path.display(), %error, "could not save the browser session ledger");
         }
     }
 
@@ -762,6 +875,7 @@ impl DaemonBrowserHosts {
                 DAEMON_PORTS_ENV,
                 self.daemon_ports.iter().map(u16::to_string).collect::<Vec<_>>().join(","),
             )
+            .env(SESSION_NETWORK_ENV, caller.network.as_env())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -778,7 +892,20 @@ impl DaemonBrowserHosts {
         caller: &BrowserHostCaller,
         args: &[String],
     ) -> std::result::Result<Value, BrowserHostError> {
-        let _slot = self.take_slot(caller)?;
+        let slot = self.take_slot(caller)?;
+        self.helper_in_slot(caller, args, slot).await
+    }
+
+    /// [`Self::helper`] in a slot the caller already took (and gives up
+    /// here): [`SessionBrowserHosts::create_instance`] takes it before it
+    /// records the session in [`Self::kept`], so the reaper never forgets a
+    /// session while one of its helpers may still create an instance.
+    async fn helper_in_slot(
+        &self,
+        caller: &BrowserHostCaller,
+        args: &[String],
+        _slot: HelperSlot,
+    ) -> std::result::Result<Value, BrowserHostError> {
         let mut child = self.command(caller).args(args).spawn().map_err(|error| {
             BrowserHostError::Unavailable(format!("starting ah browser: {error}"))
         })?;
@@ -886,6 +1013,16 @@ impl DaemonBrowserHosts {
     /// `profile` left open: the helper that would have withdrawn them was
     /// stopped.
     async fn withdraw_open_handoffs(&self, caller: &BrowserHostCaller, profile: &str) {
+        self.withdraw_handoffs(caller, Some(profile)).await;
+    }
+
+    /// Withdraw every handoff an ended session left open (its durable
+    /// instance's host was stopped under it).
+    async fn withdraw_open_handoffs_of_session(&self, caller: &BrowserHostCaller) {
+        self.withdraw_handoffs(caller, None).await;
+    }
+
+    async fn withdraw_handoffs(&self, caller: &BrowserHostCaller, profile: Option<&str>) {
         let Some(store) = self.store.clone() else {
             return;
         };
@@ -906,10 +1043,11 @@ impl DaemonBrowserHosts {
         registry.register(Arc::new(ah_notification_routing::WebUiInboxSink::new(
             store.clone(),
         )));
-        for row in rows
-            .into_iter()
-            .filter(|row| row.payload.extras["handoff"]["profile"].as_str() == Some(profile))
-        {
+        for row in rows.into_iter().filter(|row| {
+            profile.is_none_or(|profile| {
+                row.payload.extras["handoff"]["profile"].as_str() == Some(profile)
+            })
+        }) {
             let withdrawn = ah_notification_routing::retract_open_notification(
                 &store,
                 &registry,
@@ -995,6 +1133,11 @@ impl SessionBrowserHosts for DaemonBrowserHosts {
         cancel: CancellationToken,
     ) -> std::result::Result<Value, BrowserHostError> {
         let _slot = self.take_slot(caller)?;
+        // Any run may leave an instance behind (a `--new` run keeps it; a
+        // run cancelled when its session ends or a daemon that dies mid-run
+        // may leave the one it was creating), so the session is recorded
+        // before the helper starts, not after it answers.
+        self.note_kept(caller);
         let name = session_instance_name(&caller.org_id, &caller.session_id, &request.profile);
         let profile = request.profile.clone();
         let keep = request.keep;
@@ -1010,8 +1153,17 @@ impl SessionBrowserHosts for DaemonBrowserHosts {
             run: request,
         })
         .map_err(|error| BrowserHostError::Invalid(error.to_string()))?;
-        let mut child = self
-            .command(caller)
+        // The helper's registration lives as long as this call: a handoff it
+        // raises is proxied only while it runs.
+        let registration = self
+            .handoff_hosts
+            .as_ref()
+            .map(|hosts| hosts.register_helper(&caller.org_id, &caller.session_id));
+        let mut command = self.command(caller);
+        if let Some(registration) = &registration {
+            command.envs(registration.env());
+        }
+        let mut child = command
             .args(["browser", "internal-run"])
             .stdin(Stdio::piped())
             .spawn()
@@ -1034,7 +1186,9 @@ impl SessionBrowserHosts for DaemonBrowserHosts {
                     let _ = self.kill_named(caller, &name).await;
                 }
                 return Err(BrowserHostError::Failed(
-                    "the session's connection closed; the run was stopped".to_string(),
+                    "the session went away (it ended, or its connection closed); the run was \
+                     stopped"
+                        .to_string(),
                 ));
             }
         }
@@ -1042,6 +1196,7 @@ impl SessionBrowserHosts for DaemonBrowserHosts {
         let stdout = helper_output(read_out).await?;
         let stderr = helper_output(read_err).await?;
         let outcome = Self::answer(&status, &stdout, &stderr)?;
+        drop(registration);
         if let Some(error) = outcome.get("error").filter(|error| !error.is_null()) {
             let message = error["message"].as_str().unwrap_or_default().to_string();
             return Err(match error["code"].as_str() {
@@ -1076,7 +1231,9 @@ impl SessionBrowserHosts for DaemonBrowserHosts {
             args.push("--viewport-size".to_string());
             args.push(format!("{}x{}", viewport.width, viewport.height));
         }
-        let created = self.helper(caller, &args).await?;
+        let slot = self.take_slot(caller)?;
+        self.note_kept(caller);
+        let created = self.helper_in_slot(caller, &args, slot).await?;
         Ok(json!({
             "id": created["id"],
             "profile": created["profile"],
@@ -1106,6 +1263,62 @@ impl SessionBrowserHosts for DaemonBrowserHosts {
             )));
         }
         Ok(json!({ "killed": [profile] }))
+    }
+
+    fn sessions_with_instances(&self) -> Vec<BrowserHostCaller> {
+        let kept = self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.values()
+            .map(|session| BrowserHostCaller {
+                session_id: session.session_id.clone(),
+                org_id: session.org_id.clone(),
+                // Only listed and stopped, never browsed.
+                network: SessionBrowserNetwork::None,
+            })
+            .collect()
+    }
+
+    async fn end_session(
+        &self,
+        caller: &BrowserHostCaller,
+    ) -> std::result::Result<(), BrowserHostError> {
+        let prefix = session_prefix(&caller.org_id, &caller.session_id);
+        let listed = self
+            .helper(
+                caller,
+                &["browser", "instance", "list", "--json"].map(str::to_string),
+            )
+            .await?;
+        for name in listed["instances"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row["name"].as_str())
+            .filter(|name| name.starts_with(&prefix))
+        {
+            self.kill_named(caller, name).await?;
+        }
+        self.withdraw_open_handoffs_of_session(caller).await;
+        let key = (caller.org_id.clone(), caller.session_id.clone());
+        let mut kept = self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A helper of the session still running (a run being stopped, an
+        // `instance new` that passed its check just before the end) may yet
+        // leave an instance: the session stays remembered, and the next look
+        // stops it. Checked under the `kept` lock, which `note_kept` takes
+        // only after its caller holds a slot, so no helper slips between.
+        if self
+            .running
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .is_some_and(|count| *count > 0)
+        {
+            return Err(BrowserHostError::Busy(
+                "the ended session still has a browser helper running".to_string(),
+            ));
+        }
+        kept.remove(&key);
+        self.save_ledger(&kept);
+        Ok(())
     }
 }
 
@@ -1176,6 +1389,7 @@ mod tests {
         let caller = |session: &str| BrowserHostCaller {
             session_id: session.to_string(),
             org_id: "org".to_string(),
+            network: SessionBrowserNetwork::Public,
         };
         let mut held: Vec<HelperSlot> = (0..MAX_HELPERS_PER_SESSION)
             .map(|_| hosts.take_slot(&caller("a")).expect("within the bound"))
@@ -1225,15 +1439,131 @@ mod tests {
         let caller = BrowserHostCaller {
             session_id: "s".to_string(),
             org_id: "o".to_string(),
+            network: SessionBrowserNetwork::Public,
         };
-        let command = hosts.command(&caller);
-        let value = command
-            .as_std()
-            .get_envs()
-            .find(|(key, _)| *key == DAEMON_PORTS_ENV)
-            .and_then(|(_, value)| value)
-            .map(|value| value.to_string_lossy().into_owned());
-        assert_eq!(value.as_deref(), Some("4100,4101"));
+        let env_of = |caller: &BrowserHostCaller, name: &str| {
+            hosts
+                .command(caller)
+                .as_std()
+                .get_envs()
+                .find(|(key, _)| *key == name)
+                .and_then(|(_, value)| value)
+                .map(|value| value.to_string_lossy().into_owned())
+        };
+        assert_eq!(
+            env_of(&caller, DAEMON_PORTS_ENV).as_deref(),
+            Some("4100,4101")
+        );
+        // The session's network goes with every helper.
+        assert_eq!(
+            env_of(&caller, SESSION_NETWORK_ENV).as_deref(),
+            Some("public")
+        );
+        let offline = BrowserHostCaller {
+            network: SessionBrowserNetwork::None,
+            ..caller.clone()
+        };
+        assert_eq!(
+            env_of(&offline, SESSION_NETWORK_ENV).as_deref(),
+            Some("none")
+        );
+    }
+
+    /// A session that kept an instance is remembered across a restart of
+    /// the daemon (the ledger), so its instances are still stopped when it is
+    /// found ended; a malformed ledger is no ledger.
+    #[test]
+    fn the_sessions_with_instances_survive_a_daemon_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = dir.path().join("browser-session-instances.json");
+        let hosts = DaemonBrowserHosts::new(PathBuf::from("ah"), PathBuf::from("db"))
+            .with_ledger(ledger.clone());
+        let caller = BrowserHostCaller {
+            session_id: "s".to_string(),
+            org_id: "o".to_string(),
+            network: SessionBrowserNetwork::Public,
+        };
+        hosts.note_kept(&caller);
+        hosts.note_kept(&caller);
+        let restarted = DaemonBrowserHosts::new(PathBuf::from("ah"), PathBuf::from("db"))
+            .with_ledger(ledger.clone());
+        let listed = restarted.sessions_with_instances();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            (listed[0].org_id.as_str(), listed[0].session_id.as_str()),
+            ("o", "s")
+        );
+        std::fs::write(&ledger, b"not json").unwrap();
+        let broken =
+            DaemonBrowserHosts::new(PathBuf::from("ah"), PathBuf::from("db")).with_ledger(ledger);
+        assert!(broken.sessions_with_instances().is_empty());
+    }
+
+    /// A stand-in `ah` whose every helper call answers an empty instance
+    /// listing (`browser instance list --json`), which is also a run's
+    /// answer without an error.
+    #[cfg(unix)]
+    fn stand_in_ah(dir: &std::path::Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join("ah");
+        std::fs::write(
+            &path,
+            "#!/bin/sh\ncat > /dev/null\nprintf '{\"instances\":[]}\\n'\n",
+        )
+        .expect("stand-in ah");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        path
+    }
+
+    /// Review of AQ6 (instances outlive the session): a run records its
+    /// session before its helper starts, whatever it answers, so a `--new`
+    /// run stopped when its session ends (its answer never read) still has
+    /// its instance reaped; and an ended session is forgotten only once none
+    /// of its helpers runs, so an instance a helper is still creating is
+    /// stopped at the reaper's next look.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_ended_session_is_forgotten_only_once_its_helpers_are_gone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hosts = DaemonBrowserHosts::new(stand_in_ah(dir.path()), PathBuf::from("db"))
+            .with_ledger(dir.path().join("browser-session-instances.json"));
+        let caller = BrowserHostCaller {
+            session_id: "s".to_string(),
+            org_id: "o".to_string(),
+            network: SessionBrowserNetwork::Public,
+        };
+        let request: BrowserRunRequest = serde_json::from_value(json!({
+            "profile": "acme",
+            "script": "return 1;",
+            "timeout_ms": 1000,
+        }))
+        .expect("run request");
+        hosts
+            .run(&caller, request, CancellationToken::new())
+            .await
+            .expect("the stand-in run");
+        let listed = |hosts: &DaemonBrowserHosts| {
+            hosts
+                .sessions_with_instances()
+                .into_iter()
+                .map(|caller| caller.session_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(listed(&hosts), ["s"], "a run records its session");
+
+        let creating = hosts.take_slot(&caller).expect("a slot");
+        assert!(matches!(
+            hosts.end_session(&caller).await,
+            Err(BrowserHostError::Busy(_))
+        ));
+        assert_eq!(
+            listed(&hosts),
+            ["s"],
+            "a session with a helper running is not forgotten"
+        );
+        drop(creating);
+        hosts.end_session(&caller).await.expect("end the session");
+        assert!(listed(&hosts).is_empty());
     }
 
     #[cfg(unix)]

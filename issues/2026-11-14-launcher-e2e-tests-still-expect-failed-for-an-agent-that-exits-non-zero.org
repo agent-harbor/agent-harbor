@@ -1,0 +1,38 @@
+#+TITLE: Two launcher e2e tests still expect failed for an agent that exits non-zero, which is now interrupted
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor =agents= =94d9217563f= on m3 (macOS), debug =ah= built from it, with and without the uncommitted launcher-commands daemon-isolation work of that day
+  :area: =tests/e2e-tests/launcher-commands/tests/launcher_empty_start.rs= (=test_a_failed_detached_launch_reports_its_own_failure_reason=), =tests/e2e-tests/launcher-commands/tests/launcher_foreground_report.rs= (=a_failing_foreground_launch_assembles_its_report_and_publishes_session_finished=)
+  :END:
+
+* Observed
+
+  Both fail on the unmodified tree, on the report's outcome:
+
+  - =launcher_empty_start.rs:914=: the detached launch whose agent closes
+    before answering =initialize= settles =state: finished= with
+    =failure: "Failed to start TUI session: … Agent process closed before
+    sending initialize response"= and =outcome: "interrupted"=; the test
+    asserts ="failed"=.
+  - =launcher_foreground_report.rs:476=: the foreground launch whose
+    stand-in exits 3 settles with =failure: "Process exited with non-zero
+    status: 3"= and =outcome: "interrupted"=; the test asserts ="failed"=.
+
+  The failure text, the =finished= state and the published
+  =session.finished= are as the tests expect; only the verdict differs.
+
+* Expected
+
+  =specs/Session-Activity-States.md= § "How an execution ends (operator
+  decisions, 2026-11-12)", decision 2: "An agent that exits with a non-zero
+  code, was not killed by a signal and was not stopped … ends its execution
+  =interrupted=, not =failed=, in the recorder (both backends), in a launch
+  that runs its agent without a recorder"; also
+  =specs/Agent-Session-Supervision.md= SS-6. The implementation follows the
+  spec and the two tests predate the decision: they should expect
+  =interrupted= (and their doc comments say =failed=), unless an agent that
+  never completed =initialize= is meant to be a distinct case, which the
+  spec does not say.

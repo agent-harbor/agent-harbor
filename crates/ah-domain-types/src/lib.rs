@@ -38,6 +38,7 @@ pub mod fs_snapshots;
 pub mod history_key_storage;
 pub mod launch_account;
 pub mod login_surface;
+pub mod manager_journal;
 pub mod mcp;
 pub mod model_defaults;
 pub mod monitor_bootstrap;
@@ -68,6 +69,7 @@ pub mod telemetry_badge;
 pub mod test_harness;
 pub mod tui_inject;
 pub mod workspace;
+pub mod workspace_starting_point;
 
 // Re-export commonly used types
 pub use agent::{

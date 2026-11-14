@@ -22,7 +22,8 @@ tests/e2e-tests/launcher-commands/
 ├── AGENTS.md                          # This file
 ├── Cargo.toml                         # Test crate with dev-dependencies
 ├── src/
-│   └── lib.rs                         # Shared utilities: ProxyHandle, binary resolution
+│   ├── lib.rs                         # Shared utilities: ProxyHandle, binary resolution
+│   └── private_daemon.rs              # A test's own local daemon: isolation env, stop guard, leak check
 └── tests/
     ├── launcher_basic.rs              # E2E: ah codex executes scenario, writes files
     ├── launcher_sandbox.rs            # CLI: sandbox and MCP flags in --help
@@ -77,6 +78,14 @@ Test Runner
                 └─ AgentStartArgs::run()
                     └─ codex agent → LLM API Proxy → scenario responses
 ```
+
+A launch that registers a session starts the local daemon (`ah server start`,
+no idle timeout), which outlives the launch. Every test that runs such a launch
+gives it the isolation of `private_daemon::private_daemon_env` and holds a
+`PrivateDaemonStop` (or a fixture whose `Drop` calls
+`private_daemon::stop_private_daemon`), so the daemon is stopped by the pid in
+the test's own pid file whether the test passes or fails. `ah` has no
+`daemon stop` command; never stop a daemon by name or pattern.
 
 The CLI flag tests (`launcher_sandbox.rs`, etc.) run `ah <agent> --help` and
 verify flag presence. These are fast (< 1s each) and don't need the proxy.

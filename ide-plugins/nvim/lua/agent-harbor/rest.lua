@@ -624,6 +624,74 @@ function M.checkpoint_session(base_url, session_id, message, opts)
   )
 end
 
+-- How long a resume may take. `POST .../resume` answers only once the session
+-- is forked and launched, far longer than an ordinary request.
+M.resume_timeout_ms = 90000
+
+-- The outcome of a finished resume request from curl's `vim.system` result:
+-- `{ ok = true }`, `{ timed_out = true }` for curl's own timeout (exit 28,
+-- its `--max-time` firing), else `{ error = <message> }`. The timeout is the
+-- exit code, never a substring: an HTTP 500 whose body says "timed out" is a
+-- failure.
+function M.resume_outcome(result)
+  if (result.signal or 0) ~= 0 then
+    return { error = "curl was killed by signal " .. tostring(result.signal) }
+  end
+  if result.code == 0 then
+    return { ok = true }
+  end
+  if result.code == 28 then
+    return { timed_out = true }
+  end
+  local detail = vim.trim(table.concat({ result.stderr or "", result.stdout or "" }, " "))
+  return { error = detail ~= "" and detail or ("curl exited with " .. tostring(result.code)) }
+end
+
+-- Resume the dormant session `session_id` with `POST
+-- /api/v1/sessions/{id}/resume`, once, without blocking: `curl` runs under
+-- `vim.system` and `callback(outcome)` (see `M.resume_outcome`) is called on
+-- the main loop when it exits. Not `json_request`: the daemon answers with an
+-- empty body, which `json_request` reads as a failed plenary call and sends
+-- again through curl, a second resume.
+function M.resume_session_async(base_url, session_id, callback, opts)
+  opts = opts or {}
+  local timeout_ms = opts.timeout_ms or M.resume_timeout_ms
+  local ok, err = pcall(function()
+    M._start_resume(base_url, session_id, callback, timeout_ms)
+  end)
+  if not ok then
+    vim.schedule(function()
+      callback({ error = tostring(err) })
+    end)
+  end
+end
+
+function M._start_resume(base_url, session_id, callback, timeout_ms)
+  local args = {
+    "curl",
+    "--noproxy",
+    "*",
+    "--fail-with-body",
+    "--silent",
+    "--show-error",
+    "--location",
+    "--max-time",
+    string.format("%.3f", timeout_ms / 1000),
+    "--request",
+    "POST",
+    "--header",
+    "Accept: application/json",
+    M.api_base_url(base_url) .. "/sessions/" .. path_escape(session_id) .. "/resume",
+  }
+  -- `on_exit` runs in a fast event, where most of the API is off limits:
+  -- the callback is scheduled back onto the main loop.
+  vim.system(args, { text = true }, function(result)
+    vim.schedule(function()
+      callback(M.resume_outcome(result))
+    end)
+  end)
+end
+
 function M.create_task(base_url, payload, opts)
   return M.post_json(M.api_base_url(base_url) .. "/tasks", payload, opts)
 end

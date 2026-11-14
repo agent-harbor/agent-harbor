@@ -584,8 +584,10 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
                         if !statuses.iter().any(|existing| existing == status) {
                             statuses.push(status.to_owned());
                         }
-                        terminal |=
-                            matches!(status, "completed" | "failed" | "cancelled" | "stopped");
+                        terminal |= matches!(
+                            status,
+                            "completed" | "failed" | "cancelled" | "stopped" | "interrupted"
+                        );
                     }
                 }
             }
@@ -604,7 +606,7 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
         let task_status = task.get("status").and_then(Value::as_str).unwrap_or("");
         let task_terminal = matches!(
             task_status,
-            "completed" | "failed" | "cancelled" | "stopped"
+            "completed" | "failed" | "cancelled" | "stopped" | "interrupted"
         );
 
         if terminal && task_terminal && last_counts.as_ref() == Some(&session_event_counts) {

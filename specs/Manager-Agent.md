@@ -706,7 +706,7 @@ produce.
 ☐ Proposed: **how a mechanism gets its seed** (`crates/ah-rest-server/src/manager_session.rs`,
 `crates/ah-manager-agent/src/spawn.rs`). For every spawn the server reads the journal and builds
 the seed and the event part (part 7) itself, the same way whatever the mechanism, and
-hands both to the `ManagerSessionHost` registered for the Manager's agent. A mechanism
+hands both to the `ManagerSessionHost` of the mechanism the Manager's agent uses (below). A mechanism
 decides only how a session comes to hold that prefix: given whole, forked from a
 session that holds part of it, or fed by the proxy. The seed's journal plan (its
 baseline and its count of resets) tells a mechanism that keeps a baseline when a
@@ -714,6 +714,32 @@ rolling restart has started the prefix over. An agent with no registered mechani
 cannot run the Manager: its spawns fail with an error that names the agent, and no
 other agent's mechanism stands in for it, since that one could not produce this
 agent's prefix.
+
+☐ Proposed: **which mechanism an agent uses** (`crates/ah-manager-agent/src/mechanism.rs`).
+Each agent declares its mechanisms in order of preference, and the server uses the first
+one built for that agent. The order is the recommendation, then the fallback, of the
+latest per-agent table in [How a Manager Session Is
+Made](#how-a-manager-session-is-made-candidates-under-evaluation) (2026-11-14, part 2),
+then **A** (spawn per event) as the last resort for every agent (operator, 2026-11-14:
+A is "the fallback for everyone"), since any agent that takes a prompt can run it. An
+agent the table does not list declares A alone. Where a row offers two recommendations,
+the one it names first comes first: for Claude Code they are equal on tokens; for agy
+the `ForkConversation` fork is recommended on Claude and named first on Gemini, where
+the rewind measured about 6% cheaper, because it allows concurrent forks and a rewind
+serves one event at a time. agy's Gemini and Claude rows declare the same order, so
+agy is one agent here. A declaration names mechanisms, not their implementations: a
+native fork (B) is a process fork for one agent and an ACP `session/fork` for another,
+each built and registered for its own agent. An agent is the one its launch names; an
+ACP launch (claude-code-acp, `opencode acp`) is the agent its command bridges.
+
+| Agent           | Declared order                               |
+| --------------- | -------------------------------------------- |
+| Claude Code     | C-seed, E, B, A                              |
+| claude-code-acp | E, B, A                                      |
+| Codex           | B, A                                         |
+| agy             | D (`ForkConversation`) with G, D (rewind), A |
+| goose, opencode | B, A                                         |
+| any other agent | A                                            |
 
 ☐ Proposed, for the operator: **the order.**
 
@@ -2914,8 +2940,8 @@ and was not run.
 Their rows stay the mock's. The driver lists both agents, with an Anthropic
 provider through the local proxy, for a host where they have one.
 
-**Not measured:** Codex with E (the feed stage still reads only the
-Anthropic Messages wire, and this host has no Codex login), agy A with G
+**Not measured here:** Codex with E (measured in
+[part 3](#results-2026-11-14-part-3-codex-with-e-and-g)), agy A with G
 or on Claude.
 
 **Recommended `ManagerSessionHost` mechanism per agent (2026-11-14, part 2),
@@ -2930,6 +2956,72 @@ keeps its baseline and forks on one account.
 | agy, Gemini     | **D, `ForkConversation` with G** (44,959) or **D, rewind** (42,366).                                                                                                                                                                                                     | A reads nothing from cache                   |
 | agy, Claude     | **D, `ForkConversation` with G** (34,474, 91%), which allows concurrent forks.                                                                                                                                                                                           | D, rewind (38,622, 94%, one event at a time) |
 | goose, opencode | B over ACP `session/fork`, verified only on the mock.                                                                                                                                                                                                                    | A                                            |
+
+### Results (2026-11-14, part 3): Codex with E and G
+
+The same journal and events as above. Codex 0.167.1 on its default model,
+through `ah codex` with the account the hub selects, on the path
+`scripts/measure_manager_fork_live.py --path fleet-local`. That path runs a
+shim as Codex (`AH_CODEX_BINARY`), and the shim starts the test-only proxy
+between Codex and `ah`'s relay. Token figures are Codex's own `--json` usage,
+each call's own share. Equivalents price cached input at OpenAI's 0.1× and
+charge no cache write.
+
+**Why the transport matters.** Codex's built-in `openai` provider sends
+Responses over a WebSocket, whose turns may carry only the items after
+`previous_response_id`. The feed stage reads Responses over HTTP only
+([Active-Proxy.md § Journal-feed turns](Active-Proxy.md#journal-feed-turns-manager-option-e)).
+`AH_CODEX_DISABLE_WEBSOCKETS=1` should launch Codex on `ah`'s HTTP-only
+provider, but for a login the fleet holds it does not. The shim therefore
+adds an equivalent provider (`requires_openai_auth`, base URL
+`chatgpt.com/backend-api/codex`). B on this path is E's baseline, so both
+are measured on the same wire. `--account` cannot name a fleet Codex account
+on this host (issues/2026-11-14-ah-codex-cannot-name-a-fleet-codex-account-and-ah-codex-disable-websockets-does-nothing-for-a-held-login.org),
+so the account is not pinned.
+
+| Option                     | Events: cached / uncached | Read share | Upkeep: cached / uncached | Equivalent, total | Wall per event |
+| -------------------------- | ------------------------- | ---------- | ------------------------- | ----------------- | -------------- |
+| B                          | 71,808 / 4,061            | 95%        | 94,848 / 32,569           | 53,296            | 13.0 s         |
+| E, run 1                   | 50,944 / 22,263           | 70%        | none                      | 27,357            | 12.7 s         |
+| E, run 2                   | 39,424 / 22,527           | 64%        | none                      | 26,469            | 21.2 s         |
+| E with G (`codex_item_id`) | 39,424 / 34,959           | 53%        | none                      | 38,901            | 16.4 s         |
+
+- **E halves Codex's cost on this journal.** The proxy answered the seed and
+  all six feeds (zero upstream usage), and Codex accepted each synthesized
+  Responses stream as its turn. B's upkeep holds one feed that read nothing
+  past the system prefix (19.5k uncached), which an account switch by the
+  hub would explain. Without it, B is about 34,000.
+- **E's forks read only the instructions and tools.** In six of eight
+  E forks the cached part was 9,856 tokens. Run 1's forks 2 and 3 read
+  15,616, about fork 1's request. A B fork reads its baseline's entry (95%), which
+  the baseline's own feed requests wrote and kept extending. An E fork can
+  read only an earlier fork's entry, and the ChatGPT backend did not serve it.
+- **The mock found one byte cause, and removing it did not help live.**
+  Codex 0.167.1 gives the first developer message of every `codex exec fork`
+  process a new `id`, with the same text, so no two forks share a prefix past
+  the tools (tests/e2e-tests/acp-client-runs-scenario/tests/manager_fork.rs,
+  `e2e_codex_feed_turns_answered_by_the_proxy_keep_the_fork_prefix`). A fork
+  keeps its parent's `prompt_cache_key`. G's new rule restores the first id,
+  after which both forks reproduce the proxy-fed baseline and the second
+  reaches the first on the mock. Live, with G rewriting 9 of 11 requests,
+  every fork still read 9,856 tokens. The remaining cause is not found. Each
+  run is one sample.
+- **E's event cost grows with the journal.** Since a fork reads only the
+  system prefix, each event pays the whole journal uncached, like A with a
+  cached system prompt. B pays each new entry once in upkeep and reads the
+  journal on every event. With the 12 seed entries here E wins. With a longer
+  journal and few feeds per event, B wins.
+- Codex 0.154.0 (the dev shell's) also changes the tools (no goal tool) and
+  the cache key per fork, so neither B nor E can share a prefix across forks
+  there.
+
+**Recommended `ManagerSessionHost` mechanism per agent (2026-11-14, part 3),
+for the operator to decide.** This replaces the Codex row of the part 2
+table; the other rows stand.
+
+| Agent | Recommendation                                                                                                                                                                                                                                                                                                                       | Fallback                                                                         |
+| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------- |
+| Codex | **E** on the HTTP-only provider (26,469–27,357, half of B's 53,296), while the journal is short. Its forks read only the system prefix, so its event cost grows with the journal; re-measure at the production journal size. G adds nothing live. Needs `ah` to put Codex on the HTTP provider for a held login, and an account pin. | B (`exec fork --ephemeral`, forks read 95%), which wins once the journal is long |
 
 ## Comparison with OpenClaw
 

@@ -17,9 +17,11 @@
 //! chosen per agent (operator decision, 2026-11-14): a fresh session given
 //! the seed, a native fork, a reconstruction, an agent's RPC or a baseline
 //! held by the LLM proxy, whichever is the most efficient built for the
-//! Manager's agent. [`ManagerMechanisms`] holds one host per agent, and an
-//! agent with none cannot run the Manager (§ The seed, "how a mechanism gets
-//! its seed").
+//! Manager's agent. [`ManagerMechanisms`] holds the hosts built for each
+//! agent, and the Manager uses the first one its agent declares
+//! ([`ManagerAgent::declared`]); an agent with none cannot run the Manager
+//! (§ The seed, "how a mechanism gets its seed", "which mechanism an agent
+//! uses").
 //!
 //! A spawned session is ended once its reply is read or it ends without one,
 //! and also when the evaluation is cancelled: the scheduler cancels one
@@ -42,8 +44,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ah_domain_types::AgentSoftware;
 use ah_manager_agent::decision::{ManagerLlm, ManagerLlmError, ManagerSituation};
+use ah_manager_agent::mechanism::{ManagerAgent, Mechanism};
 use ah_manager_agent::spawn::{ManagerContextSource, ManagerSpawn};
 use ah_rest_api_contract::{SessionEvent, SessionStatus};
 use async_trait::async_trait;
@@ -99,36 +101,64 @@ pub trait ManagerSessionHost: Send + Sync {
     fn now_ms(&self) -> u64;
 }
 
-/// The Manager mechanism built for each agent.
+/// The Manager mechanisms built for each agent.
 #[derive(Clone, Default)]
 pub struct ManagerMechanisms {
-    by_agent: HashMap<AgentSoftware, Arc<dyn ManagerSessionHost>>,
+    built: HashMap<(ManagerAgent, Mechanism), Arc<dyn ManagerSessionHost>>,
 }
 
-/// The Manager's agent has no mechanism to make its sessions.
+/// The Manager's agent has none of the mechanisms it declares built.
 #[derive(Debug, Clone, thiserror::Error)]
 #[error(
-    "no Manager mechanism is built for the {agent} agent, so it cannot run the Manager; \
-     another agent's mechanism cannot produce its prefix"
+    "no Manager mechanism is built for {agent} (it declares {declared}), so it cannot run the \
+     Manager; another agent's mechanism cannot produce its prefix"
 )]
 pub struct NoManagerMechanism {
     /// The agent.
-    pub agent: AgentSoftware,
+    pub agent: ManagerAgent,
+    /// What it declares, most preferred first.
+    pub declared: String,
 }
 
 impl ManagerMechanisms {
-    /// These mechanisms, with `host` as `agent`'s (replacing any it had).
-    pub fn with(mut self, agent: AgentSoftware, host: Arc<dyn ManagerSessionHost>) -> Self {
-        self.by_agent.insert(agent, host);
+    /// These mechanisms, with `host` as `agent`'s implementation of
+    /// `mechanism` (replacing any it had). One `agent` does not declare is
+    /// never used, and is logged as the wiring mistake it is.
+    pub fn with(
+        mut self,
+        agent: ManagerAgent,
+        mechanism: Mechanism,
+        host: Arc<dyn ManagerSessionHost>,
+    ) -> Self {
+        if !agent.declared().contains(&mechanism) {
+            tracing::warn!(%agent, %mechanism, "a Manager mechanism the agent does not declare is never used");
+        }
+        self.built.insert((agent, mechanism), host);
         self
     }
 
-    /// `agent`'s mechanism. None stands in for an agent without one.
+    /// The first mechanism `agent` declares that is built for it, with its
+    /// host. A mechanism the agent does not declare, or one built for
+    /// another agent, never stands in.
     pub fn for_agent(
         &self,
-        agent: AgentSoftware,
-    ) -> Result<Arc<dyn ManagerSessionHost>, NoManagerMechanism> {
-        self.by_agent.get(&agent).cloned().ok_or(NoManagerMechanism { agent })
+        agent: ManagerAgent,
+    ) -> Result<(Mechanism, Arc<dyn ManagerSessionHost>), NoManagerMechanism> {
+        agent
+            .declared()
+            .iter()
+            .find_map(|&mechanism| {
+                self.built.get(&(agent, mechanism)).map(|host| (mechanism, host.clone()))
+            })
+            .ok_or_else(|| NoManagerMechanism {
+                agent,
+                declared: agent
+                    .declared()
+                    .iter()
+                    .map(|mechanism| mechanism.name())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            })
     }
 }
 
@@ -163,15 +193,17 @@ impl SessionSpawnManagerLlm {
         }
     }
 
-    /// The Manager on `agent`, through `agent`'s mechanism in `mechanisms`;
-    /// refused when it has none.
+    /// The Manager on `agent`, through the first mechanism it declares
+    /// that `mechanisms` has built for it; refused when there is none.
     pub fn for_agent(
         mechanisms: &ManagerMechanisms,
-        agent: AgentSoftware,
+        agent: ManagerAgent,
         claims: InboxClaims,
         context: Arc<ManagerContextSource>,
     ) -> Result<Self, NoManagerMechanism> {
-        Ok(Self::new(mechanisms.for_agent(agent)?, claims, context))
+        let (mechanism, host) = mechanisms.for_agent(agent)?;
+        tracing::info!(%agent, %mechanism, "the Manager's sessions are made by this mechanism");
+        Ok(Self::new(host, claims, context))
     }
 
     /// How `session`'s turn went: its events once the turn ended (its
