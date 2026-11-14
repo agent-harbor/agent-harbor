@@ -49,3 +49,13 @@
   (open and deleted) and `milestones/` for `chat_org_installs` and
   `placement-info`; the channel milestones assume a SQLite store and name no
   hosted one.
+
+  2026-11-14: the same missing store blocks the forge merge confirmation of
+  the public telemetry badges (Public-Telemetry-Badges M3). It rides on
+  =POST /api/v1/chat/{github|gitlab}/webhook/{secret}=, whose install lookup
+  reads =chat_org_installs=, so on the real-hosted plane that route resolves
+  no install and the badge code behind it (which already runs on the badge
+  service pool) is unreachable. Whether M3 waits for this port or
+  =specs/Public-Telemetry-Badges.md= scopes forge confirmation to
+  single-database deployments is pending with the operator (M3 Spec Changes);
+  see =issues/2026-11-14-badge-forge-merge-confirmations-miss-requests-the-ledger-has-not-replayed-yet.org=.

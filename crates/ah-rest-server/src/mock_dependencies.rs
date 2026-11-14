@@ -310,6 +310,7 @@ impl MockServerDependencies {
         let state = AppState {
             db,
             background_db: Arc::clone(&db_for_m2),
+            badge_service_pool: None,
             config,
             chat_history_keys: crate::state::unconfigured_chat_history_keys(),
             session_index: Default::default(),
@@ -2208,6 +2209,7 @@ impl RealAgentDependencies {
         let state = AppState {
             db,
             background_db: Arc::clone(&db_for_m2),
+            badge_service_pool: None,
             config,
             chat_history_keys: crate::state::unconfigured_chat_history_keys(),
             session_index: Default::default(),

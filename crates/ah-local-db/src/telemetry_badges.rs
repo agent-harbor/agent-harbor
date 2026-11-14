@@ -52,9 +52,10 @@
 //! ([`ah_domain_types::telemetry_badge`]).
 
 use ah_domain_types::telemetry_badge::{
-    BadgeCommitObservation, BadgeLedgerCommit, BadgeLedgerPullRequest, BadgeOrgExclusions,
-    BadgePullRequestAction, BadgePullRequestObservation, BadgePullRequestStatus, BadgeTheme,
-    BadgeWindow, TelemetryBadgeConfig, TelemetryBadgeVisibility,
+    BadgeCommitObservation, BadgeForgeMerge, BadgeLedgerCommit, BadgeLedgerPullRequest,
+    BadgeOrgExclusions, BadgePullRequestAction, BadgePullRequestObservation,
+    BadgePullRequestStatus, BadgeTheme, BadgeWindow, TelemetryBadgeConfig,
+    TelemetryBadgeVisibility,
 };
 use sha2::{Digest, Sha256};
 use sqlx::{AnyPool, Row};
@@ -911,6 +912,79 @@ impl<'a> BadgeLedgerStore<'a> {
         }
         query.execute(self.pool).await?;
         Ok(PullRequestLedgerOutcome::Recorded)
+    }
+
+    /// Apply a forge's signed merge confirmation (§ "Optional Forge Webhook
+    /// Verification") to every user's ledger, and return the users whose
+    /// rows it changed.
+    ///
+    /// A request row matches when its repository, forge and number are the
+    /// merge's and the merged head is a commit an Agent Harbor session of the
+    /// row's user produced or last saw on the request: the row's
+    /// `latest_head_sha`, or a commit of the user's commit ledger in that
+    /// repository (§ "Forge Webhooks Confirm Merge State Only": matching
+    /// `(repo_fingerprint, pr_number, head_sha)`). A matching row becomes
+    /// `forge_verified`, `merged`, and keeps the earliest merge time. Nothing
+    /// else is written: a merge that matches no row inserts nothing and
+    /// returns no user, so the ledger never admits a request it did not
+    /// already hold. A repeat of the same confirmation changes no row and
+    /// returns no user.
+    ///
+    /// The materialized rollups of the returned users are dropped in the
+    /// same transaction, so their next read counts the confirmation.
+    ///
+    /// The forge statement concerns the request itself, not one user, so
+    /// it confirms every user's row of that request (two users' sessions
+    /// may both have worked on it).
+    pub async fn confirm_forge_merge(&self, merge: &BadgeForgeMerge) -> Result<Vec<String>> {
+        let number = to_i64(merge.pr_number, "request number")?;
+        let merged_at = to_i64(merge.merged_at, "merge time")?;
+        let mut tx = self.pool.begin().await?;
+        // One self-deciding statement: the guard on the current state makes
+        // a repeat a no-op, and `RETURNING` names exactly the rows changed.
+        let sql = portable_conn(
+            &mut tx,
+            r#"
+            UPDATE badge_attributed_prs SET
+                forge_verified = 1,
+                status = 'merged',
+                merged_at = CASE
+                    WHEN merged_at IS NULL OR merged_at > ? THEN ?
+                    ELSE merged_at END
+            WHERE repo_fingerprint = ? AND forge_kind = ? AND pr_number = ?
+              AND (forge_verified = 0 OR status <> 'merged' OR merged_at IS NULL
+                   OR merged_at > ?)
+              AND (latest_head_sha = ?
+                   OR EXISTS (
+                       SELECT 1 FROM badge_attributed_commits AS commits
+                       WHERE commits.user_id = badge_attributed_prs.user_id
+                         AND commits.repo_fingerprint = badge_attributed_prs.repo_fingerprint
+                         AND commits.commit_sha = ?))
+            RETURNING user_id
+            "#,
+        );
+        let rows = sqlx::query(&sql)
+            .bind(merged_at)
+            .bind(merged_at)
+            .bind(&merge.repo_fingerprint)
+            .bind(&merge.forge_kind)
+            .bind(number)
+            .bind(merged_at)
+            .bind(&merge.head_sha)
+            .bind(&merge.head_sha)
+            .fetch_all(&mut *tx)
+            .await?;
+        let mut users = rows
+            .iter()
+            .map(|row| row.try_get::<String, _>("user_id"))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        users.sort();
+        users.dedup();
+        for user_id in &users {
+            BadgeUserRollupStore::invalidate_on(&mut tx, user_id).await?;
+        }
+        tx.commit().await?;
+        Ok(users)
     }
 
     /// Every commit in `user_id`'s ledger, oldest first, whatever
