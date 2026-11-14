@@ -1,0 +1,33 @@
+#+TITLE: In multi-tenant mode the "per-user" preferences file is keyed by organization, so users of one organization share it
+
+* Issue
+  :PROPERTIES:
+  :status: filed
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ 6736447b24a (=agents=); source read, not run
+  :area: crates/ah-rest-server/src/handlers/user.rs (multi_tenant_preferences_path), specs/REST-Service/API.md § User Preferences
+  :END:
+
+* Observed
+
+  =specs/REST-Service/API.md= § User Preferences calls them "Per-user
+  preferences stored server-side". In =handlers/user.rs=,
+  =multi_tenant_preferences_path= returns
+  =<root>/<tenant_ctx.org_id()>/preferences.json=: the key is the organization,
+  and the file has no user in its path, so every user of an organization
+  reads and writes the same document.
+
+* Expected
+
+  Not yet investigated. It matters because the WebUI's Show real cost choice
+  (WebUI-PRD.md § Where the figures come from) is specified as a per-user
+  preference stored there.
+
+* Evidence
+
+  Source read: =git grep -n multi_tenant_preferences_path -- crates/ah-rest-server=.
+  Not run.
+
+* Related
+
+  - =specs/WebUI-PRD.md= WPAR-AREQ1.

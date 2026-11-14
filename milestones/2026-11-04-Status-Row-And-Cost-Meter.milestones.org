@@ -691,24 +691,30 @@
    Part of M12 (WebUI parity), approved by the operator on 2026-11-12 as WebUI-PRD.md § WebUI parity with the status row; run by the third driver on home-pc after M13 (executor table). The parts of M12 are M12a to M12d, split by what each needs: this one needs the ledger and occupancy (M3, M5), M12b the breakdown (M4), M12c and M12d the runway, the switch and the picker (M7, M13).
 
 *** Deliverables
-    - [ ] M12-spec: before any WebUI code, settle the open questions of WebUI-PRD.md § WebUI parity with the status row (how the figures reach the browser without a copy of the price table or the ledger rules in TypeScript, where the per-user Show real cost preference lives, which pages show the chips) as spec amendments, each reported to the operator with its file and section. An answer that needs the operator's decision is recorded as an issue (ah-lib/guides/Recording-Issues.md) and this milestone stops there.
-    - [ ] The figures reach the browser as M12-spec decided: the session's cost (API-equivalent and real, =~= marked), spending rate and N% ctx equal the TUI's for the same usage records (LRC-AREQ2, LRC-AREQ3); the WebUI holds no price table, ledger or occupancy rule of its own.
-    - [ ] Cost and spending-rate chips and the cost popup in the task details page's info row (WebUI-Task-Details-Page.md Header model; the chips never overlap, TDP-AREQ9): the Show real cost checkbox switching both chips, the alternative value always shown, the rate, the sparkline and the breakdowns of Session-Viewer-Status-Bar.md § Cost popup; the choice persists across sessions.
+    - [ ] M12-spec: the design is in the specs (proposed; the operator's approval of the three decisions is pending): the figures are computed by the server from the session's usage records with =ah_llm_cost= and served by =GET /api/v1/sessions/{id}/usage-summary= (REST-Service/API.md § Session Usage Summary, contract type =SessionUsageSummary=, authorization as for the usage records); the Show real cost choice is the =show_real_cost= field of the per-user preferences (=/api/v1/user/preferences=); only the task details page's info row shows the chips, and no dollar value appears on a card, an inbox item or a list (WebUI-PRD.md § Where the figures come from).
+    - [ ] The server serves =GET /api/v1/sessions/{id}/usage-summary= (=ah_rest_api_contract::SessionUsageSummary=, built in =ah-rest-server= from =ah-llm-usage='s ledger, =SessionCost= and the occupancy functions) and the browser draws from it: the session's cost (API-equivalent and real, =~= marked), spending rate and N% ctx equal the TUI's for the same usage records (LRC-AREQ2, LRC-AREQ3); the WebUI holds no price table, ledger or occupancy rule of its own.
+    - [ ] Cost and spending-rate chips and the cost popup in the task details page's info row (WebUI-Task-Details-Page.md Header model; the chips never overlap, TDP-AREQ9): the Show real cost checkbox switching both chips, the alternative value always shown, the rate, the sparkline and the breakdowns of Session-Viewer-Status-Bar.md § Cost popup; the choice is the =show_real_cost= field of the user preferences and persists across sessions.
     - [ ] The =N% ctx= chip with the popup's usage rows (occupancy against the window, cached / written / uncached shares, compactions); the files and parts are M12b.
     - [ ] WUI-AREQ1 holds outside the status-row exception: no dollar value on a task card, an inbox item or a list.
 
 *** Verification
-    - test_name: just webui-test-unit
-      file: webui/shared/src/view-models/status-chips.test.ts
-      description: The chips' view model over replayed usage records: the cost and rate chips in both figures with the =~= mark, the checkbox switching both and persisting, =N% ctx= following the last main request across a subagent call and a compaction; the figures equal the Rust ledger's for the same fixture (the fixture's expected figures are shared with =crates/ah-tui/tests/cost_meter.rs=).
+    - test_name: just test-rust-package-focused ah-rest-server usage_summary
+      file: crates/ah-rest-server/tests/usage_summary.rs
+      description: The endpoint over replayed usage records: both figures with the =realApproximate= mark, the rate and its history, =context.percent= following the last main request across a subagent call and a compaction, the compactions, and the authorization cases (the launcher reads, another caller and a missing session get 404, no credential 401). The fixture's expected figures are the ones =crates/ah-tui/tests/cost_meter.rs= asserts, so the browser and the TUI show equal figures for equal records.
       status: pending
       vacuity_guard: The expected dollars and percentages are literals computed independently from the price table's rows and the records' token fields, and the same literals are asserted in the TUI test.
-      negative_control: A replayed request counted twice does not change the total; a subagent request last does not change =N% ctx=.
+      negative_control: A replayed request counted twice does not change the total; a subagent request last does not change =context.percent=.
+    - test_name: just webui-test-unit
+      file: webui/shared/src/view-models/status-chips.test.ts
+      description: The chips' view model over =usage-summary= responses: the cost and rate chips in both figures with the =~= mark, the checkbox switching both and writing =show_real_cost=, the chips absent without =usageSource=; the view model computes no dollar or percentage itself.
+      status: pending
+      vacuity_guard: The responses are the endpoint test's fixture, and the asserted chip texts are literals.
+      negative_control: A response with =realApproximate= false shows no =~=; a viewer with =show_real_cost= unset shows the real figure.
     - test_name: Playwright test against the mock server and the real task details page
       file: webui/e2e-tests/tests/status-row-parity-cost-context.spec.ts
-      description: On the task details page of a session with usage records, the cost, spending-rate and context chips are in the info row in the status row's order, a click on the cost chip opens the popup with both figures, toggling Show real cost changes both chips and survives a reload, Esc and a click outside close the popup, the context popup shows the usage rows, and no chip overlaps another at 1280, 768 and 375 pixels; the dashboard's task cards and an inbox item show no dollar value.
+      description: On the task details page of a session with usage records, the cost, spending-rate and context chips are in the info row in the status row's order, a click on the cost chip opens the popup with both figures, toggling Show real cost changes both chips and survives a reload (the preference is read back from the server), Esc and a click outside close the popup, the context popup shows the usage rows, and no chip overlaps another at 1280, 768 and 375 pixels; the dashboard's task cards and an inbox item show no dollar value.
       status: pending
-      vacuity_guard: The test reads the chips' text and bounding boxes from the page and asserts non-empty text and disjoint boxes; the mock server's records are the ones the unit test replays.
+      vacuity_guard: The test reads the chips' text and bounding boxes from the page and asserts non-empty text and disjoint boxes; the mock server's =usage-summary= and preferences answers are the fixture the unit test uses.
       negative_control: A session with no usage source shows no cost or context chip (SVSB "Shown when"), and a viewer with the preference cleared shows the default figure.
     - test_name: just test-rust-package for every changed crate; just webui-test-unit; just lint-rust; prek run --files on the changed files
       description: The suites of the changed crates and the WebUI unit suite, failures checked by name against the base commit.
