@@ -174,19 +174,19 @@ workdir="$(mktemp -d "${TMPDIR:-/tmp}/sweep-cargo-target-lru-test.XXXXXX")" || {
 # The fixture root must be named `cargo-target`: the sweep refuses any other.
 root="$workdir/cargo-target"
 
-holders=()
+# The processes this test starts, stopped only while each is still the process
+# it recorded (scripts/lib/test-started-processes.sh): never by parentage,
+# name or pattern, and never again once stopped.
+# shellcheck source=scripts/lib/cargo-target-holders.sh
+. "$repo_root/scripts/lib/cargo-target-holders.sh"
+# shellcheck source=scripts/lib/test-started-processes.sh
+. "$repo_root/scripts/lib/test-started-processes.sh"
 kill_holders() {
-  local pid
-  for pid in "${holders[@]:-}"; do
-    [[ -n "$pid" ]] || continue
-    # Children first: a holder that forked (flock(1) runs its command as a
-    # child) would otherwise leave it running, holding the caller's stdout.
-    pkill -P "$pid" 2>/dev/null
-    kill "$pid" 2>/dev/null
-    wait "$pid" 2>/dev/null
-  done
-  holders=()
+  ah_started_stop_all
 }
+# Every process this run starts carries its marker; the final case checks that
+# none of them is still running.
+ah_started_mark_run
 trap 'kill_holders; rm -rf "$workdir"' EXIT
 
 # ── Fixture helpers ───────────────────────────────────────────────────────
@@ -313,10 +313,10 @@ done
 
 # cwd inside the dir.
 (cd "$root/held-cwd/debug" && exec sleep 300) &
-holders+=("$!")
+ah_started_record "$!"
 # An open fd and nothing else: cwd elsewhere.
 (cd / && exec 7<"$root/held-fd/debug/deps/libblob.rlib" && exec sleep 300) &
-holders+=("$!")
+ah_started_record "$!"
 # A mapped file whose fd has been closed: only /proc/<pid>/maps shows it.
 # Python's mmap module keeps a dup of the fd, so call mmap(2) directly.
 python3 -c '
@@ -332,22 +332,22 @@ assert addr not in (None, ctypes.c_void_p(-1).value)
 open(sys.argv[2], "w").close()
 time.sleep(300)
 ' "$root/held-mmap/debug/deps/libblob.rlib" "$workdir/mmap-ready" &
-holders+=("$!")
+ah_started_record "$!"
 # An executable run from the dir, as `cargo test` runs a test binary.
 cp "$(readlink -f "$(command -v sleep)")" "$root/held-exe/debug/sleep"
 (cd / && exec -a sleep "$root/held-exe/debug/sleep" 300) &
-holders+=("$!")
+ah_started_record "$!"
 # CARGO_TARGET_DIR naming the dir, cwd elsewhere: a shell between builds.
 (cd / && CARGO_TARGET_DIR="$root/held-env" exec sleep 300) &
-holders+=("$!")
+ah_started_record "$!"
 # The dir named only in argv.
 (cd / && exec python3 -c 'import time; time.sleep(300)' "$root/held-argv/debug/deps") &
-holders+=("$!")
+ah_started_record "$!"
 # A flock on `.cargo-lock`, the way a running cargo holds its build dir. One
 # process, so killing it releases everything.
 (cd / && exec python3 -c 'import fcntl, sys, time
 f = open(sys.argv[1]); fcntl.flock(f, fcntl.LOCK_EX); time.sleep(300)' "$root/held-flock/debug/.cargo-lock") &
-holders+=("$!")
+ah_started_record "$!"
 
 # shellcheck disable=SC2016 # evaluated later by wait_for
 wait_for 5 '[[ -e "$workdir/mmap-ready" ]]' || log "mmap holder never became ready"
@@ -420,10 +420,10 @@ os.chdir("/")
 open(sys.argv[2], "w").close()
 time.sleep(300)
 ' "$root/held-nondumpable/debug/deps" "$workdir/nd-ready" &
-holders+=("$!")
+nd_pid=$!
+ah_started_record "$nd_pid"
 # shellcheck disable=SC2016 # evaluated later by wait_for
 wait_for 5 '[[ -e "$workdir/nd-ready" ]]' || log "non-dumpable holder never became ready"
-nd_pid="${holders[-1]}"
 age_dir held-nondumpable 200
 age_dir unheld 200
 status="$(run_sweep --cap=0 "${BELOW_FLOOR[@]}")"
@@ -552,7 +552,7 @@ mkdir -p "$root/.lru-sweep"
 : >>"$root/.lru-sweep/lock"
 (cd / && exec python3 -c 'import fcntl, sys, time
 f = open(sys.argv[1]); fcntl.flock(f, fcntl.LOCK_EX); time.sleep(300)' "$root/.lru-sweep/lock") &
-holders+=("$!")
+ah_started_record "$!"
 # shellcheck disable=SC2016 # evaluated later by wait_for
 wait_for 5 '! flock -n -x "$root/.lru-sweep/lock" true' || log "lock holder never took the lock"
 status="$(run_sweep --cap=0 "${BELOW_FLOOR[@]}")"
@@ -623,7 +623,7 @@ age_dir late-held 300
 age_dir unheld 300
 status="$(AH_CARGO_TARGET_LRU_TEST_AFTER_PLAN="cd '$root/late-held/debug' && { setsid sleep 300 </dev/null >/dev/null 2>&1 & echo \$! >'$workdir/late.pid'; }" \
   run_sweep --cap=0 "${BELOW_FLOOR[@]}")"
-[[ -s "$workdir/late.pid" ]] && holders+=("$(cat "$workdir/late.pid")")
+[[ -s "$workdir/late.pid" ]] && ah_started_record "$(cat "$workdir/late.pid")"
 log "--- case 9 (held at deletion time) exit=$status"
 log "$(cat "$workdir/out")"
 ok="yes"
@@ -719,7 +719,7 @@ new_root
 make_dir "sp ace"
 make_dir unheld
 (cd "$root/sp ace/debug" && exec sleep 300) &
-holders+=("$!")
+ah_started_record "$!"
 sleep 0.3
 age_dir "sp ace" 200
 age_dir unheld 200
@@ -750,7 +750,7 @@ age_dir race 300
 age_dir unheld 300
 status="$(AH_CARGO_TARGET_LRU_TEST_BEFORE_RENAME="if [[ \$AH_CARGO_TARGET_LRU_TEST_ID == race ]]; then cd '$root/race/debug' && { setsid sleep 300 </dev/null >/dev/null 2>&1 & echo \$! >'$workdir/race.pid'; }; fi" \
   run_sweep --cap=0 "${BELOW_FLOOR[@]}")"
-[[ -s "$workdir/race.pid" ]] && holders+=("$(cat "$workdir/race.pid")")
+[[ -s "$workdir/race.pid" ]] && ah_started_record "$(cat "$workdir/race.pid")"
 log "--- case 13 (held during the rename) exit=$status"
 log "$(cat "$workdir/out")"
 ok="yes"
@@ -780,7 +780,7 @@ new_root
 make_dir keepme
 mkdir -p "$root/.evicting-gone-1/debug" "$root/.evicting-busy-2/debug"
 (cd "$root/.evicting-busy-2/debug" && exec sleep 300) &
-holders+=("$!")
+ah_started_record "$!"
 sleep 0.3
 age_dir keepme 1
 status="$(run_sweep --cap=1T "${ABOVE_FLOOR[@]}")"
@@ -899,7 +899,7 @@ if unshare -rm true 2>/dev/null; then
     make_dir held-outside
     age_dir held-outside 300
     (cd "$root/held-outside/debug" && exec sleep 300) &
-    holders+=("$!")
+    ah_started_record "$!"
     sleep 0.3
     unshare -rpf --mount-proc "$sweeper" --root="$root" --cap=0 "${BELOW_FLOOR[@]}" >"$workdir/out" 2>&1
     status=$?
@@ -919,7 +919,7 @@ if unshare -rm true 2>/dev/null; then
       make_dir held-outside
       age_dir held-outside 300
       (cd "$root/held-outside/debug" && exec sleep 300) &
-      holders+=("$!")
+      ah_started_record "$!"
       sleep 0.3
       AH_CARGO_TARGET_HOLDERS=lsof unshare -rpf --mount-proc "$sweeper" --root="$root" --cap=0 "${BELOW_FLOOR[@]}" >"$workdir/out" 2>&1
       status=$?
@@ -951,9 +951,9 @@ if command -v lsof >/dev/null 2>&1; then
     make_dir "$id"
   done
   (cd "$root/held-cwd/debug" && exec sleep 300) &
-  holders+=("$!")
+  ah_started_record "$!"
   (cd / && exec 7<"$root/held-fd/debug/deps/libblob.rlib" && exec sleep 300) &
-  holders+=("$!")
+  ah_started_record "$!"
   python3 -c '
 import ctypes, os, sys, time
 libc = ctypes.CDLL(None)
@@ -967,17 +967,17 @@ assert addr not in (None, ctypes.c_void_p(-1).value)
 open(sys.argv[2], "w").close()
 time.sleep(300)
 ' "$root/held-mmap/debug/deps/libblob.rlib" "$workdir/lsof-mmap-ready" &
-  holders+=("$!")
+  ah_started_record "$!"
   cp "$(readlink -f "$(command -v sleep)")" "$root/held-exe/debug/sleep"
   (cd / && exec -a sleep "$root/held-exe/debug/sleep" 300) &
-  holders+=("$!")
+  ah_started_record "$!"
   (cd / && CARGO_TARGET_DIR="$root/held-env" exec sleep 300) &
-  holders+=("$!")
+  ah_started_record "$!"
   (cd / && exec python3 -c 'import time; time.sleep(300)' "$root/held-argv/debug/deps") &
-  holders+=("$!")
+  ah_started_record "$!"
   (cd / && exec python3 -c 'import fcntl, sys, time
 f = open(sys.argv[1]); fcntl.flock(f, fcntl.LOCK_EX); time.sleep(300)' "$root/held-flock/debug/.cargo-lock") &
-  holders+=("$!")
+  ah_started_record "$!"
   python3 -c '
 import ctypes, os, sys, time
 ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)   # PR_SET_DUMPABLE = 0
@@ -985,7 +985,7 @@ os.chdir("/")
 open(sys.argv[2], "w").close()
 time.sleep(300)
 ' "$root/held-nondumpable/debug/deps" "$workdir/lsof-nd-ready" &
-  holders+=("$!")
+  ah_started_record "$!"
   # shellcheck disable=SC2016 # evaluated later by wait_for
   wait_for 5 '[[ -e "$workdir/lsof-mmap-ready" && -e "$workdir/lsof-nd-ready" ]]' || log "lsof-case holders never became ready"
   sleep 0.3
@@ -1043,7 +1043,7 @@ age_dir stale-held $((5 * 24))
 age_dir stale-current $((5 * 24))
 age_dir recent 30
 (cd "$root/stale-held/debug" && exec sleep 300) &
-holders+=("$!")
+ah_started_record "$!"
 sleep 0.3
 status="$(run_sweep --dry-run --cap=1T --min-idle-hours=6 --max-idle-days=3 --keep=stale-current "${ABOVE_FLOOR[@]}")"
 log "--- case 20a (age rule, dry run) exit=$status"
@@ -1184,7 +1184,7 @@ race-env) cd / && { CARGO_TARGET_DIR="'"$root"'/race-env" setsid sleep 300 </dev
 esac'
 status="$(AH_CARGO_TARGET_LRU_TEST_BEFORE_RENAME="$hook" run_sweep --cap=0 "${BELOW_FLOOR[@]}")"
 for f in race-argv race-env; do
-  [[ -s "$workdir/$f.pid" ]] && holders+=("$(cat "$workdir/$f.pid")")
+  [[ -s "$workdir/$f.pid" ]] && ah_started_record "$(cat "$workdir/$f.pid")"
 done
 log "--- case 23 (argv/env holder during the rename) exit=$status"
 log "$(cat "$workdir/out")"
@@ -1520,9 +1520,10 @@ checkout_live_case() {
   make_dir "$parked_id"
   age_dir "$parked_id" 200
   (cd "$parked" && exec sleep 300) &
-  holders+=("$!")
+  ah_started_record "$!"
   (cd "$busy/crates/x" && exec sleep 300) &
-  holders+=("$!")
+  busy_pid=$!
+  ah_started_record "$busy_pid"
   sleep 0.2
   status="$(AH_CARGO_TARGET_HOLDERS="$backend" run_sweep --cap=0 --max-idle-days=3 "${BELOW_FLOOR[@]}")"
   log "--- m1 case 3 ($backend) exit=$status"
@@ -1545,7 +1546,7 @@ checkout_live_case() {
     ok=no
     detail+="; a process parked in a checkout held a target nobody wrote for 200h"
   }
-  grep -q "held: checkout .*busy in use: pid ${holders[-1]} (sleep) cwd" "$workdir/out" || {
+  grep -q "held: checkout .*busy in use: pid $busy_pid (sleep) cwd" "$workdir/out" || {
     ok=no
     detail+="; the keep does not name the checkout and the process"
   }
@@ -1653,6 +1654,9 @@ grep -q "held: checkout .*recent changed 2h ago (git)" "$workdir/out" || {
   detail+="; the keep does not name the checkout and its git change"
 }
 check "recent_git_activity_in_the_checkout_holds_its_target" "$ok" "${detail#; }"
+
+# ── Final case: nothing this run started is still running ─────────────────
+ah_started_check_no_leftovers
 
 # ── Result ────────────────────────────────────────────────────────────────
 if ((failures == 0)); then
