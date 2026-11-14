@@ -1567,6 +1567,9 @@ struct Daemon {
     base: String,
     /// `AH_DAEMON_SESSION_URL`, as `SessionCapabilities` writes it.
     session_url: String,
+    /// The daemon's main listener port. Only the macOS-only Seatbelt test
+    /// reads it, so elsewhere it is dead code under `-D warnings`.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     main_port: u16,
     state: ah_rest_server::state::AppState,
     runtime: tokio::runtime::Runtime,
