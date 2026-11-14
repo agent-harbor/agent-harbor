@@ -61,7 +61,10 @@
 //! wildcard address, so it is not reported either. A process that leaves the
 //! tree by double-forking *before* its first sample saw it is missed, as is
 //! anything the watched processes ask another, pre-existing process (a
-//! system daemon) to do for them. The in-process fail-closed shim is the
+//! system daemon) to do for them. A process running as another user (a
+//! setuid helper) cannot be inspected: libproc leaves it out of the table, so
+//! nothing below it is adopted, and `lsof` lists nothing for it without an
+//! error. The in-process fail-closed shim is the
 //! primary guard; this is a backstop that catches what lingers long enough
 //! to be sampled.
 
@@ -729,9 +732,10 @@ pub struct SocketWatchReport {
 }
 
 impl SocketWatchReport {
-    /// Panic, naming `what`, when a non-loopback socket was seen, or when the
-    /// watch never took a sample (a watcher that could not look must not
-    /// read as "nothing found").
+    /// Panic, naming `what`, when a non-loopback socket was seen, when any
+    /// sample failed, or when the watch never took a sample. A failed sample
+    /// is a window in which nothing was looked at, so it must not read as
+    /// "nothing found" either.
     pub fn assert_clean(&self, what: &str) {
         assert!(
             self.violations.is_empty(),
@@ -739,6 +743,14 @@ impl SocketWatchReport {
              (SRS-AREQ1):\n{}",
             self.violations.len(),
             self.violations.iter().map(|v| format!("  {v}")).collect::<Vec<_>>().join("\n")
+        );
+        assert!(
+            self.errors.is_empty(),
+            "{what}: {} socket watcher sample(s) failed, so part of the run was not \
+             watched ({} succeeded):\n{}",
+            self.errors.len(),
+            self.samples,
+            self.errors.iter().map(|e| format!("  {e}")).collect::<Vec<_>>().join("\n")
         );
         assert!(
             self.samples > 0,
@@ -1125,6 +1137,26 @@ f9\nPTCP\nn192.168.100.162:61376->192.0.2.1:443\nTST=SYN_SENT\nTQR=0\nTQS=0\n";
 
         let blind = SocketWatchReport::default();
         assert!(std::panic::catch_unwind(|| blind.assert_clean("cell")).is_err());
+
+        // One failed sample among good ones is an unwatched window: it fails.
+        let partly_blind = SocketWatchReport {
+            samples: 5,
+            processes_seen: 1,
+            errors: vec!["+1s: lsof failed".into()],
+            ..SocketWatchReport::default()
+        };
+        let message = std::panic::catch_unwind(|| partly_blind.assert_clean("cell"))
+            .expect_err("a failed sample fails")
+            .downcast::<String>()
+            .expect("a formatted message");
+        assert!(message.contains("lsof failed"), "{message}");
+
+        let clean = SocketWatchReport {
+            samples: 5,
+            processes_seen: 1,
+            ..SocketWatchReport::default()
+        };
+        clean.assert_clean("cell");
     }
 
     // ── Live: the watcher against processes this test starts ─────────────

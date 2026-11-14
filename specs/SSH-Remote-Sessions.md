@@ -38,7 +38,8 @@ its ssh session and runs the agent's forwarded commands. Processes are found
 by walking the process table from those root PIDs, never by name (`lsof` on
 macOS, `/proc/<pid>/fd` and `/proc/<pid>/net/{tcp,udp}[6]` on Linux). The
 cell fails on any socket with an endpoint that is neither loopback nor
-unspecified, naming the process, the endpoint and the time. It polls, so a connection
+unspecified, naming the process, the endpoint and the time, and on any
+sample that could not be taken. It polls, so a connection
 opened and closed between two samples is not seen, nor is the destination of
 an unconnected UDP `sendto(2)`: the fail-closed redirect is the primary guard
 and the poller a backstop. Its Linux path is covered by unit tests on fixture
