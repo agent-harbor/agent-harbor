@@ -23,9 +23,21 @@ import { createRepositoryCatalog } from '~/state/repository-catalog';
 import { dashboardLogger as logger } from './logger';
 import { subscribeToSession } from '~/lib/sse-manager.js';
 import { getDraftsData, getSessionsData, getTasksData, getTeamsData } from './ssr-data';
-import type { DashboardServices } from './services';
+import type { DashboardBrowserHandoffs, DashboardServices } from './services';
+import { createAuthAwareFetch } from '~/lib/auth-redirect';
+import { listOperatorNotifications, respondToNotification } from '~/hooks/useBrowserHandoffs';
 
 type SearchParams = ReturnType<typeof useSearchParams>[0];
+
+/**
+ * The browser handoffs over the daemon's Notification Routing routes, with the
+ * WebUI's 401-to-sign-in transport (BRW-AREQ2). Same-origin requests carrying
+ * the session cookie, which is the person's credential for an answer.
+ */
+function liveBrowserHandoffs(): DashboardBrowserHandoffs {
+  const doFetch = createAuthAwareFetch();
+  return { list: listOperatorNotifications(doFetch), respond: respondToNotification(doFetch) };
+}
 
 /** A query parameter's first value. */
 function firstValue(searchParams: SearchParams, key: string): string | undefined {
@@ -145,6 +157,7 @@ export function createDefaultDashboardServices(): DashboardServices {
     events: subscribeToSession,
     diffSession: id => apiClient.diffSession(id),
     createShare: request => apiClient.createAgentHarborFsShare(request),
+    browserHandoffs: liveBrowserHandoffs(),
     ...(repositoryCatalog ? { repositoryCatalog } : {}),
     // Gate the EXPERIMENTAL plugin inbox surface on `experimental.plugins`. Off by
     // default in every deployment: with the flag off no plugin inbox runtime is
@@ -228,6 +241,7 @@ export function createCsrDashboardServices(): DashboardServices {
     events: subscribeToSession,
     diffSession: id => apiClient.diffSession(id),
     createShare: request => apiClient.createAgentHarborFsShare(request),
+    browserHandoffs: liveBrowserHandoffs(),
     ...(repositoryCatalog ? { repositoryCatalog } : {}),
     teams: {
       allowAll: false,
@@ -275,6 +289,7 @@ export function createSsrDashboardServices(): DashboardServices {
     events: subscribeToSession,
     diffSession: id => apiClient.diffSession(id),
     createShare: request => apiClient.createAgentHarborFsShare(request),
+    browserHandoffs: liveBrowserHandoffs(),
     teams: {
       allowAll: true,
       options: () => (teams() ?? []).map(team => ({ id: team.teamId ?? '', label: team.label })),

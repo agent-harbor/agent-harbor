@@ -22,7 +22,7 @@ use ah_agents::terminal_interceptor::{AccessPointHandler, intercept_terminal_cre
 use ah_config_types::fleetctl::FleetFollowers;
 use ah_connectivity::control_messages::{
     ControlMessage, FeaturesReannounceRequest, FeaturesReannounceResponse, Hello, HelloAck,
-    OpenTunnel,
+    HelloRefusal, OpenTunnel,
 };
 use ah_connectivity::install_default_crypto_provider;
 use ah_core::task_manager::SessionEvent;
@@ -4235,36 +4235,60 @@ fn parse_executor_spiffe_id(spiffe_id: &str) -> Result<(String, String)> {
 }
 
 /// How long the access point waits for an executor to acknowledge receipt of a
-/// `HelloAck` that refused its identity.
+/// `HelloAck` that refused its `Hello`.
 ///
-/// Refusing an identity is the one control message whose *delivery* matters: it
-/// is the executor's only signal to re-run the §2.4.2 mint rather than retry
-/// forever with material the server will never accept again. `finish()` only
-/// queues the FIN, so dropping the `quinn::Connection` on the very next line —
-/// which is what returning an error from `handle_executor_connection` does —
-/// can close the connection before the refusal is on the wire, downgrading a
-/// precise "your identity is not active" into a generic transport error. The
-/// bound is short because a peer that is not reading is not going to recover
-/// from this connection anyway.
-const SVID_REFUSAL_ACK_TIMEOUT: Duration = Duration::from_secs(2);
+/// A refusing `HelloAck` is a control message whose *delivery* matters: the
+/// SVID refusal is the executor's only signal to re-run the §2.4.2 mint rather
+/// than retry forever with material the server will never accept again, and
+/// every other refusal's message is what the executor reports. `finish()` only
+/// queues the FIN, and closing the connection (which [`refuse_hello`] does
+/// next) abandons whatever is still unsent, so the refusal could be lost and
+/// the precise answer downgraded to a bare close. The bound is short because a
+/// peer that is not reading is not going to recover from this connection
+/// anyway.
+const HELLO_REFUSAL_ACK_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Send the shared [`HELLO_ACK_SVID_NOT_ACTIVE`] refusal and give it a bounded
-/// chance to reach the executor before the caller drops the connection.
+/// Refuse an executor's `Hello` (`specs/Executor-Enrollment.md` §4.2.1).
 ///
-/// [`HELLO_ACK_SVID_NOT_ACTIVE`]: ah_connectivity::control_messages::HELLO_ACK_SVID_NOT_ACTIVE
-async fn deliver_svid_refusal(send: &mut quinn::SendStream, org_id: &str) {
-    let nack = HelloAck {
+/// When `nack` is given (a stream to answer on and the refusing `HelloAck`),
+/// it is sent first and given a bounded chance ([`HELLO_REFUSAL_ACK_TIMEOUT`])
+/// to be acknowledged by the executor. Then the connection is closed with the
+/// refusal's application close code and fixed reason
+/// ([`HelloRefusal::close_code`], [`HelloRefusal::close_reason`]), so the
+/// executor sees *which* refusal it met even when it never reads the
+/// `HelloAck`. Before this, a refused connection was simply dropped, which
+/// closes it with code 0 and no reason whatever the cause.
+///
+/// Closing explicitly, rather than relying on the drop when the handler
+/// returns, also ends the connection at once: a clone held elsewhere would
+/// otherwise keep it open.
+async fn refuse_hello(
+    connection: &quinn::Connection,
+    refusal: HelloRefusal,
+    nack: Option<(&mut quinn::SendStream, HelloAck)>,
+) {
+    if let Some((send, nack)) = nack {
+        if send_control_message(send, &ControlMessage::HelloAck(nack)).await.is_ok() {
+            // `stopped()` resolves once the peer has acknowledged every byte of
+            // the finished stream (or stopped it); either way the refusal has
+            // been seen.
+            let _ = tokio::time::timeout(HELLO_REFUSAL_ACK_TIMEOUT, send.stopped()).await;
+        }
+    }
+    connection.close(
+        quinn::VarInt::from_u32(refusal.close_code()),
+        refusal.close_reason().as_bytes(),
+    );
+}
+
+/// A refusing `HelloAck` for `org_id`, carrying `message`.
+fn refusing_hello_ack(org_id: &str, message: String) -> HelloAck {
+    HelloAck {
         org_id: org_id.to_string(),
         authorized: false,
-        message: Some(ah_connectivity::control_messages::HELLO_ACK_SVID_NOT_ACTIVE.to_string()),
+        message: Some(message),
         authorized_at: Utc::now(),
-    };
-    if send_control_message(send, &ControlMessage::HelloAck(nack)).await.is_err() {
-        return;
     }
-    // `stopped()` resolves once the peer has acknowledged every byte of the
-    // finished stream (or stopped it); either way the refusal has been seen.
-    let _ = tokio::time::timeout(SVID_REFUSAL_ACK_TIMEOUT, send.stopped()).await;
 }
 
 /// What the issuance store says about the SVID a connection presented.
@@ -4387,9 +4411,12 @@ pub async fn recheck_live_identity(
 /// every stream on it at once: a delivery task still holding the connection
 /// (a long-running `ExecuteAgent`) would otherwise keep it open.
 pub fn close_for_inactive_svid(connection: &quinn::Connection) {
+    // The same code and reason a `Hello` presenting an inactive SVID is
+    // refused with, so both say the same thing about the identity.
+    let refusal = HelloRefusal::SvidNotActive;
     connection.close(
-        quinn::VarInt::from_u32(ah_connectivity::control_messages::SVID_NOT_ACTIVE_CLOSE_CODE),
-        ah_connectivity::control_messages::HELLO_ACK_SVID_NOT_ACTIVE.as_bytes(),
+        quinn::VarInt::from_u32(refusal.close_code()),
+        refusal.close_reason().as_bytes(),
     );
 }
 
@@ -4783,18 +4810,48 @@ pub async fn handle_executor_connection(
     let expected_tenant_id = expected_tenant_id.as_str();
     let remote_addr = connection.remote_address();
 
+    // Every refusal below closes the connection with its own application
+    // close code and fixed reason (`refuse_hello`; Executor-Enrollment
+    // §4.2.1), after delivering the refusing `HelloAck` where there is one.
+
     // Accept the first bidirectional stream (control stream)
-    let (mut send, mut recv) = connection.accept_bi().await.context("accept control stream")?;
+    let (mut send, mut recv) = match connection.accept_bi().await {
+        Ok(streams) => streams,
+        Err(err) => {
+            // In practice the connection is already lost, and closing it is a
+            // no-op; done anyway so that no refusal path leaves it to a drop.
+            refuse_hello(&connection, HelloRefusal::NoControlStream, None).await;
+            return Err(err).context("accept control stream");
+        }
+    };
 
     // Read the Hello message from the executor
-    let hello = read_control_message(&mut recv).await.context("read Hello message")?;
+    let hello = match read_control_message(&mut recv).await {
+        Ok(message) => message,
+        Err(err) => {
+            warn!(
+                remote = %remote_addr,
+                error = %format!("{err:#}"),
+                refusal = HelloRefusal::Unreadable.name(),
+                "rejecting executor connection: its first control message is unreadable"
+            );
+            refuse_hello(&connection, HelloRefusal::Unreadable, None).await;
+            return Err(err).context("read Hello message");
+        }
+    };
 
     // Validate that we received a Hello message
     let hello_data = match hello {
         ControlMessage::Hello(h) => h,
         other => {
             let err_msg = format!("expected Hello, got {:?}", std::mem::discriminant(&other));
-            warn!(remote = %remote_addr, error = %err_msg, "invalid enrollment message");
+            warn!(
+                remote = %remote_addr,
+                error = %err_msg,
+                refusal = HelloRefusal::NotHello.name(),
+                "invalid enrollment message"
+            );
+            refuse_hello(&connection, HelloRefusal::NotHello, None).await;
             bail!("{}", err_msg);
         }
     };
@@ -4818,6 +4875,7 @@ pub async fn handle_executor_connection(
                 error = %format!("{err:#}"),
                 "rejecting executor connection: could not establish identity from verified peer SVID cert"
             );
+            refuse_hello(&connection, HelloRefusal::IdentityUnreadable, None).await;
             bail!("executor SVID identity required: {err:#}");
         }
     };
@@ -4831,16 +4889,21 @@ pub async fn handle_executor_connection(
             "rejecting executor connection: Hello.executor_id does not match verified SVID identity (impersonation attempt)"
         );
         // Mirror the existing rejection shape so the executor sees a NACK.
-        let nack = HelloAck {
-            org_id: hello_data.authz_context.org_id.clone(),
-            authorized: false,
-            message: Some(format!(
+        // Both ids are the executor's own: the one it claimed and the one its
+        // own certificate names.
+        let nack = refusing_hello_ack(
+            &hello_data.authz_context.org_id,
+            format!(
                 "executor_id '{}' does not match verified SVID identity '{}'",
                 hello_data.executor_id, cert_identity.vm_id
-            )),
-            authorized_at: Utc::now(),
-        };
-        let _ = send_control_message(&mut send, &ControlMessage::HelloAck(nack)).await;
+            ),
+        );
+        refuse_hello(
+            &connection,
+            HelloRefusal::Impersonation,
+            Some((&mut send, nack)),
+        )
+        .await;
         bail!(
             "executor impersonation rejected: Hello.executor_id '{}' != SVID vm_id '{}'",
             hello_data.executor_id,
@@ -4863,7 +4926,16 @@ pub async fn handle_executor_connection(
                     error = %err,
                     "rejecting executor connection: SVID is not active in the issuance store"
                 );
-                deliver_svid_refusal(&mut send, &hello_data.authz_context.org_id).await;
+                let nack = refusing_hello_ack(
+                    &hello_data.authz_context.org_id,
+                    ah_connectivity::control_messages::HELLO_ACK_SVID_NOT_ACTIVE.to_string(),
+                );
+                refuse_hello(
+                    &connection,
+                    HelloRefusal::SvidNotActive,
+                    Some((&mut send, nack)),
+                )
+                .await;
                 return Err(err);
             }
         };
@@ -4879,14 +4951,18 @@ pub async fn handle_executor_connection(
             error = %err,
             "tenant validation failed"
         );
-        // Send rejection via HelloAck
-        let nack = HelloAck {
-            org_id: hello_data.authz_context.org_id.clone(),
-            authorized: false,
-            message: Some(format!("tenant validation failed: {}", err)),
-            authorized_at: Utc::now(),
-        };
-        send_control_message(&mut send, &ControlMessage::HelloAck(nack)).await?;
+        // Send rejection via HelloAck. The message names the organization
+        // the executor claimed and the one its own SVID authorizes.
+        let nack = refusing_hello_ack(
+            &hello_data.authz_context.org_id,
+            format!("tenant validation failed: {}", err),
+        );
+        refuse_hello(
+            &connection,
+            HelloRefusal::TenantMismatch,
+            Some((&mut send, nack)),
+        )
+        .await;
         bail!("tenant validation failed: {}", err);
     }
 
@@ -4983,15 +5059,16 @@ pub async fn handle_executor_connection(
                     Some((db.clone(), node_id, claim.epoch))
                 }
                 Ok(claim) => {
-                    let nack = HelloAck {
-                        org_id: authoritative_tenant_id.clone(),
-                        authorized: false,
-                        message: Some(
-                            "executor connection is owned by another gateway".to_string(),
-                        ),
-                        authorized_at: Utc::now(),
-                    };
-                    let _ = send_control_message(&mut send, &ControlMessage::HelloAck(nack)).await;
+                    let nack = refusing_hello_ack(
+                        &authoritative_tenant_id,
+                        "executor connection is owned by another gateway".to_string(),
+                    );
+                    refuse_hello(
+                        &connection,
+                        HelloRefusal::GatewayClaimHeld,
+                        Some((&mut send, nack)),
+                    )
+                    .await;
                     bail!(
                         "executor gateway ownership is held by {:?} at epoch {}",
                         claim.owner_node,
@@ -4999,13 +5076,16 @@ pub async fn handle_executor_connection(
                     );
                 }
                 Err(err) => {
-                    let nack = HelloAck {
-                        org_id: authoritative_tenant_id.clone(),
-                        authorized: false,
-                        message: Some("executor gateway ownership is unavailable".to_string()),
-                        authorized_at: Utc::now(),
-                    };
-                    let _ = send_control_message(&mut send, &ControlMessage::HelloAck(nack)).await;
+                    let nack = refusing_hello_ack(
+                        &authoritative_tenant_id,
+                        "executor gateway ownership is unavailable".to_string(),
+                    );
+                    refuse_hello(
+                        &connection,
+                        HelloRefusal::GatewayClaimUnavailable,
+                        Some((&mut send, nack)),
+                    )
+                    .await;
                     return Err(err).context("claim durable executor-gateway ownership");
                 }
             }

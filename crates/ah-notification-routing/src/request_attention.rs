@@ -372,7 +372,42 @@ pub async fn request_human_attention_via_store<F>(
 where
     F: FnOnce(&crate::model::Notification) + Send,
 {
+    request_human_attention_via_store_with_extras(
+        router,
+        recipient,
+        opts,
+        serde_json::Map::new(),
+        session_ttl_guard,
+        poll_interval,
+        on_published,
+    )
+    .await
+}
+
+/// [`request_human_attention_via_store`] with `extras` added to the
+/// notification's `payload.extras` in the insert that creates it (a key the
+/// bridge writes itself, such as `visual_handoff_url` or `answer_by`, is
+/// never replaced). A browser host the daemon runs for an agent session names
+/// that session here (`crate::session_handoff::RAISED_BY_SESSION_EXTRAS_KEY`),
+/// so the record is attributed from its first moment.
+pub async fn request_human_attention_via_store_with_extras<F>(
+    router: &crate::router::BasicNotificationRouter,
+    recipient: NotificationRecipient,
+    opts: RequestHumanAttentionOpts,
+    extras: serde_json::Map<String, serde_json::Value>,
+    session_ttl_guard: Option<&dyn SessionTtlGuard>,
+    poll_interval: std::time::Duration,
+    on_published: F,
+) -> Result<crate::router::ResolvedNotification, RouterError>
+where
+    F: FnOnce(&crate::model::Notification) + Send,
+{
     let mut body = build_new_notification(&recipient, &opts);
+    if let Some(own) = body.payload.extras.as_object_mut() {
+        for (key, value) in extras {
+            own.entry(key).or_insert(value);
+        }
+    }
     body.expect_response = true;
     if body.expires_at.is_none() {
         body.expires_at = Utc::now().checked_add_signed(

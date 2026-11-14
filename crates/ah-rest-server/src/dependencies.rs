@@ -171,15 +171,16 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 19] = [
 /// (`20261113000100_email_agent_messages`), which only a server polling a
 /// mailbox of its own keeps, and the first messages an agent sends to a new
 /// address and the addresses a bounce suppressed
-/// (`20261113000300_email_first_messages`), kept by the same server, and the
-/// write-gated connector proposals and their effect log
+/// (`20261113000300_email_first_messages`), the record of each thread an
+/// agent conducts with its replies (`20261114000100_email_correspondence`),
+/// and the write-gated connector proposals and their effect log
 /// (`20261113000900_connector_proposals`), which only a single-operator
 /// server keeps (a multi-tenant one answers `404` on every proposal route). The
 /// feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 32] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 34] = [
     "agents",
     "runtimes",
     "operations",
@@ -212,6 +213,8 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 32] = [
     "email_suppressions",
     "connector_proposals",
     "connector_proposal_effects",
+    "email_threads",
+    "email_thread_replies",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and
@@ -5336,6 +5339,7 @@ impl DefaultServerDependencies {
             servers_catalog_observer: None,
             task_context_files: Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
+            browser_hosts: None,
             onboarding: None,
             daemon_channels: Default::default(),
             session_presence: Default::default(),

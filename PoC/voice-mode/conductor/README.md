@@ -170,13 +170,15 @@ against 0.71 s, measured), where Smart Turn's step takes 81-88 ms. Its 16 retrac
 long before the talker's first audible audio. The cost of the 0.6 s window
 is 0.4 s more than 0.2 s on every turn.
 
-The default stays `--smart-turn gate --vad-stop-secs 0.2` for now: the
-VMP-M3 and VMP-M5 benches still have runs to take, and changing the default
-under them would mix two turn-end gates in one export. Since the gate
-itself is not the inline gate VMP-M2 measured (above), their resumed runs
-come from a worktree at c580f4809, the inline gate, not from this code
-(VMP-M4 in the milestone file has the policy). Switch the default once
-they and this choice's idle latency have landed.
+The default stays `--smart-turn gate --vad-stop-secs 0.2` for now. It was
+kept while the VMP-M3 and VMP-M5 benches had runs to take, because changing
+the default under them would mix two turn-end gates in one export. Since the
+gate itself is not the inline gate VMP-M2 measured (above), their runs came
+from a tree at c580f4809, the inline gate, not from this code (VMP-M4 in
+the milestone file has the policy). Both have run (VMP-M3 on 2026-11-06,
+VMP-M5 on 2026-11-14), so they no longer hold the default back. The other
+condition, this choice's idle latency on m4, was retired with VMP-M4's m4
+entry (Q8), so when to switch is open.
 
 ## The brain protocol
 

@@ -870,6 +870,26 @@ async fn run() -> Result<()> {
                 // below is built from them, so they are applied first. (The
                 // recorder applies them again: idempotent.)
                 ah_tui::runner_adopt::apply(&mut args)?;
+                // A runner that adopted a detached launch's session is the
+                // runner that ends it, so it settles the launch (the report,
+                // `session.finished`, the row) when its agent ends, and owns
+                // the run directory from now on: the launch that started the
+                // session settled nothing when its runner handed over
+                // (`specs/Live-Upgrades.md` § Stop and resume, step 3).
+                let settlement = if args.adoption.adopted.is_some() {
+                    let unit = args
+                        .agent_software
+                        .as_deref()
+                        .and_then(|value| value.parse::<ah_domain_types::AgentSoftware>().ok())
+                        .map_or("agent", |agent| agent.cli_arg());
+                    ah_cli::detach::LaunchSettlement::for_this_process(unit, None).await
+                } else {
+                    None
+                };
+                if let Some(settlement) = &settlement {
+                    args.terminal_status = Some(settlement.recorder_status());
+                    settlement.own_run_directory();
+                }
                 args.anti_halting = ah_cli::live_anti_halting::setup_for_recording(
                     args.session_id.as_deref(),
                     args.no_monitoring,
@@ -927,6 +947,9 @@ async fn run() -> Result<()> {
                 if let Some(export) = &otel_export {
                     export.finish().await;
                 }
+                if let Some(settlement) = settlement {
+                    settlement.settle(&result).await;
+                }
                 result
             }
             AgentCommands::Replay(args) => ah_tui::replay::execute(args.clone()).await,
@@ -938,6 +961,16 @@ async fn run() -> Result<()> {
                 args.clone().run(config_result.config.research.as_ref()).await
             }
             AgentCommands::Audit(args) => ah_cli::agent::audit::execute(args.clone()).await,
+            AgentCommands::EmailThread { command } => {
+                let sdk = ah_cli::email_threads_cmd::SdkHttp::from_env()?;
+                ah_cli::email_threads_cmd::run(
+                    command.clone(),
+                    ah_cli::email_threads_cmd::Transport::Sdk(&sdk),
+                    cli.json,
+                )
+                .await?;
+                Ok(())
+            }
             AgentCommands::SendEmail(args) => {
                 // Sent = 0; nothing sent (rejected, expired, withdrawn,
                 // suppressed) = 2 with the reason printed; any failure = 1.

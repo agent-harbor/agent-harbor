@@ -1291,7 +1291,10 @@ switcher), `crates/ah-cli/src/agent/data_source_grant.rs` and `start.rs`
 above. A source is a history kind (`llm-chat-history`, `session-history`,
 `messages`, `email`), a partition of one (`<kind>:<partition>`), or
 `directory:<name>` (lowercase letters, digits, `.`, `_`, `-`; no partition).
-`endpoint:<name>` (accepted since SDS10; see [as implemented](#authenticated-endpoints-as-implemented-sds10)); an unknown kind or key is an error,
+`endpoint:<name>` (accepted since SDS10; see [as implemented](#authenticated-endpoints-as-implemented-sds10)), or
+`browser-profile:<name>`, an Agent Browser Profile a session may drive
+through the daemon's browser host (only `agent-access` applies; see
+[Browser-Command § From inside a sandbox](Browser-Automation/Browser-Command.md#handing-the-page-to-a-person)); an unknown kind or key is an error,
 and so is a key that does not apply to the kind: `human-access`, `masking`
 and `read-budget` on a directory (the sandbox serves it, so its reads do not
 pass through the daemon), `path` and `writable` on anything else. Names are

@@ -245,7 +245,16 @@ fn spawn_scheduled_tasks_runner(
     let system_task_handler: std::sync::Arc<
         dyn ah_scheduled_tasks_runtime::fire_dispatcher::SystemTaskHandler,
     > = std::sync::Arc::new(
-        crate::scheduled_task_system_handlers::AuditLogReapHandler::new(pool.clone()),
+        crate::scheduled_task_system_handlers::ChainedSystemTaskHandler::new(vec![
+            std::sync::Arc::new(
+                crate::scheduled_task_system_handlers::AuditLogReapHandler::new(pool.clone()),
+            ),
+            // A tracked email thread's follow-up prepares its reminder
+            // in process (EML-AREQ3).
+            std::sync::Arc::new(
+                crate::scheduled_task_system_handlers::EmailFollowUpHandler::new(state.clone()),
+            ),
+        ]),
     );
     // WA5: every target is dispatched in process — a `Task` target
     // through admission (the occurrence as its caller and
@@ -1443,28 +1452,36 @@ impl Server {
                 "/login-requests/:id/transition",
                 post(handlers::login::transition_login_request),
             )
-            // Browser handoffs an agent session raises through the daemon
-            // (BRW-AREQ2; the notification store is hidden in its sandbox).
-            // Session capability token only (`crate::data_auth`).
+            // A session's browser, run by the daemon outside the session's
+            // sandbox, and the measurements of its handoffs (BRW-AREQ2).
+            // Session capability token only (`crate::data_auth`); a session
+            // cannot raise a handoff (`crate::browser_handoffs`).
+            .route("/browser-handoffs", get(crate::browser_handoffs::list))
             .route(
-                "/browser-handoffs",
-                post(crate::browser_handoffs::raise).get(crate::browser_handoffs::list),
+                "/browser-runs",
+                post(crate::browser_hosts::run).layer(DefaultBodyLimit::max(
+                    crate::browser_hosts::MAX_RUN_REQUEST_BYTES,
+                )),
             )
             .route(
-                "/browser-handoffs/:id",
-                get(crate::browser_handoffs::status),
+                "/browser-instances",
+                post(crate::browser_hosts::create_instance)
+                    .get(crate::browser_hosts::list_instances),
             )
             .route(
-                "/browser-handoffs/:id/remote-view-answer",
-                post(crate::browser_handoffs::remote_view_answer),
+                "/browser-instances/:profile",
+                delete(crate::browser_hosts::kill_instance),
+            )
+            // The person opens a handoff's live page through the daemon,
+            // behind their UI credential, from wherever they reach it
+            // (`crate::handoff_view_proxy`).
+            .route(
+                "/notifications/:id/remote-view",
+                get(crate::handoff_view_proxy::page),
             )
             .route(
-                "/browser-handoffs/:id/measurements",
-                put(crate::browser_handoffs::measurements).layer(DefaultBodyLimit::max(64 * 1024)),
-            )
-            .route(
-                "/browser-handoffs/:id/end",
-                post(crate::browser_handoffs::end),
+                "/notifications/:id/remote-view/ws",
+                get(crate::handoff_view_proxy::socket),
             )
             // Approval requests (APR-AREQ1, APR-AREQ2): an irreversible outward
             // step an agent prepared waits on a person holding the grant.
@@ -1499,6 +1516,30 @@ impl Server {
             .route(
                 "/email/outbound/:id/deliver",
                 post(handlers::email_outbound::deliver_first_email),
+            )
+            // The record of each thread an agent conducts: whose turn, the
+            // replies (new until recorded) and the follow-up (EML-AREQ3).
+            .route(
+                "/email/threads",
+                get(handlers::email_threads::list_email_threads),
+            )
+            .route(
+                "/email/threads/:id",
+                get(handlers::email_threads::get_email_thread)
+                    .patch(handlers::email_threads::update_email_thread),
+            )
+            .route(
+                "/email/threads/:id/follow-up",
+                put(handlers::email_threads::put_email_thread_follow_up)
+                    .delete(handlers::email_threads::delete_email_thread_follow_up),
+            )
+            .route(
+                "/email/threads/:id/replies/:message_id/record",
+                post(handlers::email_threads::record_email_thread_reply),
+            )
+            .route(
+                "/email/threads/:id/close",
+                post(handlers::email_threads::close_email_thread),
             )
             .route(
                 "/email/suppressions",

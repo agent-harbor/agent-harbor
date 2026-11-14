@@ -43,6 +43,20 @@ impl RecordedProcess {
         })
     }
 
+    /// A record of `pid` with the given start time, whether or not that is
+    /// the start time of the process `pid` names now. Only for tests of the
+    /// reuse guard: a record whose start time differs from the live
+    /// process's is exactly what a cleanup holds once its PID was reused.
+    pub fn from_parts(pid: u32, start: u64) -> Self {
+        Self { pid, start }
+    }
+
+    /// The start time (clock ticks since boot) of the process `pid` names
+    /// now, if any.
+    pub fn current_start_time(pid: u32) -> Option<u64> {
+        start_time(pid)
+    }
+
     /// The recorded PID.
     pub fn pid(&self) -> u32 {
         self.pid
@@ -72,9 +86,14 @@ impl RecordedProcess {
 /// `pid`'s start time from `/proc/<pid>/stat` (field 22, `starttime`), or
 /// `None` if no such process exists.
 fn start_time(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // Field 2 (`comm`) is parenthesised and may contain spaces and `)`;
-    // everything after its last `)` is space-separated, starting at field 3.
+    start_time_from_stat(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+}
+
+/// Field 22 (`starttime`) of a `/proc/<pid>/stat` line. Field 2 (`comm`) is
+/// parenthesised and may itself contain spaces and `)`, so the fields are
+/// counted from its *last* `)`: everything after it is space-separated,
+/// starting at field 3.
+pub fn start_time_from_stat(stat: &str) -> Option<u64> {
     let rest = &stat[stat.rfind(')')? + 1..];
     rest.split_whitespace().nth(22 - 3)?.parse().ok()
 }

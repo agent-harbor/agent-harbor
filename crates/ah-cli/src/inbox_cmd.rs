@@ -21,6 +21,14 @@ pub enum InboxCommands {
     /// The inbox in selector order: one row per item with its position,
     /// kind, session, priority, boost and its one-line explanation
     List(InboxListArgs),
+    /// The email threads agents conduct (EML-AREQ3): whose turn, new replies,
+    /// follow-ups; record a reply, set a follow-up or close a thread
+    Threads {
+        #[command(flatten)]
+        rest: RestTargetArgs,
+        #[command(subcommand)]
+        command: crate::email_threads_cmd::ThreadsCommand,
+    },
 }
 
 #[derive(Args, Clone)]
@@ -52,6 +60,15 @@ pub async fn handle_inbox_command(
     json: bool,
 ) -> Result<()> {
     match command {
+        InboxCommands::Threads { rest, command } => {
+            let target = rest.client_or_observe_local_daemon(config).await?;
+            crate::email_threads_cmd::run(
+                command,
+                crate::email_threads_cmd::Transport::Rest(&target),
+                json,
+            )
+            .await
+        }
         InboxCommands::List(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
             let inbox = target.rest_client().get_inbox().await?;

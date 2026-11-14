@@ -87,6 +87,15 @@ async function run() {
         box: slot.box,
       });
     },
+    upsertSlot(slotId, content) {
+      parentPort.postMessage({
+        type: 'slotUpsert',
+        contributionId: `${pluginId}:${slotId}`,
+        visible: content.visible,
+        forms: content.forms,
+        ...(content.action !== undefined ? { action: content.action } : {}),
+      });
+    },
     onEvent(handler) {
       eventHandler = handler;
     },

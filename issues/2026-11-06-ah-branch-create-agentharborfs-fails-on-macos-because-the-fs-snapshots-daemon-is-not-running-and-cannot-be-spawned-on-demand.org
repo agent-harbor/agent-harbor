@@ -99,5 +99,5 @@
 * Cross-references
   - This blocks the AgentHarborFS branch trial on macOS; tracked as an interim
     milestone of that trial (dotfiles =docs/agentharborfs-dogfood-notes.md=).
-  - =issues/2026-11-06-ah-branch-create-agentharborfs-on-linux-requires-the-workspace-inside-an-agentharborfs-mount.org= (the Linux sibling precondition).
+  - =1b11388a9a5= (the Linux sibling: the workspace had to be inside an AgentHarborFS mount; Linux now mounts the host on demand).
   - =issues/2026-11-05-a-failed-quarantine-destroy-fails-every-reconcile-pass-on-a-mac.org= (a different macOS FSKit reconcile defect).

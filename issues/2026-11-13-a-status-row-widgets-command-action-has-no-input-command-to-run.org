@@ -1,0 +1,40 @@
+#+TITLE: A status row widget's command action has no input command to run
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ 4bf2c0635
+  :area: =crates/ah-tui/src/status_widgets.rs=, =specs/Input-Commands.md=
+  :END:
+
+* Observed
+
+  A contributed status row widget may declare the action
+  ={ "kind": "command", "command": "<name>" }= (Plugin Protocol 1.1
+  =slot/upsert=). A click on such a widget in the session viewer does
+  nothing: =StatusWidgetHost::activate= returns
+  =WidgetActionOutcome::CommandUnavailable= and the switchable session logs
+  it at debug level. The viewer has no input command to run, because input
+  commands are not implemented anywhere: =specs/Input-Commands.md= is
+  proposed (2026-11-04, "Nothing here is implemented").
+
+* Expected
+
+  =specs/Session-Viewer-Status-Bar.md= § Contributed widgets: a widget's
+  action may "run one of its input commands". What running a command from a
+  click means (it takes no typed query; which surface shows its results) is
+  not specified, because the Input Commands spec that would define it is
+  not approved.
+
+* Evidence
+
+  =crates/ah-tui/src/status_widgets.rs=, =activate=; the plugin-host
+  fixture =js-libs/plugin-host/tests/fixtures/plugins-status-widget= uses
+  the panel action only. Milestone M9 of
+  =milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org= records
+  this deliverable part as blocked.
+
+* Related
+
+  =specs/Input-Commands.md= (proposed), FES-AREQ4 (extension commands).

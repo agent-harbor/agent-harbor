@@ -869,3 +869,66 @@ fn screen_activity_is_a_trust_mode_partitioned_source() {
     );
     assert!(!fail.offers_to_agents("screen-activity"));
 }
+
+/// `browser-profile:<name>` (`specs/Browser-Automation/Browser-Command.md`
+/// § "From inside a sandbox"): the name follows the Agent Browser Profile
+/// slug rules, only `agent-access` applies, nothing is offered by default,
+/// and only a layer that may widen offers a profile to agents.
+#[test]
+fn browser_profile_sources_offer_only_through_a_widening_layer() {
+    assert_eq!(
+        DataSourceName::parse("browser-profile:acme-procurement").unwrap(),
+        DataSourceName::BrowserProfile {
+            name: "acme-procurement".into()
+        }
+    );
+    assert_eq!(
+        DataSourceName::parse("browser-profile:ops@corp.example").unwrap().as_string(),
+        "browser-profile:ops@corp.example"
+    );
+    for bad in [
+        "browser-profile:",
+        "browser-profile:Acme",
+        "browser-profile:-acme",
+        "browser-profile:a..b",
+        "browser-profile:a/b",
+        &format!("browser-profile:{}", "a".repeat(64)),
+    ] {
+        assert!(DataSourceName::parse(bad).is_err(), "{bad:?}");
+    }
+    assert!(
+        !DataAccessPolicy::from_resolved(&json!({}))
+            .unwrap()
+            .offers_to_agents("browser-profile:acme")
+    );
+
+    let user = json!({"data-sources": {"browser-profile:acme": {"agent-access": "granted"}}});
+    let policy =
+        DataAccessPolicy::from_layers([("user", ConfigScopeTier::Configured, &user)]).unwrap();
+    assert!(policy.offers_to_agents("browser-profile:acme"));
+    assert!(!policy.offers_to_agents("browser-profile:other"));
+
+    // A repository layer cannot offer a profile on its own.
+    let repo = json!({"data-sources": {"browser-profile:other": {"agent-access": "granted"}}});
+    let narrowed = DataAccessPolicy::from_layers([
+        ("user", ConfigScopeTier::Configured, &user),
+        ("repo", ConfigScopeTier::Untrusted, &repo),
+    ])
+    .unwrap();
+    assert!(!narrowed.offers_to_agents("browser-profile:other"));
+    assert!(narrowed.offers_to_agents("browser-profile:acme"));
+
+    for key in [
+        json!({"human-access": "step-up"}),
+        json!({"masking": false}),
+        json!({"allowed-accounts": ["claude:work"]}),
+        json!({"path": "/tmp"}),
+        json!({"upstream": "https://example.test"}),
+    ] {
+        let doc = json!({"data-sources": {"browser-profile:acme": key}});
+        assert!(
+            DataAccessPolicy::from_layers([("user", ConfigScopeTier::Configured, &doc)]).is_err(),
+            "{doc}"
+        );
+    }
+}

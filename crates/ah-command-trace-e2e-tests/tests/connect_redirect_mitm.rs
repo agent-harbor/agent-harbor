@@ -259,6 +259,24 @@ async fn raw_tls_mitm_launcher_runs_child_under_shim_redirect_and_writes_artifac
 
 #[tokio::test]
 async fn raw_tls_mitm_launcher_runs_node_child_without_native_interpose() {
+    run_node_launcher_case(false).await;
+}
+
+/// The matrix's capture chains set `AH_CMDTRACE_CONNECT_REDIRECT_FAIL_CLOSED`
+/// on the process that starts the capture wrapper (SRS-AREQ1). The Node agent
+/// it launches inherits it, so its JS connect shim refuses a host the redirect
+/// does not cover while the redirected provider request still goes through.
+#[tokio::test]
+async fn raw_tls_mitm_launcher_node_child_fails_closed_for_unredirected_hosts() {
+    run_node_launcher_case(true).await;
+}
+
+/// A reserved name (RFC 2606) no redirect rule names. Refused before any
+/// lookup when fail-closed works; at worst a failing DNS query when it does
+/// not, never a connection.
+const UNREDIRECTED_NODE_HOST: &str = "unredirected.node-launcher.invalid";
+
+async fn run_node_launcher_case(fail_closed: bool) {
     let temp = tempdir().expect("tempdir");
     let out_dir = temp.path().join("node-launcher-output");
     let origin_host = "api.node-launcher.test.local";
@@ -285,8 +303,28 @@ async fn raw_tls_mitm_launcher_runs_node_child_without_native_interpose() {
         &child_script,
         r#"
 const https = require("node:https");
+const net = require("node:net");
 
 const url = process.argv[2];
+const unredirectedHost = process.argv[3];
+
+// With an unredirected host given, first require that a connect to it is
+// refused (fail-closed), then make the redirected request.
+function checkUnredirectedRefused(next) {
+  if (!unredirectedHost) return next();
+  const socket = net.connect(443, unredirectedHost, () => {
+    console.error(`connected to ${unredirectedHost}`);
+    process.exit(3);
+  });
+  socket.on("error", (error) => {
+    if (error.code !== "ECONNREFUSED") {
+      console.error(`unexpected error for ${unredirectedHost}: ${error.code} ${error.message}`);
+      process.exit(4);
+    }
+    process.stdout.write(`refused ${unredirectedHost}\n`);
+    next();
+  });
+}
 const body = JSON.stringify({
   model: "node-shim-test-model",
   messages: [{ role: "user", content: "hello from node" }],
@@ -314,7 +352,7 @@ request.on("error", (error) => {
   process.exit(1);
 });
 
-request.end(body);
+checkUnredirectedRefused(() => request.end(body));
 "#,
     )
     .expect("write node child");
@@ -326,8 +364,11 @@ request.end(body);
         &upstream_ca_path,
         upstream_addr,
         &out_dir,
-        &child_script,
-        request_path,
+        NodeChild {
+            script: &child_script,
+            request_path,
+            fail_closed,
+        },
     )
     .await;
     assert!(
@@ -341,6 +382,11 @@ request.end(body);
         std::fs::read_to_string(out_dir.join("child.stdout.log")).expect("read child stdout");
     assert!(child_stdout.contains("HTTP/1.1 201 Created"));
     assert!(child_stdout.contains(r#"{"ok":true,"source":"shim-upstream"}"#));
+    assert_eq!(
+        child_stdout.contains(&format!("refused {UNREDIRECTED_NODE_HOST}")),
+        fail_closed,
+        "{child_stdout}"
+    );
 
     let observed = timeout(OBSERVE_TIMEOUT, upstream_rx.recv())
         .await
@@ -449,18 +495,38 @@ async fn run_launcher_child(
         .expect("run raw-tls-mitm-launch")
 }
 
+/// The Node child `run_launcher_node_child` starts under the launcher.
+struct NodeChild<'a> {
+    script: &'a std::path::Path,
+    /// The path of the redirected provider request it makes.
+    request_path: &'a str,
+    /// Run with `AH_CMDTRACE_CONNECT_REDIRECT_FAIL_CLOSED` set on the launcher,
+    /// and have the child check that `UNREDIRECTED_NODE_HOST` is refused.
+    fail_closed: bool,
+}
+
 async fn run_launcher_node_child(
     origin_addr: SocketAddr,
     origin_host: &str,
     upstream_ca_path: &std::path::Path,
     upstream_addr: SocketAddr,
     out_dir: &std::path::Path,
-    child_script: &std::path::Path,
-    request_path: &str,
+    child: NodeChild<'_>,
 ) -> Output {
+    let NodeChild {
+        script: child_script,
+        request_path,
+        fail_closed,
+    } = child;
     let proxy = llm_api_proxy_path();
     let node_shim = node_connect_shim_path();
     let mut command = Command::new(proxy);
+    // Set on the launcher, as the matrix does, so the child inherits it.
+    if fail_closed {
+        command.env("AH_CMDTRACE_CONNECT_REDIRECT_FAIL_CLOSED", "1");
+    } else {
+        command.env_remove("AH_CMDTRACE_CONNECT_REDIRECT_FAIL_CLOSED");
+    }
     command
         .arg("raw-tls-mitm-launch")
         .arg("--origin")
@@ -484,6 +550,9 @@ async fn run_launcher_node_child(
             "https://{origin_host}:{}{request_path}",
             origin_addr.port()
         ));
+    if fail_closed {
+        command.arg(UNREDIRECTED_NODE_HOST);
+    }
 
     timeout(CHILD_TIMEOUT, command.output())
         .await
