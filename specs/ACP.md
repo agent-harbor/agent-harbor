@@ -127,12 +127,11 @@ launch of the account on the host, so a token one of them refreshes is the
 token the next reads, as for host-home launches. In remote mode the relay is the
 adapter's wrapper process, so it lives exactly as long as the pooled adapter.
 
-**Proposed, awaiting the operator's approval:** a server's startup model
+**Approved 2026-11-13 by Zahary Karadjov:** a server's startup model
 probe (`initialize` and `session/new` only, no prompt) consumes no quota and
-runs its adapter without an account, with the server's own environment. The
-approved text above admits no such exception; until it is decided, this is
-how the access-point loop behaves today, and it is recorded as an open point
-of `issues/2026-11-12-an-acp-server-launch-runs-its-agent-without-account-selection.org`.
+runs its adapter without an account, with the server's own environment. This
+is the one exception to the rule above that selection runs before any
+third-party agent process starts.
 
 **Selection failure.** A selection that fails (a refused capture session, a
 policy that leaves no permitted account, an unreadable named account) fails
