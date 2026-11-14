@@ -569,7 +569,9 @@ def _fallback_invocations(line: str, line_number: int) -> list[Invocation]:
     return found
 
 
-def shell_invocations(text: str, line_offset: int = 0) -> list[Invocation]:
+def shell_invocations(
+    text: str, line_offset: int = 0, *, leaf_wrappers: frozenset[str] = frozenset()
+) -> list[Invocation]:
     """Return every command ``text`` would execute, in command position only.
 
     Lines are lexed one at a time so that violations report accurate line
@@ -578,6 +580,11 @@ def shell_invocations(text: str, line_offset: int = 0) -> list[Invocation]:
     quote closes, which is exactly what the shell does. Line accuracy survives
     that join because the recursion into the quoted script is offset by the
     source line the script's first character sits on.
+
+    ``leaf_wrappers`` names entries of :data:`_ARGV_WRAPPERS` to treat as leaves
+    for this scan: the wrapper is reported as the command and nothing behind it
+    is. A caller asking "which commands run *outside* wrapper X" passes X here
+    (see scripts/check_test_recipes_use_runner.py).
     """
 
     found: list[Invocation] = []
@@ -597,7 +604,7 @@ def shell_invocations(text: str, line_offset: int = 0) -> list[Invocation]:
         except ValueError:
             # Unbalanced quote: maybe the next line closes it.
             continue
-        found.extend(_invocations_from_tokens(tokens, chunk, start + line_offset))
+        found.extend(_invocations_from_tokens(tokens, chunk, start + line_offset, leaf_wrappers))
         buffered = []
     for offset, line in enumerate(buffered):
         # Never balanced, even at end of input: scan what is left conservatively.
@@ -651,14 +658,18 @@ def _substitution_bodies(token: str) -> list[str]:
     return bodies
 
 
-def _substitution_invocations(token: str, positions: _TokenLines) -> list[Invocation]:
+def _substitution_invocations(
+    token: str, positions: _TokenLines, leaf_wrappers: frozenset[str]
+) -> list[Invocation]:
     """Scan one token's value for `$(...)` / backtick command substitutions."""
 
     found: list[Invocation] = []
     for inner in _substitution_bodies(token):
         if not inner.strip():
             continue
-        found.extend(shell_invocations(inner, positions.line_of_text(inner) - 1))
+        found.extend(
+            shell_invocations(inner, positions.line_of_text(inner) - 1, leaf_wrappers=leaf_wrappers)
+        )
     return found
 
 
@@ -704,7 +715,9 @@ class _TokenLines:
         return self._base_line + self._chunk.count("\n", 0, position)
 
 
-def _invocations_from_tokens(tokens: list[str], chunk: str, base_line: int) -> list[Invocation]:
+def _invocations_from_tokens(
+    tokens: list[str], chunk: str, base_line: int, leaf_wrappers: frozenset[str]
+) -> list[Invocation]:
     """Walk a token stream, recording every command-position invocation."""
 
     found: list[Invocation] = []
@@ -761,7 +774,7 @@ def _invocations_from_tokens(tokens: list[str], chunk: str, base_line: int) -> l
         else:
             script = None
 
-        if script is None and name in _ARGV_WRAPPERS:
+        if script is None and name in _ARGV_WRAPPERS and name not in leaf_wrappers:
             wrapped = _wrapped_command_index(argv, _ARGV_WRAPPERS[name])
             if wrapped is not None:
                 index += wrapped
@@ -772,7 +785,11 @@ def _invocations_from_tokens(tokens: list[str], chunk: str, base_line: int) -> l
 
         if script is not None:
             scripts.add(script)
-            found.extend(shell_invocations(script, positions.line_of_text(script) - 1))
+            found.extend(
+                shell_invocations(
+                    script, positions.line_of_text(script) - 1, leaf_wrappers=leaf_wrappers
+                )
+            )
             index = end
             at_command_position = False
             continue
@@ -783,7 +800,7 @@ def _invocations_from_tokens(tokens: list[str], chunk: str, base_line: int) -> l
 
     for token in tokens:
         if token not in scripts and token not in _COMMAND_SEPARATORS:
-            found.extend(_substitution_invocations(token, positions))
+            found.extend(_substitution_invocations(token, positions, leaf_wrappers))
     return found
 
 
