@@ -1371,18 +1371,23 @@ async fn an_svid_rotation_waits_for_a_concurrent_sqlite_writer() {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         sqlx::query("COMMIT").execute(&mut *writer).await.expect("commit the writer");
     };
-    let (rotated, ()) = tokio::join!(
-        ah_rest_server::handlers::executor_enrollment::rotate_svid_by_serial(
+    let rotate_and_time = async {
+        let rotated = ah_rest_server::handlers::executor_enrollment::rotate_svid_by_serial(
             &service,
             ORG,
             &issued.serial_hex,
-        ),
-        release_writer
-    );
-    let elapsed = started.elapsed();
+        )
+        .await;
+        (rotated, started.elapsed())
+    };
+    let ((rotated, elapsed), ()) = tokio::join!(rotate_and_time, release_writer);
     let rotated = rotated.unwrap_or_else(|error| {
         panic!("the rotation must wait for the writer, not fail after {elapsed:?}: {error}")
     });
+    assert!(
+        elapsed >= std::time::Duration::from_millis(190),
+        "the rotation finished after {elapsed:?}, before the writer committed"
+    );
     drop(writer);
     let row = IssuedSvidStore::new(db.pool())
         .get_by_serial(&rotated.serial_hex)

@@ -96,8 +96,10 @@
 
   - Session index: the append's read and its write run in two transactions
     (=EncryptedChatHistoryStore::append_session_index_retrying=, which =index_appended_frames=
-    now calls). The first reads the entry and is rolled back; the entry is merged, resealed
-    and tokenized with no transaction open; the second's first statement is the
+    now calls). The first only fetches the entry's sealed row and is rolled back at once;
+    the entry is decrypted, merged, resealed and tokenized with no transaction open, so no
+    read snapshot pins the WAL against checkpointing meanwhile; the second's first
+    statement is the
     compare-and-set =UPDATE=, so it takes SQLite's writer at once and waits for it on
     =busy_timeout=. A change in between fails the compare-and-set and the append reads
     again, as the spec says. Taking the writer before the read instead (=BEGIN IMMEDIATE=)
@@ -122,6 +124,14 @@
     (ANSI stripped), =/proc/*/fd= of every process on macbook-2012, and read-only queries
     (=PRAGMA journal_mode=, =page_count=, =chat_sessions= sizes) through the hub's read-only
     =sqlite3 -readonly= helper.
+
+* Follow-up (not in this fix)
+
+  =index_appended_frames= is awaited inline in the append route
+  (=crates/ah-rest-server/src/handlers/recording.rs=, =append_live=). Its write
+  transaction now waits for SQLite's writer, up to =busy_timeout= (60 s), where it used to
+  fail at once, so under heavy contention a =recording/append= response can be delayed by
+  that wait. Moving the index append off the request path is a separate change.
 
 * Operator action
 
