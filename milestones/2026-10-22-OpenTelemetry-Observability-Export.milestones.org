@@ -655,7 +655,7 @@
     - spec: specs/OpenTelemetry-Observability-Export.md
       sections: Status; Child spans of an LLM generation span; Recorder spans; Exporter Lifecycle (The campaign span)
       summary: M5 is implemented rather than partial; three described behaviours that are not yet in production traces — ah.active_proxy.transaction spans, ah.proxy.credential_wait in a REST session's trace, and snapshot ids on a REST session's ah.command_exec spans — are stated as such and tracked by open issues, dropped from M5's verification; the campaign span section records that the operator confirmed M5 owns ah.campaign.
-      commits: pending
+      commits: 727030fbe
       approval: approved 2026-11-12 by the operator (relayed by fm-mgr)
 
 *** Verification
