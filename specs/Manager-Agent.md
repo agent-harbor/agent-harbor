@@ -2348,6 +2348,15 @@ journal as many turns with fixed replies, at no token cost.
   versions.
 - **Agents.** Claude Code, Gemini CLI and Qwen Code (one session file per
   session ID). Codex, goose and opencode are never reconstructed.
+- **On the agent's own file.** The file need not be written from nothing. A
+  real first turn makes the agent write its file, with every environment
+  record it would replay. Each journal entry is then appended to that file as a
+  user turn with the fixed reply, cloned from the file's own records, at no
+  token cost, and each event is a process fork of the file, as in B. This is
+  option E without the proxy's feed stage: the feeds never reach the
+  provider, because they are never sent. When the first turn carries only
+  the preamble and the seed is appended too (**C-seed**), the first fork
+  writes the seed once (measured 2026-11-14, § Results, part 2).
 
 ### D. agy over its language-server RPC
 
@@ -2465,9 +2474,12 @@ on top of B, D or E, for every agent whose fork or resume diverges early.
      breakpoint there. Its later requests, resumes and forks carry the same
      text at the same position, but as a plain string, so their bytes differ
      there (measured 2026-11-14 on the live request bodies). G gives every
-     later request of that conversation the first request's form back, so the
-     first fork stops writing the seed again. A request that dropped the
-     message would get it inserted in place.
+     later request of that conversation the first request's form back. A
+     request that dropped the message would get it inserted in place. That the
+     first fork then stops writing the seed again was measured once and did
+     not reproduce: in seven later runs the first fork wrote the same ~7,400
+     tokens with G as without it (§ Results, part 2). The re-encoding is
+     real, but it is not what makes the first fork miss.
   3. **Dates and other early-varying fields** that a fork or resume made on a
      later day carries: Claude Code's environment date, Codex's environment
      context, Gemini CLI's first message. Each one found is added to this
@@ -2794,6 +2806,111 @@ the agent (`FM-AREQ34`). Every one keeps its baseline and forks on one account.
 
 Still not measured live: the ACP agents (goose, opencode and claude-code-acp),
 option C, Codex with E, and agy with A or with a Claude model.
+
+### Results (2026-11-14, part 2): the ACP agents, option C, agy on Claude and agy's option A
+
+The same journal and events as above, each cell one run, Claude priced as in
+the 2026-11-13 results. Drivers: `scripts/measure_manager_fork_acp.py` (ACP
+`session/fork`), `scripts/measure_manager_fork_live.py` (options C and
+C-seed), `scripts/measure_manager_fork_agy.py` (option A, `--model`).
+
+**claude-code-acp 0.52.0** (it runs Claude Code 2.1.312), on the local proxy
+with Claude Code's own login and `claude-sonnet-5-5`. Token figures are the
+`usage` of each ACP `session/prompt` result. A fork is a new Claude Code
+process (§ B), 2.6–4.1 s per event including the model call.
+
+| Option   | Events: read / written | Read share | First fork: read / written | Equivalent, total |
+| -------- | ---------------------- | ---------- | -------------------------- | ----------------- |
+| B        | 95,523 / 8,725         | 92%        | 16,416 / 7,365             | 66,020            |
+| B with G | 95,530 / 8,313         | 92%        | 16,417 / 7,366             | 65,203            |
+| E        | 86,825 / 17,415        | 83%        | 10,765 / 13,014            | 39,181            |
+| E with G | 88,354 / 16,093        | 85%        | 10,765 / 14,709            | 36,620            |
+
+- **E works over ACP.** The proxy answers each feed in about 0.4 s, against
+  1.3 s for a real feed turn, and E costs 41% less than B.
+- **G does not remove the first fork's seed rewrite here.** With G the
+  fork's prefix equals the baseline's first request (bodies compared after
+  the rewrite: only `cache_control` and `metadata.user_id` differ, and the
+  headers only in `X-Claude-Code-Session-Id`), yet it reads the same
+  16,417 tokens. A 10 s and a 45 s pause before the fork changed nothing. The
+  cause is not found.
+
+**Claude Code 2.1.322, option C on its own file** (§ C), local proxy:
+
+| Option          | Events: read / written | Read share | First fork: read / written | Upkeep: read / written | Equivalent, total |
+| --------------- | ---------------------- | ---------- | -------------------------- | ---------------------- | ----------------- |
+| C               | 89,308 / 8,755         | 91%        | 16,507 / 7,371             | 10,763 / 13,071        | 48,674            |
+| C with G        | 89,336 / 8,759         | 91%        | 16,511 / 7,375             | 10,763 / 13,079        | 48,699            |
+| C-seed          | 101,310 / 4,117        | 96%        | 22,992 / 2,721             | 10,763 / 12,229        | 38,314            |
+| B with G, rerun | 90,606 / 9,276         | 91%        | 16,512 / 7,376             | 157,054 / 14,344       | 59,663            |
+
+- **Appended feeds replay as the agent's own.** Each later fork wrote about
+  460 tokens: the two appended entries, their replies and the question.
+- **C-seed is as cheap as E without the proxy stage.** Its first fork read the
+  preamble-only baseline's entry, the environment message included, and wrote
+  the journal once. 38,314 equivalents against E's 37,773 (2026-11-13) and
+  39,181 (claude-code-acp). Its forks took 7.2–8.1 s, against 3.4–4.0 s for C
+  in the run before it. Each run is one sample.
+- **G's first-fork gain did not reproduce.** The rerun of B with G wrote
+  7,376 tokens on its first fork, as B does, and so did C with G and all
+  three claude-code-acp runs with G. The 1,966 of the first B-with-G run is
+  a single unexplained result. G's only repeated effect for Claude is under
+  E: the second fork wrote about 466 tokens with G against 1,535 and 2,657
+  without (one pair of runs each, Claude Code and claude-code-acp).
+
+**agy 1.5.5 on Claude Sonnet 5.5** (`claude-sonnet-5-5-medium`, set with ACP
+`session/set_model`; agy reports it as `MODEL_PLACEHOLDER_M404`), as in the
+2026-11-14 agy runs. A conversation opened with `session/load` starts on
+agy's default model, so the driver sets the model on every fork too. agy
+reports no cache writes on Claude either. The equivalent column keeps the
+0.1× read assumption.
+
+| Mode                              | Events: read / uncached | Read share | Upkeep: read / uncached | Equivalent, total | Wall per event |
+| --------------------------------- | ----------------------- | ---------- | ----------------------- | ----------------- | -------------- |
+| D, `ForkConversation`             | 26,964 / 41,586         | 39%        | 100,562 / 15,024        | 69,362            | 3.3 s          |
+| D, `ForkConversation` with G      | 62,323 / 6,289          | 91%        | 104,169 / 11,536        | 34,474            | 3.6 s          |
+| D, rewind (`RevertToCascadeStep`) | 62,519 / 4,272          | 94%        | 97,722 / 18,326         | 38,622            | 2.3 s          |
+
+On Claude a fork reads 39% without G, the part of the system prompt before
+the conversation ID, and both G and rewinding read more than on Gemini (91%
+and 94%, against 78% and 80%).
+
+**agy, option A, default model.** One `agy -p --output-format json` per
+event, through `ah agy --account`. The four spawns read nothing from cache
+(43,406 uncached input in total, 15–22 s per event with the `ah` launch).
+Every one-shot conversation names its own conversation ID in its system
+instruction, as a fork does. A with G needs the local proxy in each spawn
+and was not run.
+
+**goose and opencode could not be run live on this host.**
+
+- goose 1.50.1 has no provider here. `ah goose` launches it as a direct
+  agent with no credentials. `ah goose --account <a Claude account>` launched
+  Claude Code instead of goose, and `ah goose --acp` launched an interactive
+  Claude Code.
+- opencode 1.14.31: the hub refuses each of the vault's opencode accounts
+  (`403 remote_proxy_unsupported_credential`), and the host has no opencode
+  login.
+
+Their rows stay the mock's. The driver lists both agents, with an Anthropic
+provider through the local proxy, for a host where they have one.
+
+**Not measured:** Codex with E (the feed stage still reads only the
+Anthropic Messages wire, and this host has no Codex login), agy A with G
+or on Claude.
+
+**Recommended `ManagerSessionHost` mechanism per agent (2026-11-14, part 2),
+for the operator to decide.** This replaces the table above. Every mechanism
+keeps its baseline and forks on one account.
+
+| Agent           | Recommendation                                                                                                                                                                                                                                                           | Fallback                                     |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------- |
+| Claude Code     | **C-seed** (38,314) or **E** (37,773–39,181): equal on tokens. C-seed needs no proxy stage and no process per feed, but it writes Claude Code's private session format. E leaves the file to the agent, but needs the proxy's feed stage. G adds no reproducible saving. | B (about 60,000–66,000)                      |
+| claude-code-acp | **E** (39,181; 36,620 with G).                                                                                                                                                                                                                                           | B (66,020)                                   |
+| Codex           | **B**: `exec fork --ephemeral` (forks read 94%). E is not measured.                                                                                                                                                                                                      | A                                            |
+| agy, Gemini     | **D, `ForkConversation` with G** (44,959) or **D, rewind** (42,366).                                                                                                                                                                                                     | A reads nothing from cache                   |
+| agy, Claude     | **D, `ForkConversation` with G** (34,474, 91%), which allows concurrent forks.                                                                                                                                                                                           | D, rewind (38,622, 94%, one event at a time) |
+| goose, opencode | B over ACP `session/fork`, verified only on the mock.                                                                                                                                                                                                                    | A                                            |
 
 ## Comparison with OpenClaw
 

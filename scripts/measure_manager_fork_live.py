@@ -284,6 +284,9 @@ def run_option(runner: Runner) -> None:
             else:
                 runner.call(f"event{event}", codex_args(["--ephemeral", "--sandbox", "read-only"], prompt))
         return
+    if option in ("C", "C-seed"):
+        run_option_c(runner, journal, next_entry, seed_in_file=option == "C-seed")
+        return
     # B, E, E-warm: a baseline fed the journal, forked per event.
     seed = "\n\n".join([PREAMBLE, "Journal:", *journal])
     if agent == "claude":
@@ -307,6 +310,76 @@ def run_option(runner: Runner) -> None:
                                                     "--no-session-persistence"))
         else:
             runner.call(f"fork{event}", codex_args(["fork", session, "--ephemeral"], question))
+
+
+def claude_session_file(work: Path, session: str) -> Path:
+    """Claude Code's session file for `session` started in `work`: under
+    ~/.claude/projects/, in a directory named after the working directory with
+    every character outside [A-Za-z0-9] replaced by `-`."""
+    name = "".join(c if c.isalnum() else "-" for c in str(work))
+    return Path.home() / ".claude" / "projects" / name / f"{session}.jsonl"
+
+
+def append_fed_turn(path: Path, entry: str) -> None:
+    """Option C's feed: append one journal entry to the baseline's own session
+    file as a user turn with the fixed reply, without a model call.
+
+    The two entries are cloned from the file's own records, so every field the
+    agent writes is present: the user entry from the last user prompt, the reply
+    from the last assistant text entry. Each clone gets a new uuid and is chained
+    to the previous record by `parentUuid`, as the agent chains its own turns."""
+    rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    chained = [r for r in rows if r.get("uuid")]
+    user = next(r for r in reversed(rows) if r.get("type") == "user"
+                and isinstance((r.get("message") or {}).get("content"), str))
+    reply = next(r for r in reversed(rows) if r.get("type") == "assistant"
+                 and any(b.get("type") == "text" for b in r["message"]["content"]))
+    now = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
+    user = json.loads(json.dumps(user))
+    user.update(uuid=str(uuid.uuid4()), parentUuid=chained[-1]["uuid"], timestamp=now,
+                promptId=str(uuid.uuid4()))
+    user["message"]["content"] = entry
+    if isinstance(user.get("turnPosition"), dict):
+        user["turnPosition"]["turnIndex"] = int(user["turnPosition"].get("turnIndex") or 0) + 1
+    reply = json.loads(json.dumps(reply))
+    reply.update(uuid=str(uuid.uuid4()), parentUuid=user["uuid"], timestamp=now,
+                 requestId=f"req_mfp_{uuid.uuid4().hex[:20]}")
+    reply.pop("requestRef", None)
+    reply["message"]["id"] = f"msg_mfp_{uuid.uuid4().hex[:20]}"
+    reply["message"]["content"] = [{"type": "text", "text": "Noted."}]
+    with open(path, "a") as session_file:
+        session_file.write(json.dumps(user) + "\n" + json.dumps(reply) + "\n")
+
+
+def run_option_c(runner: Runner, journal: list[str], next_entry: int, seed_in_file: bool) -> None:
+    """Option C, on the agent's own file: the baseline is one real turn, which
+    makes Claude Code write its session file with its own environment records;
+    each feed is appended to that file (append_fed_turn), at no token cost; each
+    event is a process fork of the file, as in B.
+
+    `seed_in_file` (`C-seed`): the real turn carries only the preamble, and the
+    journal itself is appended to the file as one fed turn. Claude Code encodes
+    its environment message differently in a session's first request than in a
+    resume (specs/Manager-Agent.md § G), so a seed sent in the first request is
+    written to the cache once there and once more by the first fork. With the
+    seed in the file, only resumes carry it, and the first fork writes it once."""
+    if runner.agent != "claude":
+        raise SystemExit("option C is wired for Claude Code only")
+    session = str(uuid.uuid4())
+    first = PREAMBLE if seed_in_file else "\n\n".join([PREAMBLE, "Journal:", *journal])
+    runner.call("baseline", claude_args(first, "--session-id", session))
+    path = claude_session_file(runner.work, session)
+    if not path.exists():
+        raise RuntimeError(f"the baseline wrote no session file at {path}")
+    if seed_in_file:
+        append_fed_turn(path, "\n\n".join(["Journal:", *journal]))
+    for event in range(EVENTS):
+        if event:
+            for _ in range(FEEDS_BETWEEN_EVENTS):
+                append_fed_turn(path, journal_entry(next_entry))
+                next_entry += 1
+        runner.call(f"fork{event}", claude_args(event_question(event), "--resume", session,
+                                                "--fork-session", "--no-session-persistence"))
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -408,7 +481,7 @@ def main() -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run")
     run.add_argument("--agent", choices=["claude", "codex"], required=True)
-    run.add_argument("--option", choices=["A", "B", "E", "E-warm"], required=True)
+    run.add_argument("--option", choices=["A", "B", "C", "C-seed", "E", "E-warm"], required=True)
     run.add_argument("--path", choices=["fleet", "local"], required=True)
     run.add_argument("--out", required=True)
     run.add_argument("--proxy-bin", default="target/debug/llm-api-proxy")
