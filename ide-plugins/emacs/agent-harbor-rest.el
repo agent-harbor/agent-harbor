@@ -614,6 +614,18 @@ Optional PREFIX, CURSOR, LIMIT, TOKEN, and BASE-URL are passed to the daemon."
                      "/sessions/" (url-hexify-string session-id) "/checkpoint")))
     (agent-harbor-rest-json-request "POST" url `((message . ,message)))))
 
+(defun agent-harbor-rest-resume-session (session-id &optional base-url)
+  "Resume the dormant session SESSION-ID through BASE-URL.
+Sends `POST /api/v1/sessions/{id}/resume' once.  It goes through the raw
+request rather than `agent-harbor-rest-json-request', because the daemon
+answers with an empty body, which is not JSON, and because a resume must
+not be retried: a retry after a slow success would ask for a second one."
+  (let ((url (concat (agent-harbor-rest-api-base-url
+                      (agent-harbor-rest--base-url base-url))
+                     "/sessions/" (url-hexify-string session-id) "/resume")))
+    (agent-harbor-rest-bytes-request "POST" url)
+    t))
+
 (defun agent-harbor-rest-sandbox-diff (task-id from-branch-id to-branch-id &optional base-url)
   "Return daemon change manifest for TASK-ID from FROM-BRANCH-ID to TO-BRANCH-ID."
   (let ((url (concat (agent-harbor-rest-api-base-url

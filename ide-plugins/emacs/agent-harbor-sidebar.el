@@ -16,6 +16,7 @@
 (require 'subr-x)
 (require 'url-util)
 (require 'agent-harbor-daemon)
+(require 'agent-harbor-faces)
 (require 'agent-harbor-rest)
 (require 'agent-harbor-reply)
 (require 'agent-harbor-sse)
@@ -113,6 +114,7 @@ Used to stop stale SSE clients once the sweep settles.")
     (define-key map (kbd "N") #'agent-harbor-sidebar-new-task)
     (define-key map (kbd "O") #'agent-harbor-open-in-new-instance)
     (define-key map (kbd "s") #'agent-harbor-share-task)
+    (define-key map (kbd "R") #'agent-harbor-sidebar-resume-session)
     (define-key map (kbd "C-c C-r") #'agent-harbor-reply-read-and-submit)
     (define-key map (kbd "C-c C-m") #'agent-harbor-reply-open-popup)
     (define-key map (kbd "C-c C-a") #'agent-harbor-reply-quick-approve)
@@ -144,13 +146,54 @@ Used to stop stale SSE clients once the sweep settles.")
   (agent-harbor-sidebar--get "id" session))
 
 (defun agent-harbor-sidebar--failure-status-p (status)
-  "Return non-nil when STATUS is a failure-like terminal state."
-  (member status '("failed" "cancelled" "stopped" "interrupted")))
+  "Return non-nil when STATUS is a failed outcome."
+  (member status '("failed" "cancelled")))
+
+(defun agent-harbor-sidebar--dormant-status-p (status)
+  "Return non-nil when STATUS is dormant: `stopped' or `interrupted'.
+The execution ended and the session did not; it can be resumed.  Neither is a
+failure (operator decision 2026-11-12, specs/Session-Activity-States.md
+§ How an execution ends, decision 5)."
+  (member status '("stopped" "interrupted")))
+
+(defun agent-harbor-sidebar--settled-status-p (status)
+  "Return non-nil when STATUS ends an execution other than by completing.
+A failure or a dormant status; either one decides the task's status over a
+sibling session's progress."
+  (or (agent-harbor-sidebar--failure-status-p status)
+      (agent-harbor-sidebar--dormant-status-p status)))
 
 (defun agent-harbor-sidebar--terminal-status-p (status)
   "Return non-nil when STATUS is terminal."
   (or (equal status "completed")
-      (agent-harbor-sidebar--failure-status-p status)))
+      (agent-harbor-sidebar--settled-status-p status)))
+
+(defun agent-harbor-sidebar--live-status-p (status)
+  "Return non-nil when STATUS names an execution still in progress."
+  (member status '("running" "provisioning" "queued" "pending" "resuming"
+                   "stopping" "needs_input" "waiting_for_input" "blocked")))
+
+(defun agent-harbor-sidebar--status-face (status)
+  "Return the face for the status word STATUS, or nil for a plain one."
+  (pcase status
+    ((or "failed" "cancelled") 'agent-harbor-status-failed)
+    ("stopped" 'agent-harbor-status-stopped)
+    ("interrupted" 'agent-harbor-status-interrupted)
+    (_ nil)))
+
+(defun agent-harbor-sidebar--session-resumable-p (session)
+  "Return non-nil when SESSION can be resumed.
+An explicit boolean `resumable' field decides, as the `session.finished'
+event carries one (specs/Agent-Notification-Channel.md § Event shape);
+otherwise exactly the dormant statuses `stopped' and `interrupted' are
+resumable, and `failed', `cancelled' and `completed' are not."
+  (let ((flag (agent-harbor-sidebar--get "resumable" session)))
+    (cond
+     ((eq flag t) t)
+     ((memq flag '(:false :json-false)) nil)
+     (t (and (agent-harbor-sidebar--dormant-status-p
+              (agent-harbor-sidebar--session-status session))
+             t)))))
 
 (defun agent-harbor-sidebar--task-status (task)
   "Return TASK status string."
@@ -161,11 +204,11 @@ Used to stop stale SSE clients once the sweep settles.")
                             (agent-harbor-sidebar--latest-event-status-for-task task-id)))
          (task-status (or (agent-harbor-sidebar--get "status" task) "unknown")))
     (cond
-     ((agent-harbor-sidebar--failure-status-p event-status) event-status)
-     ((cl-some #'agent-harbor-sidebar--failure-status-p
+     ((agent-harbor-sidebar--settled-status-p event-status) event-status)
+     ((cl-some #'agent-harbor-sidebar--settled-status-p
                session-statuses)
       (car (cl-remove-if-not
-            #'agent-harbor-sidebar--failure-status-p
+            #'agent-harbor-sidebar--settled-status-p
             session-statuses)))
      ((agent-harbor-sidebar--terminal-status-p task-status) task-status)
      ;; A session's own status event may report progress, but it may not finish
@@ -174,7 +217,7 @@ Used to stop stale SSE clients once the sweep settles.")
      ;; window between two loop-driver phases the newest one is the phase that
      ;; just ended — and returning it here reported the whole task completed
      ;; while its supervisor was still blocked on an unanswered feedback
-     ;; request. Failure statuses are already handled above and still win.
+     ;; request. Failure and dormant statuses are handled above and still win.
      ((and event-status (not (equal event-status "completed"))) event-status)
      ((cl-some (lambda (status) (member status '("running" "provisioning")))
                session-statuses)
@@ -198,6 +241,27 @@ Used to stop stale SSE clients once the sweep settles.")
 (defun agent-harbor-sidebar--session-status (session)
   "Return SESSION status string."
   (or (agent-harbor-sidebar--get "status" session) "unknown"))
+
+(defun agent-harbor-sidebar--task-resume-session (task)
+  "Return the session of TASK that a resume continues, or nil.
+That is its newest resumable session, and none while the task or any of
+its sessions is still live: resuming beside a running execution would
+start a second one."
+  (let* ((task-id (agent-harbor-sidebar--task-id task))
+         (sessions (and task-id (agent-harbor-sidebar--task-sessions-for task-id))))
+    (unless (or (agent-harbor-sidebar--live-status-p
+                 (agent-harbor-sidebar--task-status task))
+                (cl-some #'agent-harbor-sidebar--live-status-p
+                         (mapcar #'agent-harbor-sidebar--session-status sessions)))
+      (cl-find-if #'agent-harbor-sidebar--session-resumable-p
+                  (reverse sessions)))))
+
+(defun agent-harbor-sidebar--task-status-text (task)
+  "Return TASK's status word, in its status face, marked when resumable."
+  (let* ((status (agent-harbor-sidebar--task-status task))
+         (face (agent-harbor-sidebar--status-face status)))
+    (concat (if face (propertize status 'face face) status)
+            (if (agent-harbor-sidebar--task-resume-session task) " (resumable)" ""))))
 
 (defun agent-harbor-sidebar--event-status (event)
   "Return status payload from EVENT when it is a status event.
@@ -1120,7 +1184,7 @@ side-panel render."
          (start (point)))
     (insert (format "%s %s  %s\n"
                     (if selected "*" " ")
-                    (agent-harbor-sidebar--task-status task)
+                    (agent-harbor-sidebar--task-status-text task)
                     (agent-harbor-sidebar--task-title task)))
     (insert (format "    task: %s\n" task-id))
     (when session-ids
@@ -1150,15 +1214,25 @@ side-panel render."
                            mouse-face highlight
                            read-only t))))
 
-(defun agent-harbor-sidebar--insert-focused-action-row (task-id)
-  "Insert focused task actions for TASK-ID."
+(defun agent-harbor-sidebar--insert-focused-action-row (task-id &optional resumable)
+  "Insert focused task actions for TASK-ID, with [Resume] when RESUMABLE."
   (let ((start (point)))
-    (insert "Actions: [Share Task] [Reply] [New Task]\n")
+    (insert "Actions: [Share Task] [Reply] [New Task]")
     (add-text-properties start (point)
                          `(agent-harbor-task-id ,task-id
                            agent-harbor-action share-task
                            mouse-face highlight
-                           read-only t))))
+                           read-only t))
+    (when resumable
+      (insert " ")
+      (setq start (point))
+      (insert "[Resume]")
+      (add-text-properties start (point)
+                           `(agent-harbor-task-id ,task-id
+                             agent-harbor-action resume-session
+                             mouse-face highlight
+                             read-only t)))
+    (insert (propertize "\n" 'read-only t))))
 
 (defun agent-harbor-sidebar--insert-feedback-banner (task-id feedback)
   "Insert pending feedback banner for TASK-ID and FEEDBACK."
@@ -1268,14 +1342,15 @@ when disconnected it surfaces the retry/backoff cadence."
         (if-let ((task (agent-harbor-sidebar--selected-task)))
             (progn
               (insert (format "Focused: %s\n" (agent-harbor-sidebar--task-title task)))
-              (insert (format "Status: %s\n" (agent-harbor-sidebar--task-status task)))
+              (insert (format "Status: %s\n" (agent-harbor-sidebar--task-status-text task)))
               (insert (format "Task: %s\n" (agent-harbor-sidebar--task-id task)))
               (when-let ((session-id (agent-harbor-sidebar--selected-session-id)))
                 (insert (format "Session: %s\n" session-id)))
               (when-let ((branch (agent-harbor-sidebar--selected-branch-id)))
                 (insert (format "Branch: %s\n" branch)))
               (agent-harbor-sidebar--insert-focused-action-row
-               (agent-harbor-sidebar--task-id task)))
+               (agent-harbor-sidebar--task-id task)
+               (agent-harbor-sidebar--task-resume-session task)))
           (insert "Focused: none\n"))
         (when-let* ((task-id (agent-harbor-sidebar--selected-task-id))
                     (feedback (agent-harbor-sidebar--pending-feedback-for-task task-id)))
@@ -1362,6 +1437,10 @@ when disconnected it surfaces the retry/backoff cadence."
      t)
     ('share-task
      (agent-harbor-share-task
+      (get-text-property (point) 'agent-harbor-task-id))
+     t)
+    ('resume-session
+     (agent-harbor-sidebar-resume-session
       (get-text-property (point) 'agent-harbor-task-id))
      t)
     ('docs
@@ -1574,6 +1653,34 @@ deterministic in both interactive and batch contexts."
       (message "Agent Harbor share URL copied")
       url)))
 
+(defun agent-harbor-sidebar-resume-session (&optional task-id)
+  "Resume the stopped or interrupted session of TASK-ID.
+TASK-ID defaults to the task at point, then the focused task.  The session
+is resumed through `POST /api/v1/sessions/{id}/resume'.  A task with no
+resumable session is refused with a `user-error' and no request: only a
+`stopped' or `interrupted' session resumes (operator decision 2026-11-12,
+specs/Session-Activity-States.md § How an execution ends, decision 5)."
+  (interactive)
+  (let* ((task-id (or task-id
+                      (get-text-property (point) 'agent-harbor-task-id)
+                      (agent-harbor-sidebar--selected-task-id)))
+         (task (and task-id
+                    (cl-find task-id agent-harbor-sidebar--tasks
+                             :key #'agent-harbor-sidebar--task-id :test #'equal))))
+    (unless task-id
+      (user-error "No Agent Harbor task is selected"))
+    (unless task
+      (user-error "Agent Harbor task %s is not known" task-id))
+    (let ((session (agent-harbor-sidebar--task-resume-session task)))
+      (unless session
+        (user-error "Agent Harbor task %s (%s) is not resumable"
+                    task-id (agent-harbor-sidebar--task-status task)))
+      (let ((session-id (agent-harbor-sidebar--session-id session)))
+        (agent-harbor-rest-resume-session session-id)
+        (message "Agent Harbor is resuming session %s" session-id)
+        (agent-harbor-sidebar-refresh)
+        session-id))))
+
 (defun agent-harbor-sidebar-test-select-task (task-id)
   "Select TASK-ID by exercising the same completion function as RET."
   (let* ((candidate (car (rassoc task-id (agent-harbor-sidebar--completion-candidates)))))
@@ -1649,6 +1756,8 @@ deterministic in both interactive and batch contexts."
                  (mapcar (lambda (task)
                            `((id . ,(agent-harbor-sidebar--task-id task))
                              (status . ,(agent-harbor-sidebar--task-status task))
+                             (resumable . ,(if (agent-harbor-sidebar--task-resume-session task)
+                                               t :false))
                              (title . ,(agent-harbor-sidebar--task-title task))
                              (sessionIds . ,(vconcat
                                              (mapcar #'agent-harbor-sidebar--session-id
@@ -1675,6 +1784,8 @@ deterministic in both interactive and batch contexts."
       (lastShare . ,agent-harbor-sidebar-last-share)
       (focusedTitle . ,(and task (agent-harbor-sidebar--task-title task)))
       (focusedStatus . ,(and task (agent-harbor-sidebar--task-status task)))
+      (focusedResumable . ,(if (and task (agent-harbor-sidebar--task-resume-session task))
+                               t :false))
       (pendingFeedbackTaskIds . ,(vconcat (agent-harbor-sidebar--pending-feedback-task-ids)))
       (feedbackBanner . ,(when-let ((feedback (agent-harbor-sidebar--selected-pending-feedback)))
                            `((feedbackId . ,(agent-harbor-sidebar--get "id" feedback))

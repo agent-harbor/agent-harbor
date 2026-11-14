@@ -18,6 +18,14 @@ import * as vscode from 'vscode';
 
 import { createDaemonClient, type AgentHarborDaemonClient } from './daemon-client.js';
 import type { AgentHarborExtensionApi } from './extension.js';
+import {
+  chatStatusKind,
+  presentTaskGroup,
+  RESUME_COMMAND,
+  resumeTaskGroup,
+  resumeTarget,
+  type ResumeOutcome,
+} from './session-state.js';
 
 export type SidebarSurface = 'webview' | 'chat-sessions' | 'both';
 
@@ -72,6 +80,13 @@ export interface ChatSessionsDiagnostics {
     taskId: string;
     label: string;
     status?: string;
+    /** The daemon status the item was built from (`stopped`, `running`, ...). */
+    daemonStatus?: string;
+    /** `Stopped` / `Interrupted` for a dormant task, which has no `status`. */
+    stateLabel?: string;
+    resumable: boolean;
+    description?: string;
+    tooltip?: string;
     resource: string;
     sessionIds: string[];
     changedFiles: ChangedFileSnapshot[];
@@ -128,6 +143,23 @@ function taskIdFromResource(resource: vscode.Uri | undefined): string | undefine
   }
   const encoded = resource.path.replace(/^\/+/, '');
   return encoded.length > 0 ? decodeURIComponent(encoded) : undefined;
+}
+
+/**
+ * The task id a resume command was invoked for: a `ChatSessionItem` (what the
+ * extension host passes from the item's menu), its resource URI, or a task id.
+ */
+function taskIdFromCommandTarget(target: unknown): string | undefined {
+  if (typeof target === 'string') {
+    return target.length > 0 ? target : undefined;
+  }
+  if (target instanceof vscode.Uri) {
+    return taskIdFromResource(target);
+  }
+  if (isRecord(target) && target['resource'] instanceof vscode.Uri) {
+    return taskIdFromResource(target['resource']);
+  }
+  return undefined;
 }
 
 function labelsFor(session: Session): Record<string, string> {
@@ -247,22 +279,15 @@ function groupStatus(sessions: Session[]): string {
 }
 
 function chatStatus(status: string): vscode.ChatSessionStatus | undefined {
-  switch (status) {
+  // `stopped` and `interrupted` map to no status: see `session-state.ts`.
+  switch (chatStatusKind(status)) {
     case 'completed':
       return vscode.ChatSessionStatus.Completed;
     case 'failed':
-    case 'cancelled':
-    case 'stopped':
-    case 'interrupted':
       return vscode.ChatSessionStatus.Failed;
-    case 'running':
     case 'in_progress':
-    case 'queued':
-    case 'pending':
       return vscode.ChatSessionStatus.InProgress;
     case 'needs_input':
-    case 'blocked':
-    case 'waiting_for_input':
       return vscode.ChatSessionStatus.NeedsInput;
     default:
       return undefined;
@@ -584,6 +609,11 @@ export class AgentHarborChatSessionsController implements vscode.Disposable {
         await this.refreshNow();
         return this.contentSnapshot(vscode.Uri.parse(resource));
       }),
+      // Registered whatever the surface, because package.json contributes it
+      // to the command palette as well as to the chat-session item's menu.
+      vscode.commands.registerCommand(RESUME_COMMAND, (target?: unknown) =>
+        this.resumeCommand(target),
+      ),
     );
 
     if (sidebarSurface() === 'webview') {
@@ -635,11 +665,23 @@ export class AgentHarborChatSessionsController implements vscode.Disposable {
     const items: ChatSessionsDiagnostics['items'] = [];
     this.controller?.items.forEach(item => {
       const metadata = item.metadata as
-        | { taskId?: string; sessionIds?: string[]; changedFiles?: ChangedFileSnapshot[] }
+        | {
+            taskId?: string;
+            sessionIds?: string[];
+            changedFiles?: ChangedFileSnapshot[];
+            daemonStatus?: string;
+            stateLabel?: string;
+            resumable?: boolean;
+          }
         | undefined;
       items.push({
         taskId: metadata?.taskId ?? taskIdFromResource(item.resource) ?? '',
         label: item.label,
+        resumable: metadata?.resumable === true,
+        ...(metadata?.daemonStatus !== undefined ? { daemonStatus: metadata.daemonStatus } : {}),
+        ...(metadata?.stateLabel !== undefined ? { stateLabel: metadata.stateLabel } : {}),
+        ...(typeof item.description === 'string' ? { description: item.description } : {}),
+        ...(typeof item.tooltip === 'string' ? { tooltip: item.tooltip } : {}),
         resource: item.resource.toString(),
         sessionIds: metadata?.sessionIds ?? [],
         changedFiles: metadata?.changedFiles ?? [],
@@ -696,6 +738,63 @@ export class AgentHarborChatSessionsController implements vscode.Disposable {
         sessionIds: group.sessions.map(session => session.id),
       },
     };
+  }
+
+  /**
+   * Resume the session of the task a chat-session item stands for. VS Code
+   * passes the `ChatSessionItem` when the command runs from the item's menu
+   * (`chat/chatSessions`); from the command palette there is no argument, so
+   * the user picks among the resumable tasks. A non-resumable task is refused
+   * with a message and no request.
+   */
+  async resumeCommand(target?: unknown): Promise<ResumeOutcome | undefined> {
+    let outcome: ResumeOutcome | undefined;
+    try {
+      const client = await this.daemonClient();
+      const groups = await this.resolveGroups(client);
+      let taskId = taskIdFromCommandTarget(target);
+      if (taskId === undefined) {
+        const candidates = Array.from(groups.values()).filter(
+          group => resumeTarget(group) !== undefined,
+        );
+        if (candidates.length === 0) {
+          void vscode.window.showInformationMessage('No Agent Harbor session is resumable.');
+          return undefined;
+        }
+        const picked = await vscode.window.showQuickPick(
+          candidates.map(group => ({
+            label: group.title ?? group.taskId,
+            description: presentTaskGroup(group).description,
+            taskId: group.taskId,
+          })),
+          { placeHolder: 'Resume which Agent Harbor session?' },
+        );
+        if (picked === undefined) {
+          return undefined;
+        }
+        taskId = picked.taskId;
+      }
+      const group = groups.get(taskId);
+      if (group === undefined) {
+        outcome = { resumed: false, reason: `Agent Harbor task ${taskId} was not found` };
+      } else {
+        outcome = await resumeTaskGroup(client.rest, group);
+      }
+    } catch (error) {
+      void vscode.window.showErrorMessage(
+        `Agent Harbor could not resume the session: ${serializeError(error)}`,
+      );
+      return undefined;
+    }
+    if (outcome.resumed) {
+      void vscode.window.showInformationMessage(
+        `Agent Harbor is resuming session ${outcome.sessionId}.`,
+      );
+      await this.refreshNow();
+    } else {
+      void vscode.window.showWarningMessage(outcome.reason);
+    }
+    return outcome;
   }
 
   private async contentSnapshot(resource: vscode.Uri): Promise<ContentSnapshot> {
@@ -836,7 +935,11 @@ export class AgentHarborChatSessionsController implements vscode.Disposable {
       taskResource(group.taskId),
       group.title ?? group.taskId,
     );
-    item.description = `${group.taskId} · ${group.sessions.length} session${group.sessions.length === 1 ? '' : 's'}`;
+    const presentation = presentTaskGroup(group);
+    item.description = presentation.description;
+    if (presentation.tooltip !== undefined) {
+      item.tooltip = presentation.tooltip;
+    }
     const status = chatStatus(group.status);
     if (status !== undefined) {
       item.status = status;
@@ -861,6 +964,11 @@ export class AgentHarborChatSessionsController implements vscode.Disposable {
       rootSessionId: group.root.id,
       sessionIds: group.sessions.map(session => session.id),
       daemonStatus: group.status,
+      resumable: presentation.resumable,
+      ...(presentation.stateLabel !== undefined ? { stateLabel: presentation.stateLabel } : {}),
+      ...(presentation.resumeSessionId !== undefined
+        ? { resumeSessionId: presentation.resumeSessionId }
+        : {}),
       changedFiles,
     };
     return item;

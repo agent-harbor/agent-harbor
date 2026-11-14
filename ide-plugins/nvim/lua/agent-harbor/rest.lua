@@ -624,6 +624,21 @@ function M.checkpoint_session(base_url, session_id, message, opts)
   )
 end
 
+-- Resume the dormant session `session_id` with `POST
+-- /api/v1/sessions/{id}/resume`, once. It goes through the single-shot
+-- `bytes_request` rather than `json_request`, because the daemon answers with
+-- an empty body, which `json_request` reads as a failed plenary call and sends
+-- again through curl: a second resume.
+function M.resume_session(base_url, session_id, opts)
+  local body = M.bytes_request(
+    "POST",
+    M.api_base_url(base_url) .. "/sessions/" .. path_escape(session_id) .. "/resume",
+    nil,
+    opts
+  )
+  return decode_json(body)
+end
+
 function M.create_task(base_url, payload, opts)
   return M.post_json(M.api_base_url(base_url) .. "/tasks", payload, opts)
 end
