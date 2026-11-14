@@ -1,0 +1,32 @@
+#+TITLE: A delivery record can leave a recording's AHR indexes non-contiguous, and the aggregator's count trails its deliveries
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: review of the fix for [[file:2026-11-14-a-delivered-prompt-and-its-recorded-echo-share-one-ahr-event-index.org]]
+  :area: =crates/ah-rest-server/src/ahr_events.rs= (=write_delivery_event_once=, =append_event=), =crates/ah-server/src/recorder.rs= (=increment_session_event_count=)
+  :END:
+
+* Expected
+
+  As in the fixed issue: each session's recording has one event per index,
+  contiguous from 0, whichever writer added it. The aggregator's acknowledged
+  seq is the recording's durable event count ("Resume cursors and index
+  acknowledgements only need the durable event count", =ahr_events.rs=).
+
+* Observed (from reading the code; no failing test yet)
+
+  - =write_delivery_event_once= writes at its preferred index (the SQL seq
+    minus one) whenever that index is free, even when it is above the file's
+    highest index + 1 or below it. A delivery that lands before the
+    aggregator's first event, or into a file with the gaps the old shared
+    counter left, makes the recording non-contiguous.
+  - The aggregator's count is seeded from disk once and then counts only its
+    own events, so it trails the file by one for every delivery record the
+    REST store writes. =append_event= returns the index it used, which gives
+    the exact count.
+  - A damaged block at the file's tail, such as one another writer left after
+    ENOSPC, makes every later =append_event= fail when it scans for the next
+    index. Before the fix the cached writer kept appending after the damage,
+    where readers could not reach the new records either.
