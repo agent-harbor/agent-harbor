@@ -327,6 +327,7 @@ members = [
   "crates/ah-session-supervision",
   "crates/ah-snapshot-service",
   "crates/ah-source-snapshot",
+  "crates/ah-spend-gate",
   # SDS2: plain SQLite vs SQLCipher insert/FTS5/open benchmark (`just bench-sqlite-engines`).
   "crates/ah-sqlite-engine-bench",
   "crates/ah-ssh-bridge",
@@ -653,6 +654,7 @@ ah-server = { path = "./crates/ah-server" }
 ah-session-supervision = { path = "./crates/ah-session-supervision" }
 ah-snapshot-service = { path = "./crates/ah-snapshot-service" }
 ah-source-snapshot = { path = "./crates/ah-source-snapshot" }
+ah-spend-gate = { path = "./crates/ah-spend-gate" }
 ah-ssh-bridge = { path = "./crates/ah-ssh-bridge" }
 ah-stall-detector = { path = "./crates/ah-stall-detector" }
 ah-starting-point = { path = "./crates/ah-starting-point" }

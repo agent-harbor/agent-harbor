@@ -18,7 +18,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use ah_core::EventStoragePolicy;
@@ -128,7 +128,6 @@ pub struct RecordingAggregator {
 struct RecordingAggregatorInner {
     registry: AhrEventWriterRegistry,
     recordings_dir: PathBuf,
-    next_event_idx: AtomicU32,
     tray_metrics: Option<Arc<TokenRateAggregator>>,
     /// Per-session highest `seq` already persisted. Used to de-dup
     /// `SessionEventSeq` frames on reconnect. `0` means "no events yet";
@@ -297,7 +296,6 @@ impl RecordingAggregator {
             inner: Arc::new(RecordingAggregatorInner {
                 registry,
                 recordings_dir,
-                next_event_idx: AtomicU32::new(0),
                 tray_metrics,
                 last_seen_seq: Mutex::new(HashMap::new()),
                 event_counts: Mutex::new(HashMap::new()),
@@ -1830,6 +1828,9 @@ impl RecordingAggregator {
             // A follower frame (the runner lifts its fence for viewers only);
             // the daemon is not sent it.
             | TaskManagerMessage::RunnerReplacingAborted(_)
+            // Carried only on the remote-session daemon's command-exec
+            // channel, to the recorder that reads it.
+            | TaskManagerMessage::PtyExitSignal(_)
             | TaskManagerMessage::ScreenBacklogRequest(_) => {
                 debug!(
                     session_id = %session_id,
@@ -2009,9 +2010,11 @@ impl RecordingAggregator {
             tray.record_event(session_id, event);
         }
         self.ensure_session_event_count_entry(session_id);
-        let idx = self.inner.next_event_idx.fetch_add(1, Ordering::Relaxed);
-        match self.inner.registry.write_event(session_id, event, idx) {
-            Ok(()) => {
+        // The index comes from the session's recording, under its events
+        // lock: the REST store's delivery records share the file and take
+        // indexes in it too.
+        match self.inner.registry.append_event(session_id, event) {
+            Ok(_) => {
                 let acknowledged_seq = self.increment_session_event_count(session_id);
                 if let Some(upstream) = self.direct_upstream.as_ref() {
                     upstream.events_written(session_id);
@@ -2315,6 +2318,7 @@ fn variant_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::RunnerReplacing(_) => "RunnerReplacing",
         TaskManagerMessage::UpgradePrepared(_) => "UpgradePrepared",
         TaskManagerMessage::RunnerReplacingAborted(_) => "RunnerReplacingAborted",
+        TaskManagerMessage::PtyExitSignal(_) => "PtyExitSignal",
     }
 }
 
@@ -4947,6 +4951,100 @@ mod tests {
         assert!(
             row.is_listable(),
             "a recording with an agent event is listable"
+        );
+    }
+
+    /// The AHR event indexes of a session's `events.ahr`, in file order.
+    fn recorded_event_indexes(recordings_dir: &std::path::Path, session_id: &str) -> Vec<u32> {
+        let path = events_ahr_path(recordings_dir, session_id);
+        let mut reader = ah_recorder::reader::AhrReader::new(&path).unwrap();
+        let mut indexes = Vec::new();
+        reader
+            .visit_agent_event_records(|_timestamp, event_idx, _tag, _payload| {
+                indexes.push(event_idx);
+                Ok(())
+            })
+            .unwrap();
+        indexes
+    }
+
+    /// A prompt delivered to a recorder-attached session is written twice
+    /// into its `events.ahr` by two writers: the daemon's durable delivery
+    /// record (`write_delivery_event_once`, which takes the file's next free
+    /// index) and the runner's echo of it, which this aggregator records. The
+    /// aggregator's next index must account for the one the delivery took:
+    /// observed 2026-11-14, the delivery and the echo both got index 41 and
+    /// every later event was shifted by one.
+    #[tokio::test]
+    async fn a_delivered_prompt_and_its_echo_get_distinct_contiguous_indexes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session_id = "sess-delivery-shares-indexes";
+        let aggregator = RecordingAggregator::new(tmp.path().to_path_buf());
+        for ts in 1..=3 {
+            aggregator.write_event(
+                session_id,
+                &SessionEvent::status(SessionStatus::Running, ts),
+            );
+        }
+        // The REST store's writer is a separate registry over the same
+        // recordings directory, as in the daemon.
+        let deliveries = ah_rest_server::ahr_events::AhrEventWriterRegistry::new(
+            tmp.path().to_path_buf(),
+            ah_core::EventStoragePolicy::SqliteIndexed,
+        );
+        let prompt = SessionEvent::user_input("third task".to_string(), "text", None, None, 10);
+        let (written, delivery_idx) = deliveries
+            .write_delivery_event_once(session_id, &prompt, "op-third-task", 0, 0)
+            .unwrap();
+        assert!(written, "the delivery is recorded");
+        aggregator.write_event(session_id, &prompt);
+        aggregator.write_event(
+            session_id,
+            &SessionEvent::status(SessionStatus::Completed, 11),
+        );
+        aggregator.registry().flush_session(session_id);
+
+        let indexes = recorded_event_indexes(tmp.path(), session_id);
+        assert_eq!(
+            indexes,
+            (0..6).collect::<Vec<u32>>(),
+            "every event of the recording has its own index, in order (the delivery took \
+             {delivery_idx})"
+        );
+    }
+
+    /// The aggregator's next index for a session comes from that session's
+    /// recording, not from a count of everything this process wrote: a daemon
+    /// that restarts continues an adopted recording after its last index, and
+    /// a session recorded alongside another one is not given the other's
+    /// indexes.
+    #[tokio::test]
+    async fn recorded_indexes_continue_per_session_across_a_daemon_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = "sess-indexes-first";
+        let second = "sess-indexes-second";
+        let before_restart = RecordingAggregator::new(tmp.path().to_path_buf());
+        for ts in 1..=3 {
+            before_restart.write_event(first, &SessionEvent::status(SessionStatus::Running, ts));
+            before_restart.write_event(second, &SessionEvent::status(SessionStatus::Running, ts));
+        }
+        before_restart.registry().flush_session(first);
+        before_restart.registry().flush_session(second);
+        drop(before_restart);
+
+        let restarted = RecordingAggregator::new(tmp.path().to_path_buf());
+        restarted.write_event(first, &SessionEvent::status(SessionStatus::Completed, 4));
+        restarted.registry().flush_session(first);
+
+        assert_eq!(
+            recorded_event_indexes(tmp.path(), first),
+            (0..4).collect::<Vec<u32>>(),
+            "the first session's indexes are its own and continue after the restart"
+        );
+        assert_eq!(
+            recorded_event_indexes(tmp.path(), second),
+            (0..3).collect::<Vec<u32>>(),
+            "the second session's indexes are its own"
         );
     }
 

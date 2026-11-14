@@ -140,6 +140,39 @@ pub enum ExpectedEventRequest {
     /// [`LlmUsageFacts::first_usage_at_ns`] and never returns it. Appended
     /// last so the SSZ union indices of the earlier variants are unchanged.
     LlmUsageTiming(LlmUsageTimingData),
+    /// A spend circuit-breaker signal of the session
+    /// (`specs/Spend-Circuit-Breakers.md` §"Boundary 1"): the recorder writes
+    /// `SessionEvent::SpendWarning` for a soft threshold. The breaker-armed kind
+    /// is carried but has no session event until M5.
+    /// Appended last so the SSZ union indices of the earlier variants are
+    /// unchanged. The proxy's copy of this enum carries the same layout.
+    SpendSignal(SpendSignalData),
+}
+
+/// One spend signal ([`ExpectedEventRequest::SpendSignal`]); the layout is the
+/// proxy's `SpendSignalData`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SpendSignalData {
+    /// Agent Harbor session identifier (UTF-8).
+    pub session_id: Vec<u8>,
+    /// `0`: a soft-threshold warning; `1`: the breaker is armed.
+    pub kind: u8,
+    /// The scope the limit belongs to (UTF-8).
+    pub scope: Vec<u8>,
+    /// The window (UTF-8).
+    pub window: Vec<u8>,
+    /// The unit that crossed: `usd` or `tokens` (UTF-8).
+    pub unit: Vec<u8>,
+    /// The cap, in the unit's integer.
+    pub limit: u64,
+    /// The spend in the window, in the same unit.
+    pub spent: u64,
+    /// The limit's soft warning threshold, 0-100.
+    pub soft_warn_percent: u8,
+    /// The limit's hard threshold, 0-100.
+    pub hard_limit_percent: u8,
+    /// When the turn settled (ms since the Unix epoch).
+    pub recorded_at_ms: u64,
 }
 
 /// See [`ExpectedEventRequest::LlmUsageTiming`]; mirrors the proxy's type.

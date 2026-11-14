@@ -203,6 +203,23 @@ impl Environment {
         }])
     }
 
+    /// The agents of a task whose agent crashes: `mock-agent` is executed
+    /// and exits non-zero because its scenario file does not exist. That is
+    /// a crash after the agent started, not an agent that never started, so
+    /// its session ends `interrupted` (`specs/Session-Activity-States.md` §
+    /// How an execution ends, decision 2).
+    pub fn crashing_agents(&self) -> Value {
+        let missing = self.dir().join("no-such-scenario.yaml");
+        json!([{
+            "agent": { "software": "acp", "version": "test" },
+            "model": "",
+            "acp_stdio_launch_command": {
+                "binary": "mock-agent",
+                "args": ["--disable-follower", "--scenario", missing.display().to_string()],
+            },
+        }])
+    }
+
     /// The agents of a task that is still running when the next fire comes:
     /// a script that sleeps for up to ten minutes, appending its pid to
     /// `<name>.pids` ([`Self::pids`]) and giving up as soon as the test

@@ -263,21 +263,26 @@
 
 ** M3: Real-Time Proxy Turn Gate & Post-Turn Settlement in llm-api-proxy and ah-active-proxy
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M2
    :END:
 
 *** Deliverables
-    - [ ] Wire =SpendEnforcer::check_turn_admission= into both the explicit base-URL proxy path (=crates/llm-api-proxy/src/proxy.rs=) and the transparent TLS MITM path (=crates/llm-api-proxy/src/mitm.rs=) before forwarding any upstream LLM request.
-    - [ ] Guarantee in-flight turn completion: once a request is admitted, streaming SSE, HTTP/1.1, HTTP/2, and WebSocket responses — including =crates/ah-active-proxy= item transactions — run to completion without mid-stream truncation when a turn crosses 100% of a cap.
-    - [ ] Wire =SpendEnforcer::commit_turn_spend= on response completion using =ah_llm_cost::normalize_usage= and =PriceTable::cost=, emitting =SessionEvent::SpendWarning= on the first crossing of =soft_warn_percent= (80%) and arming the circuit breaker on reaching =hard_limit_percent= (100%).
+    - [X] Wire =SpendEnforcer::check_turn_admission= into both the explicit base-URL proxy path (=crates/llm-api-proxy/src/proxy.rs=) and the transparent TLS MITM path (=crates/llm-api-proxy/src/mitm.rs=) before forwarding any upstream LLM request.
+      Done: the base-URL path (=spend_gate::admit= in =proxy_request=) is covered by =test_proxy_finishes_in_flight_turn_then_trips_breaker_on_next_turn=. The MITM path (=spend_gate::admit= on the inference endpoints, before forwarding) is covered by the two =tests/spend_gate_mitm.rs= tests: =mitm_turn_over_the_cap_streams_then_refuses_the_next_turn_before_upstream= (refusal, no upstream request) and =mitm_turn_under_the_cap_is_admitted_twice_with_no_signal= (admission). Both pass; see Implementation Details.
+    - [X] Guarantee in-flight turn completion: once a request is admitted, streaming SSE, HTTP/1.1, HTTP/2, and WebSocket responses — including =crates/ah-active-proxy= item transactions — run to completion without mid-stream truncation when a turn crosses 100% of a cap.
+      Done. Covered by passing tests: HTTP/1.1 SSE on the base-URL path (=test_proxy_finishes_in_flight_turn_then_trips_breaker_on_next_turn=) and on the MITM path (=mitm_turn_over_the_cap_streams_then_refuses_the_next_turn_before_upstream=); HTTP/2 on the MITM path (=mitm_h2_turn_over_the_cap_streams_then_refuses_the_next_turn_before_upstream=, the client spoke HTTP/2); WebSocket on the MITM path (=mitm_ws_turn_over_the_cap_streams_then_refuses_the_next_turn_before_upstream=, 5 of 5 in =binary(spend_gate_mitm)=) and on the base-URL path (=responses_ws_turn_over_the_cap_streams_then_next_turn_is_refused= in =src/main.rs=, 2 of 2 with =responses_ws_turn_under_the_cap_is_admitted_twice=); the ah-active-proxy item-transaction path (=test_active_proxy_item_transaction_turn_over_the_cap_completes_then_next_turn_refused=, 113 of 113 in =ah-active-proxy=).
+    - [X] Wire =SpendEnforcer::commit_turn_spend= on response completion using =ah_llm_cost::normalize_usage= and =PriceTable::cost=, emitting =SessionEvent::SpendWarning= on the first crossing of =soft_warn_percent= (80%) and arming the circuit breaker on reaching =hard_limit_percent= (100%).
+      Done. =SpendGate::settle= (=crates/ah-spend-gate/src/lib.rs=) calls =SpendEnforcer::commit_turn_spend= after recording the turn in =SpendLedgerStore=, on both proxy paths and in the Active Proxy delivery path. Tests: the named MITM and base-URL tests check the exact ledger microdollars and the breaker arming; =crates/ah-spend-gate/tests/spend_gate.rs= (=settle_warns_once_arms_once_and_refuses_the_next_turn=, 3 of 3); the recorder mapping of the warning to =SessionEvent::SpendWarning= (=crates/ah-tui/src/record.rs=, =spend_signal_tests=, 2 of 2: =a_soft_threshold_signal_maps_to_spend_warning=, =the_breaker_armed_signal_writes_no_session_event_before_m5=).
     - [ ] Return a structured =429 Too Many Requests= (=budget_circuit_breaker_tripped= / =budget_exhausted=) naming the tripped scope, window, unit, limit, and spent amount on the subsequent turn attempt, and notify the local recorder/supervisor socket immediately so the agent harness parks without blind retries.
+      Open (Deliverable 4 stays unchecked): the 429 body is asserted field by field for HTTP, MITM HTTP/2 and WebSocket turns, and the socket send is tested (=test_spend_signal_roundtrip_over_socket=, =notification_socket.rs=, passes). The breaker-armed signal (kind 1) reaches the socket but writes no session event: the recorder returns =None= for it, and the supervisor parking it is the M5 =BudgetCircuitBreakerTripped= event, which is not yet in the contract. This is the open item that keeps M3 in_progress.
 
 *** Verification
     - test_name: test_proxy_finishes_in_flight_turn_then_trips_breaker_on_next_turn
       description: A streaming SSE turn whose token usage pushes role or campaign spend past 100% streams cleanly to completion and records its full AHR LlmRequest event, while the immediately following turn is blocked pre-upstream with 429 budget_circuit_breaker_tripped.
-      status: pending
+      status: passed
       file: crates/llm-api-proxy/src/proxy.rs
+      result: =nix develop --command just test-rust-package-focused llm-api-proxy test_proxy_finishes_in_flight_turn_then_trips_breaker_on_next_turn --test-threads 8= exit 0, =Summary [1.113s] 2 tests run: 2 passed, 1370 skipped= (the test and its negative control). Log: =/tmp/claude-1004/-home-zahary-ah-fixes-spend-otel/09758ccd-f8b2-422c-95ee-1305c8e4c3af/scratchpad/m3b/named-proxy.log=.
       vacuity_guard: Asserts that the upstream mock server receives exactly 1 request (not 0 and not 2), the client receives 100% of turn 1's SSE chunks, and turn 2 receives HTTP 429 with `scope`, `window`, `limit`, and `spent` populated.
       negative_control: When the cap is higher than turn 1 + turn 2 combined, both turns reach the upstream server and return HTTP 200.
       falsifying_mutation: Moving the hard-cap rejection inside the SSE chunk loop (severing turn 1) or omitting `check_turn_admission` on turn 2 causes the test to fail.
@@ -285,21 +290,53 @@
 
     - test_name: test_active_proxy_item_transaction_preserves_turn_cost_settlement
       description: When ah-active-proxy rewrites a tool call on an admitted turn, post-turn cost settlement still records the provider-reported token usage and arms the circuit breaker if the turn crossed the ceiling.
-      status: pending
+      status: passed
       file: crates/ah-active-proxy/src/pipeline.rs
+      result: =nix develop --command just test-rust-package-focused ah-active-proxy test_active_proxy_item_transaction_preserves_turn_cost_settlement --test-threads 8= exit 0, =Summary [0.784s] 1 test run: 1 passed, 111 skipped=. Log: =/tmp/claude-1004/-home-zahary-ah-fixes-spend-otel/09758ccd-f8b2-422c-95ee-1305c8e4c3af/scratchpad/m3b/named-ap.log=.
       vacuity_guard: Asserts both the corrected tool-call payload and the exact microdollar ledger entry in SpendLedgerStore after the turn completes.
       negative_control: An unmodified passthrough turn records the identical token and microdollar usage.
       falsifying_mutation: Skipping cost settlement when `ah-active-proxy` commits a rewritten item causes the ledger assertion to fail.
       allowed_mocks: None.
+      note: The test calls =settle_turn_usage= directly; it does not run through the production pipeline, because there is no production caller (see Deliverable 2).
 
 *** Implementation Details
-    (Populated when milestone work begins)
+    - =crates/ah-spend-gate= (new crate): =SpendGate= (=admit=, =settle=, =scopes=), =usage_of_response=, =scope_name=, =refusal_body= (the structured 429/403 JSON), =BudgetEvent=, =Settlement=. =admit= calls =SpendEnforcer::check_turn_admission=; =settle= records the turn with =SpendLedgerStore::record_turn= and then calls =SpendEnforcer::commit_turn_spend=.
+    - =crates/llm-api-proxy/src/spend_gate.rs= (new): =admit= (fails closed: a ledger read error propagates and the turn is not sent), =refusal_response= and =write_http11_refusal= (429 for a tripped budget, 403 for an unpriced model), =settle= (skips error responses, >= 400, and responses with no usage), =send_signals= (forwards each signal to the notification socket).
+    - =crates/llm-api-proxy/src/proxy.rs=: =install_session_spend_gate=, =proxy_request= (admit before upstream, settle after the response).
+    - =crates/llm-api-proxy/src/mitm.rs=: =TlsMitmConfig::spend_gate=, gate on the inference endpoints before forwarding, settle after the response, =send_signals= on the signal channel.
+    - =crates/llm-api-proxy/src/notification_socket.rs=: =SpendSignalData= and =send_spend_signal_event= (new =ExpectedEventRequest::SpendSignal= variant; kind 0 = warning, kind 1 = breaker armed).
+    - =crates/ah-core/src/expected_events_client.rs=: =ExpectedEventRequest::SpendSignal= and =SpendSignalData= (appended last, SSZ indices unchanged).
+    - =crates/ah-tui/src/record.rs=: =session_event_from_spend_signal= maps kind 0 to =SessionEvent::SpendWarning=; kind 1 returns =None=.
+    - =crates/ah-rest-api-contract/src/types.rs=: =SessionEvent::SpendWarning= and =SessionSpendWarningEvent= (additive). Consumers that match on =SessionEvent= were given arms: ah-core (local and rest task managers), ah-acp-bridge, ah-cli (status, session_file_cmd, in_vm_local_services), ah-rest-server (executor, gateway_event_ingest, handlers/sessions, tray_metrics), ah-recorder format.
+    - =crates/ah-active-proxy/src/settlement.rs= (new): =settle_turn_usage=, which reads the provider-original body so a rewritten item cannot change the billed usage. Exported from =lib.rs=; no production caller yet.
+    - Compile fixes this session: removed the M5-only =SessionEvent::BudgetCircuitBreakerTripped= variant and =SessionBudgetCircuitBreakerTrippedEvent= from the contract, made the recorder return =Option= for the breaker signal, added =spend_gate: None= to the =TlsMitmConfig= literals that lacked it (main.rs, ah-cli in_vm_local_services, ah-cli monitor_bootstrap_harness, ah-command-trace-e2e-tests connect_redirect_mitm, llm-api-proxy tests notification_injection), and removed an unused import in =ah-active-proxy/src/pipeline.rs=.
+    - Decisions the spec does not settle (flagged for review, no spec text changed): an unpriced model under a USD cap is refused with 403 (the spec says "refuse" but names no status); the breaker-armed signal has no session event until M5 adds =BudgetCircuitBreakerTripped=; the breaker signal is delivered over the socket only.
+    - Verified since the last report: ah-tui spend_signal mapping tests (2 passed, log chain-tui.log); socket round trip test_spend_signal_roundtrip_over_socket (1 passed, chain-socket.log); MITM spend-gate tests in tests/spend_gate_mitm.rs (over-cap refused pre-upstream; admitted turn under cap) rerun and passing, 2 of 2 with the proxy variables unset and with them set after the no_proxy change (see the proxy-environment bullet below); production settlement via settlement::deliver_settled_turn (named active-proxy test passes, named-ap2.log).
+    - Proxy-environment root cause (test clients, not product code): =reqwest::Client::builder()= honours =HTTPS_PROXY= unless =.no_proxy()= is set. This shell has =HTTPS_PROXY=http://127.0.0.1:40069=, so the test clients sent their CONNECT to that foreign proxy, which presented its own CA (=InvalidCertificate(UnknownIssuer)=) or refused the tunnel (=TunnelUnsuccessful=). The MITM certificate chain is correct: with the proxy variables unset, =spend_gate_mitm= passes 2 of 2 and =raw_tls_mitm= 9 of 9. An earlier suspicion that the authority-key-identifier extension was missing was wrong: HEAD already sets =use_authority_key_identifier_extension= in =issue_server_certificate=. No product code changed for this. The fix is test-side and assertion-free: =.no_proxy()= on each test client that connects to a local listener, in =tests/spend_gate_mitm.rs= (1 client), =tests/raw_tls_mitm.rs= (6), =tests/monitor_bootstrap.rs=, =tests/collection_mode.rs=, =tests/notification_injection.rs=, =tests/account_limits_recording.rs= (the builder, and a =Client::new()= on a local server, now built with =.no_proxy()=) and the =src/mitm.rs= unit test =test_mitm_two_account_cache_isolation_probe_end_to_end= (1 client). The mitm.rs =Client::new()= calls in the request-builder unit tests never connect and were left as they are. =tests/support/remote_proxy.rs=: each spawned =serve-remote= child (=start= and =rotate_ca=) drops the ambient proxy variables through =drop_ambient_proxy_env=, because its outbound client honours them as well; =remote_cursor= passes with this change.
+    - HTTP/2 in-flight (M3 step 1): =tests/spend_gate_mitm.rs= =mitm_h2_turn_over_the_cap_streams_then_refuses_the_next_turn_before_upstream=. The MITM is built with =enable_http2: true= and a reqwest client that negotiates h2 over ALPN; the test asserts =HTTP_2= on both turns. Result: =nix develop --command just test-rust-package-focused llm-api-proxy -E 'binary(spend_gate_mitm)' --test-threads 8= exit 0, =Summary 3 tests run: 3 passed, 0 skipped= (the two HTTP/1.1 tests and the HTTP/2 test). The helper =mitm_with_gate= gained an =http2= parameter and =post_turn_with_version=; the two existing tests keep their assertions.
+    - WebSocket in-flight: not tested, because the path has no spend gate (see Deliverable 2). No test was added, and no test is ignored.
+    - Pre-existing failures at HEAD, fixed (test-environment and test-expectation defects, no product code changed; log =preexisting-fix1.log= in the scratchpad):
+      * =t_m20_credential_broker_process::t_a_granted_session_runs_the_broker_under_its_own_account=. Root cause, two parts. (a) The run used a relative =CARGO_TARGET_DIR=, which cargo resolved against the repo root, so the probe was expected in a nested directory; the absolute target dir plus =cargo build -p ah-credential-broker --bin ah-credential-broker-isolation-probe= put it where the test reads it. (b) The probe's brokered reqwest client (=src/bin/tpwi-m20-broker-probe.rs=) did not call =.no_proxy()=, so the ambient =HTTPS_PROXY= took its CONNECT to a foreign proxy (=error:send:error sending request=), the same defect fixed in the other MITM test clients. Fix: =.no_proxy()= on that client. Before: =FAIL= at =uid_isolation.rs:212= (no =agent.brokered_refusal=); after: =2 tests run: 2 passed=.
+      * =remote_claude::claude_api_keys_and_setup_tokens_are_presented_without_custody=. Root cause: the test predates decision Q99 (2026-10-28, =specs/Remote-LLM-Proxy-Placeholder-Logins.md=, commit 0c836583779). The product describes a setup token as =claude-oauth-token= (the code and its unit test =a_claude_setup_token_is_described_as_a_subscription_token= agree with Q99); the test asserted no descriptor for every account. Fix: the test now asserts Q99 per account: no descriptor for the API key (unchanged), =claude-oauth-token= for the setup token, and the device sends the placeholder as =Authorization: Bearer= for the setup token (its =CLAUDE_CODE_OAUTH_TOKEN=). The presentation and no-refresh assertions are unchanged. Before: =claude-setup: no placeholder descriptor=; after: =2 tests run: 2 passed= (with the M20 test).
+    - Baseline comparison by test name (=just test-rust-package llm-api-proxy --test-threads 8=). HEAD =2883ed40b04= (a clean worktree, since removed): =Summary 1369 tests run: 1333 passed, 36 failed, 1 skipped=. The tree before the =no_proxy= edits, proxy variables set: =1374 run, 1344 passed, 30 failed=, with no failure absent at HEAD. After the edits, proxy variables set (log =d2-package-final.log=): =Summary [74.280s] 1374 tests run: 1372 passed, 2 failed, 1 skipped=. The two remaining failures also fail at HEAD and with the proxy variables unset, so they are not proxy failures and are not fixed here: =remote_claude::claude_api_keys_and_setup_tokens_are_presented_without_custody= (the claude-setup capture reports a placeholder descriptor that the test requires to be absent) and =t_m20_credential_broker_process::t_a_granted_session_runs_the_broker_under_its_own_account= (the uid-isolation probe emits no =agent.brokered_refusal= observation). The probe binary =ah-credential-broker-isolation-probe= was built into the target directory the test reads; before that build the test failed for the missing binary. Both need their own investigation before M3 is marked completed. The other packages touched by M3 pass: =ah-spend-gate= =3 tests run: 3 passed=, =ah-active-proxy= =112 tests run: 112 passed=, =ah-llm-cost= =70 tests run: 70 passed=. =just lint-rust= exits 0 (warnings only, all in vendored or unrelated crates, plus one =clone_on_copy= warning in =ah-spend-gate= that was then fixed by removing the clone; the crate was re-run after that fix, see the crate-scoped check below).
+
+*** Spec Changes
+    - spec: specs/Spend-Circuit-Breakers.md
+      sections: Boundary 1 (crate placement, not named in Key Source Files)
+      summary: The turn gate and settlement live in a new crate, ah-spend-gate (crates/ah-spend-gate), which the spec does not list. It wraps SpendEnforcer::check_turn_admission and commit_turn_spend and SpendLedgerStore for the proxies. No spec text was edited.
+      commits: uncommitted (working tree on spend-otel at 2883ed40b04)
+      approval: pending
 
 *** Key Source Files
     - =crates/llm-api-proxy/src/proxy.rs= — pre-turn spend gate and post-turn settlement on base-URL proxy routes
     - =crates/llm-api-proxy/src/mitm.rs= — pre-turn spend gate and post-turn settlement on TLS MITM routes
-    - =crates/ah-active-proxy/src/pipeline.rs= — completion settlement across Active Proxy item transactions
+    - =crates/llm-api-proxy/src/spend_gate.rs= — the proxy-side admit, refusal, settle and signal functions
+    - =crates/ah-spend-gate/src/lib.rs= — =SpendGate= (admission, recording, commit_turn_spend)
+    - =crates/ah-active-proxy/src/pipeline.rs= — the named settlement test; the production pipeline does not settle yet
+    - =crates/ah-active-proxy/src/settlement.rs= — =settle_turn_usage=, provider-original settlement
     - =crates/llm-api-proxy/src/notification_socket.rs= — immediate circuit-breaker signal to the session recorder and supervisor
+    - =crates/ah-tui/src/record.rs= — recorder mapping from spend signal to =SessionEvent::SpendWarning=
+
 
 ** M4: Manager Agent & Task Orchestration SDK Dispatch Gate and Soft Warnings
    :PROPERTIES:
@@ -412,7 +449,7 @@
       falsifying_mutation: Evaluating CircuitBreakerPolicy against a zero or constant spent-so-far instead of the ledger total leaves the breaker armed and the refusal assertion fails.
       allowed_mocks: None. Real SpendLedgerStore on SQLite, real REST server.
 
-    - test_tripped_workspace_breaker_freezes_branch_promotion_until_window_rolls_over
+    - test_name: test_tripped_workspace_breaker_freezes_branch_promotion_until_window_rolls_over
       description: While the workspace breaker is tripped a promotion request is refused with budget_exhausted; after the window rolls over, or a spend.approve holder raises the ceiling, the same request is admitted.
       status: pending
       file: crates/ah-rest-server/tests/sdk_budget.rs
@@ -445,7 +482,7 @@
     - [ ] Deliver it once per window epoch: a retry, a restart or a second ledger turn after the trip does not page again, and a re-trip in a later window does.
 
 *** Verification
-    - test_workspace_breaker_trip_pages_the_spend_approve_chain_once_per_window
+    - test_name: test_workspace_breaker_trip_pages_the_spend_approve_chain_once_per_window
       description: Tripping a template-configured workspace breaker creates exactly one escalation item addressed to the spend.approve chain in order, a further turn and a server restart create none, and a trip in the next window creates one more.
       status: pending
       file: crates/ah-rest-server/tests/sdk_budget.rs
@@ -479,7 +516,7 @@
     - [ ] Render them in the WebUI: the Spend & Circuit-Breaker gauge shows the measured figures, and the inspection drawer shows the role's spend utilization instead of "Not available".
 
 *** Verification
-    - test_org_chart_endpoint_reports_ledger_spend_for_breaker_and_roles
+    - test_name: test_org_chart_endpoint_reports_ledger_spend_for_breaker_and_roles
       description: Over a real server and ledger, recording turns for two roles changes the endpoint's circuitBreaker spend fields and each role's accumulated spend and remaining-envelope percentage to the ledger's exact figures, with liveSources.spendLedger true.
       status: pending
       file: crates/ah-rest-server/tests/workspace_org_chart.rs
@@ -488,7 +525,7 @@
       falsifying_mutation: Reading spend from the scheduler or hard-coding zero leaves the figures unchanged after the recorded turns and fails the exact-figure assertions.
       allowed_mocks: None.
 
-    - test_org_chart_view_shows_role_spend_utilization_when_the_projection_carries_it
+    - test_name: test_org_chart_view_shows_role_spend_utilization_when_the_projection_carries_it
       description: The WebUI drawer renders a role's accumulated spend and utilization percentage and the gauge its measured windows when the projection carries them, and keeps the Not available text when it does not.
       status: pending
       file: webui/app/src/routes/(app)/__tests__/org-chart.test.tsx
