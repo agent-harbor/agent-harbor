@@ -161,7 +161,15 @@ The production-grade path is transparent capture:
 1. The command-trace/interpose shim runs only inside the launched agent process
    tree.
 2. The shim redirects selected outbound `connect()` calls for provider socket
-   addresses to an Agent Harbor TLS MITM listener on loopback.
+   addresses to an Agent Harbor TLS MITM listener on loopback. A connect that
+   matches no redirect proceeds to its own destination, except under
+   `AH_CMDTRACE_CONNECT_REDIRECT_FAIL_CLOSED=1`: then the shim refuses every TCP
+   connect to a destination outside the host (not loopback, not the
+   unspecified address) that matches no redirect, with `ECONNREFUSED` and
+   without touching the socket. Production launches leave it off, since agents
+   legitimately reach hosts outside the capture; a hermetic test turns it on so
+   that a host the redirect does not cover fails the run instead of being
+   reached ([SSH-Remote-Sessions.md](SSH-Remote-Sessions.md) SRS-AREQ1).
 3. The agent trusts the MITM leaf certificate through process-scoped trust
    injection when supported by the runtime.
 4. The MITM terminates TLS, observes plaintext HTTP/1.1 or HTTP/2 traffic, and
