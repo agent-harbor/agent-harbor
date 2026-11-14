@@ -1890,6 +1890,147 @@ A family with no tokenizer is not an error: the `200` answer is marked
 holder dropped the body, answers `410` for ever after; the breakdown is
 available only while the capture session lives.
 
+#### Session Usage Summary
+
+Proposed; awaiting the operator's approval
+([WebUI-PRD.md § Where the figures come from](../WebUI-PRD.md#webui-parity-data)).
+The figures of a session's status row for a client that holds no price table
+and no ledger rules, the WebUI: the session's cost
+([LLM-Request-Capture.md LRC-AREQ2](../LLM-Request-Capture.md#lrc-areq2)), its
+spending rate and its context occupancy
+([LRC-AREQ3](../LLM-Request-Capture.md#lrc-areq3)), computed by
+`ah_llm_cost` from the session's usage records
+([Usage records](#logs-and-events)). A normal request and response, not an
+event.
+
+- `GET /api/v1/sessions/{id}/usage-summary` → `200` `SessionUsageSummary`
+  (`ah_rest_api_contract::SessionUsageSummary`). Content type
+  `application/json; charset=utf-8`; field names are camelCase; dollars are
+  integer millionths of a dollar (`...MicroUsd`, `...MicroUsdPerHour`, as
+  `costIfColdMicroUsd` is) and token counts are unsigned integers.
+- **Records.** The server folds the records the session's event stream serves
+  to this caller (its history and, on a session a remote proxy serves, the
+  proxy's records the hub holds), each `requestId` once, into one
+  `UsageLedger` and builds `SessionCost` and the occupancy from it with the
+  server's price table. The answer holds no record's text.
+- **Authorization.** The same as reading the session's usage records, as for
+  the [context breakdown](#context-breakdown): the session's launcher on
+  record under the row's ordinary rules, or for a session with no row the user
+  its records are bound to; every other caller, and a session that does not
+  exist, gets `404`; no credential is `401`. The answer is computed per caller
+  and request and is never shared between tenants.
+
+```json
+{
+  "sessionId": "ses-...",
+  "asOfMs": 1762500123456,
+  "usageSource": true,
+  "requests": 42,
+  "partial": false,
+  "estimated": false,
+  "unpricedRequests": 0,
+  "priceTableVersion": "2026-11-09",
+  "cost": {
+    "apiEquivalentMicroUsd": 4210000,
+    "realMicroUsd": 4210000,
+    "realApproximate": true,
+    "requestsWithoutReal": 3,
+    "providerReportedMicroUsd": 0,
+    "lineage": {
+      "apiEquivalentMicroUsd": 9900000,
+      "realMicroUsd": 9900000,
+      "sessions": 2,
+      "partial": false
+    },
+    "byModel": [
+      {
+        "key": "claude-sonnet-4-5-20250929",
+        "apiEquivalentMicroUsd": 4210000,
+        "realMicroUsd": 4210000,
+        "requests": 42
+      }
+    ],
+    "byRole": [
+      { "key": "main", "apiEquivalentMicroUsd": 4000000, "realMicroUsd": 4000000, "requests": 30 }
+    ],
+    "byAccount": [
+      { "key": "work", "apiEquivalentMicroUsd": 4210000, "realMicroUsd": 4210000, "requests": 42 }
+    ],
+    "byKind": {
+      "uncachedInput": 900000,
+      "cacheRead": 300000,
+      "cacheWrite5m": 700000,
+      "cacheWrite1h": 0,
+      "cacheWriteDefault": 0,
+      "output": 2300000,
+      "webSearch": 10000
+    },
+    "byBasis": { "apiKey": 39, "planWithoutEstimate": 3, "unknown": 0 }
+  },
+  "rate": {
+    "windowMinutes": 5,
+    "apiEquivalentMicroUsdPerHour": 4200000,
+    "realMicroUsdPerHour": 4200000,
+    "history": {
+      "apiEquivalentMicroUsdPerHour": [0, 1200000, 4200000],
+      "realMicroUsdPerHour": [0, 1200000, 4200000]
+    }
+  },
+  "context": {
+    "requestId": "req_011CV...",
+    "model": "claude-sonnet-4-5-20250929",
+    "percent": 2,
+    "tokens": 21344,
+    "window": { "tokens": 1000000, "source": "record" },
+    "estimated": false,
+    "uncachedInputTokens": 3,
+    "cacheReadTokens": 21054,
+    "cacheWrite5mTokens": 0,
+    "cacheWrite1hTokens": 0,
+    "cacheWriteDefaultTokens": 0,
+    "outputTokens": 287,
+    "compactions": [
+      {
+        "requestId": "req_011CW...",
+        "completedAtMs": 1762500000000,
+        "beforePercent": 91,
+        "afterPercent": 12
+      }
+    ]
+  }
+}
+```
+
+- `usageSource`: a usage source is attached to the session
+  ([SVSB-AREQ3](../Session-Viewer-Status-Bar.md#svsb-areq3)); `false` means a
+  client shows no cost or context chip. `requests` is the number of counted
+  requests, and `0` with `usageSource: true` is the `0% ctx` of a session
+  before its first main request.
+- `partial`, `estimated` and `unpricedRequests` are the ledger's
+  ([LRC-AREQ1](../LLM-Request-Capture.md#lrc-areq1)): a gap marker, a cut
+  stream's estimated usage and requests the price table cannot price, which
+  are in no figure.
+- `cost.apiEquivalentMicroUsd` and `cost.realMicroUsd` are
+  `CostPair::api_equivalent` and `CostPair::real` (the real figure uses the
+  API-equivalent cost of a request with no real cost); `realApproximate` is
+  `CostFigure::approximate` (the `~` mark), true when
+  `requestsWithoutReal` is not 0. `lineage` is present when the conversation
+  continues earlier sessions the server holds the cost of. The agent's own
+  total (Claude Code's `total_cost_usd`) is a TUI cross-check from the
+  agent's status line and is not in this answer. The `by*` rows are the
+  popup's breakdowns, each row's `key` the model, role or account.
+- `rate` is `SessionCost::rate_per_hour` over the default window of 5 minutes
+  and `rate_history` in 1-minute buckets, oldest first, both at `asOfMs`; a
+  client that needs a later figure asks again.
+- `context` is absent before the first measurable main request; its fields are
+  `ContextOccupancy` and `compactions` (`compactions` is
+  `ah_llm_cost::occupancy::compactions`; a `before` or `after` that does not
+  exist is omitted). `window.source` is `record`, `catalog`,
+  `one-million-variant` or `default`.
+- **Errors** are Problem+JSON ([API Conventions](#api-conventions)): `401`,
+  `404` as above, `503` `holder_unreachable` for a local-MITM session whose
+  records only its own device's daemon holds when the caller reached the hub.
+
 #### Update Session
 
 - `PATCH /api/v1/sessions/{id}` with `UpdateSessionRequest` → the updated session (`200`, the same shape as `GET /api/v1/sessions/{id}`). `PUT` on the same path is accepted as an alias.
@@ -3900,6 +4041,11 @@ merge semantics: only the fields present in the request body are updated.
   - Fields that have never been set are omitted from the response.
   - `open_ide_preference`, when set, is one of `vscode`, `cursor`, or `windsurf`
     and is consumed by the client-side `agent-harbor://task/...` Open IDE flow.
+  - `show_real_cost` (boolean; proposed, awaiting the operator's approval), when
+    unset `true`, is the WebUI's **Show real cost** choice: the task details
+    page's cost and spending-rate chips show the real figure when it is `true`
+    and the API-equivalent one when it is `false`
+    ([WPAR-AREQ1](../WebUI-PRD.md#wpar-areq1)).
 
 - `PUT /api/v1/user/preferences` - Update user preferences (merge).
 
