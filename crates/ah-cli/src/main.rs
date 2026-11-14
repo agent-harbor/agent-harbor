@@ -961,6 +961,16 @@ async fn run() -> Result<()> {
                 args.clone().run(config_result.config.research.as_ref()).await
             }
             AgentCommands::Audit(args) => ah_cli::agent::audit::execute(args.clone()).await,
+            AgentCommands::EmailThread { command } => {
+                let sdk = ah_cli::email_threads_cmd::SdkHttp::from_env()?;
+                ah_cli::email_threads_cmd::run(
+                    command.clone(),
+                    ah_cli::email_threads_cmd::Transport::Sdk(&sdk),
+                    cli.json,
+                )
+                .await?;
+                Ok(())
+            }
             AgentCommands::SendEmail(args) => {
                 // Sent = 0; nothing sent (rejected, expired, withdrawn,
                 // suppressed) = 2 with the reason printed; any failure = 1.

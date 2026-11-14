@@ -126,6 +126,10 @@ pub struct ValidateScheduleArgs {
     /// RFC 5545 RRULE subset.
     #[arg(long = "rrule", value_name = "RULE", group = "trigger")]
     pub rrule: Option<String>,
+    /// One-shot instant, RFC 3339 with an explicit offset
+    /// (`2026-12-01T09:00:00+01:00`).
+    #[arg(long = "at", value_name = "INSTANT", group = "trigger")]
+    pub at: Option<String>,
     /// Timezone for cron / rrule resolution (IANA name).
     #[arg(long = "timezone", value_name = "TZ", default_value = "UTC")]
     pub timezone: String,
@@ -166,6 +170,9 @@ impl ConcurrencyOpt {
 ///   * 5-field cron expression
 ///   * `every:<SECS>` → Interval trigger
 ///   * `rrule:<RULE>` → RRule trigger
+///   * `at:<RFC3339>` → one-shot trigger, e.g. `at:2026-12-01T09:00:00+01:00`
+///     (the offset is required: an instant never depends on a zone the
+///     caller did not state)
 ///
 /// Returns the wire-shape JSON object, serialized from the typed
 /// [`ScheduleSpec`] the server deserializes, so the trigger's `kind` tag
@@ -187,12 +194,30 @@ pub fn schedule_spec_from_cli(spec: &str, timezone: &str, jitter_secs: u32) -> R
         ScheduleTrigger::RRule {
             rule: rest.to_string(),
         }
+    } else if let Some(rest) = spec.strip_prefix("at:") {
+        ScheduleTrigger::At {
+            at: parse_instant(rest)?,
+        }
     } else {
         ScheduleTrigger::Cron {
             expression: spec.to_string(),
         }
     };
     schedule_spec_value(trigger, timezone, jitter_secs)
+}
+
+/// An RFC 3339 instant with an explicit offset
+/// (<https://www.rfc-editor.org/rfc/rfc3339#section-5.6>) as UTC. A time with
+/// no offset is refused rather than read in the machine's zone.
+pub fn parse_instant(raw: &str) -> Result<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(raw.trim())
+        .map(|instant| instant.with_timezone(&chrono::Utc))
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "{raw:?} is not an RFC 3339 instant with an explicit offset \
+                 (like 2026-12-01T09:00:00+01:00 or ...Z): {error}"
+            )
+        })
 }
 
 /// The wire JSON of a [`ScheduleSpec`] with `trigger`, `timezone` and
@@ -425,19 +450,23 @@ impl ValidateScheduleArgs {
             self.cron.as_deref(),
             self.interval_secs,
             self.rrule.as_deref(),
+            self.at.as_deref(),
         ) {
-            (Some(expr), None, None) => ScheduleTrigger::Cron {
+            (Some(expr), None, None, None) => ScheduleTrigger::Cron {
                 expression: expr.to_string(),
             },
-            (None, Some(secs), None) => ScheduleTrigger::Interval {
+            (None, Some(secs), None, None) => ScheduleTrigger::Interval {
                 every_secs: secs,
                 anchor_at: None,
             },
-            (None, None, Some(rule)) => ScheduleTrigger::RRule {
+            (None, None, Some(rule), None) => ScheduleTrigger::RRule {
                 rule: rule.to_string(),
             },
+            (None, None, None, Some(at)) => ScheduleTrigger::At {
+                at: parse_instant(at)?,
+            },
             _ => anyhow::bail!(
-                "validate-schedule requires exactly one of --cron / --interval-secs / --rrule"
+                "validate-schedule requires exactly one of --cron / --interval-secs / --rrule / --at"
             ),
         };
         let body = json!({
@@ -462,6 +491,18 @@ mod tests {
         assert_eq!(v["trigger"]["expression"], "0 * * * *");
         assert_eq!(v["timezone"], "UTC");
         assert_eq!(v["jitter_secs"], 0);
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn schedule_spec_at_takes_an_instant_with_an_offset_only() {
+        let v = schedule_spec_from_cli("at:2026-12-01T09:00:00+01:00", "UTC", 0).unwrap();
+        assert_eq!(v["trigger"]["kind"], "at");
+        // Stored as the UTC instant the offset names.
+        assert_eq!(v["trigger"]["at"], "2026-12-01T08:00:00Z");
+        for bad in ["at:2026-12-01T09:00:00", "at:tomorrow", "at:"] {
+            assert!(schedule_spec_from_cli(bad, "UTC", 0).is_err(), "{bad}");
+        }
     }
 
     #[test]
