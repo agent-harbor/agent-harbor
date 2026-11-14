@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M5 is partially completed. Remaining: (1) the e2e campaign test's ah.active_proxy.transaction assertion waits on Active-Proxy M5 bringing the Active Proxy into llm-api-proxy's request path — a human decides whether to wait or drop it from M5; (2) credential rotation never reaches a REST session's trace (issues/2026-11-10-credential-rotation-never-reaches-a-rest-sessions-trace.org) — a human decides between per-session context in the base-URL proxy and rotation in the transparent capture; (3) a REST session's command spans name the launcher's children and carry no snapshots (issues/2026-11-10-the-recorder-takes-the-launcher-for-the-agent-so-commands-an-ah-launched-agent-runs-trigger-no-snapshots.org). Also open: who samples a session's CPU and I/O (issues/2026-11-09-...; an interim M7 is to be added). M6 (the export settings honoured only from trusted layers) is completed.
-  :last_updated: 2026-11-12
-  :current_milestone: M5
-  :executive_summary: M1 done (crates/ah-otel exporter, AH_TRACEPARENT propagation, telemetry shield). M2 done (gen_ai.* / ah.cost.* LLM spans on both proxy paths, wait child spans, Active Proxy transaction span; proxies install their exporter from AH_TELEMETRY_OTEL). M3 done (OTLP metrics in ah-otel; ah.session / ah.turn / ah.command_exec spans from both the foreground and the headless passthrough recorder, with pre/post snapshot association and the snapshot service's reclaimable bytes; the recorder's current turn delivered to the proxy over the notification socket; ah-analytics bridge exporting ah.prevented_halts.count, gen_ai.client.token.usage, ah.llm.cost.usd and ah.anti_halting.recoveries; the CPU/I-O metric bridge is ready but has no production sampler, whose owner no spec names — recorded as an issue for a human decision); M4 done (turnkey Langfuse / Datadog / Grafana / Honeycomb presets with credentials from env or secret files, vendor attribute aliases through the shield and Grafana trace exemplars; ah telemetry status [--json] over per-process exporter status files and ah telemetry test-export with a canary; backpressure verified against blackholed and 503 collectors for the proxy and the recorder; [telemetry.otel] loaded from layered configuration and handed to every launched process as AH_TELEMETRY_OTEL, with exporters installed and flushed in the daemon, both recorders and the proxies, and launcher-known session attributes from the REST executor and the loop driver as AH_TELEMETRY_SESSION). M5 partially completed (GET /api/v1/telemetry/otel/status and POST /api/v1/telemetry/otel/test-export, host-administrator only, over the shared ah_otel status document and self-test; the WebUI Settings → Telemetry health view; the ah.campaign root span emitted by the REST executor when a campaign root ends, through the root session's own table; the end-to-end Manager -> Implementer + Reviewer campaign verified at an OTLP collector through the real server, recorders and transparent capture, and a passthrough-recorder defect that dropped absorbed-overload prevented halts fixed). M6 done (the [telemetry.otel] export settings — endpoint, preset, protocol, credential references, headers_env, tenant_id, dataset — honoured only from trusted layers, content switches narrow-only, applied by the configuration loader for every reader; a repository may still switch export on or off). Not done: the Active Proxy transaction span (waits on Active-Proxy M5), credential rotation in a REST session's trace, and the agent's own commands with CoW snapshots on the REST path (two open issues). Planned: native OpenTelemetry (OTLP/gRPC and OTLP/HTTP) span and metric export bridge across llm-api-proxy, ah-active-proxy, ah-recorder, and ah-server using gen_ai.* and ah.* semantic conventions, guaranteed Outbound Secret Shielding before export, and turnkey presets for Langfuse, Datadog, Grafana Tempo, and Honeycomb.
+  :next_steps: M5 completed 2026-11-14: the operator (2026-11-12, relayed by fm-mgr) dropped Active Proxy transaction spans, credential rotation and snapshot ids on ah.command_exec spans from its verification and confirmed that M5 owns ah.campaign; each dropped item is kept by an open issue naming the trace check its fix must add (issues/2026-11-14-no-production-trace-carries-an-active-proxy-transaction-span.org, waiting on Active-Proxy M5; issues/2026-11-10-credential-rotation-never-reaches-a-rest-sessions-trace.org, which needs a human decision between per-session context in the base-URL proxy and rotation in the transparent capture; issues/2026-11-14-no-test-shows-a-rest-sessions-command-spans-carry-snapshot-ids.org; the launcher defect behind the last one was fixed by 06e0339e7 and its issue closed in 73ccf53f6). Next: implement M7, the interim milestone added 2026-11-14 for the recorder CPU/I-O sampler the operator approved on 2026-11-12 (status planned; issues/2026-11-09-no-component-samples-a-sessions-cpu-and-io-so-its-otel-resource-metrics-have-no-producer.org). M6 (the export settings honoured only from trusted layers) is completed.
+  :last_updated: 2026-11-14
+  :current_milestone: M7
+  :executive_summary: M1 done (crates/ah-otel exporter, AH_TRACEPARENT propagation, telemetry shield). M2 done (gen_ai.* / ah.cost.* LLM spans on both proxy paths, wait child spans, Active Proxy transaction span; proxies install their exporter from AH_TELEMETRY_OTEL). M3 done (OTLP metrics in ah-otel; ah.session / ah.turn / ah.command_exec spans from both the foreground and the headless passthrough recorder, with pre/post snapshot association and the snapshot service's reclaimable bytes; the recorder's current turn delivered to the proxy over the notification socket; ah-analytics bridge exporting ah.prevented_halts.count, gen_ai.client.token.usage, ah.llm.cost.usd and ah.anti_halting.recoveries; the CPU/I-O metric bridge is ready but has no production sampler, whose owner no spec names — recorded as an issue for a human decision); M4 done (turnkey Langfuse / Datadog / Grafana / Honeycomb presets with credentials from env or secret files, vendor attribute aliases through the shield and Grafana trace exemplars; ah telemetry status [--json] over per-process exporter status files and ah telemetry test-export with a canary; backpressure verified against blackholed and 503 collectors for the proxy and the recorder; [telemetry.otel] loaded from layered configuration and handed to every launched process as AH_TELEMETRY_OTEL, with exporters installed and flushed in the daemon, both recorders and the proxies, and launcher-known session attributes from the REST executor and the loop driver as AH_TELEMETRY_SESSION). M5 done (GET /api/v1/telemetry/otel/status and POST /api/v1/telemetry/otel/test-export, host-administrator only, over the shared ah_otel status document and self-test; the WebUI Settings → Telemetry health view; the ah.campaign root span emitted by the REST executor when a campaign root ends, through the root session's own table; the end-to-end Manager -> Implementer + Reviewer campaign verified at an OTLP collector through the real server, recorders and transparent capture, and a passthrough-recorder defect that dropped absorbed-overload prevented halts fixed; the operator confirmed on 2026-11-12 that M5 owns ah.campaign). M6 done (the [telemetry.otel] export settings — endpoint, preset, protocol, credential references, headers_env, tenant_id, dataset — honoured only from trusted layers, content switches narrow-only, applied by the configuration loader for every reader; a repository may still switch export on or off). Dropped from M5 by operator decision (2026-11-12, relayed by fm-mgr) and kept by open issues: the Active Proxy transaction span in a production trace (waits on Active-Proxy M5), credential rotation in a REST session's trace, and snapshot ids on a REST session's command spans. M7 planned (the recorder samples a session's CPU and I/O for ah.session.cpu.utilization and ah.session.io.bytes; approved 2026-11-12, not yet implemented). Planned: native OpenTelemetry (OTLP/gRPC and OTLP/HTTP) span and metric export bridge across llm-api-proxy, ah-active-proxy, ah-recorder, and ah-server using gen_ai.* and ah.* semantic conventions, guaranteed Outbound Secret Shielding before export, and turnkey presets for Langfuse, Datadog, Grafana Tempo, and Honeycomb.
   :END:
 
 * Introduction
@@ -252,7 +252,7 @@
     - test_name: passthrough_recorder_exports_its_session_turn_and_command_spans_and_hands_off_turns
       description: The headless passthrough recorder (execute_with_passthrough_api), run with AH_TRACEPARENT and an exporter, emits ah.session -> ah.turn -> ah.command_exec for its agent's direct child and hands each new turn to the request capture.
       status: passing
-      file: crates/ah-tui/src/record.rs
+      file: crates/ah-tui/src/record/passthrough_otel_tests.rs
       vacuity_guard: Asserts the session span is the AH_TRACEPARENT context under the campaign span, turns 1 and 2 under it with their derived ids, the command parented under turn 2 with the agent as parent pid, and TurnContext frames for turns 1 and 2 on the notification connection.
       negative_control: The command's GITHUB_TOKEN=ghp_secret123 argument reaches the collector as GITHUB_TOKEN=[REDACTED], and the secret's bytes appear nowhere in the export.
       falsifying_mutation: Not attaching the bridge on the passthrough path (or dropping deliver_turns from forward_captured_llm_requests) fails the test.
@@ -643,18 +643,25 @@
 
 ** M5: WebUI Telemetry Health View & End-to-End Multi-Agent Campaign Trace Verification
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: M3 M4
    :END:
 
 *** Deliverables
     - [X] Expose =GET /api/v1/telemetry/otel/status= and =POST /api/v1/telemetry/otel/test-export= in =crates/ah-rest-server= so the WebUI Settings / Analytics screen renders live OTel exporter health, active preset, exported span/metric counters, dropped-item alerts, and secret-shield redaction totals.
-    - [ ] Build an end-to-end multi-agent campaign trace verification test driving a Manager Agent session that spawns an Implementer and a Reviewer sub-session with Active Proxy tool repair, CoW snapshots, and a simulated credential rotation, asserting the complete reconstructed trace tree and metrics at the OTLP collector. (Built without the three parts no production path produces yet — see Implementation Details: the =ah.active_proxy.transaction= span waits on Active-Proxy M5; credential rotation never reaches a REST session's trace; a REST session's command spans name the launcher's children and carry no CoW snapshots.)
+    - [X] Build an end-to-end multi-agent campaign trace verification test driving a Manager Agent session that spawns an Implementer and a Reviewer sub-session, asserting the complete reconstructed trace tree and metrics at the OTLP collector. Dropped from this deliverable by operator decision on 2026-11-12, relayed by fm-mgr, because no production path is shown to produce them yet; each is kept by an open issue naming the trace check its fix must add: Active Proxy tool repair and its =ah.active_proxy.transaction= spans (=issues/2026-11-14-no-production-trace-carries-an-active-proxy-transaction-span.org=); the simulated credential rotation (=issues/2026-11-10-credential-rotation-never-reaches-a-rest-sessions-trace.org=); CoW snapshot ids (=ah.snapshot.pre_id= / =post_id=) on the =ah.command_exec= spans (=issues/2026-11-14-no-test-shows-a-rest-sessions-command-spans-carry-snapshot-ids.org=).
+
+*** Spec Changes
+    - spec: specs/OpenTelemetry-Observability-Export.md
+      sections: Status; Child spans of an LLM generation span; Recorder spans; Exporter Lifecycle (The campaign span)
+      summary: M5 is implemented rather than partial; three described behaviours that are not yet in production traces — ah.active_proxy.transaction spans, ah.proxy.credential_wait in a REST session's trace, and snapshot ids on a REST session's ah.command_exec spans — are stated as such and tracked by open issues, dropped from M5's verification; the campaign span section records that the operator confirmed M5 owns ah.campaign.
+      commits: pending
+      approval: approved 2026-11-12 by the operator (relayed by fm-mgr)
 
 *** Verification
     - test_name: e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_collector
-      description: A full Manager -> Implementer + Reviewer campaign exports one connected W3C trace tree containing ah.campaign, ah.session, ah.turn, gen_ai.chat, ah.active_proxy.transaction, and ah.command_exec spans with accurate ah.cost.usd, ah.anti_halting.recoveries, and zero leaked secrets.
-      status: passing (partial: everything the description names except ah.active_proxy.transaction, credential rotation and the commands' CoW snapshots — see Implementation Details; the agents are the dev shell's real claude and codex against llm-api-proxy test-server scenarios; deliverable 2 stays open)
+      description: A full Manager -> Implementer + Reviewer campaign exports one connected W3C trace tree containing ah.campaign, ah.session, ah.turn, gen_ai.chat, and ah.command_exec spans with accurate ah.cost.usd, ah.anti_halting.recoveries, and zero leaked secrets. Not required, dropped by operator decision on 2026-11-12, relayed by fm-mgr, each kept by its issue (see Implementation Details): ah.active_proxy.transaction spans, a credential rotation (ah.proxy.credential_wait), and snapshot ids on the ah.command_exec spans.
+      status: passing
       file: crates/ah-rest-server/tests/verification.rs
       vacuity_guard: Reconstructs the parent-child DAG from the OTLP collector's received spans and asserts every span shares the campaign `trace_id`, both sub-sessions link to the Manager's `ah.campaign` root, `ah.anti_halting.recoveries >= 1`, and `ah.secret_shield.redactions_applied >= 1` for an injected canary secret.
       negative_control: Searching the raw serialized OTLP batch bytes for the injected canary secret string yields zero matches.
@@ -684,7 +691,9 @@
       allowed_mocks: In-process OTLP collector; MockServerDependencies.
 
 *** Implementation Details
-    Implemented 2026-11-10 (partially: see the two cross-plan gaps below).
+    Implemented 2026-11-10; completed 2026-11-14 after the operator decision of
+    2026-11-12 (relayed by fm-mgr) that narrowed deliverable 2 (below, "Dropped
+    from M5").
 
     - REST (=crates/ah-rest-server/src/handlers/telemetry_otel.rs=, wire types in
       =crates/ah-rest-api-contract/src/telemetry_otel.rs=, OpenAPI tag
@@ -715,7 +724,9 @@
       tests run against the Rust =mock_server=, which serves the real router,
       so the routes need no separate fixture; a jsdom test renders the Settings
       page against fixtures instead of a Playwright test.
-    - =ah.campaign= (=crates/ah-rest-server/src/campaign_telemetry.rs=): the
+    - =ah.campaign= (=crates/ah-rest-server/src/campaign_telemetry.rs=): M4 left
+      it to this milestone's campaign trace, and the operator confirmed on
+      2026-11-12, relayed by fm-mgr, that M5 owns =ah.campaign=. The
       spec was silent on its lifetime and exporter; chosen and amended — emitted
       once by the REST executor when a campaign root (a session without parents)
       ends (completion sweep, stop or cancel), spanning the root's =created_at= to
@@ -769,32 +780,36 @@
       recorder records, neither in its AHR nor in =ah.anti_halting.recoveries=.
       It is now forwarded like the other captured events
       (=crates/ah-tui/src/record.rs=).
-    - Cross-plan gap 1 (not faked): =ah.active_proxy.transaction=.
-      =llm-api-proxy= does not depend on =ah-active-proxy= and does not run the
-      Active Proxy (confirmed on the merged tree, 133475cbb): that integration
-      is [[file:Active-Proxy.milestones.org][Active-Proxy]] M5, status
-      =planned=. The e2e test leaves that assertion out, with a comment naming
-      the dependency; nothing synthesises the span. When Active-Proxy M5 lands,
-      add the assertion and mark the deliverable done.
-    - Cross-plan gap 2 (not faked): credential rotation. The transparent MITM
-      every REST session uses never rotates credentials (no
-      =ah.proxy.credential_wait=); rotation exists only in the base-URL proxy,
-      which no REST launch puts in a session's trace, and
-      =ProxyCredentialRotated= has no production producer. Recorded for a human
-      decision:
-      =issues/2026-11-10-credential-rotation-never-reaches-a-rest-sessions-trace.org=.
-      The test's prevented halt is the capture's overload absorption instead.
-    - Gap 3, found by the test (not faked): on a REST launch the passthrough
-      recorder's "agent" is the =ah <agent>= launcher, so its =ah.command_exec=
-      spans are the launcher's children (the agent CLI, the capture wrapper),
-      not the agent's commands, and none carries snapshot ids — CoW snapshot
-      association is not exercised on this path. The test asserts only that
-      every command span sits under a turn of the campaign. Added to the existing record:
-      =issues/2026-11-10-the-recorder-takes-the-launcher-for-the-agent-so-commands-an-ah-launched-agent-runs-trigger-no-snapshots.org=.
-    - The verification therefore asserts every deliverable item except the
-      Active Proxy transaction span, credential rotation and the commands'
-      CoW snapshots; its =status: passing= is for what it asserts, and the
-      deliverable stays open.
+    - Dropped from M5 by operator decision on 2026-11-12, relayed by fm-mgr.
+      None is shown on a production path today and none is faked; each
+      issue states the trace check its fix must add to this test:
+      - =ah.active_proxy.transaction= spans and Active Proxy tool repair.
+        =llm-api-proxy= does not depend on =ah-active-proxy= and does not run
+        the Active Proxy (rechecked on eecb04199): that integration is
+        [[file:Active-Proxy.milestones.org][Active-Proxy]] M5, status
+        =planned=. Kept by
+        =issues/2026-11-14-no-production-trace-carries-an-active-proxy-transaction-span.org=.
+      - The simulated credential rotation. The transparent MITM every REST
+        session uses never rotates credentials (no =ah.proxy.credential_wait=);
+        rotation exists only in the base-URL proxy, which no REST launch puts
+        in a session's trace, and =ProxyCredentialRotated= has no production
+        producer. Kept, with its open human decision, by
+        =issues/2026-11-10-credential-rotation-never-reaches-a-rest-sessions-trace.org=.
+        The test's prevented halt is the capture's overload absorption instead.
+      - Snapshot ids on the =ah.command_exec= spans. The launcher defect found
+        here (the passthrough recorder spanned the =ah <agent>= launcher's
+        children) was fixed by 06e0339e7, and its issue was closed in
+        73ccf53f6. Measured on eecb04199 (2026-11-14), the test's command
+        spans are now the agents' own shell commands (=bash=, =zsh=), still
+        under a turn of a campaign session. They carry no snapshot ids
+        because every session of the test runs =in_place=, launched with
+        =--fs-snapshots disable=. No test runs a CoW REST session and checks
+        its command spans, so the item is kept by
+        =issues/2026-11-14-no-test-shows-a-rest-sessions-command-spans-carry-snapshot-ids.org=.
+        The test still asserts only that every command span sits under a
+        turn of a campaign session.
+      The test asserts every other item of deliverable 2 and the Verification
+      entry, unchanged.
     - Defect found by the real-CLI run and fixed: a sub-session that names
       no agent inherits the task's first session's agent, but
       =task_sessions= returned the session store's map order, so the unnamed
@@ -844,19 +859,10 @@
     - =webui/shared/src/viewmodel/telemetry-health-vm.ts= — the telemetry health view model
     - =webui/shared/src/components/telemetry/TelemetryHealthPanel.tsx= — the health panel
     - =webui/app/src/components/telemetry/TelemetryHealthSettings.tsx= — polling and self-test wiring (Settings → Telemetry)
-    - =issues/2026-11-10-credential-rotation-never-reaches-a-rest-sessions-trace.org= — the credential-rotation gap
-    - =issues/2026-11-10-the-recorder-takes-the-launcher-for-the-agent-so-commands-an-ah-launched-agent-runs-trigger-no-snapshots.org= — the REST command-span gap
+    - =issues/2026-11-14-no-production-trace-carries-an-active-proxy-transaction-span.org= — the Active Proxy transaction-span gap (dropped from M5)
+    - =issues/2026-11-10-credential-rotation-never-reaches-a-rest-sessions-trace.org= — the credential-rotation gap (dropped from M5)
+    - =issues/2026-11-14-no-test-shows-a-rest-sessions-command-spans-carry-snapshot-ids.org= — the REST command-span snapshot-id gap (dropped from M5)
     - =crates/ah-tui/src/record.rs= — the passthrough recorder now records absorbed provider overloads
-
-*** Outstanding Tasks
-    - [ ] Assert =ah.active_proxy.transaction= under the LLM spans once
-      Active-Proxy M5 brings the Active Proxy into =llm-api-proxy='s request
-      path (or a human drops it from M5).
-    - [ ] Credential rotation in a REST session's trace — needs a human decision
-      (=issues/2026-11-10-credential-rotation-never-reaches-a-rest-sessions-trace.org=).
-    - [ ] The agent's own commands, with their CoW snapshots, as =ah.command_exec=
-      on the REST path
-      (=issues/2026-11-10-the-recorder-takes-the-launcher-for-the-agent-so-commands-an-ah-launched-agent-runs-trigger-no-snapshots.org=).
 
 ** M6: Trusted-layer telemetry export settings
    :PROPERTIES:
@@ -883,12 +889,12 @@
       sections: Security-critical keys and the monotonic policy floor; [telemetry] Section
       summary: The [telemetry.otel] export settings become security-critical keys honoured only from trusted layers (preset, protocol, endpoint, credential references, headers_env entries, tenant_id, dataset); a repository may only turn content switches off and account-name hashing on, and may still switch export on or off, which exports only to a trusted endpoint. The loader applies the rule for every reader, and ah config --explain-security reports each headers_env entry as its own row. Replaces the "ordinary preference / open policy question" text.
       commits: c97c30117
-      approval: approved 2026-11-12 by the operator, relayed by fm-mgr
+      approval: approved 2026-11-12 by the operator (relayed by fm-mgr)
     - spec: specs/OpenTelemetry-Observability-Export.md
       sections: Status; Goals; Turnkey Vendor Presets & Configuration; Trusted-layer export settings (new); Exporter Lifecycle
       summary: The configuration example is a trusted layer's (user, system or org fragment), not a repository's .agents/config.toml; a new section states which keys are trusted-only, narrow-only or the repository's, that a repository's enabled = true exports only to a trusted endpoint, that ignored values are warnings, not errors, and that ah config --explain-security reports each headers_env entry as its own row; the lifecycle's ah and per-session resolutions take the export settings from trusted layers only.
       commits: c97c30117
-      approval: approved 2026-11-12 by the operator, relayed by fm-mgr
+      approval: approved 2026-11-12 by the operator (relayed by fm-mgr)
 
 *** Verification
     - test_name: a_repository_table_chooses_no_endpoint_credential_or_content
@@ -1035,3 +1041,90 @@
     - =crates/ah-rest-server/src/executor.rs= — per-session warning naming the ignored keys
     - =crates/ah-rest-server/src/executor/tests/mod.rs= — REST-path test; fixtures moved to a trusted layer
     - =crates/ah-rest-server/tests/verification.rs=, =crates/ah-cli/tests/daemon_idle_host_config.rs=, =crates/ah-cli/src/config.rs= — fixtures moved to a trusted layer
+
+** M7: Recorder samples session CPU and I/O
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :END:
+
+   Interim milestone (PM-6 format), added 2026-11-14 on the operator's
+   decision of 2026-11-12, relayed by fm-mgr: the recorder is the component
+   that samples a session's CPU and I/O. This settles the human decision
+   =issues/2026-11-09-no-component-samples-a-sessions-cpu-and-io-so-its-otel-resource-metrics-have-no-producer.org=
+   asks for (the recorder rather than a continuously sampling Anti-Halting
+   Monitor). M3 built the metric bridge
+   (=ah_recorder::RecorderTelemetry::observe_resource_window= ->
+   =ah_analytics::SessionMetricsBridge::observe_resource_window=, over two
+   cumulative =ah_analytics::ResourceSample=s), but no production code calls
+   it, so =ah.session.cpu.utilization= and =ah.session.io.bytes= are never
+   exported. Not started.
+
+*** Deliverables
+    - [ ] Specify the sampler in =specs/OpenTelemetry-Observability-Export.md= (§ "OpenTelemetry Metrics", replacing "No production sampler feeds windows to the bridge", and the recorder entry of § "Exporter Lifecycle") and amend =specs/Session-Analytics.md= § "CPU-time vs. I/O-wait ratio per process", whose "no additional probing" the recorder's sampling contradicts: who samples (the recorder), what (the agent's process tree, cumulative CPU time and file bytes read and written), at which interval, what happens to a process that exits between samples, what a platform without a sampler exports (nothing, never a false zero), and that the sampler runs only while the session exports telemetry.
+    - [ ] The recorder — =ah agent record= in the foreground and the headless passthrough recorder (=crates/ah-tui/src/record.rs=) — periodically samples the agent's process tree with the platform progress sampler (=ah_hang_diag::progress=; on Linux =/proc/<pid>/stat= utime + stime and =/proc/<pid>/io= =read_bytes= / =write_bytes=, plus =progress::linux::TmpfsWriteTracker= bytes so tmpfs and ramfs writes count). The sampler is bounded and non-blocking: it runs off the PTY and event loops, walks a capped number of processes per sample, skips a tick that overruns rather than queueing it, and never delays the agent, the recorder's output or its shutdown.
+    - [ ] Each window (two consecutive cumulative samples) is fed to =RecorderTelemetry::observe_resource_window=, so the session's =ah.session.cpu.utilization= gauge (=ah.session_id=, =ah.role=, =ah.sandbox_type=) and =ah.session.io.bytes= counter (=ah.session_id=, =ah.io.direction= =read= / =write=) reach the OTLP collector through the existing bridge and telemetry shield; no new metric path.
+    - [ ] With telemetry export off, no sampler starts.
+    - [ ] Close (delete) =issues/2026-11-09-no-component-samples-a-sessions-cpu-and-io-so-its-otel-resource-metrics-have-no-producer.org=.
+
+*** Spec Changes
+    - spec: specs/OpenTelemetry-Observability-Export.md
+      sections: OpenTelemetry Metrics; Exporter Lifecycle
+      summary: The recorder (foreground and headless passthrough) samples its agent's process tree while the session exports telemetry, bounded and off its event loops, and feeds each window to the ah.session.cpu.utilization and ah.session.io.bytes bridge; the metrics gain a producer. Placeholder until M7 writes the text.
+      commits: pending
+      approval: approved 2026-11-12 by the operator (relayed by fm-mgr)
+    - spec: specs/Session-Analytics.md
+      sections: CPU-time vs. I/O-wait ratio per process
+      summary: The data source for a session's CPU time and I/O bytes becomes the recorder's continuous sampling of the agent's process tree, which is additional probing beside the on-demand anti-halting sampler; the "no additional probing" cadence statement is amended accordingly. Placeholder until M7 writes the text.
+      commits: pending
+      approval: approved 2026-11-12 by the operator (relayed by fm-mgr)
+
+*** Verification
+    - test_name: passthrough_recorder_samples_its_agents_cpu_and_io_to_the_otlp_collector
+      description: The headless passthrough recorder (execute_with_passthrough_api) runs a real child shell that spawns a grandchild which burns CPU for a bounded time, writes a file of known size on a disk-backed directory and reads it back; with an exporter configured, the in-process OTLP collector receives ah.session.cpu.utilization > 0 and ah.session.io.bytes with ah.io.direction=write and read, each carrying the session's ah.session_id.
+      status: pending
+      file: crates/ah-tui/src/record/passthrough_otel_tests.rs
+      vacuity_guard: The write counter's sum is at least the file size the grandchild wrote (the work is in the grandchild, so a sampler that reads only the direct child fails), and the gauge is received from more than one window.
+      negative_control: A second session whose child only sleeps exports a cpu utilization well below the busy session's and no write bytes beyond the shell's own.
+      falsifying_mutation: Never starting the sampler (or not calling observe_resource_window) leaves the collector with no ah.session.cpu.utilization or ah.session.io.bytes point, and the test fails.
+      allowed_mocks: In-process OTLP collector only; real child processes, real filesystem, real /proc.
+    - test_name: foreground_recorder_samples_its_agents_cpu_and_io_to_the_otlp_collector
+      description: The same CPU and file-IO workload under the foreground ah agent record exports non-zero ah.session.cpu.utilization and read and write ah.session.io.bytes at the in-process OTLP collector.
+      status: pending
+      file: crates/ah-tui/src/record.rs
+      vacuity_guard: As above: write bytes at least the written file's size, cpu utilization > 0.
+      negative_control: The recorder's terminal output equals the child's, so the sampler did not interfere with the PTY loop.
+      falsifying_mutation: Starting the sampler only on the passthrough path fails this test.
+      allowed_mocks: In-process OTLP collector only.
+    - test_name: recorder_with_telemetry_off_starts_no_resource_sampler
+      description: A recorder run with telemetry export off starts no sampler and reads no /proc entry for its agent's tree, and the same workload exports nothing.
+      status: pending
+      file: crates/ah-tui/src/record/passthrough_otel_tests.rs
+      vacuity_guard: The same run with export on reports a started sampler and at least one sample, so the probe the test reads is live.
+      negative_control: This is the negative control of the two tests above.
+      falsifying_mutation: Starting the sampler unconditionally fails the test.
+      allowed_mocks: None.
+    - test_name: resource_sampler_is_bounded_and_never_blocks_the_recorder
+      description: A unit test beside the sampler (proposed home crates/ah-recorder/src/resource_sampler.rs; the file is named here once it exists). The sampler caps the processes it reads per sample, skips an overrunning tick instead of queueing it, counts a process that exited between samples no further, and stops promptly when the recorder ends.
+      status: pending
+      vacuity_guard: A tree wider than the cap is sampled up to the cap and the truncation is reported, and an injected slow read overruns at least one tick.
+      negative_control: A tree within the cap is sampled completely and no tick is skipped.
+      falsifying_mutation: Removing the cap, or queueing overrun ticks, fails the test.
+      allowed_mocks: A slow-read hook on the per-process reader, to make an overrun deterministic; the process tree is real.
+    - test_name: linux_resource_sampler_counts_tmpfs_writes
+      description: Beside the sampler, as above. On Linux a grandchild writing a file of known size under a tmpfs directory is charged those bytes in ah.session.io.bytes (write), which /proc/<pid>/io write_bytes alone never charges.
+      status: pending
+      vacuity_guard: /proc/<pid>/io write_bytes for the same process is asserted not to account for the written size, so the bytes come from TmpfsWriteTracker.
+      negative_control: A process that writes nothing to tmpfs is charged no tmpfs bytes.
+      falsifying_mutation: Dropping the TmpfsWriteTracker count from ResourceSample::write_bytes fails the test.
+      allowed_mocks: None.
+
+*** Implementation Details
+    Not started. Inputs: the issue above (its "Proposed" direction and its
+    tmpfs caveat); M3's bridge and =ResourceSample=; =specs/Session-Analytics.md=
+    § "CPU-time vs. I/O-wait ratio per process"; the metrics table and
+    "How the attributes are computed" in
+    =specs/OpenTelemetry-Observability-Export.md=. The sampler's module path
+    (=crates/ah-recorder/src/resource_sampler.rs=) is the proposed home and may
+    change with the spec text; the two sampler-level Verification entries
+    gain their =file= when it exists.
