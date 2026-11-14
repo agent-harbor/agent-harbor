@@ -160,6 +160,15 @@ pub fn apply(args: &mut RecordArgs) -> Result<()> {
     args.session_id = Some(handoff.session_id.clone());
     args.command = handoff.command;
     args.args = handoff.args;
+    // The resumed agent goes on writing a transcript that exists before this
+    // runner starts, which its session watcher follows only when told the id
+    // (`specs/AHR-Event-Fusion.md`, "Native Session Ownership Invariant");
+    // while it follows none, the task ledger's classes are unobservable and
+    // the resume is never confirmed (`specs/Session-Activity-States.md` T0).
+    // A session the command line already names is the operator's.
+    if args.resume_native_session.is_none() && args.follow_native_session.is_none() {
+        args.resume_native_session = in_place_resume_id(args.agent_software.as_deref(), &args.args);
+    }
     // The old runner's own launch settled where the agent file goes and named
     // it in the environment; this runner settles it again (and a new
     // launch records the new executable in it), so the old assignment goes.
@@ -211,6 +220,19 @@ pub fn apply(args: &mut RecordArgs) -> Result<()> {
         agent_pin: handoff.agent_pin,
     });
     Ok(())
+}
+
+/// The native session a hand-off's resume argv continues in place: what an
+/// `ah claude` launch hands the agent after `--` (`--resume <id>`, without
+/// `--fork-session`), as the launcher itself reads it
+/// (`ah_agents::passthrough_args::claude_in_place_resume_id`). Only a Claude
+/// Code recorder resumes a native session by id; every other agent has none.
+fn in_place_resume_id(agent_software: Option<&str>, args: &[String]) -> Option<String> {
+    if agent_software != Some(ah_domain_types::AgentSoftware::Claude.cli_arg()) {
+        return None;
+    }
+    let agent_args = &args[args.iter().position(|arg| arg == "--")? + 1..];
+    ah_agents::passthrough_args::claude_in_place_resume_id(agent_args)
 }
 
 /// Whether the process `pid`, started at `start_ticks` where that is known,
@@ -311,6 +333,46 @@ mod tests {
         assert!(!plain.passthrough && !plain.headless && !plain.no_monitoring);
         assert_eq!(plain.task_manager_socket, None);
         assert_eq!(plain.brotli_q, 4, "the default stays");
+    }
+
+    /// The new runner follows the transcript its resumed Claude Code agent goes
+    /// on writing: the id comes from the agent's own `--resume` after `--`;
+    /// a fork, another agent, a picker and the launcher's own words name none.
+    #[test]
+    fn the_resumed_claude_session_is_taken_from_the_resume_argv() {
+        let id = "0B7E6C1E-AAAA-BBBB-CCCC-123456789ABC";
+        let argv = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let resume = argv(&[
+            "claude",
+            "--no-record",
+            "--cwd",
+            "/ws",
+            "--",
+            "--resume",
+            id,
+        ]);
+        assert_eq!(
+            in_place_resume_id(Some("claude"), &resume).as_deref(),
+            Some("0b7e6c1e-aaaa-bbbb-cccc-123456789abc")
+        );
+        assert_eq!(in_place_resume_id(Some("codex"), &resume), None);
+        assert_eq!(in_place_resume_id(None, &resume), None);
+        assert_eq!(
+            in_place_resume_id(
+                Some("claude"),
+                &argv(&["claude", "--", "--resume", id, "--fork-session"])
+            ),
+            None
+        );
+        assert_eq!(
+            in_place_resume_id(Some("claude"), &argv(&["claude", "--", "--resume"])),
+            None
+        );
+        assert_eq!(
+            in_place_resume_id(Some("claude"), &argv(&["claude", "--resume", id])),
+            None,
+            "a word before `--` is the launcher's"
+        );
     }
 
     /// A predecessor is a process: this one, by its start time, runs; the same

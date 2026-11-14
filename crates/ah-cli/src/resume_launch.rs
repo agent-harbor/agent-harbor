@@ -206,6 +206,33 @@ mod tests {
 
     const ID: &str = "0b7e6c1e-aaaa-bbbb-cccc-123456789abc";
 
+    /// A runner asks whether its launch can be resumed with a probe id before
+    /// it knows the agent's own; every agent's id format must accept it, or
+    /// that agent's runner can never be replaced.
+    #[test]
+    fn the_runners_resume_probe_id_is_accepted_by_every_agents_id_format() {
+        let probe = ah_tui::runner_handover::RESUME_PROBE_NATIVE_ID;
+        for entry in ah_recovery_capability::registry().entries() {
+            assert_eq!(
+                entry.identity.format.validate(probe),
+                Ok(()),
+                "the id format of {:?}",
+                entry.key
+            );
+        }
+        resume_args(
+            &argv(&[
+                "claude",
+                "--no-record",
+                "--cwd",
+                "/ws",
+                "fix the failing test",
+            ]),
+            probe,
+        )
+        .expect("a Claude Code launch can be resumed with the probe id");
+    }
+
     /// The runner's command is the unrecorded child of the launch; resuming it
     /// drops the positional prompt and adds the resume option after `--`.
     #[test]

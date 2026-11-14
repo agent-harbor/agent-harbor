@@ -1,0 +1,64 @@
+#+TITLE: AgentHarborFS: the remaining branch-explicit mutating ops (truncate/setxattr/removexattr _in_branch) fail ENOENT on a lower-only file — no copy-up
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor =agents= tip =6406efde902=, AgentHarborFS. Found by a systematic audit of =crates/agentharborfs-core/src/vfs.rs= after the chmod/chown (=287d30e217f=), hard-link (=7cf2beaccea=) and setxattr (=fe21998cb9c=) copy-up fixes, to catch every sibling with the same omission in one pass.
+  :area: =crates/agentharborfs-core/src/vfs.rs=: =truncate_in_branch=, =xattr_set_in_branch=, =xattr_remove_in_branch=.
+  :END:
+
+* Observed / root cause
+
+  After fixing the process-branch =xattr_set=/=xattr_remove= and the
+  branch-explicit =set_mode_in_branch=/=set_owner_in_branch=/=link_in_branch=,
+  an audit of every mutating op found three branch-explicit siblings still
+  missing the copy-up:
+
+  - =truncate_in_branch= (the FSKit =setAttributes(.size)= path),
+  - =xattr_set_in_branch= and =xattr_remove_in_branch= (the WinFSP
+    branch-explicit path).
+
+  Each does =resolve_path_impl(branch, path, ...)?= then
+  =nodes.get_mut(branch, &node_id).ok_or(FsError::NotFound)= and never copies
+  up, so on a file that exists only in the lower layer they return NotFound ->
+  ENOENT — the same defect as the ops already fixed, on the entry points the
+  macOS (FSKit) and Windows (WinFSP) adapters use.
+
+* Impact
+
+  Truncating, or setting/removing an xattr on, a pristine (lower-only)
+  workspace file through the branch-explicit entry points fails
+  "No such file or directory". On Linux FUSE the process-branch paths (already
+  fixed) are what a normal agent hits; these three bite the FSKit/WinFSP
+  adapters and any direct =/branches/<id>/= access.
+
+* Expected
+
+  These ops copy the lower-only file up into the operated branch and apply the
+  change; the lower layer is untouched.
+
+* Fix
+
+  =self.ensure_overlay_copy_up_in_branch(branch, pid, path)?= at the top of
+  each, the branch-explicit helper added in =287d30e217f=.
+
+  Audit result for the rest of the family: all non-branch mutating ops
+  (=set_mode=, =set_owner=, =set_times=, =xattr_set=, =xattr_remove=,
+  =truncate=, =rename=, =link=) already copy up; =set_times_in_branch= /
+  =utimensat_in_branch= route through =update_node_times*= which persists times
+  for a lower-only file (verified: =touch -d= through a branch path takes
+  effect), so they are NOT affected; =unlink_in_branch= / =rename_in_branch=
+  use the whiteout / =copy_up_for_move= mechanisms (verified working). So these
+  three are the last of the copy-up-omission family.
+
+* Test
+
+  =crates/agentharborfs-core/src/tests/branch_create_in_lower_dir.rs= —
+  =truncate_in_branch_copies_up_a_lower_only_file= and
+  =xattr_in_branch_set_then_remove_on_a_lower_only_file=. Red before (ENOENT),
+  green after.
+
+* Cross-references
+  - =287d30e217f=, =7cf2beaccea=, =fe21998cb9c=, =26793e5d1f0=, =bbc5d280c4a= —
+    the copy-up / lower-fallback family this closes out.
