@@ -1,0 +1,42 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-context-channel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "The owner-only channel a local capture serves context-breakdown asks on (LRC-AREQ4): the protocol, its client and its server loop"
+
+[dependencies]
+ah-ipc = { workspace = true }
+ah-rest-api-contract = { workspace = true }
+futures = "0.3"
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = [
+  "io-util",
+  "net",
+  "rt",
+  "time",
+  "sync",
+] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = [
+  "macros",
+  "rt-multi-thread",
+  "net",
+  "time",
+  "sync",
+  "io-util",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

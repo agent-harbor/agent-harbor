@@ -54,7 +54,58 @@ fn from_remote_proxy(record: &SessionLlmUsageEvent) -> bool {
     )
 }
 
+/// [`ah_tui::view_model::context_endpoint::ContextBreakdownSource`] over the
+/// hub's `GET /api/v1/sessions/{id}/context-breakdown` (LRC-AREQ4): the hub
+/// authorizes the viewer as the session's launcher, forwards the ask to the
+/// remote proxy that holds the request, and relays its answer. The device
+/// never holds the request text: it gets counts, labels, paths and ranges.
+pub struct HubContextSource {
+    client: RestClient,
+    session_id: String,
+}
+
+impl ah_tui::view_model::context_endpoint::ContextBreakdownSource for HubContextSource {
+    fn fetch(
+        &self,
+        ask: ah_tui::view_model::context_endpoint::ContextAsk,
+    ) -> futures_util::future::BoxFuture<
+        'static,
+        Result<
+            ah_rest_api_contract::ContextBreakdown,
+            ah_tui::view_model::context_endpoint::ContextEndpointError,
+        >,
+    > {
+        let (client, session_id) = (self.client.clone(), self.session_id.clone());
+        Box::pin(async move {
+            client
+                .get_context_breakdown(&session_id, ask.request_id.as_deref(), ask.refresh)
+                .await
+                .map_err(|error| {
+                    let problem = error.problem.as_ref();
+                    ah_tui::view_model::context_endpoint::ContextEndpointError::from_refusal(
+                        error.status,
+                        problem.map(|p| p.code),
+                        problem.and_then(|p| p.reason),
+                        problem.and_then(|p| p.latest_request_id.clone()),
+                        error.retry_after_secs,
+                    )
+                })
+        })
+    }
+}
+
 impl ah_tui::live_usage_feed::RemoteUsageSource for HubUsageSource {
+    fn context_source(
+        &self,
+        session_id: String,
+    ) -> Option<std::sync::Arc<dyn ah_tui::view_model::context_endpoint::ContextBreakdownSource>>
+    {
+        Some(std::sync::Arc::new(HubContextSource {
+            client: self.client.clone(),
+            session_id,
+        }))
+    }
+
     fn records(&self, session_id: String) -> BoxStream<'static, SessionLlmUsageEvent> {
         let client = self.client.clone();
         let (tx, rx) = tokio::sync::mpsc::channel::<SessionLlmUsageEvent>(1024);

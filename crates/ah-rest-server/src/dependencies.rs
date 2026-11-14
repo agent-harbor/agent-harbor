@@ -164,7 +164,10 @@ const BADGE_SERVICE_POOL_CONNECTIONS: u32 = 4;
 /// samples (`20261024000600_cache_gap_samples`), which the cache-warmth
 /// tracker persists only off the real-hosted plane, and the direct sessions'
 /// origins (`20261029000100_direct_sessions`), whose registration route
-/// single-user servers alone serve. So is the spend ledger
+/// single-user servers alone serve, and so are the deletions of them their
+/// origins have not acknowledged (`20261114000200_direct_session_deletions`),
+/// which only the server serving the reverse stream keeps. So is the spend
+/// ledger
 /// (`20261107000500_spend_ledger`), which no hosted path reads or writes
 /// yet, and the session handles
 /// (`20261107000300_session_handles`), which only SQLite stores claim until
@@ -186,7 +189,7 @@ const BADGE_SERVICE_POOL_CONNECTIONS: u32 = 4;
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 34] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 35] = [
     "agents",
     "runtimes",
     "operations",
@@ -208,6 +211,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 34] = [
     "account_limit_device_status",
     "cache_gap_samples",
     "direct_sessions",
+    "direct_session_deletions",
     "spend_ledger_entries",
     "spend_window_rollups",
     "spend_budget_overrides",
@@ -5384,6 +5388,7 @@ impl DefaultServerDependencies {
             side_effects,
             cache_warmth,
             proxy_usage: Default::default(),
+            context_asks: Default::default(),
             inbox,
             reconnect_window: Default::default(),
             upgrade_marks: Default::default(),

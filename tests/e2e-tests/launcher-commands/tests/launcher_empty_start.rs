@@ -52,7 +52,7 @@ use std::process::{Command, Output};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use launcher_commands_e2e::resolve_ah_bin;
+use launcher_commands_e2e::{private_daemon, resolve_ah_bin};
 
 /// The log the shared detached launch creates for its child's output, before it
 /// spawns anything.
@@ -790,7 +790,7 @@ fn test_the_documented_empty_start_loop_delivers_a_prompt_to_the_printed_id() {
     if let Some(pid) = child {
         reap(pid);
     }
-    let _ = fixture.ah_in_repo(&["daemon", "stop"], &[]);
+    fixture.stop_daemon();
 
     assert!(
         prompt.status.success(),
@@ -908,7 +908,7 @@ fn test_a_failed_detached_launch_reports_its_own_failure_reason() {
     if let Some(pid) = detached_pid(&printed) {
         reap(pid);
     }
-    let _ = fixture.ah_in_repo(&["daemon", "stop"], &[]);
+    fixture.stop_daemon();
 
     assert_eq!(report["state"], "finished", "the run finished: {report}");
     assert_eq!(report["outcome"], "failed", "…and failed: {report}");
@@ -1003,7 +1003,7 @@ fn test_session_stop_ends_a_cli_launched_sessions_process_tree() {
             libc::kill(-(leader as libc::pid_t), libc::SIGKILL);
         }
     }
-    let _ = fixture.ah_in_repo(&["daemon", "stop"], &[]);
+    fixture.stop_daemon();
 
     assert!(
         stopped.status.success(),
@@ -1098,6 +1098,8 @@ impl Fixture {
             .env("AH_DAEMON_CONTROL_SOCK", self.ah_home.join("control.sock"))
             .env("AH_SOCKET_DIR", &self.socket_dir)
             .env("AH_DETACHED_RUNS_DIR", &detached_runs)
+            // The daemon logs inside AH_HOME, never in a caller's log override.
+            .env_remove("AH_LOG_FILE")
             .env_remove("AH_DETACH_AGENTS")
             .env_remove("IN_AGENT_SHELL")
             // A REST target would make every launch here a remote task
@@ -1345,6 +1347,20 @@ impl Fixture {
             return false;
         };
         entries.flatten().any(|entry| entry.path().join(DETACHED_LOG_NAME).is_file())
+    }
+
+    /// Stop the local daemon this fixture's launches started, by the pid it
+    /// published in the fixture's own pid file. (`ah` has no `daemon stop`;
+    /// the command these cells used to run was refused, and the daemon leaked.)
+    fn stop_daemon(&self) {
+        private_daemon::stop_private_daemon(&self.ah_home);
+    }
+}
+
+impl Drop for Fixture {
+    /// A failing cell leaves no daemon behind either.
+    fn drop(&mut self) {
+        self.stop_daemon();
     }
 }
 

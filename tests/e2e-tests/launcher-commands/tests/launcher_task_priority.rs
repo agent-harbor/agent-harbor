@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use ah_rest_api_contract::{SessionEvent, SessionPriority};
 use ah_rest_server::models::SessionStore;
-use launcher_commands_e2e::resolve_ah_bin;
+use launcher_commands_e2e::{apply_env, private_daemon, private_daemon_env, resolve_ah_bin};
 
 /// How long one `ah` invocation may take.
 const INVOCATION_BUDGET: Duration = Duration::from_secs(120);
@@ -188,20 +188,28 @@ impl Workspace {
         Self { root, repo, home }
     }
 
+    /// The `AH_HOME` every `ah` invocation of this workspace runs with.
+    fn ah_home(&self) -> PathBuf {
+        self.root.path().join("ah-home")
+    }
+
     /// Run `ah <argv>` in the repository. `AH_PRIORITY` is removed unless
     /// `priority_env` sets it, so the developer's environment cannot decide
     /// what the test observes.
     async fn ah(&self, log: &mut TestLog, argv: &[&str], priority_env: Option<&str>) -> String {
         let mut command = tokio::process::Command::new(resolve_ah_bin());
+        // Should a command start the local daemon, it is this workspace's own,
+        // and `Drop` stops it. The settings below override these defaults.
+        apply_env(
+            command.as_std_mut(),
+            &private_daemon_env(self.root.path(), &self.ah_home()),
+        );
         command
             .current_dir(&self.repo)
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
-            .env("AH_HOME", self.root.path().join("ah-home"))
-            .env(
-                "AH_DAEMON_DB_PATH",
-                self.root.path().join("ah-home/daemon.sqlite"),
-            )
+            .env("AH_HOME", self.ah_home())
+            .env("AH_DAEMON_DB_PATH", self.ah_home().join("daemon.sqlite"))
             .env_remove("AH_PRIORITY")
             .env_remove("AH_API_BASE_URL")
             .env_remove("AH_REMOTE_SERVER")
@@ -280,6 +288,13 @@ impl Workspace {
             .and_then(|id| id.as_str())
             .unwrap_or_else(|| panic!("a task has a session: {created}"))
             .to_string()
+    }
+}
+
+impl Drop for Workspace {
+    /// Stop a local daemon an invocation started, pass or fail.
+    fn drop(&mut self) {
+        private_daemon::stop_private_daemon(&self.ah_home());
     }
 }
 

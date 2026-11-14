@@ -1,0 +1,40 @@
+#+TITLE: The launcher-commands e2e suite leaves three Git worktrees in the run's shared cache
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor =agents= =94d9217563f= on m3 (macOS), with the uncommitted launcher-commands daemon-isolation work of that day (which does not touch the fixtures' cache environment)
+  :area: =tests/e2e-tests/launcher-commands/tests/launcher_empty_start.rs= (most likely; see Observed), =launcher_foreground_report.rs=, =launcher_session_priority.rs=
+  :related: [[file:2026-10-14-a-full-suite-run-leaves-a-git-worktree-of-the-agent-harbor-checkout-in-the-users-cache.org]]
+  :END:
+
+* Observed
+
+  Two runs of =just test-rust-package-focused launcher-commands-e2e= that
+  included the binaries =launcher_empty_start=, =launcher_foreground_report=
+  and =launcher_session_priority= each ended with
+  =scripts/check-real-git-worktrees.sh= failing the run:
+
+  #+begin_example
+  ERROR: the test run left Git worktrees in the real Agent Harbor cache:
+    <run dir>/xdg-cache/ah/git-worktrees/ah_12318_1794678861524410000_0_main (registered in <run dir>/.tmpLlq32p/repo/.git)
+    <run dir>/xdg-cache/ah/git-worktrees/ah_69228_1794679009949647000_0_main (registered in <run dir>/.tmpHsMqbi/repo/.git)
+    <run dir>/xdg-cache/ah/git-worktrees/ah_94410_1794679061570692000_0_main (registered in <run dir>/.tmpjnsX4b/repo/.git)
+  #+end_example
+
+  Three each time. Each worktree holds only =subject.txt= ("the subject"),
+  the seed of the fixtures named in =:area:=. Runs of
+  =launcher_basic=, =launcher_task_priority=, =launcher_acp_recorded_route=
+  and single cases of the three binaries left none. =launcher_empty_start=
+  has exactly three cases that call =Fixture::create_branch=
+  (=ah branch create --working-copy worktree=), and its =Fixture= sets
+  neither =AH_CACHE_HOME= nor =XDG_CACHE_HOME=, so they are the likely
+  writers; not confirmed per case.
+
+* Expected
+
+  The guard's own message, and the fix of the related issue (=a4a58de3c07=,
+  "keep tests off the real cache"): a test that prepares a Git workspace
+  gives it =AH_CACHE_HOME= (or =XDG_CACHE_HOME=) in its temporary directory
+  and removes the worktree on every exit path. Not otherwise specified.
