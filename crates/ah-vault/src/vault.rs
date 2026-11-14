@@ -22,8 +22,8 @@ use crate::device::{
 };
 use crate::error::{Result, VaultError};
 use crate::object::{
-    SealedObject, SyncState, object_id, projection_object_id, session_credential_object_id,
-    svc_object_id, validate_object_id,
+    SealedObject, SyncState, object_id, payment_method_object_id, projection_object_id,
+    session_credential_object_id, svc_object_id, validate_object_id,
 };
 use crate::paths::VaultPaths;
 use crate::recovery::{CustodianShare, EmergencyKit, RecoveryConfig, RecoveryKey};
@@ -1199,6 +1199,75 @@ impl Vault {
             if let Some(id) = name
                 .strip_prefix("session_")
                 .and_then(|rest| rest.strip_suffix("_llm.json"))
+                .filter(|id| !id.is_empty())
+            {
+                ids.push(id.to_string());
+            }
+        }
+        ids.sort();
+        Ok(ids)
+    }
+
+    /// Seal a **payment method** (the details of a card or bank-transfer
+    /// template, as the caller serializes them) under
+    /// [`payment_method_object_id`], with the same envelope as every personal
+    /// object: a fresh per-secret DEK wrapped under the UMK, **no new crypto**.
+    /// Like a session credential it is **not recorded in the sync ledger**: a
+    /// payment method belongs to the device that holds it and is never pushed to
+    /// the platform or another device. Re-sealing replaces it. Requires an
+    /// unlocked session. Returns the object id.
+    pub fn seal_payment_method(&mut self, method_id: &str, plaintext: &[u8]) -> Result<String> {
+        let id = payment_method_object_id(method_id);
+        validate_object_id(&id)?;
+        let umk = {
+            let unlocked = self.unlocked()?;
+            unlocked.umk.clone()
+        };
+        let object = SealedObject::seal(id.clone(), &umk, plaintext)?;
+        self.ensure_objects_dir()?;
+        self.write_object(&object)?;
+        Ok(id)
+    }
+
+    /// Open a [payment method](Self::seal_payment_method).
+    /// [`VaultError::ObjectNotFound`] when none is held under `method_id`.
+    /// Requires an unlocked session.
+    pub fn open_payment_method(&mut self, method_id: &str) -> Result<Vec<u8>> {
+        self.open_object(&payment_method_object_id(method_id))
+    }
+
+    /// Delete a [payment method](Self::seal_payment_method): remove its object
+    /// file. Returns `true` if a file was removed. Does not require an unlocked
+    /// session: the ciphertext is deleted, not decrypted.
+    pub fn remove_payment_method(&mut self, method_id: &str) -> Result<bool> {
+        let object_id = payment_method_object_id(method_id);
+        let path = self.object_file_checked(&object_id)?;
+        let existed = path.is_file();
+        if existed {
+            fs::remove_file(&path).map_err(|e| VaultError::io(&path, e))?;
+        }
+        Ok(existed)
+    }
+
+    /// The (sanitized) method ids a [payment method](Self::seal_payment_method)
+    /// is held for, from the object files (payment methods are not in the sync
+    /// ledger), sorted. Does not require an unlocked session.
+    pub fn payment_method_ids(&self) -> Result<Vec<String>> {
+        let dir = self.paths.objects_dir();
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(VaultError::io(&dir, error)),
+        };
+        let mut ids = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| VaultError::io(&dir, e))?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if let Some(id) = name
+                .strip_prefix(crate::object::PAYMENT_METHOD_PREFIX)
+                .and_then(|rest| rest.strip_suffix(".json"))
+                .and_then(|rest| rest.strip_suffix(crate::object::PAYMENT_METHOD_SUFFIX))
                 .filter(|id| !id.is_empty())
             {
                 ids.push(id.to_string());

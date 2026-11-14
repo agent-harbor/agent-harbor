@@ -9671,6 +9671,24 @@ export interface ApprovalPendingGrant {
   runsAt: string;
 }
 
+/**
+ * How the person's step on a request's surface is known to be done: their
+ * confirmation (approving the request), or a confirmation page Agent Harbor
+ * verifies by reading the surface's address.
+ */
+export type ApprovalCompletion =
+  | { kind: 'person_confirms' }
+  | { kind: 'page_url_starts_with'; url: string };
+
+/** The live page an approval request carries, prepared up to the person's step. It is not recorded. */
+export interface ApprovalSurface {
+  /** The page the surface opens on (http or https). */
+  url: string;
+  completion: ApprovalCompletion;
+  /** The id of the vault payment method Agent Harbor fills the payment from; never its details. */
+  paymentMethod?: string;
+}
+
 /** An approval request as `GET /api/v1/approval-requests` serves it. */
 export interface ApprovalRequest {
   id: string;
@@ -9682,6 +9700,7 @@ export interface ApprovalRequest {
   taskId?: string;
   sessionId?: string;
   requestedBy?: string;
+  surface?: ApprovalSurface;
   createdAt: string;
   completedAt?: string;
   expiresAt?: string;

@@ -341,7 +341,7 @@ Also run and passing 2026-11-13 (not named above):
 
 ** AQ4: Prepared surfaces for steps only the person performs
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: AQ2
 :complexity: medium
 :END:
@@ -349,26 +349,26 @@ Also run and passing 2026-11-13 (not named above):
 Serves APR-AREQ3 and APR-AREQ5.
 
 *** Deliverables
-- [ ] An approval request may carry a live surface prepared up to the
+- [x] An approval request may carry a live surface prepared up to the
   person's step, reusing the login request's surface providers; it is not
   recorded.
-- [ ] Without the capability, Agent Harbor never types into fields marked as
+- [x] Without the capability, Agent Harbor never types into fields marked as
   payment, identity or address fields; completion by the person's
   confirmation or a verifiable one.
-- [ ] With the payment capability, Agent Harbor fills the payment fields from
+- [x] With the payment capability, Agent Harbor fills the payment fields from
   a vault payment method itself, within the grant's caps and payees; the
   details never reach the agent's context, transcript or recording.
 
 *** Verification
 - test_name: approval_surface_refuses_typing_into_payment_fields
   description: A scripted attempt to fill a card-number, IBAN or address field on a fixture checkout page is refused and audited; navigation and other fields work.
-  status: pending
+  status: passing 2026-11-13; crates/ah-rest-server/tests/approval_surfaces.rs (+ crates/ah-approval-surface/tests/guard_real_chromium.rs, real Chromium on a loopback fixture checkout); just test-rust-package-focused ah-approval-surface: 27 passed; ah-rest-server filter approval: 34 passed; mutation shown: with the sensitive-field refusal in GuardedSurface::type_text disabled (=if false && class.is_sensitive()=) the test fails at approval_surfaces.rs:890; restored, it passes (re-run 2026-11-13 by the AQ4 review). Known limit, open: the guard binds the REST route only. An agent's own process on the daemon's host can reach the same page through the =/novnc/{id}/= proxy (authorized by tenant only) or the surface Chromium's loopback DevTools port, and type there what the guard refuses; nothing here separates that process from the person, so deliverable 2 holds against what an agent asks Agent Harbor to do, not against a hostile process on the host. Recorded in issues/2026-11-13-an-agent-on-the-host-can-reach-an-approval-surface-through-the-novnc-proxy-and-its-devtools-port-and-type-the-fields-the-guard-refuses.org
 - test_name: approval_surface_not_recorded
   description: A session with an open approval surface produces no recording frames of it.
-  status: pending
+  status: passing 2026-11-13; crates/ah-screen-activity/tests/approval_surface_not_recorded.rs; just test-rust-package-focused ah-screen-activity: 67 passed; mutation shown: with the approval-surface rule in the exclusion assessment disabled (=if false && self.is_approval_surface=) approval_surface_not_recorded and approval_surface_exclusion_cannot_be_configured_away fail (not_recorded.rs:259 and :348); restored, they pass (re-run 2026-11-13 by the AQ4 review)
 - test_name: vault_payment_fill_never_reaches_agent_context
   description: On a fixture checkout, a granted session pays with a vault card; the card number appears in the page's fields but in no model request, transcript, log or recording; a payment over the cap or to another payee raises an approval request instead.
-  status: pending
+  status: passing 2026-11-13; crates/ah-rest-server/tests/approval_surfaces.rs (+ crates/ah-vault/tests/payment_method.rs); just test-rust-package-focused ah-rest-server vault_payment_fill: 2 passed; mutation shown: with the covered-by-a-grant requirement in the payment fill removed (=unwrap_or("mutant")=) the test fails at approval_surfaces.rs:1403; restored, it passes (re-run 2026-11-13 by the AQ4 review)
 
 ** AQ5: Tracked correspondence and follow-ups
 :PROPERTIES:
