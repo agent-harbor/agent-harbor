@@ -155,6 +155,39 @@ approved `branch.ensure-privileged-session-prerequisites` contract from
 missing approval, unavailable privileged bootstrap, failed privilege drop, or
 unready prerequisite blocks recovery without closing the session obligation.
 
+### SS-6: A lost or stopped execution does not close the obligation
+
+An execution ends dormant in one of two ways, and neither is a fact SS-2
+accepts as closing an obligation
+([§2.1](#21-the-persisted-status-taxonomy-and-why-the-terminal-end-has-two-axes)):
+
+- A **lost** execution is recorded `interrupted`. The causes are a crash of
+  the agent by a signal, a non-zero exit code that no stop explains, a
+  recorder that vanished or that no one restarted within the adoption grace
+  period, a daemon restart or host reboot that left the row `running`, a
+  launch that lost its terminal, and a `SIGTERM` that a recorder or launch
+  receives at a reboot or logout.
+- A **deliberate** stop is recorded `stopped`. The evidence that tells the two
+  apart is the stop record written before or without any signal, such as the
+  `stopping` row or the task-manager stop of
+  [Session-Activity-States.md § How an execution ends](Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12).
+  A non-zero exit that has such a stop record stays `stopped`; one that has
+  none is `interrupted`.
+
+Neither status, and no exit code, signal, or classification of a status string
+(including the conservative classification of a pre-ledger session row),
+commits terminal desired state, completes the obligation, or releases the
+session's activation payload pins or other resources. A pre-ledger row whose
+status is `stopped` or `interrupted` is labelled `legacy_unmanaged` and stays
+open, and every in-use guard that decides whether a starting point or an
+image artifact may be tombstoned counts a `stopped` or `interrupted` session as
+holding it. A lost execution leaves the obligation selectable and claimable by a
+supervisor. When a completion proof races a lost execution or a recovery
+claim, the obligation closes only through the §8 compare-and-swap, with a
+proof for the current execution epoch; an `interrupted` status is never that
+proof. How a `stopped` session is resumed is NI-OD5's and §5's to specify; this
+requirement forbids only closing it.
+
 ## 2. State model
 
 Desired progress and observed execution are independent dimensions.
@@ -725,11 +758,18 @@ The preflight of a continuation import is
 `preflight_continuation_import` (`crates/ah-cli/src/session_resume_archived.rs`).
 It refuses an agent that is no target before the AHR is read, then reads the
 AHR and applies the default context policy. It writes nothing, so a refusal
-leaves no trace. No request can carry the approval of a lossy or `replay`
-result yet, so every lossy import is refused. An import is also refused
-while the target's context limit is undeclared, because the target may then
-compact the history it is given. Until a context limit is declared, the
-preflight therefore admits no import.
+leaves no trace. The policy asks for an approval only where the paragraph
+above does, for `structured_context` and `replay` results:
+
+- a `native` import (Claude Code, Codex) is admitted. What it loses is
+  reported in its coverage, not refused, so the archived resume of those
+  sessions works with the preflight in front of it;
+- a `replay` result, and a lossy `structured_context` result, are refused,
+  because no request can carry an approval yet;
+- a lossless `structured_context` import is refused while the target's
+  context limit is undeclared, because the target may then compact the
+  history it is given. No limit is declared yet, so no `structured_context`
+  import is admitted today.
 
 The consumer is `ah session resume <id> --agent claude-code|codex` and its
 local form `ah session resume-ahr`

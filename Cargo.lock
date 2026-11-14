@@ -3292,6 +3292,7 @@ name = "ah-otel"
 version = "0.6.17"
 dependencies = [
  "ah-config-types",
+ "ah-domain-types",
  "ah-otel",
  "aho-corasick",
  "axum 0.8.9",

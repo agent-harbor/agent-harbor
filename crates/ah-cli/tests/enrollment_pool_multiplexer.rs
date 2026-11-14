@@ -454,6 +454,19 @@ where
     pred().await
 }
 
+/// How long a test waits for an enrollment's first `Hello`/`HelloAck` to
+/// complete (observed as heartbeats reaching the mock).
+///
+/// `Available` is published as soon as the QUIC connection is up, but the
+/// first `Hello` of a process waits for the executor-feature probes
+/// (`FeatureAdvertiser::for_hello`, Self-Hosted-Fleet M4), which run real
+/// probes bounded by their own timeouts (the network-egress probe alone
+/// allows 3 s). On a loaded host that alone outlasts a 5 s window, and while
+/// the probes run the task does not watch the connection. Tests therefore
+/// wait for the handshake itself, generously, before asserting anything
+/// that depends on it.
+const FIRST_HELLO_DEADLINE: Duration = Duration::from_secs(60);
+
 fn pool_config(connector: Arc<dyn Connector>) -> PoolConfig {
     PoolConfig::new(connector)
         .with_backoff(BackoffPolicy::tight_for_tests())
@@ -521,7 +534,7 @@ async fn pool_spins_up_one_connection_per_enrollment() -> Result<()> {
     );
     pool.start(&registry).await;
 
-    // Wait for both tasks to reach `Available` (Hello sent).
+    // Wait for both tasks to reach `Available` (QUIC connection up).
     let handles_map = pool.handles();
     let reached_available = wait_until(Duration::from_secs(5), || {
         let map = handles_map.clone();
@@ -546,14 +559,15 @@ async fn pool_spins_up_one_connection_per_enrollment() -> Result<()> {
     );
 
     // Wait for at least 2 heartbeats on each side so the test asserts
-    // an *advancing* counter, not just a startup blip.
-    let advanced = wait_until(Duration::from_secs(5), || async {
+    // an *advancing* counter, not just a startup blip. The first ones only
+    // flow once the first `Hello` completes (see `FIRST_HELLO_DEADLINE`).
+    let advanced = wait_until(FIRST_HELLO_DEADLINE, || async {
         server_a.heartbeats() >= 2 && server_b.heartbeats() >= 2
     })
     .await;
     assert!(
         advanced,
-        "both servers should record >= 2 heartbeats within 5s; got a={} b={}",
+        "both servers should record >= 2 heartbeats within {FIRST_HELLO_DEADLINE:?}; got a={} b={}",
         server_a.heartbeats(),
         server_b.heartbeats()
     );
@@ -666,6 +680,20 @@ async fn pool_isolates_disconnect_to_one_enrollment() -> Result<()> {
         })
         .await,
         "both enrollments should reach Available before we kill server A"
+    );
+    // `Available` only means the QUIC connection is up. Kill server A only
+    // once both handshakes completed, or alpha's task may still be running
+    // its first-`Hello` feature probes and not yet watching the connection
+    // (see `FIRST_HELLO_DEADLINE`).
+    assert!(
+        wait_until(FIRST_HELLO_DEADLINE, || async {
+            server_a.heartbeats() >= 1 && server_b.heartbeats() >= 1
+        })
+        .await,
+        "both enrollments should complete their Hello and heartbeat before we kill \
+         server A; got a={} b={}",
+        server_a.heartbeats(),
+        server_b.heartbeats()
     );
 
     // Capture beta's baseline heartbeat count.

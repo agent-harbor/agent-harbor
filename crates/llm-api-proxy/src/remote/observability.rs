@@ -676,12 +676,26 @@ pub fn render_metrics(status: &RemoteStatus) -> String {
         "account_refusal_last_recheck_timestamp_seconds",
         MetricKind::Gauge,
         "When the account's organization refusal was last re-checked, Unix seconds, while the \
-         refusal stands.",
+         refusal stands, labelled with that re-check's outcome (refused, inconclusive).",
         status.accounts.iter().filter_map(|account| {
             account.refused_since_ms?;
-            account
-                .last_recheck_at_ms
-                .map(|at| (account_labels(account), at as f64 / 1000.0))
+            // One series per refused account: the outcome of the latest
+            // re-check (a closed set, never its detail), so a changed outcome
+            // replaces the series instead of adding one.
+            let (at, outcome) = (
+                account.last_recheck_at_ms?,
+                account.last_recheck_outcome.as_ref()?,
+            );
+            // The label set is closed (Remote-LLM-Proxy.md § Metrics): an
+            // outcome a later build wrote ("unrecognised" here) or one that
+            // ends the refusal has no series rather than a guessed label; the
+            // status document still carries it.
+            if !matches!(outcome.as_str(), "refused" | "inconclusive") {
+                return None;
+            }
+            let mut labels = account_labels(account);
+            labels.push(("outcome", outcome.clone()));
+            Some((labels, at as f64 / 1000.0))
         }),
     );
     text.family(
@@ -1084,7 +1098,7 @@ mod tests {
             "ah_llm_proxy_account_health_state{agent=\"claude\",account=\"work\",state=\"suspect\"} 1",
             "ah_llm_proxy_account_health_cause{agent=\"claude\",account=\"refused\",cause=\"organization_refused\"} 1",
             "ah_llm_proxy_account_refused_since_timestamp_seconds{agent=\"claude\",account=\"refused\"} 1800000000.25",
-            "ah_llm_proxy_account_refusal_last_recheck_timestamp_seconds{agent=\"claude\",account=\"refused\"} 1800003600.5",
+            "ah_llm_proxy_account_refusal_last_recheck_timestamp_seconds{agent=\"claude\",account=\"refused\",outcome=\"refused\"} 1800003600.5",
             "ah_llm_proxy_account_refusal_rechecks_total{agent=\"claude\",account=\"refused\",outcome=\"refused\"} 2",
             "ah_llm_proxy_account_refusal_rechecks_total{agent=\"claude\",account=\"refused\",outcome=\"inconclusive\"} 1",
             "ah_llm_proxy_account_refusal_rechecks_total{agent=\"claude\",account=\"resolved\",outcome=\"restored\"} 1",
@@ -1106,6 +1120,54 @@ mod tests {
             assert!(
                 text.lines().any(|candidate| candidate == line),
                 "missing {line:?} in\n{text}"
+            );
+        }
+    }
+
+    /// The last re-check gauge names the outcome of the latest re-check (not
+    /// the most counted one), exactly once per refused account, and never
+    /// the free-text detail.
+    #[test]
+    fn the_last_recheck_gauge_labels_the_latest_outcome_only() {
+        let mut status = status();
+        let refused = status
+            .accounts
+            .iter_mut()
+            .find(|account| account.account == "refused")
+            .expect("the refused account");
+        // Two refused, one inconclusive counted; the latest was inconclusive.
+        refused.last_recheck_outcome = Some("inconclusive".to_string());
+        refused.last_recheck_detail = Some("secret free text 503".to_string());
+        let text = render_metrics(&status);
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|line| {
+                line.starts_with("ah_llm_proxy_account_refusal_last_recheck_timestamp_seconds{")
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "ah_llm_proxy_account_refusal_last_recheck_timestamp_seconds{agent=\"claude\",account=\"refused\",outcome=\"inconclusive\"} 1800003600.5"
+            ],
+            "{text}"
+        );
+        assert!(!text.contains("secret free text"), "{text}");
+
+        // An outcome outside the closed set never becomes a label.
+        for other in ["unrecognised", "restored", "free text"] {
+            let refused = status
+                .accounts
+                .iter_mut()
+                .find(|account| account.account == "refused")
+                .expect("the refused account");
+            refused.last_recheck_outcome = Some(other.to_string());
+            let text = render_metrics(&status);
+            assert!(
+                !text.contains(
+                    "refusal_last_recheck_timestamp_seconds{agent=\"claude\",account=\"refused\""
+                ),
+                "{other}: {text}"
             );
         }
     }

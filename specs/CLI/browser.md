@@ -29,6 +29,32 @@ OPTIONS
   --timeout <SECONDS>          Execution timeout in seconds
 ```
 
+#### ah browser handoffs
+
+```text
+ah browser handoffs list   [--site HOST] [--since TIME] [--limit N] [--json]
+ah browser handoffs export [--format json|csv] [--site HOST] [--since TIME]
+                           [--limit N] [--output FILE]
+
+DESCRIPTION
+  The pages scripts handed to a person (`ah.requestHumanAttention`) and their
+  measurements: when the challenge was raised, when the person took over,
+  their minutes on it, and whether the flow then completed. Read from the
+  handoff requests in the local daemon's notification store.
+
+OPTIONS
+  --site <HOST>      Only handoffs on this site
+  --since <TIME>     Only handoffs raised at or after this RFC 3339 time
+  --limit <N>        Read at most the N most recent requests (default 1000)
+  --json             (list) Print the records as a JSON array
+  --format <FORMAT>  (export) json (default: per-site totals and the records)
+                     or csv (one row per handoff)
+  --output <FILE>    (export) Write to FILE instead of stdout
+```
+
+The record fields and the export shape are specified in
+[Browser-Command.md § Handing the page to a person](../Browser-Automation/Browser-Command.md#handing-the-page-to-a-person).
+
 ### ah browser-profiles
 
 ```text

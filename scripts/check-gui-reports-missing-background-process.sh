@@ -66,10 +66,45 @@ source_app="${1%/}"
 work="$(mktemp -d "${TMPDIR:-/tmp}/check-gui-missing-bg.XXXXXX")"
 work="$(cd "$work" && pwd -P)"
 app_pid=""
+app_group=""
+# "<pid> <start time>" of every descendant of the app, as last seen.
+app_tree=""
 
-# Quit the copy (by pid) and remove the temporary directory, whatever happened.
+# The start time of PID $1 (empty once it has exited).
+start_time_of() {
+  # `ps` pads the column; squeeze it so a value read back from a file (where
+  # `read` trims it) compares equal.
+  ps -o lstart= -p "$1" 2>/dev/null | awk '{$1 = $1; print}' || true
+}
+
+# Every descendant of PID $1, as "<pid> <start time>" lines, found by walking
+# parent links down from it (a PID this script started).
+descendants_of() {
+  local child
+  for child in $(pgrep -P "$1" 2>/dev/null || true); do
+    echo "$child $(start_time_of "$child")"
+    descendants_of "$child"
+  done
+}
+
+# Remember the app's descendants (Electron's helpers), so the cleanup can still
+# reach one that outlives the app and is re-parented.
+remember_app_tree() {
+  [[ -n "$app_pid" ]] || return 0
+  local seen
+  seen="$(descendants_of "$app_pid")"
+  [[ -z "$seen" ]] || app_tree="$(printf '%s\n%s\n' "$app_tree" "$seen" | sed '/^$/d' | sort -u)"
+}
+
+# Quit the copy and remove the temporary directory, whatever happened. Only
+# the PIDs this script started are signalled: the app, the process group it
+# leads, and the descendants walked from it (each only while its start time
+# still matches, so a PID reused since is never hit). Never by name or
+# command-line pattern: `pkill -f "$work/"` used to do this, and would also
+# hit any unrelated process whose command line mentioned the path.
 cleanup() {
   local status=$?
+  remember_app_tree
   if [[ -n "$app_pid" ]] && kill -0 "$app_pid" 2>/dev/null; then
     kill -TERM "$app_pid" 2>/dev/null || true
     for _ in $(seq 1 50); do
@@ -78,8 +113,20 @@ cleanup() {
     done
     kill -KILL "$app_pid" 2>/dev/null || true
   fi
-  # Electron's helpers exit with their parent; anything left is killed.
-  pkill -KILL -f "$work/" 2>/dev/null || true
+  # Electron's helpers exit with their parent; anything left in the app's
+  # group, or among its recorded descendants, is killed. The group is
+  # signalled only while it has members: a group ID is not reused while any
+  # process is in the group.
+  if [[ -n "$app_group" ]] && pgrep -g "$app_group" >/dev/null 2>&1; then
+    kill -KILL -- "-$app_group" 2>/dev/null || true
+  fi
+  local pid started
+  while read -r pid started; do
+    [[ -n "$pid" && -n "$started" ]] || continue
+    if [[ "$(start_time_of "$pid")" == "$started" ]]; then
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
+  done <<<"$app_tree"
   chmod -R u+w "$work" 2>/dev/null || true
   rm -rf "$work"
   exit "$status"
@@ -110,11 +157,18 @@ record="$ah_home/.config/agent-harbor-gui/background-process-status.json"
 dead_port="$(/usr/bin/python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
 
 echo "Running $executable (AH_HOME=$ah_home)"
+# Job control: the app leads a process group of its own (PGID = its PID), so
+# the cleanup can signal exactly what it started. Its stdin is /dev/null, as
+# for a background job without job control: one in a background group that
+# reads or configures the terminal would be stopped (SIGTTIN/SIGTTOU).
+set -m
 env AH_HOME="$ah_home" \
   WEBUI_URL="http://127.0.0.1:$dead_port/" \
   PLAYWRIGHT_TEST=1 \
-  "$executable" >"$stdout_log" 2>"$stderr_log" &
+  "$executable" </dev/null >"$stdout_log" 2>"$stderr_log" &
 app_pid=$!
+set +m
+app_group="$app_pid"
 
 # 3. Wait for the record and the notification line.
 deadline=$((SECONDS + TIMEOUT_SECONDS))
@@ -123,6 +177,7 @@ while ((SECONDS < deadline)); do
     break
   fi
   kill -0 "$app_pid" 2>/dev/null || break
+  remember_app_tree
   sleep 0.5
 done
 
@@ -160,6 +215,7 @@ fi
 echo "PASS: stdout: $(grep -F "$NOTIFICATION_LINE" "$stdout_log" | head -n 1)"
 
 # 5. Quit the app (by pid) and check that nothing it started is left.
+remember_app_tree
 kill -TERM "$app_pid"
 for _ in $(seq 1 50); do
   kill -0 "$app_pid" 2>/dev/null || break

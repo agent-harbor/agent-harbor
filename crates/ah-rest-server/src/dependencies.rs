@@ -169,12 +169,14 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 19] = [
 /// Manager installed keeps (no real-hosted server installs one yet), and the
 /// messages agents sent from an agent mailbox
 /// (`20261113000100_email_agent_messages`), which only a server polling a
-/// mailbox of its own keeps. The
+/// mailbox of its own keeps, and the first messages an agent sends to a new
+/// address and the addresses a bounce suppressed
+/// (`20261113000300_email_first_messages`), kept by the same server. The
 /// feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 28] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 30] = [
     "agents",
     "runtimes",
     "operations",
@@ -203,6 +205,8 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 28] = [
     "recording_summaries",
     "manager_item_evaluations",
     "email_agent_messages",
+    "email_outbound_messages",
+    "email_suppressions",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and

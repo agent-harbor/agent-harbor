@@ -29,6 +29,8 @@ pub mod delegated_agents;
 pub mod dialect;
 pub mod direct_sessions;
 pub mod email_agent_messages;
+pub mod email_outbound;
+pub mod email_suppressions;
 pub mod enrollment;
 pub mod event_spool;
 pub mod execution_contracts;
@@ -330,6 +332,10 @@ pub use direct_sessions::{DirectSessionRecord, DirectSessions};
 pub use email_agent_messages::{
     EmailAgentMessages, EmailThreadOwner, EmailThreadOwnerKind, NewAgentMessage,
     StoredAgentMessage, normalize_message_id,
+};
+pub use email_outbound::{EmailOutbound, NewOutbound, OutboundState, StoredOutbound};
+pub use email_suppressions::{
+    EmailSuppressions, MAX_ADDRESS_LEN, Suppression, SuppressionReason, normalize_address,
 };
 pub use execution_contracts::{
     CALLER_KINDS, ContractInsertOutcome, ExecutionContracts, NewContract, StoredContract,

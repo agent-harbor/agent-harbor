@@ -8973,6 +8973,59 @@ fn test_the_tree_signal_sender_is_scrubbed_before_the_agent_starts() {
         None,
         "the supervisor's pid does not reach the agent"
     );
+    assert_eq!(
+        launch_tree_signal_sender(),
+        Some(4242),
+        "the launch still knows it after the scrub: its stand-in and its wait read it then"
+    );
+}
+
+/// The supervisor a launch runs under is named to the request-capture
+/// wrapper it starts, which forwards stops to the agent and must tell the
+/// supervisor's tree-wide stop apart too; never to the agent itself, whose
+/// own launches run under no such supervisor; and to nothing when the launch
+/// runs under none.
+///
+/// @tag unit
+/// @spec specs/LLM-Request-Capture.md#when-capture-runs-the-default-and-the-opt-outs
+#[cfg(unix)]
+#[test]
+fn test_the_tree_signal_sender_is_named_to_the_capture_wrapper_only() {
+    let named = |command: &std::process::Command| {
+        command
+            .get_envs()
+            .find(|(key, _)| {
+                *key == std::ffi::OsStr::new(ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV)
+            })
+            .and_then(|(_, value)| value.map(|value| value.to_string_lossy().into_owned()))
+    };
+    let mut wrapper = std::process::Command::new("/opt/ah/bin/llm-api-proxy");
+    wrapper.args([
+        "raw-tls-mitm-launch",
+        "--inherit-child-stdio",
+        "--",
+        "claude",
+    ]);
+    name_tree_signal_sender_to_capture_wrapper(&mut wrapper, Some(4242));
+    assert_eq!(
+        named(&wrapper).as_deref(),
+        Some("4242"),
+        "the wrapper is named it"
+    );
+
+    let mut agent = std::process::Command::new("claude");
+    agent.args(["--print", "hi"]);
+    name_tree_signal_sender_to_capture_wrapper(&mut agent, Some(4242));
+    assert_eq!(named(&agent), None, "the agent is not");
+
+    let mut unsupervised = std::process::Command::new("/opt/ah/bin/llm-api-proxy");
+    unsupervised.args(["raw-tls-mitm-launch", "--", "claude"]);
+    name_tree_signal_sender_to_capture_wrapper(&mut unsupervised, None);
+    assert_eq!(
+        named(&unsupervised),
+        None,
+        "nothing is named without a supervisor"
+    );
 }
 
 /// DS-159: `run()` scrubs AH-internal environment variables so they don't
