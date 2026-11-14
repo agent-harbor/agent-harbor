@@ -1517,6 +1517,36 @@ impl NotificationStore {
         key: &str,
         value: serde_json::Value,
     ) -> Result<(), StoreError> {
+        self.update_payload_extras(org_id, id, move |extras| {
+            extras.insert(key.to_string(), value);
+        })
+        .await
+    }
+
+    /// Remove `payload.extras[key]` of notification `id` (a no-op when the
+    /// key is absent), under the same transaction as
+    /// [`Self::set_payload_extra`]. Used to drop a secret a notification no
+    /// longer needs (a handoff's remote-view URL once the handoff ended).
+    pub async fn remove_payload_extra(
+        &self,
+        org_id: &str,
+        id: NotificationId,
+        key: &str,
+    ) -> Result<(), StoreError> {
+        self.update_payload_extras(org_id, id, move |extras| {
+            extras.remove(key);
+        })
+        .await
+    }
+
+    /// Read-modify-write of notification `id`'s `payload.extras` object in
+    /// one immediate transaction.
+    async fn update_payload_extras(
+        &self,
+        org_id: &str,
+        id: NotificationId,
+        update: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+    ) -> Result<(), StoreError> {
         let mut conn = self.pool.acquire().await?;
         sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
         let result: Result<(), StoreError> = async {
@@ -1533,7 +1563,7 @@ impl NotificationStore {
                 payload.extras = serde_json::Value::Object(serde_json::Map::new());
             }
             if let Some(extras) = payload.extras.as_object_mut() {
-                extras.insert(key.to_string(), value);
+                update(extras);
             }
             let blob = serde_json::to_vec(&payload)
                 .map_err(|e| StoreError::Blob(format!("payload: {e}")))?;

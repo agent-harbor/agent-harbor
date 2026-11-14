@@ -407,8 +407,11 @@ fn render_automation_handoff(
     title: &str,
     body: &str,
 ) -> (String, Option<String>) {
-    let extras = &notif.payload.extras;
-    let url = extras.get("visual_handoff_url").and_then(|v| v.as_str()).unwrap_or_default();
+    // A person-answered request arrives with its link redacted
+    // (`crate::person_answer::notification_for_sink`): mail leaves the
+    // machine, so it points to the inbox instead.
+    let url = crate::person_answer::deliverable_handoff_url(notif).unwrap_or_default();
+    let inbox_only = url.is_empty() && crate::person_answer::requires_person_answer(notif);
 
     let mut text = String::new();
     if !title.is_empty() {
@@ -422,6 +425,9 @@ fn render_automation_handoff(
     if !url.is_empty() {
         text.push_str("Open the visual handoff to continue: ");
         text.push_str(url);
+        text.push_str("\n\n");
+    } else if inbox_only {
+        text.push_str(crate::person_answer::INBOX_ONLY_HINT);
         text.push_str("\n\n");
     }
     let hint = match notif.kind {

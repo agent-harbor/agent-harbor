@@ -1031,6 +1031,29 @@ fn resolve_human_ui_principal(
     }
 }
 
+/// The person's UI credential on a request, if it carries a valid one: the
+/// Electron GUI's `AhUiToken`, or the signed-in WebUI's session cookie under
+/// the same Fetch Metadata rules as the human-UI-only routes (a request that
+/// changes state must prove `Sec-Fetch-Site: same-origin`). Only a
+/// single-user daemon has these credentials; a multi-tenant deployment
+/// returns `None`. Used to admit the person's answer to a request only they
+/// may answer (`ah_notification_routing::person_answer`), which the daemon
+/// mints for attested, unsandboxed Agent Harbor processes only, so an agent
+/// in a sandbox cannot present one.
+pub(crate) fn person_ui_credential(
+    state: &AppState,
+    headers: &HeaderMap,
+    method: &Method,
+) -> Option<UiCredentialId> {
+    if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
+        return None;
+    }
+    match resolve_human_ui_principal(state, headers, method) {
+        Ok(DataPrincipal::HumanUi { credential }) => Some(credential),
+        _ => None,
+    }
+}
+
 /// Middleware enforcing data-endpoint authentication. It runs before the
 /// tenant middleware: for a principal it authenticates itself it injects the
 /// tenant-zero context (so the tenant middleware's unauthenticated fallback is
@@ -1381,7 +1404,7 @@ pub async fn authorize_breakage_reports_route(
 /// the tenant middleware's single-user path carries it: the credentials reads
 /// (Account-Limits-Dashboard AL7) keep the Credential-Automation M12 owner
 /// scoping, which is by that id. It is a hint, never a credential.
-fn insert_single_user_context(req: &mut Request, principal: &DataPrincipal) {
+pub(crate) fn insert_single_user_context(req: &mut Request, principal: &DataPrincipal) {
     let owner = matches!(principal, DataPrincipal::HumanUi { .. });
     let user_id = crate::middleware::tenant::extract_user_id_header(req.headers());
     req.extensions_mut().insert(TenantContext::default());
