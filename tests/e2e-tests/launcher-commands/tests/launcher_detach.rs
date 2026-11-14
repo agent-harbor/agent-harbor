@@ -80,7 +80,7 @@ use std::process::{Command, Output};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use launcher_commands_e2e::resolve_ah_bin;
+use launcher_commands_e2e::{apply_env, private_daemon, private_daemon_env, resolve_ah_bin};
 
 /// A REST base URL nothing listens on.
 ///
@@ -875,6 +875,7 @@ impl Fixture {
             .collect();
 
         let mut invocation = Command::new(resolve_ah_bin());
+        self.isolate_daemon(&mut invocation);
         invocation
             .current_dir(&self.repo)
             .env("HOME", self.root.path())
@@ -968,6 +969,7 @@ impl Fixture {
         let detached_runs = self.root.path().join("detached-runs-coordinates");
 
         let mut invocation = Command::new(resolve_ah_bin());
+        self.isolate_daemon(&mut invocation);
         invocation
             .current_dir(&repo)
             .env("HOME", self.root.path())
@@ -1031,6 +1033,7 @@ impl Fixture {
     /// `ah <argv>` with this fixture's isolation and no REST target.
     fn ah(&self, argv: &[&str], extra_env: &[(&str, &str)]) -> Output {
         let mut invocation = Command::new(resolve_ah_bin());
+        self.isolate_daemon(&mut invocation);
         invocation
             .current_dir(&self.repo)
             .env("HOME", self.root.path())
@@ -1050,6 +1053,26 @@ impl Fixture {
     fn ah_against(&self, argv: &[String], base_url: &str) -> Output {
         let borrowed: Vec<&str> = argv.iter().map(String::as_str).collect();
         self.ah(&borrowed, &[("AH_API_BASE_URL", base_url)])
+    }
+
+    /// Give `invocation` this fixture's own local daemon: its pid file, control
+    /// socket, socket directory and log inside the fixture, so a launch that
+    /// starts the daemon starts one [`Drop`] can find and stop. The settings each
+    /// call site makes after this one (`HOME`, the database, the detached-runs
+    /// directory) override the defaults it sets.
+    fn isolate_daemon(&self, invocation: &mut Command) {
+        apply_env(
+            invocation,
+            &private_daemon_env(self.root.path(), &self.ah_home),
+        );
+    }
+}
+
+impl Drop for Fixture {
+    /// Stop the daemon a detached launch started, pass or fail. (`ah` has no
+    /// `daemon stop`; the PID file names the process.)
+    fn drop(&mut self) {
+        private_daemon::stop_private_daemon(&self.ah_home);
     }
 }
 
