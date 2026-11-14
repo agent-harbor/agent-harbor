@@ -172,6 +172,15 @@ The production-grade path is transparent capture:
    legitimately reach hosts outside the capture; a hermetic test turns it on so
    that a host the redirect does not cover fails the run instead of being
    reached ([SSH-Remote-Sessions.md](SSH-Remote-Sessions.md) SRS-AREQ1).
+   Node agents redirected by the `NODE_OPTIONS` connect shim
+   (`scripts/ah_node_connect_redirect.cjs`) honour the same variable: the
+   shim fails such a connect with an `ECONNREFUSED` socket error before
+   Node opens a socket. A hostname no redirect names is refused too, except
+   `localhost`, since only a DNS lookup, which already leaves the host,
+   could show that it names this host. The Node shim sees only TCP connects
+   made through `net.Socket` (`net`, `tls`, `http`/`https`, `http2` and the
+   global `fetch`); UDP, sockets wrapped around inherited descriptors and
+   native addons do not pass through it.
 3. The agent trusts the MITM leaf certificate through process-scoped trust
    injection when supported by the runtime.
 4. The MITM terminates TLS, observes plaintext HTTP/1.1 or HTTP/2 traffic, and
