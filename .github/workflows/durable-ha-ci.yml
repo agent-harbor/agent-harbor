@@ -112,6 +112,40 @@ jobs:
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
+      # `just test-durable-ha-pg` starts through scripts/run-test-suite.sh, whose
+      # disk pre-flight (AH_TEST_MIN_FREE_DISK_GB=20) refuses the suite with
+      # exit 78 on a nearly full Cargo target root, which reads as a test
+      # failure. Reclaim first, exactly as the `test` job in ci.yml does ("Keep
+      # the Cargo target root above the suite's disk floor" -- that copy carries
+      # the measurements and the reasoning); like it, warn rather than fail.
+      - name: Keep the Cargo target root above the suite's disk floor
+        run: |
+          floor=40
+          . scripts/lib/cargo-target-root.sh
+          root="$(ah_cargo_target_root "")"
+
+          # POSIX `df -P` field 4 is available 1K blocks, as the pre-flight in
+          # scripts/run-test-suite.sh reads it.
+          free_gib() {
+            df -Pk "$1" 2>/dev/null |
+              awk 'NR == 2 && $4 ~ /^[0-9]+$/ { printf "%d\n", $4 / 1048576 }'
+          }
+
+          just sweep-cargo-target --free-floor-gb="$floor" || true
+          free="$(free_gib "$root")"
+          echo "disk-floor-guard: ${free:-unknown}GiB free after the incremental sweep (floor ${floor}GiB)"
+
+          if [ -n "$free" ] && [ "$free" -lt "$floor" ]; then
+            echo "disk-floor-guard: below the floor -- escalating to the deps sweep"
+            just sweep-cargo-deps --apply || true
+            free="$(free_gib "$root")"
+            echo "disk-floor-guard: ${free:-unknown}GiB free after the deps sweep"
+          fi
+
+          if [ -n "$free" ] && [ "$free" -lt "$floor" ]; then
+            echo "::warning::Cargo target root is $free GiB free, still under the ${floor} GiB floor after both sweeps. The suite may refuse to start (AH_TEST_MIN_FREE_DISK_GB=20, exit 78); that reads as a test failure but is a full disk."
+          fi
+
       - name: Run durable-HA *_pg tests against real Postgres
         run: just test-durable-ha-pg
 

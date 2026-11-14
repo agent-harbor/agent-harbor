@@ -253,7 +253,7 @@ pub(crate) fn spawn_activation_successor(
 /// write (`rest_cli::local_daemon_ensure_options` passes the same
 /// `--log-file`).
 fn successor_log_path() -> PathBuf {
-    let path = ah_logging::get_standard_log_path_for_component("daemon");
+    let path = ah_logging::daemon_log_path();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }

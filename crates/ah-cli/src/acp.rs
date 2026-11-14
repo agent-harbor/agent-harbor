@@ -13,8 +13,6 @@ use ah_acp_bridge::{
     session_snapshot_to_notification,
 };
 use ah_domain_types::{AgentChoice, AgentSoftware};
-#[cfg(unix)]
-use ah_logging::get_standard_log_path_for_component;
 use ah_rest_api_contract::{
     CreateTaskRequest, FilterQuery, RepoConfig, RepoMode, RuntimeConfig, RuntimeType, Session,
     SessionEvent, SessionListResponse, SessionPromptRequest, SessionPromptResponse,
@@ -1231,7 +1229,7 @@ async fn ensure_unified_daemon(
     }
 
     let exe = std::env::current_exe().context("locating current executable")?;
-    let log_file = get_standard_log_path_for_component("daemon");
+    let log_file = ah_logging::daemon_log_path();
     if let Some(parent) = log_file.parent() {
         let _ = std::fs::create_dir_all(parent);
     }

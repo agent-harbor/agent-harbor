@@ -685,7 +685,9 @@ impl Fixture {
     /// The test log's path and size, plus the daemon's log appended to it, for
     /// a failure message.
     fn log_reference(&self) -> String {
-        let daemon_log = self.root.path().join("home/.local/share/agent-harbor/daemon.log");
+        // A daemon isolated by `AH_HOME` logs inside it
+        // (`ah_logging::daemon_log_path`).
+        let daemon_log = self.ah_home.join("daemon.log");
         if let Ok(text) = std::fs::read_to_string(&daemon_log) {
             self.log_text("daemon log", &text);
         }

@@ -50,6 +50,8 @@ impl Default for ManagerAutonomyConfig {
 pub struct CampaignManagerConfig {
     pub context_token_budget: u64,
     pub manager_journal_window_tokens: u64,
+    /// The journal a rolling restart keeps in the new seed.
+    pub manager_journal_retain_tokens: u64,
     pub conversation_stickiness_secs: u64,
 }
 impl Default for CampaignManagerConfig {
@@ -57,6 +59,7 @@ impl Default for CampaignManagerConfig {
         Self {
             context_token_budget: 150_000,
             manager_journal_window_tokens: 30_000,
+            manager_journal_retain_tokens: 15_000,
             conversation_stickiness_secs: 1_800,
         }
     }
@@ -98,6 +101,8 @@ pub struct FleetManagerConfig {
     pub manager_journal_dir: Option<String>,
     pub context_token_budget: u64,
     pub manager_journal_window_tokens: u64,
+    /// The journal a rolling restart keeps in the new seed.
+    pub manager_journal_retain_tokens: u64,
     pub conversation_stickiness_secs: u64,
     pub agent: String,
     pub model: String,
@@ -110,6 +115,7 @@ impl Default for FleetManagerConfig {
             manager_journal_dir: None,
             context_token_budget: 200_000,
             manager_journal_window_tokens: 40_000,
+            manager_journal_retain_tokens: 20_000,
             conversation_stickiness_secs: 1_800,
             agent: "claude".into(),
             model: "opus".into(),
