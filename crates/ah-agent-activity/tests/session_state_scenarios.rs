@@ -17,7 +17,7 @@ use std::path::PathBuf;
 
 use ah_agent_activity::{
     ActivityTracker, ClaudeTaskLedger, ParkKind, SessionState, Signal, Ui, is_safe_checkpoint,
-    session_state,
+    ledger_projection, reduce_queued_text, session_state,
 };
 use ah_scenario_format::session_state::{
     ClaudeTranscript, Expectation, ExpectedState, HookEvent, ScreenState, SessionStateScenario,
@@ -56,9 +56,59 @@ struct Detector {
     ledger: ClaudeTaskLedger,
     transcript: ClaudeTranscript,
     now_ms: u64,
+    /// Set to read each transcript line's ledger projection instead of the
+    /// line (`specs/Session-Activity-States.md` § The ledger projection),
+    /// with a second ledger reading the lines themselves beside it.
+    projection: Option<Projection>,
+}
+
+/// A detector that reads ledger projections, and what it found when the
+/// ledger reading the lines themselves gave other signals.
+struct Projection {
+    lines_ledger: ClaudeTaskLedger,
+    differences: Vec<String>,
+}
+
+/// `signals` as they can be compared between a line and its projection: a
+/// queued item's text reduced, a task's command left out (the projection keeps
+/// none). Neither changes what is counted.
+fn comparable(signals: Vec<Signal>) -> Vec<Signal> {
+    signals
+        .into_iter()
+        .map(|signal| match signal {
+            Signal::QueuedInput { text } => Signal::QueuedInput {
+                text: reduce_queued_text(&text),
+            },
+            Signal::QueuedInputTaken { text } => Signal::QueuedInputTaken {
+                text: reduce_queued_text(&text),
+            },
+            Signal::BackgroundTaskStarted { id, now_ms, .. } => Signal::BackgroundTaskStarted {
+                id,
+                command: String::new(),
+                now_ms,
+            },
+            Signal::WatcherStarted { id, kind, .. } => Signal::WatcherStarted {
+                id,
+                kind,
+                command: String::new(),
+            },
+            other => other,
+        })
+        .collect()
 }
 
 impl Detector {
+    /// A detector whose ledger reads the projections of the transcript lines.
+    fn reading_projections() -> Self {
+        Self {
+            projection: Some(Projection {
+                lines_ledger: ClaudeTaskLedger::default(),
+                differences: Vec::new(),
+            }),
+            ..Self::new()
+        }
+    }
+
     fn new() -> Self {
         // The recorder runs the ledger, so the classes it reads are observed.
         let observability = ClaudeTaskLedger::observability();
@@ -69,6 +119,7 @@ impl Detector {
             ledger: ClaudeTaskLedger::default(),
             transcript: ClaudeTranscript::default(),
             now_ms: START_MS,
+            projection: None,
         }
     }
 
@@ -101,7 +152,39 @@ impl Detector {
                 for line in self.transcript.lines(&step.entry, step.in_agent.as_deref(), written_at)
                 {
                     let sidechain = step.in_agent.is_some();
-                    for signal in self.ledger.signals(&line, sidechain, self.now_ms) {
+                    let signals = match self.projection.as_mut() {
+                        None => self.ledger.signals(&line, sidechain, self.now_ms),
+                        Some(projection) => {
+                            let from_line = comparable(projection.lines_ledger.signals(
+                                &line,
+                                sidechain,
+                                self.now_ms,
+                            ));
+                            // Applied as a replay reads it: the projection
+                            // says itself whether it is a sub-agent's line.
+                            let from_projection = ledger_projection(&line)
+                                .map(|projected| {
+                                    let projected_sidechain = projected
+                                        .get("isSidechain")
+                                        .and_then(serde_json::Value::as_bool)
+                                        .unwrap_or(false);
+                                    self.ledger.signals(
+                                        &projected,
+                                        projected_sidechain,
+                                        self.now_ms,
+                                    )
+                                })
+                                .unwrap_or_default();
+                            if comparable(from_projection.clone()) != from_line {
+                                projection.differences.push(format!(
+                                    "{line}: the line gives {from_line:?}, its projection \
+                                     {from_projection:?}"
+                                ));
+                            }
+                            from_projection
+                        }
+                    };
+                    for signal in signals {
                         self.tracker.apply(signal);
                     }
                 }
@@ -230,6 +313,34 @@ fn test_ni_m2_every_session_state_scenario_matches_at_every_step() {
     assert!(
         failures.is_empty(),
         "detector mismatches:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// T10 (`specs/Session-Activity-States.md` § The ledger projection): the
+/// ledger reading each line's projection gives the signals it gives the line
+/// itself (a queued item's text reduced), so every scenario still matches
+/// at every step when the ledger reads only what the AHR records of it.
+#[test]
+fn test_ni_d2_every_scenario_matches_on_the_ledger_projection() {
+    let mut failures = Vec::new();
+    let mut differences = Vec::new();
+    for (name, scenario) in scenarios() {
+        let mut detector = Detector::reading_projections();
+        for (index, step) in scenario.steps.iter().enumerate() {
+            detector.apply(&step.action);
+            let wrong = mismatches(&step.expect, &detector.reported());
+            if !wrong.is_empty() {
+                failures.push(format!("{name} step {}: {}", index + 1, wrong.join("; ")));
+            }
+        }
+        let projection = detector.projection.expect("a projecting detector");
+        differences.extend(projection.differences.into_iter().map(|d| format!("{name}: {d}")));
+    }
+    assert!(
+        differences.is_empty() && failures.is_empty(),
+        "projection differences:\n{}\nmismatches:\n{}",
+        differences.join("\n"),
         failures.join("\n")
     );
 }

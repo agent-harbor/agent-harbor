@@ -76,6 +76,18 @@ pub enum RouterError {
     /// programmer-error case where the caller mis-typed the body.
     #[error("publish_and_await requires expect_response=true (notification {0})")]
     ExpectResponseRequired(uuid::Uuid),
+    /// An ordinary answer to a notification only the person may answer (a
+    /// browser handoff): it needs the person's credential
+    /// ([`crate::person_answer`]).
+    #[error(
+        "notification {0} is answered only by the person: answer it from the signed-in inbox \
+         (the WebUI or the desktop app) or the live page's remote view"
+    )]
+    PersonAnswerRequired(uuid::Uuid),
+    /// A person's answer could not be recorded on the notification (it is
+    /// not person-answered, or carries no handoff secret any more).
+    #[error("cannot record the person's answer: {0}")]
+    PersonAnswerUnavailable(String),
 }
 
 impl From<ResolverError> for RouterError {
@@ -274,6 +286,24 @@ impl BasicNotificationRouter {
     ) -> Result<Vec<(Arc<dyn Sink>, serde_json::Value)>, RouterError> {
         let routes = self.resolver.resolve(notif).await?;
         let mut chosen = self.apply_fanout(&routes).await;
+        // A request only the person answers (a browser handoff) always
+        // reaches the person's inbox, whatever the routes say: they are
+        // written without the person's credential on a single-user daemon,
+        // so a route may add a sink (which then gets the request with its
+        // secret redacted, `crate::person_answer::notification_for_sink`)
+        // but never take the inbox delivery away
+        // (`specs/Browser-Automation/Browser-Command.md` § "Who can answer").
+        if crate::person_answer::requires_person_answer(notif)
+            && !chosen.iter().any(|(sink, _)| sink.sink_id() == WEBUI_INBOX_SINK_ID)
+        {
+            if let Some(inbox) = self.registry.get(WEBUI_INBOX_SINK_ID) {
+                tracing::info!(
+                    notification_id = %notif.id,
+                    "a person-answered request is delivered to the inbox besides its routes",
+                );
+                chosen.insert(0, (inbox, serde_json::Value::Null));
+            }
+        }
         if chosen.is_empty() {
             // Last-resort fallback.  Keep the warning at info level —
             // operators may legitimately rely on this path when they're
@@ -408,7 +438,9 @@ impl BasicNotificationRouter {
             self.store
                 .update_delivery_state(delivery.id, DeliveryState::Delivering, None)
                 .await?;
-            match sink.deliver(&notif, &delivery, &sink_config).await {
+            // A person-answered request's secret goes to the inbox only.
+            let for_sink = crate::person_answer::notification_for_sink(&notif, sink.sink_id());
+            match sink.deliver(&for_sink, &delivery, &sink_config).await {
                 Ok(receipt) => {
                     self.store
                         .set_delivery_external_ref(delivery.id, receipt.external_ref.as_deref())
@@ -681,7 +713,9 @@ impl BasicNotificationRouter {
             self.store
                 .update_delivery_state(delivery.id, DeliveryState::Delivering, None)
                 .await?;
-            match sink.deliver(notif, &delivery, &sink_config).await {
+            // A person-answered request's secret goes to the inbox only.
+            let for_sink = crate::person_answer::notification_for_sink(notif, sink.sink_id());
+            match sink.deliver(&for_sink, &delivery, &sink_config).await {
                 Ok(receipt) => {
                     self.store
                         .set_delivery_external_ref(delivery.id, receipt.external_ref.as_deref())
@@ -925,7 +959,59 @@ pub async fn retract_siblings(
 ///
 /// Returns `Ok(None)` if the notification is already in a terminal
 /// state — the caller maps this to HTTP 409 Conflict.
+///
+/// A notification only the person may answer
+/// ([`crate::person_answer::requires_person_answer`], a browser handoff) is
+/// refused with [`RouterError::PersonAnswerRequired`]: it is answered only
+/// through [`crate::person_answer::record_person_answer`].
 pub async fn record_response(
+    store: &NotificationStore,
+    registry: &SinkRegistry,
+    org_id: &str,
+    notification_id: uuid::Uuid,
+    response: ResponsePayload,
+    sink_id_hint: Option<&str>,
+) -> Result<Option<ResolvedNotification>, RouterError> {
+    refuse_person_answered(store, org_id, notification_id).await?;
+    record_response_unchecked(
+        store,
+        registry,
+        org_id,
+        notification_id,
+        response,
+        sink_id_hint,
+    )
+    .await
+}
+
+/// Refuse an ordinary answer to a notification only the person may answer.
+async fn refuse_person_answered(
+    store: &NotificationStore,
+    org_id: &str,
+    notification_id: uuid::Uuid,
+) -> Result<(), RouterError> {
+    let notif =
+        store
+            .get_notification(org_id, notification_id)
+            .await?
+            .ok_or(RouterError::Store(StoreError::NotificationNotFound(
+                notification_id,
+            )))?;
+    if crate::person_answer::requires_person_answer(&notif) && !notif.state.is_terminal() {
+        tracing::warn!(
+            target: "ah_audit",
+            event = "person_answer_refused",
+            notification_id = %notification_id,
+            "refused an answer without the person's credential to a request only the person answers"
+        );
+        return Err(RouterError::PersonAnswerRequired(notification_id));
+    }
+    Ok(())
+}
+
+/// [`record_response`] without the person-answered check: the shared core of
+/// it and [`crate::person_answer::record_person_answer`].
+pub(crate) async fn record_response_unchecked(
     store: &NotificationStore,
     registry: &SinkRegistry,
     org_id: &str,
@@ -1034,6 +1120,7 @@ pub async fn record_level_triggered_response(
     response: ResponsePayload,
     sink_id_hint: Option<&str>,
 ) -> Result<Option<ResolvedNotification>, RouterError> {
+    refuse_person_answered(store, org_id, notification_id).await?;
     let notif =
         store
             .get_notification(org_id, notification_id)

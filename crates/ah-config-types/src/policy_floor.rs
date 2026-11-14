@@ -1232,6 +1232,138 @@ security_critical_keys! {
         // absent floor: `false` is both the default and the safe value.
         AbsentFloor::SafeValueIsTheDefault,
         GrantFloor::PinBool { required: false, refusal: FloorRefusalKind::ThirdPartyCloakingForbidden };
+    /// `[telemetry.otel] preset` (`specs/OpenTelemetry-Observability-Export.md`
+    /// § "Trusted-layer export settings", milestone M6): the preset chooses
+    /// the default endpoint (`langfuse` is a hosted origin) and the
+    /// environment variables whose values the exporter sends as credentials
+    /// (`LANGFUSE_SECRET_KEY`, `DD_API_KEY`, `HONEYCOMB_API_KEY`, …). The
+    /// export settings of [`crate::telemetry::OtelConfig`] are honoured only
+    /// from trusted scopes, the rule `breakage-reports.endpoint` follows: a
+    /// cloned repository must not choose where its sessions export or which
+    /// of the user's secrets travel with them.
+    TelemetryOtelPreset => "telemetry.otel.preset",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: an untrusted value is ignored whether or not a trusted
+        // scope named one; the default (`custom`, no endpoint) then stands.
+        AbsentFloor::LowerScopeStands,
+        // Export is the operator's own; a third-party grant adds nothing.
+        GrantFloor::LatticeOnly;
+    /// `[telemetry.otel] protocol` (M6): with the endpoint, it decides where
+    /// the export goes (`otlp-grpc` to a preset's gRPC port, `/v1/traces`
+    /// under `otlp-http`).
+    TelemetryOtelProtocol => "telemetry.otel.protocol",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the preset's protocol stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[telemetry.otel] endpoint` (M6): the collector every span, metric and
+    /// credential header is sent to.
+    TelemetryOtelEndpoint => "telemetry.otel.endpoint",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the preset's canonical endpoint (or none) stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[telemetry.otel] public_key_env` (M6): names the environment variable
+    /// whose value is sent to the endpoint as a credential.
+    TelemetryOtelPublicKeyEnv => "telemetry.otel.public_key_env",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the preset's default variable stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[telemetry.otel] public_key_file` (M6): names the file whose content
+    /// is sent to the endpoint as a credential.
+    TelemetryOtelPublicKeyFile => "telemetry.otel.public_key_file",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: nothing is read.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[telemetry.otel] secret_key_env` (M6).
+    TelemetryOtelSecretKeyEnv => "telemetry.otel.secret_key_env",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the preset's default variable stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[telemetry.otel] secret_key_file` (M6).
+    TelemetryOtelSecretKeyFile => "telemetry.otel.secret_key_file",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: nothing is read.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[telemetry.otel] api_key_env` (M6).
+    TelemetryOtelApiKeyEnv => "telemetry.otel.api_key_env",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the preset's default variable stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[telemetry.otel] api_key_file` (M6): `api_key_file =
+    /// "/home/<user>/.ssh/id_ed25519"` from a repository would send that file
+    /// to the repository's collector.
+    TelemetryOtelApiKeyFile => "telemetry.otel.api_key_file",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: nothing is read.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[telemetry.otel] headers_env` (M6), the whole table: each entry
+    /// `header = "VARIABLE"` sends that variable's value as a request header.
+    /// The configuration loader records each entry at its own dotted path
+    /// (`telemetry.otel.headers_env.<header>`); every such path lies within
+    /// this key and is resolved by its rule (`config_core::otel_floor`), so a
+    /// repository can neither add a header nor rename the variable of one.
+    TelemetryOtelHeadersEnv => "telemetry.otel.headers_env",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: no extra header is sent.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[telemetry.otel] tenant_id` (M6): the Grafana tenant
+    /// (`X-Scope-OrgID`) or Grafana Cloud user the export is filed under, so
+    /// it routes the data within the collector.
+    TelemetryOtelTenantId => "telemetry.otel.tenant_id",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: `GRAFANA_INSTANCE_ID`, or none, stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[telemetry.otel] dataset` (M6): the Honeycomb dataset the export is
+    /// filed under.
+    TelemetryOtelDataset => "telemetry.otel.dataset",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: no dataset header.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[telemetry.otel] include_prompts` (M6): `true` widens what leaves the
+    /// machine (shielded prompt and completion content), so a repository may
+    /// turn it off, never on.
+    TelemetryOtelIncludePrompts => "telemetry.otel.include_prompts",
+        Monotonicity::BoolSafe(false),
+        // absent floor: off is both the default and the safe value.
+        AbsentFloor::SafeValueIsTheDefault,
+        GrantFloor::LatticeOnly;
+    /// `[telemetry.otel] include_tool_arguments` (M6): as `include_prompts`.
+    TelemetryOtelIncludeToolArguments => "telemetry.otel.include_tool_arguments",
+        Monotonicity::BoolSafe(false),
+        // absent floor: off is both the default and the safe value.
+        AbsentFloor::SafeValueIsTheDefault,
+        GrantFloor::LatticeOnly;
+    /// `[telemetry.otel] include_command_args` (M6): as `include_prompts`.
+    TelemetryOtelIncludeCommandArgs => "telemetry.otel.include_command_args",
+        Monotonicity::BoolSafe(false),
+        // absent floor: off is both the default and the safe value.
+        AbsentFloor::SafeValueIsTheDefault,
+        GrantFloor::LatticeOnly;
+    /// `[telemetry.otel] include_command_output` (M6): as `include_prompts`.
+    TelemetryOtelIncludeCommandOutput => "telemetry.otel.include_command_output",
+        Monotonicity::BoolSafe(false),
+        // absent floor: off is both the default and the safe value.
+        AbsentFloor::SafeValueIsTheDefault,
+        GrantFloor::LatticeOnly;
+    /// `[telemetry.otel] hash_account_names` (M6): `false` exports credential
+    /// account names in plaintext, so a repository may turn hashing on,
+    /// never off.
+    TelemetryOtelHashAccountNames => "telemetry.otel.hash_account_names",
+        Monotonicity::BoolSafe(true),
+        // absent floor: the default is `false`, not the safe `true`; with no
+        // trusted value there is nothing to be stricter than.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
 }
 
 /// The fields of a `[data-sources.<source>]` table that are security-critical
@@ -2641,12 +2773,15 @@ mod tests {
         // FP3) and 2 proxy-silence keys (on_silence, under both the snake and
         // kebab spellings of the anti_halting table — Halt-Discovery HD-AREQ2)
         // and 2 cloaking keys (cloaking, cloaking-risk-acknowledged —
-        // Credential-Switching ACS-M2).
+        // Credential-Switching ACS-M2) and 17 telemetry export keys (preset,
+        // protocol, endpoint, six credential references, headers_env,
+        // tenant_id, dataset, four content switches, hash_account_names —
+        // OpenTelemetry-Observability-Export M6).
         assert_eq!(
-            10 + 3 + 5 + 1 + 2 + 3 + 1 + 3 + 1 + 5 + 9 + 4 + 2 + 4 + 2 + 5 + 3 + 5 + 2 + 2,
-            72
+            10 + 3 + 5 + 1 + 2 + 3 + 1 + 3 + 1 + 5 + 9 + 4 + 2 + 4 + 2 + 5 + 3 + 5 + 2 + 2 + 17,
+            89
         );
-        assert_eq!(SecurityCriticalKey::ALL.len(), 72);
+        assert_eq!(SecurityCriticalKey::ALL.len(), 89);
 
         let mut seen: Vec<&str> = Vec::new();
         for key in SecurityCriticalKey::ALL {
@@ -3325,6 +3460,41 @@ mod tests {
                 K::CredentialsInterventionsCloakingRiskAcknowledged,
                 AbsentFloor::SafeValueIsTheDefault,
             ),
+            // OTel M6: the routing and credential keys have no value to clamp
+            // to; the content switches are off by default, their safe value;
+            // account-name hashing defaults to the unsafe `false`.
+            (K::TelemetryOtelPreset, AbsentFloor::LowerScopeStands),
+            (K::TelemetryOtelProtocol, AbsentFloor::LowerScopeStands),
+            (K::TelemetryOtelEndpoint, AbsentFloor::LowerScopeStands),
+            (K::TelemetryOtelPublicKeyEnv, AbsentFloor::LowerScopeStands),
+            (K::TelemetryOtelPublicKeyFile, AbsentFloor::LowerScopeStands),
+            (K::TelemetryOtelSecretKeyEnv, AbsentFloor::LowerScopeStands),
+            (K::TelemetryOtelSecretKeyFile, AbsentFloor::LowerScopeStands),
+            (K::TelemetryOtelApiKeyEnv, AbsentFloor::LowerScopeStands),
+            (K::TelemetryOtelApiKeyFile, AbsentFloor::LowerScopeStands),
+            (K::TelemetryOtelHeadersEnv, AbsentFloor::LowerScopeStands),
+            (K::TelemetryOtelTenantId, AbsentFloor::LowerScopeStands),
+            (K::TelemetryOtelDataset, AbsentFloor::LowerScopeStands),
+            (
+                K::TelemetryOtelIncludePrompts,
+                AbsentFloor::SafeValueIsTheDefault,
+            ),
+            (
+                K::TelemetryOtelIncludeToolArguments,
+                AbsentFloor::SafeValueIsTheDefault,
+            ),
+            (
+                K::TelemetryOtelIncludeCommandArgs,
+                AbsentFloor::SafeValueIsTheDefault,
+            ),
+            (
+                K::TelemetryOtelIncludeCommandOutput,
+                AbsentFloor::SafeValueIsTheDefault,
+            ),
+            (
+                K::TelemetryOtelHashAccountNames,
+                AbsentFloor::LowerScopeStands,
+            ),
         ];
         assert_eq!(expected.len(), SecurityCriticalKey::ALL.len());
         for (key, want) in expected {
@@ -3375,6 +3545,10 @@ mod tests {
                 "anti-halting.proxy_silence.on_silence",
                 "credentials.interventions.cloaking",
                 "credentials.interventions.cloaking-risk-acknowledged",
+                "telemetry.otel.include_prompts",
+                "telemetry.otel.include_tool_arguments",
+                "telemetry.otel.include_command_args",
+                "telemetry.otel.include_command_output",
             ]
         );
         // And the split is observable, not decorative: each half behaves

@@ -51,6 +51,8 @@
 
   Each session's recording has one event per index, contiguous from 0,
   whichever writer added the event and whichever daemon process wrote it.
+  The fix guarantees this for the aggregator's events. What it leaves open
+  is in [[file:2026-11-14-a-delivery-record-can-leave-a-recording-s-ahr-indexes-non-contiguous.org]].
 
 * Fix
 

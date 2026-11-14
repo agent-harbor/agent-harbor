@@ -45,6 +45,7 @@ import type {
   LaunchExtraOption,
   LaunchOptions,
   LaunchFleetSource,
+  LaunchAccountSource,
 } from '../components/task-feed/draft/LaunchOptionsModal.js';
 import type { DraftSaveState } from '../state/types/index.js';
 import type { SpecSuggestionItem } from './spec-suggestions-vm.js';
@@ -426,6 +427,12 @@ export interface DraftCardViewProps {
   launchFleet?: LaunchFleetSource;
 
   /**
+   * The account picker's source for the launch dialog's Account rows, one per
+   * agent of the draft (WPAR-AREQ4); absent when no row is offered.
+   */
+  launchAccounts?: LaunchAccountSource;
+
+  /**
    * Called when the launch dialog is applied. The supplied {@link LaunchOptions}
    * carry the structured per-task `extras` request the consumer threads onto the
    * `CreateTaskRequest` for this task.
@@ -543,6 +550,9 @@ export interface DraftCardVMConfig {
 
   /** The fleet targets the launch dialog offers (Self-Hosted-Fleet M14). */
   launchFleet?: LaunchFleetSource;
+
+  /** The account picker's source for the launch dialog's Account rows (WPAR-AREQ4). */
+  launchAccounts?: LaunchAccountSource;
 
   /**
    * Called when the launch dialog is applied (carries the per-task Extras).
@@ -789,6 +799,11 @@ export class DraftCardVM {
     return this.config.launchFleet;
   }
 
+  /** The account picker's source for the launch dialog's Account rows, if any. */
+  get launchAccounts(): LaunchAccountSource | undefined {
+    return this.config.launchAccounts;
+  }
+
   /** Launch-dialog apply handler (carries the per-task Extras). Defaults no-op. */
   get onApplyLaunchOptions(): (options: LaunchOptions) => void {
     return this.config.onApplyLaunchOptions ?? (() => {});
@@ -842,6 +857,7 @@ export class DraftCardVM {
       validationErrors: this.validationErrors,
       launchExtras: this.launchExtras,
       ...(this.launchFleet !== undefined ? { launchFleet: this.launchFleet } : {}),
+      ...(this.launchAccounts !== undefined ? { launchAccounts: this.launchAccounts } : {}),
       onApplyLaunchOptions: this.onApplyLaunchOptions,
       specSuggestions: this.specSuggestions,
     };

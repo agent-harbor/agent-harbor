@@ -71,6 +71,9 @@ ah-agents = { workspace = true }
 # Session-Analytics rollups (M5 Analytics screen endpoint): derives the
 # session/project/global metric records the Analytics screen renders.
 ah-analytics = { workspace = true }
+# APR-AREQ3 / APR-AREQ5: the guard in front of an approval request's prepared
+# surface, and the payment method Agent Harbor fills from the vault.
+ah-approval-surface = { workspace = true }
 # Breakage Ingestion BI5b: the daemon's outbox route validates events with the
 # shared validator and holds the client runtime's outbox
 # (`handlers::breakage_reports`).
@@ -419,6 +422,7 @@ ah-activation-store = { workspace = true }
 # Phase E.2 integration test for the placement-info REST endpoint
 # constructs a fake adapter manifest via ah-ampa-manifest.
 ah-ampa-manifest = { workspace = true }
+ah-approval-surface = { workspace = true, features = ["test-support"] }
 # Step 2b tests: the repo's software ES256 authenticator (a real signer, no mock).
 ah-authenticator = { path = "../ah-authenticator" }
 ah-cli = { workspace = true }
@@ -457,6 +461,7 @@ ah-notification-routing = { workspace = true }
 ah-otel = { workspace = true, features = ["test-support"] }
 # NI-M1: the session-state scenario files, replayed through the shipped inbox fold.
 ah-scenario-format = { workspace = true }
+ah-screen-activity = { workspace = true }
 ah-starting-point = { workspace = true, features = ["test-support"] }
 ah-test-paths = { workspace = true }
 # Stand-in executables the tests write and then run are written without the

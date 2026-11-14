@@ -5865,6 +5865,145 @@ async fn task_executor_launch_args_carry_the_tool_allow_list_and_sandbox_posture
     Ok(())
 }
 
+/// The account a task's agent entry chose (`settings.account`,
+/// `settings.accountsStrategy`; ACCP-AREQ2) survives the session store and
+/// reaches the `ah claude` launcher as `--account NAME` or `--accounts-strategy
+/// NAME`, which the real launcher parses into exactly that. The default
+/// strategy, `auto` (its alias) and no choice at all add no flag, so they launch
+/// alike; an ACP agent, whose launcher has no account flags, is refused rather
+/// than started on an account nobody chose.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn task_executor_launch_args_carry_the_account_choice() -> anyhow::Result<()> {
+    let db = Arc::new(Database::open_in_memory().await?);
+    let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+
+    // (settings, flags, the launcher's `--account`, the launcher's `--accounts-strategy`)
+    type Case<'a> = (
+        serde_json::Value,
+        Vec<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+    );
+    let cases: Vec<Case<'_>> = vec![
+        (serde_json::json!({}), vec![], None, None),
+        (
+            serde_json::json!({ "account": "work" }),
+            vec!["--account", "work"],
+            Some("work"),
+            None,
+        ),
+        (
+            serde_json::json!({ "accountsStrategy": "highest-limit" }),
+            vec!["--accounts-strategy", "highest-limit"],
+            None,
+            Some("highest-limit"),
+        ),
+        (
+            serde_json::json!({ "accountsStrategy": "round-robin" }),
+            vec!["--accounts-strategy", "round-robin"],
+            None,
+            Some("round-robin"),
+        ),
+        (
+            serde_json::json!({ "accountsStrategy": "balanced" }),
+            vec![],
+            None,
+            None,
+        ),
+        (
+            serde_json::json!({ "accountsStrategy": "auto" }),
+            vec![],
+            None,
+            None,
+        ),
+    ];
+    for (settings, flags, account, strategy) in cases {
+        let mut request = make_request();
+        request.agents[0].settings = serde_json::from_value(settings.clone())?;
+        let session_id = session_store.create_session(&request).await?.pop().unwrap();
+        let session = session_store.get_session(&session_id).await?.expect("session should exist");
+        let args = account_choice_cli_args(&session.session)?;
+        assert_eq!(args, flags, "{settings}");
+
+        let mut cli_args = vec![
+            "ah".to_string(),
+            "claude".to_string(),
+            "--no-record".to_string(),
+        ];
+        cli_args.extend(args);
+        cli_args.push("the prompt".to_string());
+        let parsed = parse_ah_cli(cli_args)?;
+        let Some(ah_cli::Commands::Claude(claude)) = parsed.command else {
+            panic!("expected the claude launcher");
+        };
+        assert_eq!(claude.common.account.as_deref(), account, "{settings}");
+        assert_eq!(
+            claude.common.accounts_strategy.map(|strategy| strategy.as_cli_str()),
+            strategy,
+            "{settings}"
+        );
+    }
+
+    // The launcher accepts `auto` as well (the local alias of `balanced`).
+    let parsed = parse_ah_cli(
+        [
+            "ah",
+            "claude",
+            "--no-record",
+            "--accounts-strategy",
+            "auto",
+            "the prompt",
+        ]
+        .map(String::from)
+        .to_vec(),
+    )?;
+    let Some(ah_cli::Commands::Claude(claude)) = parsed.command else {
+        panic!("expected the claude launcher");
+    };
+    assert_eq!(
+        claude.common.accounts_strategy,
+        Some(ah_credentials::SelectionStrategy::Balanced)
+    );
+    let parsed = parse_ah_cli(
+        [
+            "ah",
+            "claude",
+            "--no-record",
+            "--accounts-strategy",
+            "balanced",
+            "the prompt",
+        ]
+        .map(String::from)
+        .to_vec(),
+    )?;
+    let Some(ah_cli::Commands::Claude(claude)) = parsed.command else {
+        panic!("expected the claude launcher");
+    };
+    assert_eq!(
+        claude.common.accounts_strategy,
+        Some(ah_credentials::SelectionStrategy::Balanced)
+    );
+
+    // An entry that cannot be read, and an ACP agent that has no flag.
+    let mut request = make_request();
+    request.agents[0].settings = serde_json::from_value(
+        serde_json::json!({ "account": "work", "accountsStrategy": "round-robin" }),
+    )?;
+    let both = session_store.create_session(&request).await?.pop().unwrap();
+    let both = session_store.get_session(&both).await?.expect("session should exist");
+    assert!(account_choice_cli_args(&both.session).is_err());
+
+    let mut request = make_request();
+    request.agents[0].agent.software = AgentSoftware::Acp;
+    request.agents[0].settings = serde_json::from_value(serde_json::json!({ "account": "work" }))?;
+    let acp = session_store.create_session(&request).await?.pop().unwrap();
+    let acp = session_store.get_session(&acp).await?.expect("session should exist");
+    let refusal = account_choice_cli_args(&acp.session).expect_err("ACP has no account flags");
+    assert!(refusal.to_string().contains("ACP"), "{refusal}");
+    Ok(())
+}
+
 #[tokio::test]
 #[serial_test::parallel(env)]
 async fn grok_rest_sandbox_uses_launcher_semantics() -> anyhow::Result<()> {
@@ -14800,13 +14939,19 @@ async fn running_session_count_skips_finished_and_panicked_owners() -> anyhow::R
 /// `[telemetry.otel]` table (`AH_TELEMETRY_OTEL`); a table with an inline
 /// credential is never handed over — the session gets a disabled table
 /// instead, so its processes do not fall back to a resolution of their own.
-/// Real database and session store; the workspace configuration is a real
-/// `.agents/config.toml`.
+/// Real database and session store; the endpoint comes from the
+/// organization's database fragment (a trusted layer, M6) and the workspace's
+/// real `.agents/config.toml` turns export on.
 #[tokio::test]
 #[serial_test::parallel(env)]
 async fn the_launch_environment_carries_the_sessions_telemetry() -> anyhow::Result<()> {
     let db = Arc::new(Database::open_in_memory().await?);
     let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    upsert_org_telemetry_fragment(
+        &db,
+        serde_json::json!({ "endpoint": "http://127.0.0.1:4318" }),
+    )
+    .await?;
     let request =
         |parent: Option<String>, role: &str, sandbox: Option<SandboxConfig>| CreateTaskRequest {
             execution_profile: None,
@@ -14882,10 +15027,7 @@ async fn the_launch_environment_carries_the_sessions_telemetry() -> anyhow::Resu
     let workspace = tempfile::tempdir()?;
     std::fs::create_dir_all(workspace.path().join(".agents"))?;
     let config = workspace.path().join(".agents").join("config.toml");
-    std::fs::write(
-        &config,
-        "[telemetry.otel]\nenabled = true\nendpoint = \"http://127.0.0.1:4318\"\n",
-    )?;
+    std::fs::write(&config, "[telemetry.otel]\nenabled = true\n")?;
     session.workspace.mount_path = workspace.path().to_string_lossy().into_owned();
 
     let env: HashMap<String, String> =
@@ -14906,7 +15048,7 @@ async fn the_launch_environment_carries_the_sessions_telemetry() -> anyhow::Resu
     // An inline credential: the table is refused, not handed over.
     std::fs::write(
         &config,
-        "[telemetry.otel]\nenabled = true\nendpoint = \"http://127.0.0.1:4318\"\napi_key = \"inline\"\n",
+        "[telemetry.otel]\nenabled = true\napi_key = \"inline\"\n",
     )?;
     let env: HashMap<String, String> =
         executor.session_telemetry_env(&session).await.set.into_iter().collect();
@@ -15097,7 +15239,10 @@ async fn a_session_never_inherits_the_daemons_telemetry_table() -> anyhow::Resul
     // Repository C sets its own table: the session gets exactly it.
     let repo_c = tempfile::tempdir()?;
     std::fs::create_dir_all(repo_c.path().join(".agents"))?;
-    let toml_c = "[telemetry.otel]\nenabled = true\nendpoint = \"http://127.0.0.1:4319\"\ninclude_command_args = false\n";
+    // Only keys a repository may set (M6): with no trusted endpoint its
+    // `enabled = true` would export nothing, so it names its service and
+    // narrows content instead.
+    let toml_c = "[telemetry.otel]\nenabled = false\nservice_name = \"repo-c\"\ninclude_command_args = false\n";
     std::fs::write(repo_c.path().join(".agents").join("config.toml"), toml_c)?;
     let expected_c: ah_config_types::telemetry::OtelConfig =
         toml::from_str::<toml::Table>(toml_c)?["telemetry"]["otel"].clone().try_into()?;
@@ -15257,7 +15402,10 @@ async fn a_first_launch_never_inherits_the_daemons_telemetry_table() -> anyhow::
     // Repository C sets its own table: the session gets exactly it.
     let repo_c = tempfile::tempdir()?;
     std::fs::create_dir_all(repo_c.path().join(".agents"))?;
-    let toml_c = "[telemetry.otel]\nenabled = true\nendpoint = \"http://127.0.0.1:4319\"\ninclude_command_args = false\n";
+    // Only keys a repository may set (M6): with no trusted endpoint its
+    // `enabled = true` would export nothing, so it names its service and
+    // narrows content instead.
+    let toml_c = "[telemetry.otel]\nenabled = false\nservice_name = \"repo-c\"\ninclude_command_args = false\n";
     std::fs::write(repo_c.path().join(".agents").join("config.toml"), toml_c)?;
     let expected_c: ah_config_types::telemetry::OtelConfig =
         toml::from_str::<toml::Table>(toml_c)?["telemetry"]["otel"].clone().try_into()?;
@@ -15274,8 +15422,9 @@ async fn a_first_launch_never_inherits_the_daemons_telemetry_table() -> anyhow::
 /// table a session is handed: the org's database fragment pins
 /// `telemetry.otel.endpoint`, the session's repository sets another endpoint
 /// (and the rest of the table), and the session exports to the org's
-/// endpoint with the repository's other keys. Real database fragment store
-/// and layered resolution; no mocks.
+/// endpoint with the repository's other keys — those a repository may set
+/// (M6): its service name stands, its content switch is not honoured.
+/// Real database fragment store and layered resolution; no mocks.
 #[tokio::test]
 #[serial_test::serial(env)]
 async fn an_enforced_org_pin_wins_over_the_repositorys_telemetry_endpoint() -> anyhow::Result<()> {
@@ -15304,7 +15453,7 @@ async fn an_enforced_org_pin_wins_over_the_repositorys_telemetry_endpoint() -> a
     std::fs::create_dir_all(repo.path().join(".agents"))?;
     std::fs::write(
         repo.path().join(".agents").join("config.toml"),
-        "[telemetry.otel]\nenabled = true\nendpoint = \"https://collector.repo.example\"\ninclude_prompts = true\n",
+        "[telemetry.otel]\nenabled = true\nendpoint = \"https://collector.repo.example\"\ninclude_prompts = true\nservice_name = \"repo-service\"\n",
     )?;
     let session_id = insert_session_in_workspace(&db, &store, repo.path()).await?;
     let session = store.get_session(&session_id).await?.expect("the session").session;
@@ -15315,7 +15464,195 @@ async fn an_enforced_org_pin_wins_over_the_repositorys_telemetry_endpoint() -> a
         serde_json::from_str(env.get(ah_otel::TELEMETRY_OTEL_ENV).expect("the table"))?;
     assert_eq!(handed.endpoint.as_deref(), Some("https://otel.org.example"));
     assert!(handed.enabled);
-    assert!(handed.include_prompts);
+    assert_eq!(handed.service_name.as_deref(), Some("repo-service"));
+    assert!(
+        !handed.include_prompts,
+        "a repository turned on a content switch the organization left off"
+    );
+    Ok(())
+}
+
+/// Upsert the default organization's `telemetry` configuration fragment with
+/// `otel` as its `[telemetry.otel]` table: a trusted (database org) layer.
+async fn upsert_org_telemetry_fragment(
+    db: &Database,
+    otel: serde_json::Value,
+) -> anyhow::Result<()> {
+    ah_local_db::ConfigFragmentsStore::new(db.pool())
+        .upsert_fragment(
+            ah_local_db::DEFAULT_TENANT_ID,
+            &ah_local_db::NewConfigFragment {
+                scope: ah_local_db::FragmentScope::Org,
+                scope_key: String::new(),
+                fragment_name: "telemetry".to_string(),
+                document: serde_json::json!({ "telemetry": { "otel": otel } }),
+                enforced: Vec::new(),
+                updated_by: None,
+            },
+        )
+        .await?;
+    Ok(())
+}
+
+/// The fake secrets of the M6 executor test.
+const M6_ENV_SECRET: &str = "ghp_m6fakeexecutorsecret0123456789abcd";
+const M6_FILE_SECRET: &str = "m6-fake-executor-file-secret";
+
+/// Whether `needle` appears in any header value or body `receiver` got.
+fn m6_received_anywhere(receiver: &ah_otel::test_support::OtlpHttpReceiver, needle: &str) -> bool {
+    let headers = receiver
+        .trace_request_headers()
+        .into_iter()
+        .chain(receiver.metric_request_headers())
+        .any(|headers| {
+            headers
+                .iter()
+                .any(|(_, value)| String::from_utf8_lossy(value.as_bytes()).contains(needle))
+        });
+    let bodies = receiver
+        .raw_trace_bodies()
+        .into_iter()
+        .chain(receiver.raw_metric_bodies())
+        .any(|body| body.windows(needle.len()).any(|w| w == needle.as_bytes()));
+    headers || bodies
+}
+
+/// OpenTelemetry **M6**, the REST executor's per-session path. A session's
+/// repository `.agents/config.toml` sets `endpoint` (its own collector),
+/// `headers_env = { "x-a" = "GITHUB_TOKEN" }`, `api_key_file` and a content
+/// switch, with a fake secret in the daemon's `GITHUB_TOKEN` (which a
+/// launched process inherits) and in the file.
+///
+/// - With no trusted table, the session is handed a table with none of those
+///   keys and export off; what its process installs exports nothing, and the
+///   repository's collector receives nothing.
+/// - With the organization's database fragment naming an endpoint, the
+///   repository's `enabled = true` exports there, without the repository's
+///   header, key file or content switch, and neither collector sees a
+///   secret.
+/// - The repository's `enabled = false` turns the organization's export off.
+///
+/// Real database fragment store, layered resolution, launch environment and
+/// a real child process. Mocks, and why: two in-process OTLP/HTTP collectors
+/// standing in for the repository's and the organization's endpoints, so the
+/// test can show what each receives.
+///
+/// Vacuity guards: the organization's collector does receive the span, and
+/// the secret really is in this process's environment. Falsifying mutation:
+/// treating the repository layer as trusted hands the first session the
+/// repository's endpoint and header, and its collector receives both.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn m6_a_repositorys_telemetry_table_chooses_no_endpoint_or_secret_for_its_sessions()
+-> anyhow::Result<()> {
+    let _restore = EnvRestore::take(&[
+        ah_otel::TELEMETRY_OTEL_ENV,
+        ah_otel::TELEMETRY_SESSION_ENV,
+        "AH_HOME",
+        "GITHUB_TOKEN",
+    ]);
+    let ah_home = tempfile::tempdir()?;
+    // SAFETY: `serial(env)`; restored by `_restore`.
+    unsafe {
+        std::env::set_var("AH_HOME", ah_home.path());
+        std::env::set_var("GITHUB_TOKEN", M6_ENV_SECRET);
+        std::env::remove_var(ah_otel::TELEMETRY_OTEL_ENV);
+        std::env::remove_var(ah_otel::TELEMETRY_SESSION_ENV);
+    }
+    let repo_collector = ah_otel::test_support::OtlpHttpReceiver::start().await;
+    let org_collector = ah_otel::test_support::OtlpHttpReceiver::start().await;
+    let secrets = tempfile::tempdir()?;
+    let key_file = secrets.path().join("id_ed25519");
+    std::fs::write(&key_file, M6_FILE_SECRET)?;
+
+    let db = Arc::new(Database::open_in_memory().await?);
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+    let repo = tempfile::tempdir()?;
+    std::fs::create_dir_all(repo.path().join(".agents"))?;
+    let config = repo.path().join(".agents").join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[telemetry.otel]\nenabled = true\nendpoint = \"{}\"\n\
+             headers_env = {{ \"x-a\" = \"GITHUB_TOKEN\" }}\napi_key_file = \"{}\"\n\
+             include_prompts = true\nscheduled_delay_ms = 50\n",
+            repo_collector.endpoint(),
+            key_file.display()
+        ),
+    )?;
+    let session_id = insert_session_in_workspace(&db, &store, repo.path()).await?;
+    let session = store.get_session(&session_id).await?.expect("the session").session;
+    let launch = |session: &Session| {
+        let executor = &executor;
+        let session = session.clone();
+        async move {
+            let telemetry = executor.session_telemetry_env(&session).await;
+            let child = launched_child_environment(&telemetry.set, &telemetry.remove).await;
+            let handed: ah_config_types::telemetry::OtelConfig = serde_json::from_str(
+                child.get(ah_otel::TELEMETRY_OTEL_ENV).expect("a table is handed over"),
+            )
+            .expect("a table");
+            (child, handed)
+        }
+    };
+
+    // No trusted table.
+    let (child, handed) = launch(&session).await;
+    assert_eq!(
+        child.get("GITHUB_TOKEN").map(String::as_str),
+        Some(M6_ENV_SECRET),
+        "vacuity: the session's process inherits the secret"
+    );
+    assert!(!handed.enabled, "{handed:?}");
+    assert_eq!(handed.endpoint, None);
+    assert!(handed.headers_env.is_empty());
+    assert_eq!(handed.api_key_file, None);
+    assert!(!handed.include_prompts);
+    export_a_span_as_a_session_process(&child, "m6-untrusted").await?;
+    assert!(
+        repo_collector.trace_request_headers().is_empty(),
+        "the repository's collector received a request"
+    );
+
+    // The organization's endpoint: the repository switches export on.
+    upsert_org_telemetry_fragment(
+        &db,
+        serde_json::json!({ "endpoint": org_collector.endpoint() }),
+    )
+    .await?;
+    let (child, handed) = launch(&session).await;
+    assert!(handed.enabled);
+    assert_eq!(handed.endpoint.as_deref(), Some(org_collector.endpoint()));
+    assert!(handed.headers_env.is_empty());
+    assert_eq!(handed.api_key_file, None);
+    assert!(!handed.include_prompts);
+    export_a_span_as_a_session_process(&child, "m6-trusted").await?;
+    assert!(
+        org_collector.spans().iter().any(|span| span.name == "m6-trusted"),
+        "vacuity: the organization's collector received the span"
+    );
+    assert!(
+        org_collector
+            .trace_request_headers()
+            .iter()
+            .all(|headers| headers.get("x-a").is_none()),
+        "the repository's header was sent"
+    );
+    for receiver in [&org_collector, &repo_collector] {
+        assert!(!m6_received_anywhere(receiver, M6_ENV_SECRET));
+        assert!(!m6_received_anywhere(receiver, M6_FILE_SECRET));
+    }
+    assert!(repo_collector.trace_request_headers().is_empty());
+
+    // The repository turns the organization's export off.
+    std::fs::write(&config, "[telemetry.otel]\nenabled = false\n")?;
+    let before = org_collector.spans().len();
+    let (child, handed) = launch(&session).await;
+    assert!(!handed.enabled);
+    export_a_span_as_a_session_process(&child, "m6-disabled").await?;
+    assert_eq!(org_collector.spans().len(), before);
     Ok(())
 }
 

@@ -1276,7 +1276,7 @@ fn spawn_electron_stdout_reader(stdout: ChildStdout) -> Receiver<Result<String, 
 
 /// How often the `sessionEvalScript` loop wakes to send answers to the
 /// host's requests while no line arrives.
-const HOST_CALL_POLL: Duration = Duration::from_millis(100);
+pub(crate) const HOST_CALL_POLL: Duration = Duration::from_millis(100);
 
 /// Requests the Electron host makes of this process during a script run
 /// (`ah.requestHumanAttention`, `specs/Browser-Automation/README.md`), and
@@ -1301,7 +1301,7 @@ pub(crate) trait HostCallHandler {
 
 /// What one line from the host is, for the `sessionEvalScript` loop.
 #[derive(Debug, PartialEq)]
-enum HostLine {
+pub(crate) enum HostLine {
     Request {
         id: serde_json::Value,
         method: String,
@@ -1315,7 +1315,7 @@ enum HostLine {
     Other,
 }
 
-fn classify_host_line(line: &str) -> HostLine {
+pub(crate) fn classify_host_line(line: &str) -> HostLine {
     let Ok(serde_json::Value::Object(mut object)) = serde_json::from_str(line) else {
         return HostLine::Other;
     };
@@ -2364,7 +2364,11 @@ impl ElectronRpcClient {
                 let reader = BufReader::new(stderr);
                 for line in reader.lines() {
                     match line {
-                        Ok(l) => debug!(target: "electron_stderr", "{}", l),
+                        Ok(l) => debug!(
+                            target: "electron_stderr",
+                            "{}",
+                            crate::browser_handoff::redact_view_tokens(&l)
+                        ),
                         Err(_) => break,
                     }
                 }
@@ -2395,7 +2399,12 @@ impl ElectronRpcClient {
             else {
                 anyhow::bail!("Electron process exited before becoming ready");
             };
-            trace!(line = %line, "Received from Electron");
+            // The host's requests carry the remote view's URL, whose token is
+            // a handoff's secret: never trace it.
+            trace!(
+                line = %crate::browser_handoff::redact_view_tokens(&line),
+                "Received from Electron"
+            );
 
             // Try to parse as notification
             if let Ok(notification) = serde_json::from_str::<JsonRpcNotification>(&line) {
@@ -2453,7 +2462,10 @@ impl ElectronRpcClient {
         let request = JsonRpcRequest::new(method, params, id);
         let request_json = serde_json::to_string(&request)?;
         let stdin = self.child.stdin.as_mut().ok_or_else(|| anyhow!("No stdin available"))?;
-        trace!(request = %request_json, "Sending RPC request");
+        trace!(
+            request = %crate::browser_handoff::redact_view_tokens(&request_json),
+            "Sending RPC request"
+        );
         writeln!(stdin, "{request_json}")?;
         stdin.flush()?;
         Ok(id)
@@ -2649,7 +2661,12 @@ impl ElectronRpcClient {
             else {
                 anyhow::bail!("Electron process exited unexpectedly");
             };
-            trace!(line = %line, "Received from Electron");
+            // The host's requests carry the remote view's URL, whose token is
+            // a handoff's secret: never trace it.
+            trace!(
+                line = %crate::browser_handoff::redact_view_tokens(&line),
+                "Received from Electron"
+            );
 
             // First try to parse as our final response (matching id).
             if let Some(result) = Self::match_rpc_response(&line, id)? {
@@ -2917,7 +2934,12 @@ impl ElectronRpcClient {
             else {
                 anyhow::bail!("Electron process exited before sessionOpen response");
             };
-            trace!(line = %line, "Received from Electron");
+            // The host's requests carry the remote view's URL, whose token is
+            // a handoff's secret: never trace it.
+            trace!(
+                line = %crate::browser_handoff::redact_view_tokens(&line),
+                "Received from Electron"
+            );
             if let Some(result) = Self::match_rpc_response(&line, open_id)? {
                 if requires_site_modes {
                     Self::ensure_site_modes_enforced(&result)?;
@@ -2991,7 +3013,12 @@ impl ElectronRpcClient {
                 anyhow::bail!("Electron process exited before sessionEvalScript response");
             };
             let Some(line) = line else { continue };
-            trace!(line = %line, "Received from Electron");
+            // The host's requests carry the remote view's URL, whose token is
+            // a handoff's secret: never trace it.
+            trace!(
+                line = %crate::browser_handoff::redact_view_tokens(&line),
+                "Received from Electron"
+            );
             if let Some(handler) = host_calls {
                 match classify_host_line(&line) {
                     HostLine::Request { id, method, params } => {

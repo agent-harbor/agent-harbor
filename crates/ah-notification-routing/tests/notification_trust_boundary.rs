@@ -126,6 +126,7 @@ async fn attention_bridges_cannot_promote_external_prose_to_substrate() {
             response_schema: None,
             expires_in_secs: None,
             visual_handoff_url: None,
+            answer_by_person: false,
         },
     );
     let ampa = build_ampa_new_notification(

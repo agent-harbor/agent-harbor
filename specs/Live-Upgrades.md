@@ -1651,6 +1651,13 @@ from, to }`. From this frame on, viewers draw the placeholder
      names where the successor writes its generation manifest. `ah agent record --adopt
 <file>` applies them before it builds its monitor, so a flag the file
      carries needs no command line.
+   - **Its ledger** (operator decision, 2026-11-13). Before it takes a
+     transcript line of its own, the successor rebuilds Claude Code's task
+     ledger from the ledger projections its predecessors recorded in the
+     `.ahr` (Session-Activity-States.md T10). The ledger's classes are
+     unobservable until the rebuild is complete and the watcher follows the
+     resumed transcript (above), and they block the next checkpoint until
+     then.
 5. **Hand over the files.** The old runner flushes and closes the `.ahr`,
    writes its manifest's final state, and releases the session socket by
    closing its listener without unlinking the path (the

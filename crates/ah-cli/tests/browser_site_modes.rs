@@ -689,6 +689,120 @@ fn operator_only_site_refused() {
     }
 }
 
+/// `browser.fetch` is checked against the init the page sends. A script's
+/// init crosses into the host as parsed JSON, so it can carry an own
+/// `"__proto__"` key; embedded in the page as object-literal source, that key
+/// set the literal's prototype, so the page sent a POST (the prototype's
+/// `method`) that the host had checked as a GET. Only the network layer then
+/// refused it. Now the host builds the page's init from a validated,
+/// null-prototype copy and hands it over as JSON data: such an init is
+/// refused (`INVALID_ARGUMENT`) before anything is sent, and a
+/// method-override header is checked as the method it names. The read-only
+/// site sees none of these requests, and the network layer never had to
+/// refuse one (no `site_mode_refused` event names them).
+#[test]
+fn browser_fetch_checks_the_init_the_page_sends() {
+    let world = World::new("browser_fetch_checks_the_init_the_page_sends");
+    require_automation_host(&world);
+    let sites = Sites::start();
+    world.write_profile(PROFILE, restricted_site_modes());
+    let (agent, read_only) = (sites.agent_url(), sites.read_only_url());
+    let script = format!(
+        r#"
+const AGENT = {agent:?}, RO = {read_only:?};
+const out = {{}};
+async function attempt(name, fn) {{
+  try {{
+    out[name] = {{ ok: true, value: (await fn()) ?? null }};
+  }} catch (e) {{
+    out[name] = {{ ok: false, code: e.code ?? null, message: String(e.message), refusal: e.refusal ?? null }};
+  }}
+}}
+const protoPost = () => JSON.parse('{{"__proto__":{{"method":"POST","body":"x"}}}}');
+await browser.goto(RO + '/');
+await attempt('proto_post_read_only', () => browser.fetch(RO + '/via-proto-post', protoPost()));
+await attempt('override_post_read_only', () => browser.fetch(RO + '/via-override-post', {{
+  headers: {{ 'X-HTTP-Method-Override': 'POST' }},
+}}));
+await attempt('array_method_read_only', () => browser.fetch(RO + '/via-array-method', {{ method: ['POST'] }}));
+await attempt('get_read_only', () => browser.fetch(RO + '/via-checked-get', {{ method: 'GET' }}));
+await browser.goto(AGENT + '/');
+await attempt('proto_post_agent', () => browser.fetch(AGENT + '/via-proto-post', protoPost()));
+return out;
+"#
+    );
+    let output = world.run(
+        "run-script",
+        None,
+        &[
+            "browser",
+            "run-script",
+            "--profile",
+            PROFILE,
+            "--json",
+            "--timeout",
+            "120",
+        ],
+        &script,
+    );
+    if !output.status.success() {
+        world.fail(format!("run-script failed: {}", output.status));
+    }
+    let envelope = world.json_stdout(&output);
+    let report = &envelope["result"]["payload"];
+    world.log(format!(
+        "report={}",
+        serde_json::to_string_pretty(report).unwrap()
+    ));
+    for name in [
+        "proto_post_read_only",
+        "array_method_read_only",
+        "proto_post_agent",
+    ] {
+        let outcome = &report[name];
+        if outcome["ok"] != false || outcome["code"] != "INVALID_ARGUMENT" {
+            world.fail(format!(
+                "{name} must be refused as an invalid init before it is sent: {outcome}"
+            ));
+        }
+    }
+    expect_refused(
+        &world,
+        report,
+        "override_post_read_only",
+        "read-only",
+        "POST",
+    );
+    expect_ok(&world, report, "get_read_only");
+
+    let seen = sites.read_only.requests();
+    world.log(format!("read-only requests={seen:?}"));
+    for target in ["/via-proto-post", "/via-override-post", "/via-array-method"] {
+        if seen.iter().any(|r| r.target == target) {
+            world.fail(format!("{target} reached the read-only site: {seen:?}"));
+        }
+    }
+    if !seen.iter().any(|r| r.target == "/via-checked-get" && r.method == "GET") {
+        world.fail(format!(
+            "the checked GET never reached the read-only site: {seen:?}"
+        ));
+    }
+    if sites.agent.requests().iter().any(|r| r.target == "/via-proto-post") {
+        world.fail("the __proto__ init reached the agent site");
+    }
+    let network_refusals: Vec<&Value> = envelope["events"]
+        .as_array()
+        .map(|events| events.iter().filter(|e| e["type"] == "site_mode_refused").collect())
+        .unwrap_or_default();
+    world.log(format!("network-layer refusals={network_refusals:?}"));
+    if !network_refusals.is_empty() {
+        world.fail(format!(
+            "the host sent a request its own check should have refused (the network layer \
+             refused it): {network_refusals:?}"
+        ));
+    }
+}
+
 #[test]
 fn malformed_site_modes_refuse_the_profile() {
     let world = World::new("malformed_site_modes_refuse_the_profile");

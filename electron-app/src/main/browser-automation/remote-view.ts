@@ -338,6 +338,14 @@ export class RemoteViewServer {
       server.once('error', reject);
       server.listen(0, this.host, () => resolve());
     });
+    // A run that ended while the listener was still binding (the script
+    // returned or timed out right after `ah.requestHumanAttention`) already
+    // stopped this view; listening now would leave a server nobody stops,
+    // serving the page to the token's holder after the run.
+    if (this.stopped) {
+      server.close();
+      throw new Error('the remote view was stopped before it started');
+    }
     const address = server.address();
     if (address === null || typeof address === 'string') {
       server.close();

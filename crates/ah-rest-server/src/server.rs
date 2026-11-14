@@ -1439,6 +1439,29 @@ impl Server {
                 "/login-requests/:id/transition",
                 post(handlers::login::transition_login_request),
             )
+            // Browser handoffs an agent session raises through the daemon
+            // (BRW-AREQ2; the notification store is hidden in its sandbox).
+            // Session capability token only (`crate::data_auth`).
+            .route(
+                "/browser-handoffs",
+                post(crate::browser_handoffs::raise).get(crate::browser_handoffs::list),
+            )
+            .route(
+                "/browser-handoffs/:id",
+                get(crate::browser_handoffs::status),
+            )
+            .route(
+                "/browser-handoffs/:id/remote-view-answer",
+                post(crate::browser_handoffs::remote_view_answer),
+            )
+            .route(
+                "/browser-handoffs/:id/measurements",
+                put(crate::browser_handoffs::measurements).layer(DefaultBodyLimit::max(64 * 1024)),
+            )
+            .route(
+                "/browser-handoffs/:id/end",
+                post(crate::browser_handoffs::end),
+            )
             // Approval requests (APR-AREQ1, APR-AREQ2): an irreversible outward
             // step an agent prepared waits on a person holding the grant.
             .route(
@@ -1480,6 +1503,25 @@ impl Server {
             .route(
                 "/email/suppressions/:address",
                 delete(handlers::email_outbound::lift_email_suppression),
+            )
+            // The prepared surface of an approval request (APR-AREQ3,
+            // APR-AREQ5): a person's handle and heartbeat, the agent's guarded
+            // actions, and verified completion.
+            .route(
+                "/approval-requests/:id/surface",
+                get(handlers::approval_surfaces::get_approval_surface),
+            )
+            .route(
+                "/approval-requests/:id/surface/heartbeat",
+                post(handlers::approval_surfaces::post_approval_surface_heartbeat),
+            )
+            .route(
+                "/approval-requests/:id/surface/actions",
+                post(handlers::approval_surfaces::post_surface_action),
+            )
+            .route(
+                "/approval-requests/:id/surface/verify",
+                post(handlers::approval_surfaces::verify_surface_completion),
             )
             // Session capabilities (APR-AREQ4): policy, grants, revocation.
             .route(
@@ -3165,13 +3207,13 @@ impl Server {
             .merge(permalink_routes)
             .nest("/", openapi_routes);
 
-        // Notification-Routing A.1: prepare the sub-router; it will be
-        // merged into the main router AFTER `with_state(state)` below,
-        // because the sub-router is fully-stated (`Router<()>`) and
-        // axum's `nest` requires identical state types.  See
-        // `crate::notification_routes` for the wiring rationale.
-        let nr_router_opt =
-            crate::notification_routes::build_nested_router(&state, config, hosted_request_pool);
+        // Notification-Routing A.1: prepare the sub-router; it is merged
+        // into the main router after `with_state(state)` below (it is
+        // fully-stated, `Router<()>`, and axum's `nest` requires identical
+        // state types) and before the middleware stack is applied, so its
+        // routes take the same data-auth, tenant, rate-limit and SDK layers
+        // as every other route. See `crate::notification_routes`.
+        let nr_router_opt = crate::notification_routes::build_nested_router(&state);
 
         // Add mock control routes if available (E2E testing)
         if let Some(mock_state) = &state.mock_control_state {
@@ -3360,16 +3402,17 @@ impl Server {
         }
 
         let webui_state = state.clone();
-        let mut app = router.with_state(state).layer(middleware_stack);
+        let mut app = router.with_state(state);
 
-        // Notification-Routing A.1: merge the fully-stated sub-router
-        // (with tenant middleware already applied) onto the collapsed
-        // app.  We do this AFTER `with_state(state)` because the
-        // sub-router is `Router<()>` and `nest` requires identical
-        // state types.
+        // Notification-Routing A.1: merge the fully-stated sub-router onto
+        // the collapsed app, BEFORE the middleware stack: merged after it,
+        // its routes took none of the outer layers (no data-auth refusal of
+        // a session token, no SDK route allowlist on the session listener,
+        // no rate limit), only a tenant layer of their own.
         if let Some(nr_router) = nr_router_opt {
             app = app.merge(nr_router);
         }
+        let mut app = app.layer(middleware_stack);
 
         // Request-scoped, same-origin noVNC reverse proxy. Sits at the bare
         // `/novnc/{request_id}/...` path (NOT under `/api/v1`) so the WebUI login
@@ -4496,6 +4539,13 @@ fn account_limits_routes() -> Router<AppState> {
         .route(
             "/account-limits/:account_id/history",
             get(handlers::account_limits::account_limit_history),
+        )
+        // The account picker's items (ACCP-AREQ1): the same data, as the
+        // picker lists it. It serves the `account-limits` source too, so the
+        // same grants admit it (`crate::data_auth::data_endpoint_sources`).
+        .route(
+            "/account-picker",
+            get(handlers::account_picker::get_account_picker),
         )
 }
 

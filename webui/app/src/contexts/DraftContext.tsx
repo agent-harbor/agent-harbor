@@ -32,6 +32,8 @@ import { useFocus } from './FocusContext';
 import { useDraftPromptAutoSave } from '../components/task-feed/draft/useDraftPromptAutoSave';
 import type { AgentSelection } from '../components/task-feed/draft/ModelMultiSelect';
 import type {
+  LaunchAccountChoice,
+  LaunchAccountSource,
   LaunchExtraOption,
   LaunchFleetSource,
   LaunchOptions,
@@ -455,6 +457,11 @@ export type DraftCardState = {
   /** The fleet targets the launch dialog offers (Self-Hosted-Fleet M14). */
   launchFleet: () => LaunchFleetSource | undefined;
   /**
+   * The account picker's source for the launch dialog's Account rows, one per
+   * agent of the draft (WPAR-AREQ4); absent while the draft has no agent.
+   */
+  launchAccounts: () => LaunchAccountSource | undefined;
+  /**
    * Applies the launch dialog: stashes the per-task Extras request the dialog
    * assembled (EX13/EX17) then submits, so the created task's `CreateTaskRequest`
    * carries `extras` through the standard create path.
@@ -502,6 +509,9 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
   const [pendingLaunchFleet, setPendingLaunchFleet] = createSignal<DraftFleetTarget | undefined>(
     undefined,
   );
+  // What the launch dialog's Account rows chose (ACCP-AREQ2), stashed by
+  // applyLaunchOptions so submit() threads it onto each agent's settings.
+  const [pendingAccountChoices, setPendingAccountChoices] = createSignal<LaunchAccountChoice[]>([]);
   const launchFleet = createMemo((): LaunchFleetSource | undefined => {
     const servers = fleetServers();
     if (servers.length === 0) return undefined;
@@ -558,6 +568,22 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
 
   const selectedRepository = createMemo(() => toRepository(draft()));
 
+  // WPAR-AREQ4: one Account row per agent of the draft. The picker reads the
+  // items the server answers for the agent; the draft's repository (when it has
+  // one) tells the server whose LLM policy applies to the launch.
+  const launchAccounts = createMemo((): LaunchAccountSource | undefined => {
+    const agents = selectionsToAgents(AgentSelections()).map(agent => agent.type);
+    if (agents.length === 0) return undefined;
+    return {
+      agents,
+      load: agent => {
+        const repository = selectedRepository();
+        const repo = repository?.mode === 'none' ? undefined : repository?.url;
+        return apiClient.getAccountPicker({ agent, ...(repo ? { repo } : {}) });
+      },
+    };
+  });
+
   const changeRepository = (repository: DraftRepository | null) => {
     if (!repository) {
       return;
@@ -610,6 +636,8 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
         // Per-task Extras from the launch dialog (EX13/EX17), threaded onto the
         // standard create request. buildDraftTaskRequest drops it when empty.
         ...(launchExtras !== undefined ? { extras: launchExtras } : {}),
+        // The launch dialog's Account rows (ACCP-AREQ2), per agent.
+        accountChoices: pendingAccountChoices(),
         // Self-Hosted-Fleet M14: the server (and executor or required
         // features) the local daemon creates the task on.
         ...(fleet !== undefined ? { fleet } : {}),
@@ -653,6 +681,7 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
    */
   const applyLaunchOptions = (options: LaunchOptions) => {
     setPendingLaunchExtras(options.extras);
+    setPendingAccountChoices(options.accountChoices);
     setPendingLaunchFleet(
       options.fleetServer
         ? {
@@ -816,6 +845,7 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
     removeDraft: remove,
     launchExtras: availableExtras,
     launchFleet,
+    launchAccounts,
     applyLaunchOptions,
     specSuggestionsProps,
   };

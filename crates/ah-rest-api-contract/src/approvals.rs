@@ -417,6 +417,121 @@ pub struct ApprovalDecisionRecord {
     pub reason: Option<String>,
 }
 
+/// How the person's step on an approval request's surface is known to be done
+/// (APR-AREQ3: "the person's confirmation or a confirmation Agent Harbor can
+/// verify").
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ApprovalCompletion {
+    /// The person says it is done: approving the request on the card is the
+    /// confirmation. The default.
+    #[default]
+    PersonConfirms,
+    /// Agent Harbor verifies it: the surface's page has reached a page at or
+    /// under `url` (same origin, path at a segment boundary), a page only the
+    /// completed step leads to, such as an order confirmation. Agent Harbor
+    /// reads the page's address itself, and refuses an agent's action that
+    /// would open such a page.
+    #[serde(rename_all = "camelCase")]
+    PageUrlStartsWith {
+        /// The prefix of the confirmation page.
+        url: String,
+    },
+}
+
+/// The live page an approval request carries, prepared up to the person's step
+/// (APR-AREQ3). It is not recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalSurface {
+    /// The page the surface opens on (http or https).
+    pub url: String,
+    /// How completion is known.
+    #[serde(default)]
+    pub completion: ApprovalCompletion,
+    /// The id of the vault payment method (APR-AREQ5) Agent Harbor fills the
+    /// payment fields from when the session holds the payment capability that
+    /// covers this request. The id only: the details never leave the vault
+    /// except into the page's own fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment_method: Option<String>,
+}
+
+/// One action an agent asks Agent Harbor to take on a request's surface
+/// (`POST /api/v1/approval-requests/{id}/surface/actions`). There is no raw
+/// keyboard input and no script: typing is `type`, and it is refused for
+/// payment, identity and address fields (APR-AREQ3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum SurfaceAction {
+    /// Open a page.
+    Navigate {
+        /// An http or https URL.
+        url: String,
+    },
+    /// Click an element.
+    Click {
+        /// A CSS selector naming exactly one element.
+        selector: String,
+    },
+    /// Put text into a field that is not a payment, identity or address field.
+    Type {
+        /// A CSS selector naming exactly one field.
+        selector: String,
+        /// The text.
+        text: String,
+    },
+    /// List the page's form fields and how each is classified. Never values.
+    Fields,
+    /// Fill the page's payment fields from the request's vault payment method.
+    /// Allowed only when a payment grant of the session covered the request
+    /// (within its caps and payees) and the page is on the request's site.
+    FillPayment,
+}
+
+/// A form field of a surface's page, as an agent may see it: what the page says
+/// it is and how Agent Harbor classifies it. Never a value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SurfaceField {
+    /// A selector that names exactly this field.
+    pub selector: String,
+    /// `input`, `textarea`, `select` or `contenteditable`.
+    pub tag: String,
+    /// The input type.
+    pub input_type: String,
+    /// The `name` attribute.
+    pub name: String,
+    /// The label text.
+    pub label: String,
+    /// `payment`, `identity`, `address` or `other`.
+    pub class: String,
+    /// Whether an agent may type into it (false for every class but `other`).
+    pub agent_may_type: bool,
+}
+
+/// What a surface action did. Never carries a field's value.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SurfaceActionResult {
+    /// The page's address after the action.
+    pub url: String,
+    /// For `fields`: the page's form fields and their classification.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<SurfaceField>,
+    /// For `fill_payment`: the payment fields Agent Harbor filled, by role.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub filled: Vec<String>,
+    /// For `fill_payment`: the sensitive fields left for the person, by class.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_for_person: Vec<String>,
+}
+
 /// The document an approval request keeps in its row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -433,6 +548,9 @@ pub struct ApprovalDocument {
     /// The agent (or other principal) that raised it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_by: Option<String>,
+    /// The live surface prepared up to the person's step, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<ApprovalSurface>,
     /// How it was answered, once it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<ApprovalDecisionRecord>,
@@ -489,6 +607,11 @@ pub struct ApprovalRequest {
     /// The agent that raised it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_by: Option<String>,
+    /// The live surface prepared up to the person's step, when there is one
+    /// (`GET /api/v1/approval-requests/{id}/surface` hands a viewer its
+    /// handle). It is never recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<ApprovalSurface>,
     /// When it was raised.
     pub created_at: String,
     /// When it left `Pending`.
@@ -532,6 +655,9 @@ pub struct CreateApprovalRequest {
     /// The session to park and resume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// A live page prepared up to the person's step (APR-AREQ3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<ApprovalSurface>,
     /// When it expires (ISO 8601). Required: a request that waits for ever
     /// holds a session for ever.
     pub expires_at: String,

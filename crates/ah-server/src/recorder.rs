@@ -1828,6 +1828,9 @@ impl RecordingAggregator {
             // A follower frame (the runner lifts its fence for viewers only);
             // the daemon is not sent it.
             | TaskManagerMessage::RunnerReplacingAborted(_)
+            // Carried only on the remote-session daemon's command-exec
+            // channel, to the recorder that reads it.
+            | TaskManagerMessage::PtyExitSignal(_)
             | TaskManagerMessage::ScreenBacklogRequest(_) => {
                 debug!(
                     session_id = %session_id,
@@ -2315,6 +2318,7 @@ fn variant_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::RunnerReplacing(_) => "RunnerReplacing",
         TaskManagerMessage::UpgradePrepared(_) => "UpgradePrepared",
         TaskManagerMessage::RunnerReplacingAborted(_) => "RunnerReplacingAborted",
+        TaskManagerMessage::PtyExitSignal(_) => "PtyExitSignal",
     }
 }
 

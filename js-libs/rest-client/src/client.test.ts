@@ -1278,6 +1278,28 @@ describe('ApiClient account limits', () => {
     ]);
   });
 
+  it('reads the account picker items with the REST query names', async () => {
+    const items = { agent: 'claude', pinned: false, strategies: [], accounts: [] };
+    const fetchMock = jsonFetch(items);
+    const client = new ApiClient({
+      baseUrl: 'http://example.test/api/v1',
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    expect(await client.getAccountPicker({ agent: 'claude' })).toEqual(items);
+    await client.getAccountPicker({
+      agent: 'codex',
+      sessionId: 'sess 1',
+      repo: 'https://github.com/example/repo.git',
+    });
+
+    const urls = fetchMock.mock.calls.map(([url]) => url);
+    expect(urls).toEqual([
+      'http://example.test/api/v1/account-picker?agent=claude',
+      'http://example.test/api/v1/account-picker?agent=codex&sessionId=sess+1&repo=https%3A%2F%2Fgithub.com%2Fexample%2Frepo.git',
+    ]);
+  });
+
   it('reads one window history with the REST query names (AL18)', async () => {
     const history = {
       now_ms: 5,

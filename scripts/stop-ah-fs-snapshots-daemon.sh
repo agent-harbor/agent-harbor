@@ -6,6 +6,14 @@
 #
 # This script uses worktree-isolated socket paths to ensure only the daemon
 # for the current worktree is stopped, not daemons from other worktrees.
+#
+# It signals only the daemon start-ah-fs-snapshots-daemon.sh recorded
+# ($SOCKET_PATH.launched: PID and start time), and only while that PID still
+# names the same process. A daemon answering on this worktree's socket that no record
+# accounts for is reported and left running, and the script exits 1: it may
+# belong to someone else, and nothing here kills by name, pattern or socket.
+# The daemon's descendants (FUSE host, interpose daemon) are recorded in
+# $SOCKET_PATH.children for kill-worktree-ah-fs-snapshots-daemons.sh.
 
 set -euo pipefail
 
@@ -15,6 +23,7 @@ TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 
 # Prefer NixOS's setuid sudo wrapper over the plain store copy.
 source "$SCRIPT_DIR/lib/suid-wrappers-path.sh"
+source "$SCRIPT_DIR/lib/recorded-daemon-process.sh"
 
 CLI_BIN="$TARGET_ROOT/release/ah-fs-snapshots-daemonctl"
 
@@ -81,24 +90,26 @@ ensure_sudo() {
   }
 }
 
-# Find the PID of the daemon listening on the socket.
-# This ensures we only kill the daemon for THIS worktree, not others.
-find_daemon_pid() {
+# The PID of the process holding the socket, for *reporting* an unrecorded
+# daemon only; it is never signalled.
+socket_holder_pid() {
   # Try lsof first (works on Linux and macOS)
   if command -v lsof >/dev/null 2>&1; then
-    sudo lsof -t "$SOCKET_PATH" 2>/dev/null | head -1
+    { lsof -t "$SOCKET_PATH" 2>/dev/null || sudo -n lsof -t "$SOCKET_PATH" 2>/dev/null; } | head -1
     return
   fi
 
   # Fallback to fuser on Linux
   if command -v fuser >/dev/null 2>&1; then
-    sudo fuser "$SOCKET_PATH" 2>/dev/null | awk '{print $1}'
+    sudo -n fuser "$SOCKET_PATH" 2>/dev/null | awk '{print $1}'
     return
   fi
 
   # No way to find PID - return empty
   echo ""
 }
+
+UNIT_RECORD="$SOCKET_PATH.unit"
 
 # Units the previous launch may have left behind that systemd still knows
 # about. `systemctl show` needs no privileges, so this is a cheap way to tell
@@ -175,10 +186,62 @@ cleanup_transient_unit() {
   rm -f "$SOCKET_PATH.unit" 2>/dev/null || "${sudo_prefix[@]}" rm -f "$SOCKET_PATH.unit" 2>/dev/null || true
 }
 
-if ! daemon_is_running; then
+DAEMON_RECORD="$SOCKET_PATH.launched"
+CHILDREN_RECORD="$SOCKET_PATH.children"
+
+RUNNING=0
+if daemon_is_running; then
+  RUNNING=1
+  # A start script run as a whole under sudo leaves a root-owned socket
+  # directory, and the record in it unreadable to us.
+  record_dir="$(dirname "$DAEMON_RECORD")"
+  if [ ! -x "$record_dir" ] || { [ -e "$DAEMON_RECORD" ] && [ ! -r "$DAEMON_RECORD" ]; }; then
+    ensure_sudo
+  fi
+fi
+
+# The daemon this worktree's start script launched, if it is still running.
+RECORDED="$(ahfsd_live_record "$DAEMON_RECORD")"
+if [ -z "$RECORDED" ] && [ -e "$UNIT_RECORD" ] && command -v systemctl >/dev/null 2>&1; then
+  # A launch by an older start script recorded only its transient unit. That
+  # unit's main process is the daemon it started, so the unit record names it
+  # just as well.
+  recorded_unit="$(ahfsd_read_file "$UNIT_RECORD" | head -1)"
+  if [ -n "$recorded_unit" ]; then
+    main_pid="$(systemctl show -p MainPID --value "$recorded_unit" 2>/dev/null || true)"
+    case "$main_pid" in
+    '' | 0 | *[!0-9]*) ;;
+    *)
+      main_started="$(ahfsd_start_time "$main_pid")"
+      [ -z "$main_started" ] || RECORDED="$main_pid $main_started"
+      ;;
+    esac
+  fi
+fi
+if [ -z "$RECORDED" ]; then
+  # No record, or a stale one whose PID has exited or been reused.
+  ahfsd_remove_file "$DAEMON_RECORD"
+fi
+
+if [ -z "$RECORDED" ] && [ "$RUNNING" = "0" ]; then
   echo "AH filesystem snapshots daemon is not running (socket: $SOCKET_PATH)"
   cleanup_transient_unit || true
   exit 0
+fi
+
+if [ -z "$RECORDED" ]; then
+  holder="$(socket_holder_pid || true)"
+  {
+    echo "ERROR: a daemon is answering on $SOCKET_PATH, but no launch recorded it"
+    echo "       (no live record in $DAEMON_RECORD)."
+    if [ -n "$holder" ]; then
+      echo "       Process holding the socket: PID $holder: $(ps -o args= -p "$holder" 2>/dev/null || true)"
+    fi
+    echo "       Refusing to stop it: this script stops only the daemon"
+    echo "       start-ah-fs-snapshots-daemon.sh recorded, never one found by name or socket."
+    echo "       If it is yours, stop it yourself (e.g. sudo kill -INT <pid>), then rerun."
+  } >&2
+  exit 1
 fi
 
 if daemon_socket_permission_denied; then
@@ -187,56 +250,67 @@ if daemon_socket_permission_denied; then
   echo "daemonctl error: $PING_OUTPUT" >&2
 fi
 
-ensure_sudo
+read -r DAEMON_PID DAEMON_STARTED <<<"$RECORDED"
 
-echo "Stopping AH filesystem snapshots daemon (socket: $SOCKET_PATH)..."
-
-# Find the specific daemon PID for this socket
-DAEMON_PID=$(find_daemon_pid)
-
-if [ -z "$DAEMON_PID" ]; then
-  echo "Warning: Could not determine daemon PID from socket, daemon may not be running"
-  if [ -e "$SOCKET_PATH" ]; then
-    echo "Cleaning up stale socket..."
-    sudo -n rm -f "$SOCKET_PATH"
-  fi
-  cleanup_transient_unit
-  exit 0
+# The daemon normally runs as root; one started without sudo (macOS
+# --skip-mount) is ours to signal directly.
+if [ "$(ps -o uid= -p "$DAEMON_PID" 2>/dev/null | tr -d ' ')" != "$(id -u)" ]; then
+  ensure_sudo
 fi
 
-echo "Found daemon PID: $DAEMON_PID"
+echo "Stopping AH filesystem snapshots daemon (socket: $SOCKET_PATH)..."
+echo "Recorded daemon PID: $DAEMON_PID (started $DAEMON_STARTED)"
 
-# Safety guard: never kill PID 1 (systemd) or other low system PIDs.
-# If fuser/lsof returns PID 1, it means the socket is owned by systemd
-# (socket activation), not a dev daemon. Killing PID 1 with SIGINT reboots
-# the machine.
+# Safety guard: never signal PID 1 (systemd) or other low system PIDs, whatever
+# a record says. SIGINT to PID 1 reboots the machine.
 if [ "$DAEMON_PID" -lt 100 ] 2>/dev/null; then
-  echo "ERROR: Refusing to kill PID $DAEMON_PID (system process)."
-  echo "The socket at $SOCKET_PATH appears to be managed by systemd, not a dev daemon."
+  echo "ERROR: Refusing to signal PID $DAEMON_PID (system process)."
   echo "Use 'systemctl stop ah-fs-snapshots-daemon' to manage the system-wide daemon."
   exit 1
 fi
 
-# Graceful stop (SIGINT)
-sudo -n kill -INT "$DAEMON_PID" 2>/dev/null || true
+# The FUSE host and interpose daemon are the daemon's children. Record them
+# now, while they are still attributable to it: once it is gone they are
+# reparented and only this record identifies them.
+# Earlier entries are kept: a previous stop's children that no sweep has
+# reaped yet are still ours, and ahfsd_kill_recorded_list skips the ones gone.
+{
+  ahfsd_read_file "$CHILDREN_RECORD"
+  ahfsd_descendants "$DAEMON_PID"
+} | ahfsd_write_file "$CHILDREN_RECORD" || true
 
-cleanup_transient_unit
+# Graceful stop (SIGINT), then SIGKILL after 5 s -- only while the PID is still
+# the recorded daemon.
+ahfsd_signal INT "$DAEMON_PID" "$DAEMON_STARTED" || true
 
-for _ in {1..10}; do
-  if ! daemon_is_running; then
-    echo "AH filesystem snapshots daemon stopped successfully"
-    exit 0
-  fi
-  sleep 0.5
-done
+cleanup_transient_unit || true
 
-echo "Warning: Daemon didn't shut down gracefully, force killing..."
-sudo -n kill -KILL "$DAEMON_PID" 2>/dev/null || true
-sleep 1
+STOPPED_GRACEFULLY=1
+if ! ahfsd_wait_gone "$DAEMON_PID" "$DAEMON_STARTED" 50; then
+  STOPPED_GRACEFULLY=0
+  echo "Warning: Daemon didn't shut down gracefully, force killing..."
+  ahfsd_signal KILL "$DAEMON_PID" "$DAEMON_STARTED" || true
+  ahfsd_wait_gone "$DAEMON_PID" "$DAEMON_STARTED" 20 || {
+    echo "ERROR: recorded daemon PID $DAEMON_PID is still running after SIGKILL." >&2
+    exit 1
+  }
+fi
+ahfsd_remove_file "$DAEMON_RECORD"
 
-if [ -e "$SOCKET_PATH" ]; then
-  echo "Warning: Socket still exists, cleaning up..."
-  sudo -n rm -f "$SOCKET_PATH"
+if daemon_is_running && ! daemon_socket_permission_denied; then
+  # Someone else's daemon now answers on this socket. Not ours to stop.
+  echo "ERROR: the recorded daemon exited, but a daemon still answers on $SOCKET_PATH" >&2
+  echo "       (PID $(socket_holder_pid || true)); no record accounts for it, so it is left running." >&2
+  exit 1
 fi
 
-echo "AH filesystem snapshots daemon forcefully stopped"
+if [ -e "$SOCKET_PATH" ]; then
+  echo "Cleaning up stale socket..."
+  ahfsd_remove_file "$SOCKET_PATH"
+fi
+
+if [ "$STOPPED_GRACEFULLY" = "1" ]; then
+  echo "AH filesystem snapshots daemon stopped successfully"
+else
+  echo "AH filesystem snapshots daemon forcefully stopped"
+fi

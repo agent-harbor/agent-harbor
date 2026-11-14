@@ -26,7 +26,11 @@
 //! # Fail-closed secret handling
 //!
 //! An observability endpoint is a third-party egress channel, and this table
-//! is routinely committed to a repository's `.agents/config.toml`. Credentials
+//! may be committed to a configuration file (a repository's
+//! `.agents/config.toml` may set `enabled` and narrow content; the endpoint,
+//! preset, protocol, routing keys and credential references are honoured only
+//! from trusted layers — `crate::policy_floor::SecurityCriticalKey`'s
+//! `telemetry.otel.*` keys, applied by `config_core::otel_floor`). Credentials
 //! are therefore accepted **only as references** — the name of an environment
 //! variable (`*_env`) or the path of a secret file (`*_file`) — and never as
 //! inline values. [`OtelConfig::validate`] rejects, with an error naming the

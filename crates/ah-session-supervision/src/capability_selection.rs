@@ -1,0 +1,286 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The capability a launch records and recovery re-resolves
+//! (`specs/Agent-Session-Supervision.md` §3, §6, SS-7 and SS-8).
+//!
+//! At admission a production launch adapter probes the binary or backend it
+//! will run (`ah_agents::recovery_probe`), and [`admission_capability`]
+//! turns the registry's decision into the values the obligation records:
+//!
+//! - `capability_revision`: the revision id of the selected entry, or of the
+//!   classified entry when selection was refused;
+//! - `agent_version_constraint`: `=<version>`, the exact probed version, when
+//!   selection succeeded; otherwise the version the request asked for;
+//! - the capsule's [`CAPABILITY_SELECTION_SETTING`] policy setting:
+//!   `selected` or `refused:<refusal>`; and
+//! - the capsule's [`AGENT_EXECUTABLE_SETTING`] policy setting: the
+//!   `sha256:` digest of the agent executable the probe resolved, whenever
+//!   the probe read one. The capsule's own `executable_identity` names the
+//!   Agent Harbor runtime that starts the agent, which the launch attests.
+//!
+//! At recovery, [`recovery_capability`] re-resolves what an obligation
+//! recorded against the current registry and a fresh probe: a record whose
+//! admission refused the selection is refused, the recorded revision must be
+//! current or migrate by an explicit pair
+//! ([`ah_recovery_capability::COMPATIBLE_MIGRATIONS`]), and the probe must
+//! select the current entry.
+
+use ah_domain_types::AgentSoftware;
+use ah_local_db::SessionObligation;
+use ah_recovery_capability::{
+    Backend, CompatibleMigration, ProbeOutcome, RecoverySelection, Refusal, Registry, registry,
+};
+
+/// The integration kind a native CLI launch records.
+pub const NATIVE_CLI_INTEGRATION: &str = "native-cli";
+/// The integration kind an ACP client launch records.
+pub const ACP_CLIENT_INTEGRATION: &str = "acp-client";
+/// The capsule policy setting that records the admission's selection.
+pub const CAPABILITY_SELECTION_SETTING: &str = "capabilitySelection";
+/// The capsule policy setting that records the probed agent executable.
+pub const AGENT_EXECUTABLE_SETTING: &str = "agentExecutableDigest";
+/// The [`CAPABILITY_SELECTION_SETTING`] value of a selected launch; a
+/// refused one records `refused:<refusal>`.
+const SELECTED: &str = "selected";
+
+/// The integration kind a launch through `backend` records: the two kinds
+/// launches have always recorded for the native CLI and the ACP client, and
+/// the backend's own name for the others.
+pub fn integration_kind(backend: Backend) -> &'static str {
+    match backend {
+        Backend::NativeCli => NATIVE_CLI_INTEGRATION,
+        Backend::AcpAdapter => ACP_CLIENT_INTEGRATION,
+        other => other.as_str(),
+    }
+}
+
+/// The backend a recorded integration kind names ([`integration_kind`]
+/// inverted).
+pub fn integration_backend(kind: &str) -> Result<Backend, Refusal> {
+    Backend::ALL
+        .into_iter()
+        .find(|backend| integration_kind(*backend) == kind)
+        .ok_or_else(|| Refusal::UnknownIntegrationKind {
+            kind: kind.to_string(),
+        })
+}
+
+/// What a launch records about its capability, decided from its probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdmissionCapability {
+    /// The obligation's `capability_revision`.
+    pub capability_revision: String,
+    /// The obligation's `agent_version_constraint`.
+    pub agent_version_constraint: String,
+    /// The [`CAPABILITY_SELECTION_SETTING`] value.
+    pub selection: String,
+    /// The [`AGENT_EXECUTABLE_SETTING`] value, when the probe read one.
+    pub agent_executable_digest: Option<String>,
+    /// Why selection was refused, when it was.
+    pub refusal: Option<Refusal>,
+}
+
+impl AdmissionCapability {
+    /// The policy settings this decision adds to a launch capsule.
+    pub fn policy_settings(&self) -> Vec<(String, String)> {
+        let mut settings = vec![(
+            CAPABILITY_SELECTION_SETTING.to_string(),
+            self.selection.clone(),
+        )];
+        if let Some(digest) = &self.agent_executable_digest {
+            settings.push((AGENT_EXECUTABLE_SETTING.to_string(), digest.clone()));
+        }
+        settings
+    }
+}
+
+/// Decide what a launch of `software` through `backend` records, from the
+/// outcome of its probe (`Err` when the probe was refused before it ran:
+/// [`Registry::probe_plan`]). `requested_version` is the version the request
+/// asked for, recorded when nothing was selected.
+///
+/// A pair the registry does not classify is an error: no launch records a
+/// default capability. A refused selection is returned as data, so the
+/// caller decides whether the launch proceeds (see the launch adapter).
+pub fn admission_capability(
+    software: AgentSoftware,
+    backend: Backend,
+    probe: Result<&ProbeOutcome, &Refusal>,
+    requested_version: &str,
+) -> Result<AdmissionCapability, Refusal> {
+    let registry = registry();
+    let classified = registry.classification(software, backend)?;
+    let selected = match probe {
+        Ok(outcome) => registry.select_software(software, backend, outcome),
+        Err(refusal) => Err(refusal.clone()),
+    };
+    let probed_digest = match probe {
+        Ok(ProbeOutcome::Succeeded {
+            executable_digest, ..
+        }) if ah_recovery_capability::is_sha256_address(executable_digest) => {
+            Some(executable_digest.clone())
+        }
+        _ => None,
+    };
+    Ok(match selected {
+        Ok(selection) => AdmissionCapability {
+            capability_revision: selection.revision_id,
+            agent_version_constraint: format!("={}", selection.version),
+            selection: SELECTED.to_string(),
+            agent_executable_digest: Some(selection.executable_digest),
+            refusal: None,
+        },
+        Err(refusal) => AdmissionCapability {
+            capability_revision: classified.revision_id(),
+            agent_version_constraint: requested_version.to_string(),
+            selection: format!("refused:{}", refusal_tag(&refusal)),
+            agent_executable_digest: probed_digest,
+            refusal: Some(refusal),
+        },
+    })
+}
+
+/// The wire tag of a refusal (`version_outside_range`).
+pub fn refusal_tag(refusal: &Refusal) -> String {
+    serde_json::to_value(refusal)
+        .ok()
+        .and_then(|value| value.get("refusal").and_then(|tag| tag.as_str()).map(str::to_string))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// Re-resolve the capability `obligation` recorded, against the process
+/// registry and [`ah_recovery_capability::COMPATIBLE_MIGRATIONS`], for a
+/// fresh `probe` of the binary or backend recovery would run.
+pub fn recovery_capability<'a>(
+    obligation: &SessionObligation,
+    probe: &ProbeOutcome,
+) -> Result<RecoverySelection<'a>, Refusal> {
+    recovery_capability_in(
+        registry(),
+        ah_recovery_capability::COMPATIBLE_MIGRATIONS,
+        obligation,
+        probe,
+    )
+}
+
+/// [`recovery_capability`] against an explicit registry and migration table.
+pub fn recovery_capability_in<'a>(
+    registry: &'a Registry,
+    migrations: &[CompatibleMigration<'_>],
+    obligation: &SessionObligation,
+    probe: &ProbeOutcome,
+) -> Result<RecoverySelection<'a>, Refusal> {
+    let missing = |field: &str| Refusal::RecordIncomplete {
+        field: field.to_string(),
+    };
+    let software = obligation.agent_software.ok_or_else(|| missing("agent_software"))?;
+    let kind = obligation
+        .integration_kind
+        .as_deref()
+        .ok_or_else(|| missing("integration_kind"))?;
+    let recorded = obligation
+        .capability_revision
+        .as_deref()
+        .ok_or_else(|| missing("capability_revision"))?;
+    // A launch whose admission refused the selection was never promised
+    // supervision; a later probe that happens to select must not promise it
+    // (SS-7, SS-8). A record with no selection setting predates the probe
+    // (it recorded the classified revision unprobed) and is re-resolved like
+    // a selected one.
+    if let Some(selection) = obligation
+        .launch_capsule
+        .as_ref()
+        .and_then(|capsule| capsule.policy_settings.get(CAPABILITY_SELECTION_SETTING))
+        .filter(|selection| selection.as_str() != SELECTED)
+    {
+        return Err(Refusal::SelectionRefusedAtAdmission {
+            selection: selection.clone(),
+        });
+    }
+    registry.select_for_recovery(
+        software,
+        integration_backend(kind)?,
+        recorded,
+        probe,
+        migrations,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DIGEST: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn probe(version: &str) -> ProbeOutcome {
+        ProbeOutcome::Succeeded {
+            version_output: format!("{version} (Claude Code)"),
+            executable_digest: DIGEST.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_selected_launch_records_the_exact_version_and_executable() {
+        let decided = admission_capability(
+            AgentSoftware::Claude,
+            Backend::NativeCli,
+            Ok(&probe("2.1.312")),
+            "latest",
+        )
+        .expect("claude is classified");
+        let entry = registry()
+            .classification(AgentSoftware::Claude, Backend::NativeCli)
+            .expect("claude entry");
+        assert_eq!(decided.capability_revision, entry.revision_id());
+        assert_eq!(decided.agent_version_constraint, "=2.1.312");
+        assert_eq!(decided.selection, "selected");
+        assert_eq!(decided.agent_executable_digest.as_deref(), Some(DIGEST));
+        assert!(decided.refusal.is_none());
+    }
+
+    #[test]
+    fn a_refused_selection_is_recorded_as_refused() {
+        let decided = admission_capability(
+            AgentSoftware::Claude,
+            Backend::NativeCli,
+            Ok(&probe("2.1.313")),
+            "latest",
+        )
+        .expect("claude is classified");
+        assert_eq!(decided.selection, "refused:version_outside_range");
+        assert_eq!(decided.agent_version_constraint, "latest");
+        assert_eq!(decided.agent_executable_digest.as_deref(), Some(DIGEST));
+        let unplanned = registry()
+            .probe_plan(AgentSoftware::Acp, Backend::AcpAdapter)
+            .expect_err("the ACP client entry has no tested range");
+        let decided =
+            admission_capability(AgentSoftware::Acp, Backend::AcpAdapter, Err(&unplanned), "")
+                .expect("ACP is classified");
+        assert_eq!(decided.selection, "refused:no_tested_version_range");
+        assert!(decided.agent_executable_digest.is_none());
+        assert!(
+            admission_capability(
+                AgentSoftware::Claude,
+                Backend::Cloud,
+                Ok(&probe("1.0.0")),
+                ""
+            )
+            .is_err(),
+            "an unclassified pair records nothing"
+        );
+    }
+
+    #[test]
+    fn integration_kinds_round_trip_and_unknown_kinds_refuse() {
+        for backend in Backend::ALL {
+            assert_eq!(integration_backend(integration_kind(backend)), Ok(backend));
+        }
+        assert_eq!(integration_kind(Backend::NativeCli), "native-cli");
+        assert_eq!(integration_kind(Backend::AcpAdapter), "acp-client");
+        assert!(matches!(
+            integration_backend("native_cli"),
+            Err(Refusal::UnknownIntegrationKind { .. })
+        ));
+    }
+}

@@ -421,6 +421,8 @@ export type {
   ApprovalActorKind,
   ApprovalAuditEntry,
   ApprovalDecisionRecord,
+  ApprovalCompletion,
+  ApprovalSurface,
   ApprovalPendingGrant,
   ApprovalRequest,
   ApprovalRequestListResponse,
@@ -735,6 +737,14 @@ export type {
   MarketplaceReloadResult,
   ConfigReloadRequest,
   ConfigReloadResponse,
+  // Account picker items (specs/REST-Service/API.md § Account Picker Items)
+  AccountPickerQuery,
+  AccountPickerStrategy,
+  AccountPickerHeadroom,
+  AccountPickerDisabledReason,
+  AccountPickerDisabled,
+  AccountPickerAccount,
+  AccountPickerItems,
   // Account limits dashboard (specs/Account-Limits-Dashboard.md § REST API)
   AccountLimitsSort,
   AccountLimitsQuery,

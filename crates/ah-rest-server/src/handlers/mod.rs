@@ -4,6 +4,7 @@
 //! Request handlers
 
 pub mod account_limits;
+pub mod account_picker;
 pub mod agentharborfs;
 pub mod analytics;
 pub mod api_key_session;
@@ -28,6 +29,7 @@ pub mod history;
 pub mod screen_activity;
 // Credential-Automation M12: the local credentials REST API (health/metadata,
 // never plaintext; Refresh-now via M2+M5).
+pub mod approval_surfaces;
 pub mod approvals;
 pub mod credentials;
 pub mod delegated_agent_drafts;

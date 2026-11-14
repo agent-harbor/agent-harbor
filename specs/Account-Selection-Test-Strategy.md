@@ -3,17 +3,19 @@
 # Account Selection Test Strategy
 
 > **Status:** 🚧 Proposed (test-first design; awaiting operator approval together with the design it
-> verifies). Nothing in this document is implemented: it specifies tests, fixtures and
+> verifies; the requirements it derives from, `MAS-AREQ1`..`MAS-AREQ6`, were approved by the operator on
+> 2026-11-14, and `MAS-AREQ7`, added that day, is proposed). Nothing in this document is implemented: it specifies tests, fixtures and
 > thresholds, writes no test code and defines no milestone. Every account, model, number and
 > trace in it is an invented fixture (`orion-max`, `agy:a1`).
 
 _Serves:_ [MAS-AREQ1..MAS-AREQ5](Credentials-Management.md#mas-areqs), the later
 [MAS-AREQ6](Credentials-Management.md#mas-areq6) (entitlement gating, verified by its own
-[section](#sel-entitlement)) and the constraints `MAS-CON1`..`MAS-CON5` of
+[section](#sel-entitlement)), the later [MAS-AREQ7](Credentials-Management.md#mas-areq7) (expiry
+ordering, verified by its own [section](#sel-expiry)) and the constraints `MAS-CON1`..`MAS-CON5` of
 [Credentials-Management.md § Model Access and Reserve Planning](Credentials-Management.md#model-access-and-reserve-planning).
-It verifies the design invariants (`MAS-INV1`..`MAS-INV21`) directly, and validates each design
-mechanism (`E1`..`E24`) against the hypothesis and threshold its
-[register record](Credentials-Management.md#mas-register) states; the experiments `X1`..`X12`
+It verifies the design invariants (`MAS-INV1`..`MAS-INV21` and `MAS-INV28`) directly, and validates each design
+mechanism (`E1`..`E24` and `E28`) against the hypothesis and threshold its
+[register record](Credentials-Management.md#mas-register) states; the experiments `X1`..`X12` and `X14`
 ([Experiments](Credentials-Management.md#mas-experiments)) are run by this strategy's simulator.
 
 ## Summary
@@ -1147,6 +1149,54 @@ has a named test above.
 > (no probe consumes): should the simulator keep the three shifts as parameters until the operator's
 > first hand-made claim has been recorded passively? The strategy assumes yes.
 
+<a id="sel-expiry"></a>
+
+## Expiry-weighted ordering (`MAS-AREQ7`)
+
+Verifies [Expiry-weighted ordering](Credentials-Management.md#mas-expiry): the exponential overdue boost
+and the load-fallback tie-break. Fixtures are invented (`acct-a` resets in 3 h with 60% left, `acct-b`
+in 40 h with 90% left, `acct-c` has no weekly reading, `acct-d` has no 5-hour limit).
+
+**Properties.**
+
+| ID          | Property                                                                                                                                                                                                                                                                                                                                                         |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SEL-P-S31` | **The expiry preference only reorders.** In every trace, the candidate set after the boost equals the set after admission (`MAS-INV28`): the boost adds none, lifts no refusal, changes no named, affinity or hint binding, never exceeds `B`, and with no weekly reading, before the target or below the floor the decision equals the decision without it.     |
+| `SEL-P-L22` | **Spill in reset order.** In every trace, a binding goes to the admitted candidate with the earliest weekly reset among those with a boost whenever any boost applies; when that candidate is refused the next takes it; where no boost applies the tie among least-loaded accounts is tier, then earliest weekly reset, then name; local and proxy sites agree. |
+
+**Tests**, appended to the [test catalog](#sel-catalog):
+
+| ID        | Name                           | Layers  | What it checks                                                                                                                                                         |
+| --------- | ------------------------------ | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| SEL-T-515 | overdue_boost_order            | U, P    | L22: for equal window length and `N`, the earlier reset has the larger boost at every instant; zero before the target                                                  |
+| SEL-T-516 | overdue_boost_exponential      | U, P    | The boost is `B * (exp(o / τ) - 1) / (exp(O / τ) - 1)`: zero at the target, `B` at the reset, strictly convex, zero below the floor                                    |
+| SEL-T-517 | expiry_never_admits            | U, P, S | S31: a candidate that admission refused is not chosen however large its boost; MUT-89                                                                                  |
+| SEL-T-518 | expiry_spill_order             | S       | L22: with the first candidate refused, the second takes the session; load follows reset order                                                                          |
+| SEL-T-519 | expiry_load_fallback_tiebreak  | U       | L22: tier, then earliest weekly reset, then name, where no boost applies; MUT-91                                                                                       |
+| SEL-T-520 | expiry_site_parity             | D       | `MAS-CON1`, L22: local launcher and proxy host give the same decision and reason on the same fixture                                                                   |
+| SEL-T-521 | expiry_neutral_without_reading | U, P    | S31, `MAS-INV4`: no weekly reading, or a window with no 5-hour limit (`acct-d`, ordered by its weekly reset, no 5-hour window invented), contributes as stated; MUT-92 |
+| SEL-T-522 | expiry_backtest                | R, S    | `X14`: the recorded weekly series replayed with and without the boost; measures (a), (b), (d) of `MAS-AREQ7`; FM-23                                                    |
+| SEL-T-523 | overdue_boost_dominates        | U, P    | `B` exceeds the combined spread of `weekly_pressure`, `new_window_bonus`, `five_hour_risk` at the lowest admitted headroom and `rotation_jitter`; MUT-93               |
+
+**Fleet metric.**
+
+| ID    | Metric                            | Definition                                                                                       |
+| ----- | --------------------------------- | ------------------------------------------------------------------------------------------------ |
+| FM-23 | Unspent weekly quota at the reset | Sum over completed weekly windows of the unspent fraction at the window's end, over the baseline |
+
+**Mutations**, appended to the [must-kill list](#sel-mutation) (the list is killed 100%):
+
+| ID     | Mutation (the line is changed so that...)                                      | Killed by            |
+| ------ | ------------------------------------------------------------------------------ | -------------------- |
+| MUT-89 | the boost is applied before admission, so it can choose a refused candidate    | SEL-T-517, SEL-P-S31 |
+| MUT-90 | the boost grows with the time left instead of the time past the target         | SEL-T-515            |
+| MUT-91 | the load-fallback tie-break puts the name before the weekly reset              | SEL-T-519, SEL-P-L22 |
+| MUT-92 | a missing weekly reading is taken as the earliest reset                        | SEL-T-521, SEL-P-S31 |
+| MUT-93 | the exponent is not capped at the reset, or `B` is below another term's spread | SEL-T-516, SEL-T-523 |
+
+**Mapping.** `MAS-AREQ7`: properties S31, L22; tests 515 to 523; metric FM-23; experiment X14.
+`MAS-INV28`: 517, 521. `E28`: 515 to 523, X14.
+
 <a id="sel-worked"></a>
 
 ## Worked scenarios
@@ -1586,6 +1636,7 @@ the statement to prove, then the property, test and experiment that prove it.
 | `MAS-AREQ3` capacity not wasted       | L05, L06, L11, L13, L12                                                   | 501 to 514, 511, 512, 616                                          | FM-2, FM-3, FM-8               | X6, X10        |
 | `MAS-AREQ4` no launch stranded        | S05, S06, S09, S12, S14, S15, S17, L01, L02, L03, L09, L10, L16, L17, L18 | 110 to 114, 111, 601 to 604, 619, 621, 623, 626 to 629, 701 to 715 | FM-7, FM-9, FM-12              | X7             |
 | `MAS-AREQ5` imbalance reported        | L15                                                                       | 801 to 808                                                         | FM-13                          | X8             |
+| `MAS-AREQ7` expiry ordering           | S31, L22                                                                  | 515 to 523                                                         | FM-23                          | X14            |
 | `MAS-CON1` same outcome both sites    | S13, S16                                                                  | 606, 607, 608 to 611, 624, 704, 713, 904                           | none                           | none           |
 | `MAS-CON2` metadata, tenancy          | S08, S09                                                                  | 612, 909, 707, 708, 215, 706, 715                                  | none                           | none           |
 | `MAS-CON3` priority order             | S10                                                                       | 505, 601                                                           | none                           | none           |
@@ -1594,48 +1645,50 @@ the statement to prove, then the property, test and experiment that prove it.
 
 ### Design invariants
 
-| Invariant                              | Tests                          |
-| -------------------------------------- | ------------------------------ |
-| `MAS-INV1` composition order           | 601 (MUT-20), 602, 603         |
-| `MAS-INV2` 5-hour dominates boosts     | 505, 601, 504 (MUT-23)         |
-| `MAS-INV3` new bindings only           | 613, 114, 410                  |
-| `MAS-INV4` fail open                   | 106, 604, 619, 121, 622        |
-| `MAS-INV5` policy and operator choices | 603, 113, 602                  |
-| `MAS-INV6` liveness shape              | 110, 111, 604, 621, 629        |
-| `MAS-INV7` one library, deterministic  | 606, 607, 608 to 611, 904, 907 |
-| `MAS-INV8` explained, metadata only    | 605, 909                       |
-| `MAS-INV9` quota counted once          | 401, 405, 406, 514             |
-| `MAS-INV10` bounded influence          | 707, 708, 709, 216, 504        |
-| `MAS-INV11` idempotent plan            | 419, 410, 408                  |
-| `MAS-INV12` unreachable reported       | 502, 510, 513                  |
-| `MAS-INV13` idempotent opening         | 626, 625, 628                  |
-| `MAS-INV14` plan lineage monotone      | 624, 411, 419                  |
-| `MAS-INV15` bounded state and removal  | 628, 627, 623                  |
+| Invariant                                 | Tests                          |
+| ----------------------------------------- | ------------------------------ |
+| `MAS-INV1` composition order              | 601 (MUT-20), 602, 603         |
+| `MAS-INV2` 5-hour dominates boosts        | 505, 601, 504 (MUT-23)         |
+| `MAS-INV3` new bindings only              | 613, 114, 410                  |
+| `MAS-INV4` fail open                      | 106, 604, 619, 121, 622        |
+| `MAS-INV5` policy and operator choices    | 603, 113, 602                  |
+| `MAS-INV6` liveness shape                 | 110, 111, 604, 621, 629        |
+| `MAS-INV7` one library, deterministic     | 606, 607, 608 to 611, 904, 907 |
+| `MAS-INV8` explained, metadata only       | 605, 909                       |
+| `MAS-INV9` quota counted once             | 401, 405, 406, 514             |
+| `MAS-INV10` bounded influence             | 707, 708, 709, 216, 504        |
+| `MAS-INV11` idempotent plan               | 419, 410, 408                  |
+| `MAS-INV12` unreachable reported          | 502, 510, 513                  |
+| `MAS-INV13` idempotent opening            | 626, 625, 628                  |
+| `MAS-INV14` plan lineage monotone         | 624, 411, 419                  |
+| `MAS-INV15` bounded state and removal     | 628, 627, 623                  |
+| `MAS-INV28` expiry ordering only reorders | 517, 521                       |
 
 ### Design elements (hypotheses)
 
-| Element                    | Tests                        | Experiments | Threshold and fallback                                                           |
-| -------------------------- | ---------------------------- | ----------- | -------------------------------------------------------------------------------- |
-| E1 access map              | 414, 415, 438, 439, 617, 701 | none        | Precedence exact; plain `Auto`                                                   |
-| E2 forecast                | 306, 307, 308, 312, 313, 314 | X2          | Coverage within 5 points; empirical quantile, then no plan                       |
-| E3 newsvendor              | 413                          | X3          | Beats fixed 0.9 or constant kept                                                 |
-| E4 floor placement         | 401, 409, 416, 417           | X3          | Reachability at least $q - 0.02$; spread, then per-account                       |
-| E5 hysteresis              | 408, 410                     | X5          | Transitions bound; wider band                                                    |
-| E6 mandatory and surplus   | 301 to 304, 310, 311         | none        | Examples exact; base floor                                                       |
-| E7 estimator               | 201 to 217                   | X1, X9      | FM-11; rungs 2 to 4, cap                                                         |
-| E8 progress and live burn  | 209, 210, 116                | none        | No worse than without; launch-time quantile                                      |
-| E9 admission formula       | 101 to 106, 109, 115 to 118  | X4          | FM-1, FM-10; `Unavailable` (cap)                                                 |
-| E10 gate hysteresis        | 107, 119, 122                | X5          | FM-6; no state                                                                   |
-| E11 interactive and queue  | 110 to 114, 621, 623, 629    | X7          | AREQ4 measures; override on least load                                           |
-| E12 horizon                | 501 to 503, 511 to 514       | X6          | FM-2 with breach unchanged; full-window pressure                                 |
-| E13 overdue boost          | 504, 505, 511                | X6          | FM-3; weight 0                                                                   |
-| E14 pace                   | 506, 507                     | X6          | FM-8; weight 0                                                                   |
-| E15 resets and tokens      | 503, 508, 509                | X10         | No false overdue; ignore                                                         |
-| E16 planner owner          | 411, 412, 620, 419, 624, 625 | none        | Overshoot at most $m$; per-site plans                                            |
-| E17 capture-session fields | 112, 606, 708, 626           | none        | Parity; absent fields mean defaults                                              |
-| E18 advisor signals        | 801 to 804, 808              | X8          | FM-13; raw signals                                                               |
-| E19 lever models           | 805 to 807                   | X8          | Replay within 20%; stage 1 only                                                  |
-| E20 concurrency ceiling    | 116, 106, 117                | X4          | Ceiling cuts 10x breach by a third and is no worse than the cap; a lower ceiling |
+| Element                       | Tests                        | Experiments | Threshold and fallback                                                           |
+| ----------------------------- | ---------------------------- | ----------- | -------------------------------------------------------------------------------- |
+| E1 access map                 | 414, 415, 438, 439, 617, 701 | none        | Precedence exact; plain `Auto`                                                   |
+| E2 forecast                   | 306, 307, 308, 312, 313, 314 | X2          | Coverage within 5 points; empirical quantile, then no plan                       |
+| E3 newsvendor                 | 413                          | X3          | Beats fixed 0.9 or constant kept                                                 |
+| E4 floor placement            | 401, 409, 416, 417           | X3          | Reachability at least $q - 0.02$; spread, then per-account                       |
+| E5 hysteresis                 | 408, 410                     | X5          | Transitions bound; wider band                                                    |
+| E6 mandatory and surplus      | 301 to 304, 310, 311         | none        | Examples exact; base floor                                                       |
+| E7 estimator                  | 201 to 217                   | X1, X9      | FM-11; rungs 2 to 4, cap                                                         |
+| E8 progress and live burn     | 209, 210, 116                | none        | No worse than without; launch-time quantile                                      |
+| E9 admission formula          | 101 to 106, 109, 115 to 118  | X4          | FM-1, FM-10; `Unavailable` (cap)                                                 |
+| E10 gate hysteresis           | 107, 119, 122                | X5          | FM-6; no state                                                                   |
+| E11 interactive and queue     | 110 to 114, 621, 623, 629    | X7          | AREQ4 measures; override on least load                                           |
+| E12 horizon                   | 501 to 503, 511 to 514       | X6          | FM-2 with breach unchanged; full-window pressure                                 |
+| E13 overdue boost             | 504, 505, 511                | X6          | FM-3; weight 0                                                                   |
+| E14 pace                      | 506, 507                     | X6          | FM-8; weight 0                                                                   |
+| E15 resets and tokens         | 503, 508, 509                | X10         | No false overdue; ignore                                                         |
+| E16 planner owner             | 411, 412, 620, 419, 624, 625 | none        | Overshoot at most $m$; per-site plans                                            |
+| E17 capture-session fields    | 112, 606, 708, 626           | none        | Parity; absent fields mean defaults                                              |
+| E18 advisor signals           | 801 to 804, 808              | X8          | FM-13; raw signals                                                               |
+| E19 lever models              | 805 to 807                   | X8          | Replay within 20%; stage 1 only                                                  |
+| E20 concurrency ceiling       | 116, 106, 117                | X4          | Ceiling cuts 10x breach by a third and is no worse than the cap; a lower ceiling |
+| E28 exponential overdue boost | 515 to 523                   | X14         | FM-23; boost neutral                                                             |
 
 ### Rules of the design text
 

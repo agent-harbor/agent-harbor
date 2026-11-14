@@ -1,7 +1,7 @@
 ---
 title: Native OpenTelemetry (OTel) Span & Metric Export Bridge
 status: Draft
-last_updated: 2026-11-10
+last_updated: 2026-11-12
 ---
 
 <!-- cspell:ignore semconv forwardable rehydrator Langfuse llmobs Datadog Honeycomb OTLP otlp traceparent tracestate Mimir Arize datadoghq langfuse exemplars microdollar microdollars orgid ahcanary glc XDG LOCALAPPDATA honeycombio -->
@@ -20,7 +20,8 @@ last_updated: 2026-11-10
 > cannot yet include the Active Proxy's transaction spans, which wait on
 > [Active-Proxy milestone M5](../milestones/Active-Proxy.milestones.org)
 > bringing the Active Proxy into `llm-api-proxy`'s request path).
-> Milestones M0–M5 in
+> M6 (the export settings honoured only from trusted layers) implemented.
+> Milestones M0–M6 in
 > [2026-10-22-OpenTelemetry-Observability-Export.milestones.org](../milestones/2026-10-22-OpenTelemetry-Observability-Export.milestones.org).
 
 ## Overview
@@ -62,8 +63,11 @@ Export Bridge**:
    `ah.role`, `ah.sandbox_type`, `ah.snapshot_provider`,
    `ah.anti_halting.recoveries`, and `ah.cost.*`.
 3. **Turnkey vendor presets** for **Langfuse**, **Datadog LLM Observability**,
-   **Grafana Tempo / Prometheus**, and **Honeycomb** in `.agents/config.toml` and
-   layered org configuration.
+   **Grafana Tempo / Prometheus**, and **Honeycomb** in the user's or system
+   configuration and layered org configuration (a repository's
+   `.agents/config.toml` may switch export on or off and narrow its content,
+   never choose the endpoint or credentials; see "Trusted-layer export
+   settings").
 4. **Structural Outbound Secret Shielding before export**: every exported span
    attribute, prompt/completion event, and command trace passes through the
    `Outbound-Secret-Shielding` tokenizer and scanner _before_ entering the OTLP
@@ -540,15 +544,17 @@ real secret`). When `include_prompts = true` is enabled:
 
 ## Turnkey Vendor Presets & Configuration
 
-Configuration lives under `[telemetry.otel]` in `.agents/config.toml` (and layered
-org/team DB configuration). Which layers decide the table for the daemon, for
-the sessions it launches and for an inherited table is in "Exporter Lifecycle"
-and [Configuration.md](Configuration.md) § "`[telemetry]` Section". The table is
-an ordinary preference, so a repository's file configures export for its own
-sessions; whether its endpoint, credential references and content switches
-should instead be security-critical (as `breakage-reports.endpoint` is) is an
-open policy question
-(`issues/2026-11-10-a-repository-telemetry-otel-table-chooses-where-its-sessions-export-and-which-secrets-they-send.org`).
+Configuration lives under `[telemetry.otel]` in a **trusted layer**: the
+user's own configuration file, the system file, or the organization's or
+team's database configuration (an enrolled workspace file counts too). Which
+layers decide the table for the daemon, for the sessions it launches and for
+an inherited table is in "Exporter Lifecycle" and
+[Configuration.md](Configuration.md) § "`[telemetry]` Section". A repository's
+`.agents/config.toml` does not choose where its sessions export or what
+credentials travel with them (see "Trusted-layer export settings" below).
+
+The example is a user's `config.toml` (or a system file, or an org database
+fragment):
 
 ```toml
 [telemetry.otel]
@@ -563,7 +569,8 @@ protocol = "otlp-http"
 endpoint = "https://cloud.langfuse.com/api/public/otel"
 
 # Authentication credentials — always resolved from env vars or secret files,
-# never committed in plaintext in repo config (enforced by config loader).
+# never written inline (enforced by the config loader), and honoured only from
+# a trusted layer: a repository's credential references are ignored.
 public_key_env = "LANGFUSE_PUBLIC_KEY"
 secret_key_env = "LANGFUSE_SECRET_KEY"
 # Also accepted: public_key_file / secret_key_file / api_key_env / api_key_file,
@@ -576,7 +583,8 @@ secret_key_env = "LANGFUSE_SECRET_KEY"
 service_name = "agent-harbor"
 environment = "production"
 
-# Content export controls (all default to false; always gated by Outbound Secret Shielding).
+# Content export controls (all default to false; always gated by Outbound Secret
+# Shielding). A repository may turn one off, never on.
 include_prompts = false
 include_tool_arguments = false
 include_command_args = true
@@ -589,6 +597,49 @@ max_export_batch_size = 512
 scheduled_delay_ms = 2000
 export_timeout_ms = 5000
 ```
+
+### Trusted-layer export settings
+
+The export settings of `[telemetry.otel]` are honoured only from trusted
+layers (milestone M6; approved 2026-11-12 by the operator, relayed by fm-mgr):
+the system and user files, the organization, team, workspace and repository
+**database** layers, a workspace file at its enrolled revision, and the
+invoking user's own `AH_*` variables, `--config` and flags. A repository's
+in-tree `.agents/config.toml` and `.agents/config.user.toml`, and an unenrolled
+workspace file, are untrusted. The rule is the one `breakage-reports.endpoint`
+follows, and the keys are security-critical keys of
+[Configuration.md](Configuration.md) § "Security-critical keys and the
+monotonic policy floor":
+
+- **Ignored from an untrusted layer**: `endpoint`, `preset` and `protocol`
+  (the preset chooses the default endpoint and which environment variables are
+  read as credentials), every credential reference (`public_key_env`,
+  `public_key_file`, `secret_key_env`, `secret_key_file`, `api_key_env`,
+  `api_key_file`, and each `headers_env` entry), and `tenant_id` and `dataset`
+  (which route the data within a collector). The highest trusted layer's value
+  stands; with none, the key is unset.
+- **Narrow only**: `include_prompts`, `include_tool_arguments`,
+  `include_command_args` and `include_command_output` widen what leaves the
+  machine, so a repository may turn one off but not on; `hash_account_names`
+  narrows it, so a repository may turn it on but not off.
+- **The repository's to set**: `enabled` (a repository may switch export on or
+  off), `service_name`, `environment` and the queue and timing keys. A
+  repository's `enabled = true` exports only to an endpoint a trusted layer
+  configured: with no trusted `endpoint` and no trusted preset that has a
+  canonical one, export stays off. An organization that must also keep a
+  repository from switching export on pins `telemetry.otel.enabled`.
+
+The configuration loader applies the rule at the end of every resolution
+(`config_core::otel_floor`), so every reader of the table gets it: `ah` at
+startup, the daemon's host layers, the REST executor's per-session resolution
+and the campaign span's table, and `ah_cli::telemetry::pinned_inherited_table`
+(which reads the floored table). An ignored value is never an error and never
+stops a session: the loader warns once per process on standard error, naming
+the key and the layer and never the value, and the executor logs the ignored
+keys per session. `ah config --explain-security` reports each key's requested
+and effective value, and each `headers_env` entry as its own row
+(`telemetry.otel.headers_env.<header>`). A repository cannot pin these keys
+either.
 
 ### Delivery to the Proxy Processes
 
@@ -625,8 +676,9 @@ exists between them.
   switches. Untrusted (repository) and invoking-user pins are not re-applied: a
   repository's pin must not rewrite a launcher's endpoint. `ah` resolves
   `[telemetry.otel]` from its layered configuration (system, user, workspace file,
-  repository `.agents/config.toml`, repo-user, DB workspace layer, `AH_*`, CLI) at
-  startup and, unless it inherited a table, exports it — also a disabled one, so a
+  repository `.agents/config.toml`, repo-user, DB workspace layer, `AH_*`, CLI;
+  the export settings from its trusted layers only, "Trusted-layer export
+  settings") at startup and, unless it inherited a table, exports it — also a disabled one, so a
   child does not fall back to a table of its own — as `AH_TELEMETRY_OTEL`, with
   `AH_TELEMETRY_STATUS_DIR`, into its own environment
   (`ah_cli::telemetry::export_launch_env`). Every process it launches inherits
@@ -660,7 +712,8 @@ exists between them.
     not know one;
   - `AH_TELEMETRY_OTEL`, when the session's own configuration — its organization's
     and team's database layers over the file layers of its workspace
-    (`resolve_session_config`), their `enforced` pins applied — sets a table.
+    (`resolve_session_config`), their `enforced` pins applied and the export
+    settings taken from trusted layers only — sets a table.
 
   A session never inherits the daemon's own `AH_TELEMETRY_OTEL` or
   `AH_TELEMETRY_SESSION`: both are removed from every launch and relaunch

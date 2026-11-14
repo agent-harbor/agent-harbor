@@ -9674,7 +9674,24 @@ impl AgentStartArgs {
                 // `HOME`, which the profile grants (`configure_macos_launcher`
                 // and the agent's home below).
                 std::env::remove_var(ah_logging::AH_LOG_FILE_ENV);
+                // The private directory of every endpoint the agent is
+                // handed, carried in read-only (`LauncherConfig::deny_write`)
+                // as the Linux arm carries it: the agent connects to the
+                // socket, but cannot unlink it and bind a listener of its own
+                // in its place, which the `TMPDIR` write allowance the
+                // sockets sit under would otherwise permit.
+                let mut endpoint_dirs_read_only: Vec<PathBuf> = Vec::new();
+                let mut carry_read_only = |socket: &Path| {
+                    if let Some(dir) = socket.parent() {
+                        for form in crate::sandbox::seatbelt_path_forms(dir) {
+                            if !endpoint_dirs_read_only.contains(&form) {
+                                endpoint_dirs_read_only.push(form);
+                            }
+                        }
+                    }
+                };
                 if let Some(endpoint) = supervisor_notify_endpoint.as_ref() {
+                    carry_read_only(endpoint.socket_path());
                     let socket = endpoint.socket_path().to_path_buf();
                     tracing::info!(
                         socket = %socket.display(),
@@ -9717,6 +9734,7 @@ impl AgentStartArgs {
                         socket = %socket.display(),
                         "macOS sandbox: admitting a connect to a notification channel endpoint"
                     );
+                    carry_read_only(&socket);
                     for form in crate::sandbox::seatbelt_path_forms(&socket) {
                         if !unix_socket_allow.contains(&form) {
                             unix_socket_allow.push(form);
@@ -9861,6 +9879,10 @@ impl AgentStartArgs {
                     launcher_config =
                         launcher_config.deny_read(path.to_string_lossy().into_owned());
                 }
+                for dir in &endpoint_dirs_read_only {
+                    launcher_config =
+                        launcher_config.deny_write(dir.to_string_lossy().into_owned());
+                }
                 // MACSB-AREQ2: the loopback carve-outs (ignored when the
                 // network is allowed).
                 for port in loopback_tcp_ports {
@@ -9943,7 +9965,7 @@ impl AgentStartArgs {
                         "Failed to remove the sandboxed launch's private temporary directory"
                     );
                 }
-                let code = crate::sandbox::stand_in_exit_code(status?);
+                let code = ah_proc_contain::forward_signals::stand_in_exit_code(status?);
                 std::process::exit(code);
             }
 
@@ -13539,6 +13561,12 @@ impl AgentStartArgs {
                 let persisted = session_record.as_ref().map(|record| record.account_affinity());
                 let llm_policy = self.resolve_remote_llm_policy(persisted.as_ref()).await?;
                 let hint = persisted.and_then(|persisted| persisted.associated_account);
+                // The host serves only `balanced`: an unserved strategy is
+                // refused before a capture session is opened, not run as it.
+                super::remote_llm_proxy::refuse_unserved_strategy(
+                    self.accounts_strategy,
+                    self.account.as_deref(),
+                )?;
                 // RAR-AREQ6, decision Q119: a passthrough `--resume <id>` (or
                 // `--fork-session`, `codex exec resume|fork <id>`) is a new AH
                 // session, which neither the proxy's AH-session record nor the
@@ -14347,7 +14375,7 @@ impl AgentStartArgs {
         if host_home_implicit
             && credentials_config.selection_strategy == ah_credentials::SelectionStrategy::Default
         {
-            credentials_config.selection_strategy = ah_credentials::SelectionStrategy::Auto;
+            credentials_config.selection_strategy = ah_credentials::SelectionStrategy::Balanced;
         }
 
         let resolution_config = AccountResolutionConfig {

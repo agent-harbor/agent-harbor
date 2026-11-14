@@ -6363,7 +6363,9 @@ fn emit_state_feed_events(
             warn!(%error, "Failed to record the session's activity state");
         }
         *agent_event_idx = agent_event_idx.saturating_add(1);
-        sink.deliver(event);
+        if !is_recording_only(&event) {
+            sink.deliver(event);
+        }
     }
 }
 
@@ -9350,6 +9352,10 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         watcher_plan
             .as_ref()
             .map(ah_agents::NativeSessionWatchPlan::main_transcript_followed),
+        args.adoption
+            .adopted
+            .as_ref()
+            .and_then(|adopted| adopted.ledger_rebuild.as_ref()),
     )
     .map(|feed| std::sync::Arc::new(std::sync::Mutex::new(feed)));
     // The passthrough recorder runs no command-tree supervisor, so no process
@@ -10008,7 +10014,9 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         terminal_status_sink.as_ref(),
     );
     if let Some(forwarder) = &event_forwarder {
-        for event in exit_state {
+        // The recording is closed by now; what was only for it (a ledger
+        // projection, the rebuild report) goes nowhere else.
+        for event in exit_state.into_iter().filter(|event| !is_recording_only(event)) {
             forwarder.send(event, "exit activity state").await;
         }
         let event = SessionEvent::status(
@@ -12451,6 +12459,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         session_watcher_plan
             .as_ref()
             .map(ah_agents::NativeSessionWatchPlan::main_transcript_followed),
+        args.adoption
+            .adopted
+            .as_ref()
+            .and_then(|adopted| adopted.ledger_rebuild.as_ref()),
     );
     // LU-M5: the supervisor's process tree feeds the record's tool executions
     // (the agent's command relays, where the shim runs them under the takeover
@@ -20839,6 +20851,22 @@ struct SessionStateFeed {
     /// Whether the ledger's classes have been made known: once the watcher
     /// follows the agent's main transcript (Session-Activity-States.md T0).
     classes_observed: bool,
+    /// What to write to the recording only, before the next events the feed
+    /// emits: each applied line's ledger projection, and the rebuild's
+    /// report (Session-Activity-States.md T10).
+    to_record: Vec<SessionEvent>,
+    /// The rebuild from the recording this runner continues failed: the
+    /// ledger's classes stay unobservable for its lifetime (T10).
+    rebuild_failed: bool,
+}
+
+/// Whether `event` is written to the recording only, and never sent to the
+/// daemon or viewers: a transcript line's ledger projection and the ledger's
+/// rebuild report (Session-Activity-States.md T10).
+fn is_recording_only(event: &SessionEvent) -> bool {
+    matches!(event, SessionEvent::SessionActivityObservation(observed)
+        if observed.name == ah_agent_activity::LEDGER_LINE_EVENT.as_bytes()
+            || observed.name == ah_agent_activity::LEDGER_REBUILT_EVENT.as_bytes())
 }
 
 /// Names a file holding how many milliseconds the session-state clock runs
@@ -20870,15 +20898,21 @@ const SESSION_STATE_TICK_MS: u64 = 1_000;
 impl SessionStateFeed {
     /// The feed of a launch whose watcher runs (OD-19 (c) otherwise), given
     /// the watcher's flag that says it follows the agent's main transcript.
+    ///
+    /// `rebuild` is what a runner that continues a recording read of its
+    /// ledger (Session-Activity-States.md T10): the projections are replayed
+    /// into the ledger now, before any line of this runner's watcher. A
+    /// rebuild that could not be read keeps the classes unobservable.
     fn for_launch(
         agent_software: Option<&str>,
         followed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        rebuild: Option<&crate::runner_adopt::LedgerRebuild>,
     ) -> Option<Self> {
         let claude = agent_software
             .and_then(ah_agent_activity::declaration_for_software)
             .is_some_and(|declaration| declaration.agent == "claude-code");
         let followed = followed.filter(|_| claude)?;
-        Some(Self {
+        let mut feed = Self {
             ledger: ah_agent_activity::ClaudeTaskLedger::default(),
             publisher: ah_agent_activity::StatePublisher::new(
                 ah_agent_activity::StateSource::ClaudeTaskLedger,
@@ -20886,7 +20920,33 @@ impl SessionStateFeed {
             last_tick_ms: 0,
             followed,
             classes_observed: false,
-        })
+            to_record: Vec::new(),
+            rebuild_failed: false,
+        };
+        match rebuild {
+            None => {}
+            Some(crate::runner_adopt::LedgerRebuild::Read(projections)) => {
+                for (projection, recorded_at_ms) in projections {
+                    feed.ledger.replay_projection(projection, *recorded_at_ms);
+                }
+                // The lines were the previous runner's agent's, which has
+                // exited before this runner starts its own (T6).
+                feed.ledger.process_ended();
+                info!(
+                    projections = projections.len(),
+                    "rebuilt the task ledger from the recording this runner continues"
+                );
+                feed.to_record.push(SessionEvent::session_activity_observation(
+                    ah_agent_activity::LEDGER_REBUILT_EVENT,
+                    serde_json::json!({ "projections": projections.len() }).to_string(),
+                    session_state_clock_ms(),
+                ));
+            }
+            Some(crate::runner_adopt::LedgerRebuild::Unreadable(_)) => {
+                feed.rebuild_failed = true;
+            }
+        }
+        Some(feed)
     }
 
     /// The signals of one watcher event. A record that holds several content
@@ -20902,10 +20962,24 @@ impl SessionStateFeed {
         if ah_agents::ClaudeCodeSessionWatcher::is_record_written_again(event) {
             return Vec::new();
         }
-        match (&event.raw_json, event.record_part) {
-            (Some(raw), 0) => self.ledger.raw_line_signals(raw, now_ms),
-            _ => Vec::new(),
+        let (Some(raw), 0) = (&event.raw_json, event.record_part) else {
+            return Vec::new();
+        };
+        let Ok(line) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return Vec::new();
+        };
+        // What the ledger reads of the line goes to the recording, so a
+        // runner that continues it can rebuild the ledger (T10).
+        if let Some(projection) = ah_agent_activity::ledger_projection(&line) {
+            self.to_record.push(SessionEvent::session_activity_observation(
+                ah_agent_activity::LEDGER_LINE_EVENT,
+                projection.to_string(),
+                now_ms,
+            ));
         }
+        let sidechain =
+            line.get("isSidechain").and_then(serde_json::Value::as_bool).unwrap_or(false);
+        self.ledger.signals(&line, sidechain, now_ms)
     }
 
     /// The clock signal, at most once per [`SESSION_STATE_TICK_MS`].
@@ -20927,6 +21001,7 @@ impl SessionStateFeed {
     /// baseline) they stay unobservable, never empty.
     fn observe_followed(&mut self, drained: bool) -> Vec<ah_agent_activity::Signal> {
         if self.classes_observed
+            || self.rebuild_failed
             || !drained
             || !self.followed.load(std::sync::atomic::Ordering::Relaxed)
         {
@@ -20945,7 +21020,7 @@ impl SessionStateFeed {
         now_ms: u64,
     ) -> Vec<SessionEvent> {
         let update = self.publisher.observe(tracker, now_ms);
-        let mut events = Vec::new();
+        let mut events = std::mem::take(&mut self.to_record);
         if let Some(payload) = update.payload {
             events.push(SessionEvent::session_activity_observation(
                 ah_agent_activity::STATE_EVENT,
@@ -21009,6 +21084,7 @@ async fn forward_state_feed_events(
     emitted: Vec<SessionEvent>,
 ) {
     for event in emitted {
+        let events = events.filter(|_| !is_recording_only(&event));
         if let Err(error) = forward_passthrough_activity(feed, events, event).await {
             warn!(%error, "Failed to forward the session's activity state");
         }
@@ -21259,9 +21335,9 @@ mod activity_wiring_tests {
     #[test]
     fn the_state_feed_observes_the_ledger_classes_once_the_transcript_is_followed() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        assert!(SessionStateFeed::for_launch(Some("claude"), None).is_none());
+        assert!(SessionStateFeed::for_launch(Some("claude"), None, None).is_none());
         let followed = std::sync::Arc::new(AtomicBool::new(false));
-        let mut feed = SessionStateFeed::for_launch(Some("claude"), Some(followed.clone()))
+        let mut feed = SessionStateFeed::for_launch(Some("claude"), Some(followed.clone()), None)
             .expect("Claude Code with a watcher has a feed");
         let mut tracker =
             ah_agent_activity::ActivityTracker::new(ah_agent_activity::Observability::none());
@@ -21293,6 +21369,59 @@ mod activity_wiring_tests {
             ah_agent_activity::Observed::Known(Vec::new())
         );
         assert_eq!(observed(&feed.observe_followed(true)), 0, "only once");
+    }
+
+    /// A runner that continues a recording (Session-Activity-States.md T10):
+    /// one whose rebuild could not be read never makes the ledger's classes
+    /// known, even once its watcher follows the transcript; one that rebuilt
+    /// reports it to the recording only, and makes them known as T0 says.
+    #[test]
+    fn a_continuing_runners_state_feed_waits_for_its_rebuild() {
+        use std::sync::atomic::AtomicBool;
+        let observes = |feed: &mut SessionStateFeed| {
+            feed.observe_followed(true)
+                .iter()
+                .any(|signal| matches!(signal, ah_agent_activity::Signal::ClassesObserved(_)))
+        };
+        let followed = std::sync::Arc::new(AtomicBool::new(true));
+
+        let unreadable = crate::runner_adopt::LedgerRebuild::Unreadable("truncated".into());
+        let mut feed =
+            SessionStateFeed::for_launch(Some("claude"), Some(followed.clone()), Some(&unreadable))
+                .expect("a feed");
+        assert!(
+            !observes(&mut feed),
+            "an unreadable rebuild keeps the classes unobservable"
+        );
+
+        let projection = ah_agent_activity::ledger_projection(&serde_json::json!({
+            "type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "t1", "name": "Monitor", "input": {}}]}
+        }))
+        .expect("projected");
+        let read = crate::runner_adopt::LedgerRebuild::Read(vec![(projection, 1)]);
+        let mut feed = SessionStateFeed::for_launch(Some("claude"), Some(followed), Some(&read))
+            .expect("a feed");
+        let tracker =
+            ah_agent_activity::ActivityTracker::new(ah_agent_activity::Observability::none());
+        let emitted = feed.publish(&tracker, 2);
+        let rebuilt: Vec<&SessionEvent> = emitted
+            .iter()
+            .filter(|event| {
+                matches!(event, SessionEvent::SessionActivityObservation(o)
+                if o.name == ah_agent_activity::LEDGER_REBUILT_EVENT.as_bytes())
+            })
+            .collect();
+        assert_eq!(
+            rebuilt.len(),
+            1,
+            "the rebuild is reported once: {emitted:?}"
+        );
+        assert!(is_recording_only(rebuilt[0]), "to the recording only");
+        assert!(
+            observes(&mut feed),
+            "rebuilt and followed: the classes become known"
+        );
     }
 
     /// A hook boundary reaches the record of an agent without the state feed

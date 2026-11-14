@@ -73,11 +73,16 @@ import {
   type Stats,
 } from 'fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'path';
-import vm from 'node:vm';
 import { chromium, type Browser, type BrowserContext, type Frame, type Page } from 'playwright';
 import { type AutomationShell } from './browser-automation/automation-shell';
 import { chooseManagedSessionStore } from './browser-automation/managed-session-store';
 import { RemoteViewServer, type RemoteViewEvent } from './browser-automation/remote-view';
+import {
+  SANDBOX_AH_METHODS,
+  SANDBOX_BROWSER_METHODS,
+  startSandboxedScript,
+  type ScriptSandboxHandle,
+} from './browser-automation/script-sandbox';
 import { AutomationStdioLink, armShutdownDeadline } from './automation-stdio';
 import {
   launchRealChromiumContext,
@@ -126,6 +131,11 @@ import {
   type SiteModeRefusal,
   type SitePolicy,
 } from './browser-automation/site-modes';
+import {
+  pageFetchScript,
+  validatePageFetchInit,
+  type PageFetchRequest,
+} from './browser-automation/page-fetch';
 
 // ============================================================================
 // JSON-RPC 2.0 Types
@@ -2553,6 +2563,7 @@ export class AutomationRpcServer {
     const timeoutMs = request.options?.timeoutMs ?? 60000;
     const memoryBaselineBytes = process.memoryUsage().rss;
     let scriptWatchdog: ReturnType<typeof setTimeout> | undefined;
+    let sandbox: ScriptSandboxHandle | undefined;
     const runHandoffs: RunHandoffs = { views: new Set(), requestIds: new Set() };
     const pushEvent = (event: Omit<BrowserRunEvent, 'ts_ms'>): void => {
       events.push({ ...event, ts_ms: Date.now() - startedAt });
@@ -2589,29 +2600,32 @@ export class AutomationRpcServer {
         request.options?.includeBody === true,
         scriptDeadlineMs,
       );
-      const runConsole = createRunConsole(pushEvent);
       const ah = this.createAhGlobal(
         instance,
         request.options.hostRequests ?? [],
         pushEvent,
         runHandoffs,
       );
-      const context = vm.createContext({
-        browser,
-        ah,
-        console: runConsole,
-        Buffer,
-        TextEncoder,
-        TextDecoder,
-        URL,
-        setTimeout,
-        clearTimeout,
-      });
-      const source = `"use strict"; (async () => { ${request.script}\n })()`;
+      // The script runs in a fresh sandboxed renderer process, never in this
+      // one (`browser-automation/script-sandbox.ts`): only JSON data crosses,
+      // and each call reaches one of the allowlisted methods below.
+      sandbox = startSandboxedScript(
+        {
+          script: request.script,
+          profile: browser.profile as { name: string; root: string },
+          memoryCapBytes: request.options?.memoryCapBytes,
+        },
+        {
+          call: (namespace, method, args) =>
+            namespace === 'browser'
+              ? callSandboxedBrowserMethod(browser, method, args)
+              : callSandboxedAhMethod(ah, method, args),
+          console: (level, text) => pushEvent({ type: 'console', level, text }),
+          hasHandoff: () => ah.hasHandoff(),
+        },
+      );
       const result = await Promise.race([
-        vm.runInContext(source, context, {
-          timeout: Math.min(timeoutMs, 5000),
-        }) as Promise<unknown>,
+        sandbox.result,
         new Promise<never>((_, reject) => {
           scriptWatchdog = setTimeout(
             () => reject(browserError('TIMEOUT', 'browser script timed out')),
@@ -2633,6 +2647,9 @@ export class AutomationRpcServer {
         error: mapped,
       };
     } finally {
+      // The sandbox renderer goes with the run, whether it finished, threw
+      // or is still running (watchdog): nothing of the script outlives it.
+      sandbox?.dispose();
       // A handoff the script left behind (it timed out or threw while the
       // person worked) ends with the run: its view closes, and its request
       // to the CLI is rejected here (the CLI withdraws the inbox request).
@@ -2875,7 +2892,7 @@ export class AutomationRpcServer {
     hostRequests: string[],
     pushEvent: (event: Omit<BrowserRunEvent, 'ts_ms'>) => void,
     runHandoffs: RunHandoffs,
-  ): Record<string, unknown> {
+  ): SandboxAhApi {
     let lastHandoffId: string | undefined;
     const requestHumanAttention = async (opts: unknown): Promise<unknown> => {
       if (!hostRequests.includes('requestHumanAttention')) {
@@ -2983,7 +3000,11 @@ export class AutomationRpcServer {
         detail: typeof detail === 'string' ? detail.slice(0, 500) : undefined,
       });
     };
-    return Object.freeze({ requestHumanAttention, reportHandoffOutcome });
+    return Object.freeze({
+      requestHumanAttention,
+      reportHandoffOutcome,
+      hasHandoff: () => lastHandoffId !== undefined,
+    });
   }
 
   private createBrowserGlobal(
@@ -3155,20 +3176,24 @@ export class AutomationRpcServer {
           );
         }
       },
-      fetch: async (url: string, init?: RequestInit) => {
+      fetch: async (url: string, init?: unknown) => {
         const approvedUrl = validateAutomationFetchUrl(url);
-        assertSiteModePermits(instance.sitePolicy, approvedUrl, init?.method ?? 'GET');
-        const payload = JSON.stringify({ url: approvedUrl, init: init ?? {}, includeBody });
-        const responseBodySnippet = includeBody ? 'result.body = await response.text();' : '';
-        return runInPage<unknown>(
-          `fetch(${payload}.url, ${payload}.init).then(async response => {
-            const headers = {};
-            response.headers.forEach((value, key) => { headers[key] = value; });
-            const result = { status: response.status, headers };
-            ${responseBodySnippet}
-            return result;
-          })`,
-        );
+        // The site modes are checked against the very init the page sends: a
+        // validated, null-prototype copy, handed to the page as JSON data
+        // (`browser-automation/page-fetch.ts`).
+        let request: PageFetchRequest;
+        try {
+          request = validatePageFetchInit(init);
+        } catch (error) {
+          throw browserError(
+            'INVALID_ARGUMENT',
+            error instanceof Error ? error.message : String(error),
+          );
+        }
+        for (const method of request.methods) {
+          assertSiteModePermits(instance.sitePolicy, approvedUrl, method);
+        }
+        return runInPage<unknown>(pageFetchScript(approvedUrl, request, includeBody));
       },
       network: async () => instance.network.map(entry => ({ ...entry })),
       clearNetwork: () => {
@@ -5126,19 +5151,80 @@ function normalizeHeaders(
   return normalized;
 }
 
-function createRunConsole(pushEvent: (event: Omit<BrowserRunEvent, 'ts_ms'>) => void): Console {
-  const logger =
-    (level: string) =>
-    (...args: unknown[]) => {
-      pushEvent({ type: 'console', level, text: args.map(String).join(' ') });
+/** The `ah` global's host side, as the script sandbox calls it. */
+interface SandboxAhApi {
+  requestHumanAttention(opts: unknown): Promise<unknown>;
+  reportHandoffOutcome(completed: unknown, detail?: unknown): void;
+  /** Whether a handoff's remote view started in this run. */
+  hasHandoff(): boolean;
+}
+
+/**
+ * Arguments as the sandbox sends them: JSON, where an omitted argument the
+ * script passed as `undefined` arrives as `null`. The host methods treat a
+ * missing option as `undefined`, so a top-level `null` is read as that.
+ */
+function sandboxArgs(args: unknown[]): unknown[] {
+  return args.map(arg => (arg === null ? undefined : arg));
+}
+
+/**
+ * Run one allowlisted `browser.<method>` for a sandboxed script. `artifact`
+ * bodies arrive as `{ text }` or `{ base64 }` (the sandbox has no Buffer of
+ * this realm to send).
+ */
+function callSandboxedBrowserMethod(
+  browser: Readonly<Record<string, unknown>>,
+  method: string,
+  rawArgs: unknown[],
+): unknown {
+  if (!Object.prototype.hasOwnProperty.call(SANDBOX_BROWSER_METHODS, method)) {
+    throw browserError('INVALID_ARGUMENT', `browser.${method} is not part of the script API`);
+  }
+  const member = browser[method];
+  if (typeof member !== 'function') {
+    throw browserError('INVALID_ARGUMENT', `browser.${method} is not available`);
+  }
+  const args = sandboxArgs(rawArgs);
+  if (method === 'artifact') {
+    const [name, body, mimeType] = args as [unknown, unknown, unknown];
+    const encoded = (typeof body === 'object' && body !== null ? body : {}) as {
+      text?: unknown;
+      base64?: unknown;
     };
-  return {
-    ...console,
-    log: logger('log'),
-    info: logger('info'),
-    warn: logger('warn'),
-    error: logger('error'),
-  };
+    let bytes: Buffer;
+    if (typeof encoded.base64 === 'string') bytes = Buffer.from(encoded.base64, 'base64');
+    else if (typeof encoded.text === 'string') bytes = Buffer.from(encoded.text);
+    else throw browserError('INVALID_ARGUMENT', 'browser.artifact: body must be a string or bytes');
+    return (member as (...a: unknown[]) => unknown)(
+      String(name),
+      bytes,
+      typeof mimeType === 'string' ? mimeType : undefined,
+    );
+  }
+  if (method === 'evaluate' || method === 'evaluatePopup') {
+    // The sandbox sends a function argument as its source text; only data
+    // reaches the host.
+    const valid =
+      method === 'evaluate'
+        ? args.length === 1 && typeof args[0] === 'string'
+        : (args.length === 1 && typeof args[0] === 'string') ||
+          (args.length === 2 && typeof args[0] === 'number' && typeof args[1] === 'string');
+    if (!valid) {
+      throw browserError('INVALID_ARGUMENT', `browser.${method}: malformed arguments`);
+    }
+  }
+  return (member as (...a: unknown[]) => unknown)(...args);
+}
+
+/** Run one allowlisted `ah.<method>` for a sandboxed script. */
+function callSandboxedAhMethod(ah: SandboxAhApi, method: string, rawArgs: unknown[]): unknown {
+  if (!Object.prototype.hasOwnProperty.call(SANDBOX_AH_METHODS, method)) {
+    throw browserError('INVALID_ARGUMENT', `ah.${method} is not part of the script API`);
+  }
+  const args = sandboxArgs(rawArgs);
+  if (method === 'requestHumanAttention') return ah.requestHumanAttention(args[0]);
+  return ah.reportHandoffOutcome(args[0], args[1]);
 }
 
 function domHtmlScript(selector?: string): string {

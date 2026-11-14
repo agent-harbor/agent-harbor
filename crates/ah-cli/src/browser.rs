@@ -281,16 +281,11 @@ fn parse_rfc3339(raw: &str) -> std::result::Result<chrono::DateTime<Utc>, String
 
 impl HandoffsFilterArgs {
     async fn load(&self) -> Result<Vec<crate::browser_handoff::HandoffRecord>> {
-        let database = crate::browser_handoff::handoff_database_path()?;
-        crate::browser_handoff::load_handoffs(
-            &database,
-            &crate::browser_handoff::handoff_org_id(),
-            &crate::browser_handoff::HandoffQuery {
-                site: self.site.clone(),
-                since: self.since,
-                limit: self.limit,
-            },
-        )
+        crate::browser_handoff::load_handoffs_from_env(&crate::browser_handoff::HandoffQuery {
+            site: self.site.clone(),
+            since: self.since,
+            limit: self.limit,
+        })
         .await
     }
 }
@@ -2238,6 +2233,10 @@ async fn execute_browser_script_via_host(
     script: &str,
     options: BrowserScriptOptions,
 ) -> Result<BrowserScriptExecution> {
+    // This process answers the script's `ah.requestHumanAttention`, as in a
+    // per-command run; the host only forwards (`browser_host`, "Handoffs
+    // through the host").
+    let handoffs = handoff_broker_for(run);
     let body =
         crate::browser_host::HostRequestBody::Eval(Box::new(crate::browser_host::EvalRequest {
             script: script.to_string(),
@@ -2253,17 +2252,33 @@ async fn execute_browser_script_via_host(
             site_modes: (!run.site_policy.is_unrestricted())
                 .then(|| run.site_policy.to_wire_json()),
             timeout_ms: run.timeout.as_millis() as u64,
+            host_calls: handoffs.is_some(),
         }));
     let endpoint = endpoint.clone();
     let wait = crate::browser_host::eval_wait(run.timeout);
-    let response =
-        tokio::task::spawn_blocking(move || crate::browser_host::call_host(&endpoint, body, wait))
-            .await
-            .context("browser host client task panicked")?
-            .with_context(|| format!("reaching browser instance {}", run.instance.id))?;
-    let Some(response) = response else {
-        return Ok(BrowserScriptExecution::timeout(run.timeout));
+    let broker = handoffs.clone();
+    let response = tokio::task::spawn_blocking(move || match broker.as_deref() {
+        Some(broker) => crate::browser_host::call_host_forwarding(&endpoint, body, wait, broker),
+        None => crate::browser_host::call_host(&endpoint, body, wait),
+    })
+    .await
+    .context("browser host client task panicked")?
+    .with_context(|| format!("reaching browser instance {}", run.instance.id));
+    let mut execution = match response {
+        Ok(Some(response)) => execution_from_host_response(run, response),
+        Ok(None) => Ok(BrowserScriptExecution::timeout(run.timeout)),
+        Err(err) => Err(err),
     };
+    finalize_handoffs(handoffs, &mut execution);
+    execution
+}
+
+/// A durable host's answer to an `eval` as an execution; the host's warnings
+/// (a window it had to reopen) join the command's.
+fn execution_from_host_response(
+    run: &mut BrowserCommandRun,
+    response: crate::browser_host::HostResponse,
+) -> Result<BrowserScriptExecution> {
     run.warnings.extend(response.warnings);
     if !response.ok {
         let error = response.error.unwrap_or(crate::browser_host::HostError {
@@ -2297,22 +2312,52 @@ fn execution_from_session_eval_value(value: Value) -> Result<BrowserScriptExecut
     })
 }
 
+/// The broker that answers a run's `ah.requestHumanAttention` calls, or
+/// `None` when handoffs cannot be raised (the script's call then fails at
+/// once with `HANDOFF_UNAVAILABLE`).
+fn handoff_broker_for(
+    run: &BrowserCommandRun,
+) -> Option<std::sync::Arc<crate::browser_handoff::HandoffBroker>> {
+    match crate::browser_handoff::HandoffContext::from_env(&run.instance.id, &run.profile.name) {
+        Ok(context) => Some(std::sync::Arc::new(
+            crate::browser_handoff::HandoffBroker::new(context),
+        )),
+        Err(error) => {
+            tracing::warn!(%error, "browser handoffs are unavailable for this run");
+            None
+        }
+    }
+}
+
+/// Withdraw what the person never finished and record each handoff's
+/// outcome, whatever way the run ended (also on a timeout, when a worker
+/// thread may still be unwinding), and add the records to the run's events.
+/// On a thread of its own: the broker blocks on its runtime, which must not
+/// happen on a runtime thread.
+fn finalize_handoffs(
+    handoffs: Option<std::sync::Arc<crate::browser_handoff::HandoffBroker>>,
+    execution: &mut Result<BrowserScriptExecution>,
+) {
+    let Some(broker) = handoffs else { return };
+    let run_succeeded = matches!(&*execution, Ok(e) if e.error.is_none());
+    let records = std::thread::spawn(move || broker.finalize(run_succeeded))
+        .join()
+        .unwrap_or_default();
+    if let Ok(execution) = execution.as_mut() {
+        execution.events.extend(records.iter().map(|record| {
+            let mut event = record.to_json();
+            event["type"] = json!("handoff");
+            event
+        }));
+    }
+}
+
 async fn execute_browser_script_electron(
     run: &BrowserCommandRun,
     script: &str,
     options: BrowserScriptOptions,
 ) -> Result<BrowserScriptExecution> {
-    let handoffs =
-        match crate::browser_handoff::HandoffContext::from_env(&run.instance.id, &run.profile.name)
-        {
-            Ok(context) => Some(std::sync::Arc::new(
-                crate::browser_handoff::HandoffBroker::new(context),
-            )),
-            Err(error) => {
-                tracing::warn!(%error, "browser handoffs are unavailable for this run");
-                None
-            }
-        };
+    let handoffs = handoff_broker_for(run);
     let request = ElectronBrowserScriptRequest {
         profile_name: run.profile.name.clone(),
         profile_path: run.profile.path.clone(),
@@ -2325,23 +2370,7 @@ async fn execute_browser_script_electron(
         handoffs: handoffs.clone(),
     };
     let mut execution = execute_browser_script_electron_with_timeout(request);
-    if let Some(broker) = handoffs {
-        // Withdraw what the person never finished and record each handoff's
-        // outcome, whatever way the run ended (also on a timeout, when the
-        // worker thread may still be unwinding). On a thread of its own: the
-        // broker blocks on its runtime, which must not happen on this one.
-        let run_succeeded = matches!(&execution, Ok(e) if e.error.is_none());
-        let records = std::thread::spawn(move || broker.finalize(run_succeeded))
-            .join()
-            .unwrap_or_default();
-        if let Ok(execution) = execution.as_mut() {
-            execution.events.extend(records.iter().map(|record| {
-                let mut event = record.to_json();
-                event["type"] = json!("handoff");
-                event
-            }));
-        }
-    }
+    finalize_handoffs(handoffs, &mut execution);
     execution
 }
 
