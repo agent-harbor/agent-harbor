@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (the exit-status decision is resolved, 2026-11-14)
+  :status: open (the exit-status decision and the stand-in's registration window are resolved, 2026-11-14)
   :recorded: 2026-11-02
   :observed_in: agent-harbor @ d03927c50b5 (agents), by reading the code during the HL16 WTLEAK fix; the macOS paths were implemented and reviewed by inspection on a Linux host, not executed
   :area: crates/ah-cli/src/sandbox.rs (launch_locally, stop_before_sandbox), crates/ah-macos-launcher/src/lib.rs (stand_in_command, launch_in_sandbox), crates/ah-cli/src/agent/launch_worktree.rs, crates/ah-cli/src/agent/start.rs
@@ -46,6 +46,11 @@
     sandboxed child; and the signal handler is registered after the child is
     spawned, so a =SIGTERM= in that window takes the default action. Both
     end the owner without the cleanup.
+    /Resolved 2026-11-14 for the window/: =run_seatbelt_stand_in= registers
+    its forwarder (=SignalForwarder=) before it spawns and holds a signal
+    that arrives before the PID is known; the guard is dropped on every way
+    out of the wait, so the forwarder never outlives the command. =SIGQUIT=
+    remains unhandled.
   - A failed command is reported as the Linux launch reports it (a non-zero
     exit with the status in the error), not with the command's own exit
     code; under =execv= the process was the command and its exit code was
@@ -76,7 +81,8 @@
 
   The remaining points are defects with a known direction: hold stop
   signals on macOS before preparation (portable =PendingStopSignals=),
-  register the stand-in's forwarder before spawning and handle =SIGQUIT=,
+  handle =SIGQUIT= in the stand-in (its forwarder is now registered before
+  spawning),
   and give the inner sandboxed launch a stop path that drains the guard's
   slot (=crates/ah-cli/src/agent/launch_wait.rs=, =LaunchWorktreeSlot=).
   The chroot configuration can keep =execv= only if something else owns the

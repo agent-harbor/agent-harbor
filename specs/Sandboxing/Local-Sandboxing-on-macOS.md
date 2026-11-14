@@ -560,7 +560,11 @@ from the status the daemon sends over the session socket (§15). A launch with
 a private temporary directory (MACSB-AREQ1, approach 2) runs the workload the
 same way, so that it can remove the directory afterwards; the directory, the
 notification drain endpoints and the worktree are all removed before the
-launcher exits. `ah sandbox` removes a
+launcher exits. The launcher's signal forwarding — the stand-in's to its
+child, and approach 1's to the daemon's session — is registered before the
+workload starts and removed when the launch stops waiting for it, however
+the wait ends (the workload's exit, an error, or a library caller abandoning
+the launch), so it never outlives its workload. `ah sandbox` removes a
 launch-owned Git worktree on every exit of the command, a failure after the
 preparation included
 ([FS-Snapshots-Overview.md § Operational Notes](../FS-Snapshots/FS-Snapshots-Overview.md),
