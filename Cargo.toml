@@ -218,6 +218,10 @@ members = [
   "crates/ah-macos-launcher",
   # Manager-agent tool runtime (Wave-E follow-on; registry holder for the manager-agent LLM)
   "crates/ah-manager-agent",
+  # Department SaaS Connectors: the `ah-mcp-connector` stdio MCP server that
+  # hosts the built-in connectors' handlers (Department-SaaS-Connectors.md,
+  # M4), with the proxy-aware HTTP client they call SaaS APIs through.
+  "crates/ah-mcp-connector",
   # TPWI M16: the MCP egress model. Every outbound third-party JSON-RPC frame is
   # an egress sink, the task+workspace taint high-water mark, and the
   # irreversible relay-boundary shielding scan.
