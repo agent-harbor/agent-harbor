@@ -18,7 +18,17 @@ They settle the two "needs a decision" points of
 
 ### SRS-AREQ1: The real-agent cells of the remote agent matrix go through the MITM capture path `[status:approved]`
 
-☐ Not implemented yet. Each `remote_agent_matrix` cell that runs a real
+◐ Partly implemented. The capture's connect redirect can now fail closed
+(`AH_CMDTRACE_CONNECT_REDIRECT_FAIL_CLOSED`, [LLM-Request-Capture.md](LLM-Request-Capture.md)
+§ Transparent interpose/MITM path), and every capture chain of the matrix sets
+it, so a process carrying the native shim cannot open a TCP connection
+(`connect(2)` and its macOS extended variant) to a host the redirect does not cover.
+UDP, a Linux TCP Fast Open `sendto(2)` and direct system calls are outside
+those hooks. Not yet done: the same refusal for the Node connect shim and
+for agents outside the native shim (the static grok, macOS images the shim is
+withheld from), the macOS trust path for platform-verifier agents, the
+in-test socket poller, and the per-agent runs that would extend
+`real_agent_launch_is_hermetic`. Each `remote_agent_matrix` cell that runs a real
 third-party agent reaches the scripted model backend through the production
 transparent request capture: the capture wrapper's connect redirect and its
 TLS MITM with the per-session CA
@@ -48,7 +58,16 @@ names the issue.
 
 ### SRS-AREQ2: The mock native-TUI cell makes a scripted model turn `[status:approved]`
 
-☐ Not implemented yet. `remote_agent_matrix_native_tui_command_lands_on_real_remote_fs`
+◐ Implemented; passes on macOS (2026-11-14, m3), Linux not run yet. The mock
+is `mock-native-agent` (`crates/mock-agent/src/bin/mock-native-agent.rs`),
+launched as the codex binary inside the production capture wrapper against the
+scripted `llm-api-proxy test-server` backend; the companion negative cell
+disables the shim's rewrite and asserts the declared command ran locally.
+The capture log (`captures.ndjson`) records exchange metadata, not bodies, so
+the cell reads the scripted request there (both model requests to
+`api.openai.com`, routed to the backend) and the tool call in the agent's
+recorded output, next to the shim's allowlist decision.
+`remote_agent_matrix_native_tui_command_lands_on_real_remote_fs`
 drives a mock native agent that makes one model request through the capture
 wrapper to the scripted backend, receives the marker command as a declared
 tool call, and executes it. The command reaches the remote command-exec
