@@ -1,0 +1,70 @@
+#+TITLE: The local capture's recorder cannot read the effective context window, so its views measure occupancy against the price table
+
+* Issue
+  :PROPERTIES:
+  :status: open (needs an operator decision on the channel; no code change proposed yet)
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ e515c402257
+  :area: crates/ah-tui/src/record.rs (usage_event_from_llm_api_call), crates/ah-core/src/expected_events_client.rs (LlmUsageFacts), crates/llm-api-proxy/src/notification_socket.rs (LlmUsageFacts), crates/ah-tui/src/viewer.rs, crates/ah-tui/src/replay.rs
+  :END:
+
+* Observed
+
+  A local capture hands each call to its recorder over the notification socket
+  as the shipped SSZ =LlmApiCall=. Its =LlmUsageFacts= has no context-window
+  field (=crates/ah-core/src/expected_events_client.rs=, struct at line 541).
+  The recorder builds the usage record from that call in
+  =usage_event_from_llm_api_call= (=crates/ah-tui/src/record.rs:3981=, reached
+  from =crates/ah-tui/src/record.rs:882=), so the record's =contextWindowTokens=
+  is absent. The footer's =N% ctx= (=crates/ah-tui/src/viewer.rs:301=) and the
+  context breakdown read that record through the live usage feed. A recording
+  replays it the same way (=crates/ah-tui/src/replay.rs:324, 339, 347=).
+
+  For a request that asked for the 1M window by a =context-1m-*= =anthropic-beta=
+  value on a model whose catalog window is 200K, these views measure occupancy
+  against 200K.
+
+  The remote proxy's post and its in-process record carry the window: the holder
+  sets it from the request's headers (=crates/llm-api-proxy/src/remote/injection.rs:4056=,
+  =crates/llm-api-proxy/src/mitm.rs:2788=). The same session viewed through the
+  hub's REST stream therefore reads 1,000,000.
+
+* Expected
+
+  =specs/LLM-Request-Capture.md= LRC-AREQ1, "The effective context window": a
+  request that asked for the 1M window has 1,000,000 on its usage record, even for
+  a model whose default window is 200K, and a reader measures occupancy against
+  that field when present. The local capture's records do not meet it for the
+  beta-header case.
+
+  The spec does not say which channel carries the field to a local recorder. Its
+  current text makes the field JSON only, because the shipped SSZ layout is frozen
+  (=specs/Session-Events.md= § Wire compatibility of the SSZ union, rule 2). Not
+  specified: how a local recorder learns the window. Proposed: a channel that
+  both the recorder and the proxy of different builds can use, decided by an
+  operator.
+
+* Evidence
+
+  Reading the code at e515c402257 with the M4 change applied; not reproduced at
+  run time, so the observation is inferred from the code. Reproduce with
+  =rg -n "context_window_tokens" crates/ah-tui/src crates/llm-api-proxy/src crates/ah-core/src=:
+  the window is set only in the JSON record builders in the proxy, and the
+  recorder's SSZ path sets none.
+
+* Suggested direction
+
+  Three options, with trade-offs:
+  - An appended optional field on the SSZ =LlmApiCall= facts. It reaches the
+    recorder, but it changes a shipped layout, so it needs the compatibility step
+    of LU-AREQ7 for each proxy and recorder pair.
+  - Compute the window in the recorder from the model id only. It needs no wire
+    change, but it cannot see the beta header, so it fixes the =[1m]= model-id case
+    only.
+  - Keep the current behaviour and state it in the views. No code, but the 1M
+    beta case stays wrong for local sessions.
+
+* Related
+
+  - =issues/2026-11-09-the-usage-record-does-not-say-when-a-request-ran-with-a-1m-context-window.org=
+  - =milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org= M4, the effective context window deliverable.
