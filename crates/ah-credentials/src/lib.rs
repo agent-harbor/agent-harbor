@@ -58,6 +58,10 @@ pub mod references;
 pub mod refresh;
 pub mod registry;
 pub mod remote_policy;
+// The replay reader of recorded proxy series (milestone EWS2): test support of
+// the expiry-weighted selection backtests, not part of the product.
+#[cfg(any(test, feature = "test-support"))]
+pub mod replay;
 pub mod reset;
 pub mod rotation;
 pub mod routing;
