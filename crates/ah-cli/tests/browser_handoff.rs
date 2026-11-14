@@ -1567,6 +1567,9 @@ struct Daemon {
     base: String,
     /// `AH_DAEMON_SESSION_URL`, as `SessionCapabilities` writes it.
     session_url: String,
+    /// The daemon's main (authenticated) listener port. Only the macOS
+    /// Seatbelt scenario reads it, to deny the agent a connection to it.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     main_port: u16,
     state: ah_rest_server::state::AppState,
     runtime: tokio::runtime::Runtime,
