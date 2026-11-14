@@ -45,19 +45,36 @@ const AHR_IMPORT_ONLY: &str = "M2 P3 replaced the entry's `ahr_import` mode with
      identity, materialization, resume recipe, wake behavior and completion predicate, which \
      are identical in both revisions, so the session recovers exactly as it would have.";
 
+/// What NI-M5 (62a30b2450, Claude Code r1 → r2) and P3 (b7de599dbb, r2 →
+/// r3) changed together in the Claude Code entry, and why that leaves
+/// recovery unchanged.
+const CLAUDE_R1_DECLARATIONS_ONLY: &str = "Between r1 and r3 the Claude Code entry changed in \
+     two declarations only. NI-M5 rewrote the live-upgrade declaration's sub-agent report (the \
+     task ledger instead of the PreToolUse/SubagentStop hooks); no production code reads the \
+     registry entry's live_upgrade field, and the sub-agent report readers in \
+     ah-agent-activity use their own declaration. M2 P3 replaced the `ahr_import` mode with an \
+     AhrImportDeclaration of the same native mode, read only by a continuation import into a \
+     new agent-native session (§7.3). The tested range, identity and its discovery, state \
+     authority, materialization, resume recipe (argv, env, cwd, preserved settings), wake \
+     behavior, completion predicate and dangling-tool-call handling recovery reads are \
+     identical, so a session recorded under r1 recovers exactly as under r3.";
+
 /// The compatible migrations in force.
 ///
 /// Production launches have recorded a revision since commit c8c607caf6.
 /// Claude Code r2 and the r1 of the six other entries P3 bumped were
 /// recorded by builds from there up to b7de599dbb.
 ///
-/// Claude Code r1 has no pair. On 2026-11-13 `agents` briefly held
-/// c8c607caf6 without 62a30b2450 (NI-M5, Claude Code r1 → r2): its tip was
-/// 054f882175 until merge 44194fa8b1 brought NI-M5 in. A build from that
-/// window could have recorded r1. NI-M5 changed the live-upgrade
-/// declaration's sub-agent report, and no statement yet says that change
-/// leaves recovery unchanged, so a record of r1 refuses recovery.
+/// Claude Code r1 was recorded by builds of c8c607caf6 without 62a30b2450
+/// (NI-M5, Claude Code r1 → r2): on 2026-11-13 the `agents` tip was
+/// 054f882175 until merge 44194fa8b1 brought NI-M5 in. Its pair to r3 is
+/// stated directly, not chained through r2.
 pub const COMPATIBLE_MIGRATIONS: &[CompatibleMigration<'static>] = &[
+    CompatibleMigration {
+        from: "claude/native_cli@2.1.312..=2.1.312#r1+sha256:f78a429162cf29a18c9ab24c2125dc8f810df2e4adceed5a913ee262cb15c581",
+        to: "claude/native_cli@2.1.312..=2.1.312#r3+sha256:370d112fb4c9a41f497ce511e1e6b811df8232c8acafbf55ad84228fbf721e78",
+        justification: CLAUDE_R1_DECLARATIONS_ONLY,
+    },
     CompatibleMigration {
         from: "claude/native_cli@2.1.312..=2.1.312#r2+sha256:2ade28b597f93a046314d9a558c780d1baad1684f93557f0c18efbe1bf8d301d",
         to: "claude/native_cli@2.1.312..=2.1.312#r3+sha256:370d112fb4c9a41f497ce511e1e6b811df8232c8acafbf55ad84228fbf721e78",
