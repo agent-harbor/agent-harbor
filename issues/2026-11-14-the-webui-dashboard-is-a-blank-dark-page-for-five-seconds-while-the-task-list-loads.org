@@ -1,0 +1,48 @@
+#+TITLE: The WebUI dashboard is a blank dark page for five seconds while the task list loads
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ 0957d4d60c (pin 21, m1, macOS); ah 0.6.17-dev (channel release); 15 executors, 50 sessions
+  :area: webui/app (dashboard route, client-side data fetch)
+  :END:
+
+* Observed
+
+  macOS UX hunt (ux-hunt11). Signed in to a local =ah webui=, opening =/=
+  shows a solid dark page: no header, no draft card, no skeleton, no
+  spinner. The accessibility tree holds only the empty "Notifications"
+  region. The console shows =Fetched 0 drafts= at 57 ms and =Fetched 50
+  sessions= at 212 ms, then nothing until =Fetched 50 tasks= at 5152 ms,
+  when the whole page appears at once (header with inbox Prev/Next,
+  draft card, task cards).
+
+  The page is waiting on the slowest of its four reads (tasks) before it
+  paints any of it, although drafts and sessions had arrived 5 s earlier.
+  The operator sees an unresponsive, empty window and has no sign that the
+  app is loading.
+
+* Expected
+
+  The shell (header, inbox controls, new-task card) paints at once; a list
+  that is still loading shows a loading state in place, and the cards that
+  have arrived show.
+
+* Evidence
+
+  - Screenshot taken at the 3 s mark: uniform #05060a, 1200x897.
+  - Console timestamps above (=[Dashboard CSR] Fetched ...= lines).
+
+* Cause found (same day)
+
+  Timed from the page: =GET /api/v1/sessions?limit=50= 69 ms,
+  =/api/v1/drafts= 1 ms, =/api/v1/tasks?limit=50= *9315 ms* on a repeat
+  (5 s on first load). The page is slow because the tasks read is slow; it
+  is blank because it waits on it. =handlers::tasks::list_tasks= projects
+  *every* task of the tenant (=limit: None= into =task_responses_from_records=)
+  and only then applies =offset= and =limit=, so a request for 50 costs the
+  whole history (the inbox here holds 258 items). That cost is filed apart
+  (=2026-11-14-get-api-v1-tasks-projects-every-task-before-it-takes-the-page=);
+  this issue is the page's part: paint the shell and the arrived lists
+  without waiting for the slowest read.
