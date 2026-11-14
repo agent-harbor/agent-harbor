@@ -201,6 +201,14 @@
         "version": "2.1.311"
       },
       "version": "2.1.311"
+    },
+    "below_min_prerelease": {
+      "refused": {
+        "key": "claude/native_cli@2.1.312..=2.1.312",
+        "refusal": "version_outside_range",
+        "version": "2.1.312-rc.1"
+      },
+      "version": "2.1.312-rc.1"
     }
   }
 }

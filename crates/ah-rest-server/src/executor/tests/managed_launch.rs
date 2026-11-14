@@ -12,6 +12,12 @@
 //! launch construction, the supervision ledger and the real process spawn
 //! (`spawn_agent_process_with_env_scrubbed`) are all production code.
 //!
+//! The capability-probe tests also name a stand-in agent executable
+//! (`AH_CLAUDE_BINARY`, a shell script printing a version): which version is
+//! installed decides what is recorded, and only a stand-in can answer both an
+//! in-range and an out-of-range version on demand. It is probed through the
+//! production resolution and runner, never started as an agent.
+//!
 //! Mocks, and why: the `ah` binary the executor launches through (`AH_BIN`,
 //! honoured by `ah_core::agent_executor::ah_full_path`) is a shell script. A
 //! real `ah <agent> --no-record` would start a real third-party agent, and the
@@ -568,5 +574,95 @@ async fn test_session_supervision_rest_acp_launch_without_model_is_admitted() ->
         ah_local_db::LaunchModelSelection::AgentDefault
     );
     assert_eq!(obligation.start_phase, StartPhase::Live);
+    Ok(())
+}
+
+/// Section 6 and SS-7: a REST first launch probes the agent executable its
+/// launcher will run (here the `AH_CLAUDE_BINARY` the launch hands it) and
+/// records what the recovery registry selects: the entry's revision, the
+/// exact version and the executable's digest. A version outside the tested
+/// range is recorded as refused, with the requested version, and the launch
+/// still proceeds (the open decision of SS-7).
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(env)]
+async fn test_session_supervision_rest_launch_records_probed_capability() -> anyhow::Result<()> {
+    use sha2::Digest as _;
+    let agents = tempfile::tempdir()?;
+    let stand_in = |name: &str, version: &str| -> anyhow::Result<PathBuf> {
+        let path = agents.path().join(name);
+        ah_test_process_tree::write_executable(
+            &path,
+            format!("#!/bin/sh\necho '{version} (Claude Code)'\n"),
+        )?;
+        Ok(path)
+    };
+    let digest = |path: &Path| -> anyhow::Result<String> {
+        Ok(format!(
+            "sha256:{}",
+            hex::encode(sha2::Sha256::digest(std::fs::read(path)?))
+        ))
+    };
+    let entry = ah_recovery_capability::registry()
+        .classification(
+            AgentSoftware::Claude,
+            ah_recovery_capability::Backend::NativeCli,
+        )
+        .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
+
+    for (name, version, selected) in [
+        ("claude-in-range", "2.1.312", true),
+        ("claude-newer", "2.1.313", false),
+    ] {
+        let binary = stand_in(name, version)?;
+        let fixture = LaunchFixture::new(vec![(
+            "AH_CLAUDE_BINARY".to_string(),
+            binary.display().to_string(),
+        )])
+        .await?;
+        let session_id = fixture.create_session(AgentSoftware::Claude, None).await?;
+        fixture.executor.start_task(&session_id).await?;
+        wait_for_launcher_pid(fixture.launcher_dir.path()).await?;
+
+        let obligation = fixture.obligation(&session_id).await?;
+        assert_eq!(
+            obligation.capability_revision.as_deref(),
+            Some(entry.revision_id().as_str()),
+            "{name}: the classified entry's revision"
+        );
+        let settings = &obligation
+            .launch_capsule
+            .as_ref()
+            .expect("a persisted launch capsule")
+            .policy_settings;
+        assert_eq!(
+            settings.get(ah_session_supervision::AGENT_EXECUTABLE_SETTING),
+            Some(&digest(&binary)?),
+            "{name}: the probed executable's digest"
+        );
+        let selection = settings.get(ah_session_supervision::CAPABILITY_SELECTION_SETTING);
+        if selected {
+            assert_eq!(selection.map(String::as_str), Some("selected"));
+            assert_eq!(
+                obligation.agent_version_constraint.as_deref(),
+                Some("=2.1.312")
+            );
+        } else {
+            assert_eq!(
+                selection.map(String::as_str),
+                Some("refused:version_outside_range")
+            );
+            assert_ne!(
+                obligation.agent_version_constraint.as_deref(),
+                Some("=2.1.313"),
+                "a refused selection never records the probed version as selected"
+            );
+        }
+        assert_eq!(
+            obligation.start_phase,
+            StartPhase::Live,
+            "{name}: the launch proceeds"
+        );
+    }
     Ok(())
 }
