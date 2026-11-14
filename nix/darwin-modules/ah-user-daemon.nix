@@ -18,10 +18,19 @@
 # `launchctl asuser <uid> sudo --user=<user> -- launchctl load -w`
 # (nix-darwin modules/system/launchd.nix, `userLaunchdActivation`). The agent's
 # arguments name the package root, so a new pin changes the plist, nix-darwin
-# reloads the agent, and `RunAtLoad` runs the handoff once, as the user, in the
-# GUI session. A switch that moves nothing reloads nothing. The agent is
-# installed in the user's LaunchAgents directory, so it also runs at the next
-# login when nobody was logged in at the switch.
+# reloads the agent, and `RunAtLoad` runs the handoff, as the user, in the GUI
+# session. A switch that changes nothing in the plist reloads nothing. (Any
+# other plist change, such as the nix-store path, reloads it too, and the
+# handoff then finds its own version current.) Because the agent lives in the
+# user's LaunchAgents directory, `RunAtLoad` also runs it at every login; the
+# handoff keeps a daemon that already runs the version and store it is given
+# (`daemon_runs_installed_version`), and that is what makes this idempotent.
+#
+# KNOWN RISK, to be checked on a Mac: nix-darwin's `userLaunchdActivation` does
+# not guard the `launchctl asuser ... load` with `|| true`, and its activation
+# script runs under `set -e`, so a switch with no GUI session for the user may
+# abort there; the plist is already installed, so the next switch skips the load
+# and succeeds, and the agent runs at the user's next login.
 #
 # Only the primary user is served: nix-darwin manages no other user's agents.
 #

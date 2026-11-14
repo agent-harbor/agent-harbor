@@ -1384,10 +1384,16 @@ only arranges for it to run:
   daemon die with "Too many open files"). nix-darwin installs it in the primary
   user's `~/Library/LaunchAgents` and, only when the plist changed, loads it with
   `launchctl asuser <uid> sudo --user=<user> -- launchctl load -w`, in the
-  user's GUI session. A new pin changes the plist, so the handoff runs once per
-  pin change, as the user; a switch that moves nothing reloads nothing, and the
-  agent also runs at the next login when nobody was logged in. Only the primary
-  user is served, because nix-darwin manages no other user's agents.
+  user's GUI session. A new pin changes the plist, so the handoff runs on that
+  switch, as the user; a switch that changes nothing in the plist reloads
+  nothing. The agent also runs at every login (`RunAtLoad`), which is how a user
+  who was logged out at the switch is handed over; the activation command keeps a
+  daemon that already runs the version and store it is given, so those runs do
+  not replace a healthy daemon. If the user has no GUI session at the switch,
+  nix-darwin's `launchctl asuser` load can fail and abort that switch (the plist
+  is already installed, so the next switch succeeds); this is to be confirmed on
+  a Mac. Only the primary user is served, because nix-darwin manages no other
+  user's agents.
   `darwinModules.agent-harbor` delegates to it and no longer runs the activation
   command from the root activation. `scripts/check-darwin-user-activation.sh`
   holds this against the real nix-darwin.

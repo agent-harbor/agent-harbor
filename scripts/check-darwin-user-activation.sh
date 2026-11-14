@@ -96,12 +96,14 @@ check_module() {
     fail "$module: $AGENT must run at load, not keep alive, abandon its process group and set NumberOfFiles >= 4096"
   jq -e --arg n "$AGENT" '.a as $a | $a.agents[$n].ProgramArguments | .[0] == ($a.root + "/bin/ah") and (.[1:5] == ["server","activate-installed-version","--installed-version-dir",$a.root]) and (index("--storage-mode") as $i | .[$i+1] == "external-immutable") and (index("--runtime-channel") as $i | .[$i+1] == "nix") and (index("--activation-store") != null) and (index("--runtime-pin") != null)' <<<"$out" >/dev/null ||
     fail "$module: $AGENT does not run the generic activation command for the package root"
-  jq -e --arg n "$AGENT" '.a.agents[$n] != .b.agents[$n]' <<<"$out" >/dev/null ||
-    fail "$module: a new package root does not change $AGENT (nix-darwin would not reload it, so no handoff)"
+  jq -e --arg n "$AGENT" '.a.agents[$n].ProgramArguments != .b.agents[$n].ProgramArguments' <<<"$out" >/dev/null ||
+    fail "$module: a new package root does not change $AGENT's arguments (nix-darwin would not reload it, so no handoff)"
   jq -e --arg n "$AGENT" '.a.agents[$n] == .a2.agents[$n]' <<<"$out" >/dev/null ||
     fail "$module: the same package root changes $AGENT (a switch that moves nothing would hand over)"
   jq -e '.a.userLaunchAgents | index("com.agent-harbor.activate-installed-version.plist") != null' <<<"$out" >/dev/null ||
     fail "$module: $AGENT is not installed as a user agent (environment.userLaunchAgents)"
+  jq -e '.a.agents["agent-harbor-daemon"].SoftResourceLimits.NumberOfFiles >= 4096' <<<"$out" >/dev/null ||
+    if [ "$module" = "agent-harbor" ]; then fail "$module: the daemon agent has no open-file limit of 4096 (macOS defaults to 256)"; fi
   if [ "$module" = "agent-harbor" ]; then
     jq -e '(.a.agents["agent-harbor-daemon"].ProgramArguments | type == "array") and .a.agents["agent-harbor-daemon"] == .b.agents["agent-harbor-daemon"]' <<<"$out" >/dev/null ||
       fail "$module: the daemon agent changes with the pin (or is missing) (nix-darwin would reload and restart the live daemon)"

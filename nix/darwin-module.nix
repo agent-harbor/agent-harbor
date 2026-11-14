@@ -42,7 +42,11 @@ in
       type = lib.types.str;
       default = defaultUser;
       defaultText = lib.literalExpression "config.system.primaryUser";
-      description = "macOS user whose LaunchAgent and activation metadata are managed.";
+      description = ''
+        macOS user whose LaunchAgent and activation metadata are managed. Must be
+        `system.primaryUser`: nix-darwin loads user agents for the primary user
+        only, so no other user's daemon can be handed over (asserted).
+      '';
     };
 
     group = lib.mkOption {
@@ -169,6 +173,10 @@ in
         # ThrottleInterval (default 10 s) instead. Same value as the CLI's plist.
         ThrottleInterval = 300;
         ProcessType = "Background";
+        # macOS's soft limit of 256 let a daemon die with "Too many open files"
+        # (about 90 SQLite handles on top of its sockets). The handoff agent
+        # sets the same limit for the successor it starts.
+        SoftResourceLimits.NumberOfFiles = 4096;
         StandardOutPath = "${cfg.logDir}/server.out.log";
         StandardErrorPath = "${cfg.logDir}/server.err.log";
         EnvironmentVariables = {
