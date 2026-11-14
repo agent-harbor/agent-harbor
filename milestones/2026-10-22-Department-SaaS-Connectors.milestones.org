@@ -1401,7 +1401,7 @@
     - spec: specs/Department-SaaS-Connectors.md
       sections: The connector server (`ah-mcp-connector`); Implementation; Key Integration Tests
       summary: New section naming the one `ah-mcp-connector` binary (crate `crates/ah-mcp-connector`) that hosts every built-in connector, selected by its first argument. It specifies the closed `<connector> --mode <read-only|write-gated>` grammar (anything else exits 2, an unserved name lists the served ones), the MCP stdio protocol subset and the JSON-RPC error for each malformed input, and the outbound HTTP rules: `HTTPS_PROXY`/`https_proxy` and an extra `SSL_CERT_FILE` bundle are honoured; `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` are not read; an unusable proxy or bundle refuses startup; the API base is a compile-time constant that no argument, environment variable, manifest option or workspace file can change, and the only override is a test-only build feature; redirects are not followed; credentials are sent as bearer header values. What `--mode` changes is left to each connector's handlers.
-      commits: uncommitted
+      commits: 8d47e6bb48
       approval: pending
 
 *** Verification
