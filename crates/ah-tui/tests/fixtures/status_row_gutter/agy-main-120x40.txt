@@ -1,0 +1,40 @@
+
+      ▄▀▀▄
+     ▀▀▀▀▀▀
+    ▀▀▀▀▀▀▀▀
+   ▄▀▀    ▀▀▄
+  ▄▀▀      ▀▀▄
+
+  Antigravity CLI 1.5.5
+  zahary@gmail.com
+  /private/tmp/claude-501/-Users-zahary-dotfiles/5eb958e5-7135-48c1-a1fd-36871c74b23c/scratchpad/agyfix/work
+
+⚠ Eligibility Check
+  ⎿  Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": Forbidden
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+? for shortcuts
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

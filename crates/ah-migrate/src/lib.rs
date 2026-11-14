@@ -641,12 +641,44 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `session_handles`: the name bindings of sessions (Session-Handles.md);
 ///   only SQLite stores claim them until milestone M7 serves them hosted.
 ///
+/// The spend ledger (Spend-Circuit-Breakers.md "Database Tables"; migration
+/// `20261107000500_spend_ledger`), which the turn settlement and pre-turn
+/// gate of that plan read and write in the local daemon and on the open
+/// server only:
+///
+/// * `spend_ledger_entries`: one row per settled LLM turn;
+/// * `spend_window_rollups`: per-scope, per-window running totals;
+/// * `spend_budget_overrides`: the audit log of approved top-ups.
+///
 /// Recording summaries (Session-Activity-States.md § "Recording summaries
 /// are kept as recordings are written"; migration
 /// `20261111000100_recording_summaries`), which only a single-user server,
 /// listing sessions from their recordings, keeps:
 ///
 /// * `recording_summaries`: each recording's fold and where it stopped.
+///
+/// The Manager's evaluation records (Manager-Agent.md § The evaluation
+/// scheduler, "Across a restart"; migration
+/// `20261112000100_manager_item_evaluations`), which only a server with a
+/// Manager installed keeps, and no real-hosted server installs one yet:
+///
+/// * `manager_item_evaluations`: each waiting item's evaluation record.
+///
+/// The messages agents sent from an agent mailbox (Communication-Channels.md
+/// EML-AREQ1; migration `20261113000100_email_agent_messages`), which only a
+/// server polling a mailbox of its own keeps:
+///
+/// * `email_agent_messages`: each sent message's `Message-ID`, thread and
+///   owner.
+///
+/// The first messages an agent sends to a new address and the addresses a
+/// bounce or complaint suppressed (Communication-Channels.md EML-AREQ2;
+/// migration `20261113000400_email_first_messages`), kept by the same server
+/// and no other:
+///
+/// * `email_outbound_messages`: each first message, waiting on or sent after
+///   its approval request.
+/// * `email_suppressions`: the addresses an organization no longer writes to.
 ///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
@@ -655,7 +687,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 23] = [
+const UNSERVED_TENANT_TABLES: [&str; 30] = [
     "agents",
     "runtimes",
     "operations",
@@ -677,8 +709,15 @@ const UNSERVED_TENANT_TABLES: [&str; 23] = [
     "account_limit_device_status",
     "cache_gap_samples",
     "direct_sessions",
+    "spend_ledger_entries",
+    "spend_window_rollups",
+    "spend_budget_overrides",
     "session_handles",
     "recording_summaries",
+    "manager_item_evaluations",
+    "email_agent_messages",
+    "email_outbound_messages",
+    "email_suppressions",
 ];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";

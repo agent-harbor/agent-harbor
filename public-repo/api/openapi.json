@@ -4290,6 +4290,352 @@
         },
         "additionalProperties": false
       },
+      "ApplyWorkspaceTemplateRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/workspaces/{id}/template`: the server-side counterpart\nof `ah workspace init --template <NAME> [--set K=V]... [--with C]...\n[--dry-run]` (`specs/Workspace-Templates.md` §\"Server-Side Template Apply\").\n\nThe request names no path: the workspace is the `{id}` in the URL and the\nserver resolves its checkout itself.",
+        "required": [
+          "template"
+        ],
+        "properties": {
+          "connectors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Connector Extensions to enable (`--with`), in order."
+          },
+          "dryRun": {
+            "type": "boolean",
+            "description": "Compute and return the plan without writing anything (`--dry-run`)."
+          },
+          "overrides": {
+            "type": "object",
+            "description": "Option overrides by key (`--set key=value`). A key is a declared option\nor `<practice>.<option>`; it must not contain `=`.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "template": {
+            "type": "string",
+            "description": "The template Extension name (`--template`)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ApplyWorkspaceTemplateResponse": {
+        "type": "object",
+        "description": "Answer of `POST /api/v1/workspaces/{id}/template`: the document\n`ah workspace init --template ... --json` prints, with the server's host\npaths made workspace-relative.",
+        "required": [
+          "dryRun",
+          "plan"
+        ],
+        "properties": {
+          "applied": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "What the apply did (`marker_written`, `configuration_changed`,\n`directories_created`, `readmes_created`, as the CLI's `applied`);\n`null` for a dry run."
+          },
+          "dryRun": {
+            "type": "boolean",
+            "description": "Whether nothing was written because the request asked for a dry run."
+          },
+          "plan": {
+            "type": "object",
+            "description": "The `WorkspaceTemplatePlan` of `ah workspace init --json` (snake_case\nkeys, exactly as the CLI prints them): the `.ah-workspace` action, every\nmanaged configuration key marked add / update / unchanged, roles,\nescalation, schedules, triggers, directories, connectors and setup\nhints. `root` is `.` and `configuration.path` is\n`.agents/workspace.toml`; no host path is returned."
+          }
+        }
+      },
+      "ApprovalActorKind": {
+        "type": "string",
+        "description": "Who acted. An agent's credential is never accepted as an approver; it is\nrecorded so a refusal can be audited.",
+        "enum": [
+          "person",
+          "agent",
+          "system"
+        ]
+      },
+      "ApprovalAuditEntry": {
+        "type": "object",
+        "description": "One append-only entry of a request's audit trail (APR-AREQ1: every\ndecision is audited; APR-AREQ4: every use of a capability grant is).",
+        "required": [
+          "at",
+          "event",
+          "actorKind"
+        ],
+        "properties": {
+          "actor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Who did it; absent for the system."
+          },
+          "actorKind": {
+            "$ref": "#/components/schemas/ApprovalActorKind",
+            "description": "What kind of actor it was."
+          },
+          "at": {
+            "type": "string",
+            "description": "When (ISO 8601, UTC, milliseconds)."
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why, in a sentence: a rejection's reason, a refusal's cause, the\ngrant a use went through."
+          },
+          "event": {
+            "$ref": "#/components/schemas/ApprovalAuditEvent",
+            "description": "What happened."
+          },
+          "grant": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The grant that authorized the actor (`publication.approve`), when one\ndid."
+          }
+        }
+      },
+      "ApprovalAuditEvent": {
+        "type": "string",
+        "description": "What an audit entry records.",
+        "enum": [
+          "raised",
+          "approved",
+          "edited_and_approved",
+          "rejected",
+          "refused",
+          "expired",
+          "withdrawn",
+          "granted",
+          "used",
+          "revoked",
+          "announced",
+          "cancelled",
+          "policy_changed"
+        ]
+      },
+      "ApprovalDecisionRecord": {
+        "type": "object",
+        "description": "The answer to a request. Present once the request is `Completed`.",
+        "required": [
+          "outcome",
+          "decidedBy",
+          "decidedAt"
+        ],
+        "properties": {
+          "approvedText": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The text the agent sends: the person's edit, or the original text\nwhen approved unchanged. Absent for a step without text and for a\nrejection."
+          },
+          "decidedAt": {
+            "type": "string",
+            "description": "When (ISO 8601)."
+          },
+          "decidedBy": {
+            "type": "string",
+            "description": "Who decided."
+          },
+          "edited": {
+            "type": "boolean",
+            "description": "Whether the person changed the text."
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/ApprovalOutcome",
+            "description": "Approved or rejected."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A rejection's reason."
+          }
+        }
+      },
+      "ApprovalDecisionRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/approval-requests/{id}/decision`.",
+        "required": [
+          "decision"
+        ],
+        "properties": {
+          "decision": {
+            "$ref": "#/components/schemas/ApprovalVerdict",
+            "description": "Approve or reject."
+          },
+          "editedText": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The text to send instead of the agent's: an edit-and-approve. Only\nfor an approval of a step that has text."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why, for a rejection (required) or an approval (optional)."
+          }
+        }
+      },
+      "ApprovalDetail": {
+        "type": "object",
+        "description": "One labelled fact the person needs to judge the step: a term of an offer,\nthe price of a transfer, the amount or reference of a payment.",
+        "required": [
+          "label",
+          "value"
+        ],
+        "properties": {
+          "label": {
+            "type": "string",
+            "description": "What the value is (`price`, `reference`, `term`, …)."
+          },
+          "value": {
+            "type": "string",
+            "description": "The value, exactly as it will be used."
+          }
+        }
+      },
+      "ApprovalDocument": {
+        "type": "object",
+        "description": "The document an approval request keeps in its row.",
+        "required": [
+          "category",
+          "step"
+        ],
+        "properties": {
+          "audit": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ApprovalAuditEntry"
+            },
+            "description": "The append-only audit trail."
+          },
+          "category": {
+            "type": "string",
+            "description": "The category whose grant a person needs to decide it\n(`publication.approve`, `spend.approve`, `legal.approve`)."
+          },
+          "coveredBy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The capability grant that covered the step, when no person had to."
+          },
+          "decision": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ApprovalDecisionRecord",
+                "description": "How it was answered, once it was."
+              }
+            ]
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ApprovalEvidence"
+            },
+            "description": "What the agent gathered."
+          },
+          "pendingGrant": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PendingGrant",
+                "description": "A granted step waiting out its cancel window."
+              }
+            ]
+          },
+          "requestedBy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The agent (or other principal) that raised it."
+          },
+          "step": {
+            "$ref": "#/components/schemas/ApprovalStep",
+            "description": "What will happen."
+          }
+        }
+      },
+      "ApprovalEvidence": {
+        "type": "object",
+        "description": "One piece of what the agent gathered: a captured page, the thread so far.",
+        "required": [
+          "kind",
+          "label"
+        ],
+        "properties": {
+          "excerpt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A short excerpt, when the person should not have to open it."
+          },
+          "kind": {
+            "type": "string",
+            "description": "What it is (`capture`, `thread`, …)."
+          },
+          "label": {
+            "type": "string",
+            "description": "A short title."
+          },
+          "reference": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where to open it (a URL or a path to the capture); never the\ncontents of a payment, identity or address field."
+          }
+        }
+      },
+      "ApprovalListQuery": {
+        "type": "object",
+        "description": "Query of the approval request list.",
+        "properties": {
+          "sessionId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Only this session's."
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Only this status."
+          }
+        }
+      },
+      "ApprovalOutcome": {
+        "type": "string",
+        "description": "How a request was answered.",
+        "enum": [
+          "approved",
+          "rejected"
+        ]
+      },
       "ApprovalPolicy": {
         "type": "string",
         "description": "Approval routing policy carried by a `suggest` grant, resolved against\norg-context authority (per-policy enforcement lands with M9).",
@@ -4297,6 +4643,273 @@
           "always_human",
           "auto_within_boundary",
           "auto_after_delay"
+        ]
+      },
+      "ApprovalRequest": {
+        "type": "object",
+        "description": "An approval request as the REST API serves it.\n\n`GET /api/v1/approval-requests/{id}` is also what a requester without a\nsession long-polls: `Pending` until a person answers, then `Completed`\nwith the [`ApprovalDecisionRecord`], or `Expired` or `Withdrawn`.",
+        "required": [
+          "id",
+          "status",
+          "category",
+          "step",
+          "createdAt",
+          "links"
+        ],
+        "properties": {
+          "audit": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ApprovalAuditEntry"
+            },
+            "description": "The audit trail."
+          },
+          "category": {
+            "type": "string",
+            "description": "The category a decider must hold."
+          },
+          "completedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When it left `Pending`."
+          },
+          "coveredBy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The capability grant that covered it, when no person had to."
+          },
+          "createdAt": {
+            "type": "string",
+            "description": "When it was raised."
+          },
+          "decision": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ApprovalDecisionRecord",
+                "description": "How it was answered."
+              }
+            ]
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ApprovalEvidence"
+            },
+            "description": "What the agent gathered."
+          },
+          "expiresAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When it expires."
+          },
+          "id": {
+            "type": "string",
+            "description": "The request id."
+          },
+          "links": {
+            "$ref": "#/components/schemas/ApprovalRequestLinks",
+            "description": "Links."
+          },
+          "pendingGrant": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PendingGrant",
+                "description": "A granted step waiting out its cancel window; a person can cancel it\n(`withdraw`) until `runsAt`."
+              }
+            ]
+          },
+          "requestedBy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The agent that raised it."
+          },
+          "sessionId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session that raised it, and that waits on it."
+          },
+          "status": {
+            "$ref": "#/components/schemas/LoginStatus",
+            "description": "Where it is in its lifecycle."
+          },
+          "step": {
+            "$ref": "#/components/schemas/ApprovalStep",
+            "description": "What will happen."
+          },
+          "taskId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The task that raised it."
+          }
+        }
+      },
+      "ApprovalRequestLinks": {
+        "type": "object",
+        "description": "Links of an approval request.",
+        "required": [
+          "self",
+          "decision",
+          "withdraw"
+        ],
+        "properties": {
+          "decision": {
+            "type": "string",
+            "description": "Where a person decides it."
+          },
+          "self": {
+            "type": "string",
+            "description": "The request."
+          },
+          "withdraw": {
+            "type": "string",
+            "description": "Where it is withdrawn."
+          }
+        }
+      },
+      "ApprovalRequestList": {
+        "type": "object",
+        "description": "Response of `GET /api/v1/approval-requests`.",
+        "required": [
+          "items",
+          "total"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ApprovalRequest"
+            },
+            "description": "The requests, newest first."
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many."
+          }
+        }
+      },
+      "ApprovalStep": {
+        "type": "object",
+        "description": "The step's exact content: what will happen if it is approved.",
+        "required": [
+          "kind",
+          "summary"
+        ],
+        "properties": {
+          "amountMinor": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The amount the step commits, in minor units of `currency` (cents), for\nthe steps that spend: an offer, a transfer, a payment. A grant with a\ncap never covers a spending step that states none.",
+            "minimum": 0
+          },
+          "counterparty": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Who it is addressed to or concerns: the message's recipient, the\nseller, the payee."
+          },
+          "currency": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The currency of `amount_minor` (ISO 4217)."
+          },
+          "details": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ApprovalDetail"
+            },
+            "description": "The terms the person judges: offer terms, price, payee, amount,\nreference."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ApprovalStepKind",
+            "description": "What kind of step it is."
+          },
+          "renderedFromTemplate": {
+            "type": "boolean",
+            "description": "Set by Agent Harbor, never by the caller (a request's value is\nignored): the text was rendered by Agent Harbor from the approved\n`template` and `templateFields`."
+          },
+          "site": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The site the step acts on (the captcha's site, the provider's console);\na grant limited to sites covers a step by it."
+          },
+          "summary": {
+            "type": "string",
+            "description": "One line saying what will happen."
+          },
+          "template": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The approved template (a key of the workspace policy's `templates`) the\nmessage is, or claims to be, an instance of. The name alone covers\nnothing: a grant limited to templates covers only a step Agent Harbor\nrendered itself from this template (`renderedFromTemplate`,\n[`CapabilityLimits::templates`]); text the agent wrote, whatever it\nnames here, waits for a person."
+          },
+          "templateFields": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The field values the agent supplies to render `template`. When\npresent, Agent Harbor renders the step's text from the approved\ntemplate and these values and the agent supplies no `text`.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The exact text of a message. A step with text can be edited before it\nis approved; a step without cannot."
+          }
+        }
+      },
+      "ApprovalStepKind": {
+        "type": "string",
+        "description": "What the step does outside Agent Harbor (APR-AREQ1).",
+        "enum": [
+          "message",
+          "offer",
+          "transfer",
+          "payment",
+          "contract",
+          "captcha"
+        ]
+      },
+      "ApprovalVerdict": {
+        "type": "string",
+        "description": "The decision a person takes.",
+        "enum": [
+          "approve",
+          "reject"
         ]
       },
       "ApproveSuggestionRequest": {
@@ -5080,6 +5693,249 @@
           "unknown"
         ]
       },
+      "Capability": {
+        "type": "string",
+        "description": "A kind of step a session can be granted the right to take alone.",
+        "enum": [
+          "solve_captcha",
+          "message_approved",
+          "message_new",
+          "accept_offer",
+          "accept_transfer_token",
+          "pay",
+          "sign"
+        ]
+      },
+      "CapabilityGrant": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/GrantSpec",
+            "description": "What it grants."
+          },
+          {
+            "type": "object",
+            "required": [
+              "id",
+              "status",
+              "sessionId",
+              "grantedBy",
+              "createdAt",
+              "links"
+            ],
+            "properties": {
+              "audit": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ApprovalAuditEntry"
+                },
+                "description": "Its audit trail."
+              },
+              "createdAt": {
+                "type": "string",
+                "description": "When it was made."
+              },
+              "endedAt": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "When it was revoked or expired."
+              },
+              "grantedBy": {
+                "type": "string",
+                "description": "Who granted it."
+              },
+              "id": {
+                "type": "string",
+                "description": "Its id."
+              },
+              "links": {
+                "$ref": "#/components/schemas/CapabilityGrantLinks",
+                "description": "Links."
+              },
+              "sessionId": {
+                "type": "string",
+                "description": "The session it is granted to."
+              },
+              "source": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The profile or `default` it was made from."
+              },
+              "status": {
+                "$ref": "#/components/schemas/LoginStatus",
+                "description": "`Pending` while in force, `Withdrawn` once revoked, `Expired` once past\nits expiry."
+              },
+              "uses": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/GrantUse"
+                },
+                "description": "Its uses."
+              }
+            }
+          }
+        ],
+        "description": "A capability grant as the REST API serves it."
+      },
+      "CapabilityGrantDocument": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/GrantSpec",
+            "description": "What it grants."
+          },
+          {
+            "type": "object",
+            "required": [
+              "grantedBy"
+            ],
+            "properties": {
+              "audit": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ApprovalAuditEntry"
+                },
+                "description": "Its audit trail."
+              },
+              "grantedBy": {
+                "type": "string",
+                "description": "Who granted it (a person, or `workspace-default`)."
+              },
+              "source": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The profile or `default` it was made from."
+              },
+              "uses": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/GrantUse"
+                },
+                "description": "Its uses."
+              }
+            }
+          }
+        ],
+        "description": "The document a grant record keeps."
+      },
+      "CapabilityGrantLinks": {
+        "type": "object",
+        "description": "Links of a grant.",
+        "required": [
+          "self",
+          "revoke"
+        ],
+        "properties": {
+          "revoke": {
+            "type": "string",
+            "description": "Where it is revoked."
+          },
+          "self": {
+            "type": "string",
+            "description": "The grant."
+          }
+        }
+      },
+      "CapabilityGrantList": {
+        "type": "object",
+        "description": "Response of the grant routes.",
+        "required": [
+          "items",
+          "total"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CapabilityGrant"
+            },
+            "description": "The grants."
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many."
+          }
+        }
+      },
+      "CapabilityGrantQuery": {
+        "type": "object",
+        "description": "Query of `GET /api/v1/capability-grants`.",
+        "properties": {
+          "sessionId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Only this session's."
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Only this status."
+          }
+        }
+      },
+      "CapabilityLimits": {
+        "type": "object",
+        "description": "The limits of a grant, and, in a policy's ceiling, the bounds a grant's\nlimits must stay within. An empty list or an absent cap is \"no limit of that\nkind\" in a ceiling and \"unrestricted by this grant\" in a grant, except that\na grant for [`Capability::MessageApproved`] must name its counterparties.",
+        "properties": {
+          "counterparties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Counterparties, payees or sellers the grant covers."
+          },
+          "currency": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The currency the caps are in; a step in another currency is not covered."
+          },
+          "maxPerStepMinor": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The most one step may commit, in minor units.",
+            "minimum": 0
+          },
+          "periodCap": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PeriodCap",
+                "description": "The most that may be committed over a trailing period."
+              }
+            ]
+          },
+          "sites": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Sites the grant covers."
+          },
+          "templates": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Message templates the grant covers."
+          }
+        }
+      },
       "CapabilityName": {
         "type": "string",
         "description": "Registry version 1 capability names. Read and write are unrelated authorities.",
@@ -5102,6 +5958,105 @@
           "process.ambient",
           "plugin.resources"
         ]
+      },
+      "CapabilityPolicy": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/CapabilityPolicyBody",
+            "description": "The policy."
+          },
+          {
+            "type": "object",
+            "required": [
+              "scope"
+            ],
+            "properties": {
+              "audit": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ApprovalAuditEntry"
+                },
+                "description": "Its audit trail: changes and refused grants."
+              },
+              "scope": {
+                "$ref": "#/components/schemas/PolicyScope",
+                "description": "Org or workspace."
+              }
+            }
+          }
+        ],
+        "description": "A capability policy as the REST API serves it."
+      },
+      "CapabilityPolicyBody": {
+        "type": "object",
+        "description": "A capability policy: the document a policy record keeps, and the body of\n`PUT /api/v1/capability-policy/{scope}`.",
+        "properties": {
+          "ceiling": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CeilingEntry"
+            },
+            "description": "What may be granted at all, and within which bounds. Absent from the\nceiling means not grantable."
+          },
+          "defaults": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GrantSpec"
+            },
+            "description": "What every session of the workspace holds unless narrowed; each is\nclamped to the ceiling. Workspace scope only."
+          },
+          "profiles": {
+            "type": "object",
+            "description": "Named sets of grants an operator applies to a session by name.",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/GrantSpec"
+              }
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "templates": {
+            "type": "object",
+            "description": "The approved message templates, by name. A grant limited to templates\ncovers a message only when Agent Harbor renders it from one of these.\nWorkspace scope only.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/MessageTemplate"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "CapabilityPolicyDocument": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/CapabilityPolicyBody",
+            "description": "The policy."
+          },
+          {
+            "type": "object",
+            "required": [
+              "scope"
+            ],
+            "properties": {
+              "audit": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ApprovalAuditEntry"
+                },
+                "description": "The audit trail."
+              },
+              "scope": {
+                "$ref": "#/components/schemas/PolicyScope",
+                "description": "Org or workspace."
+              }
+            }
+          }
+        ],
+        "description": "The document a policy record keeps."
       },
       "CapabilityRequest": {
         "type": "object",
@@ -5427,6 +6382,41 @@
           }
         ],
         "description": "One structured scope atom, never a glob, shell command, or arbitrary JSON.\n\nProject paths use portable, case-sensitive `/` components. Absolute paths,\ndot components, backslashes, device names, and platform-ambiguous characters\nare rejected instead of being rewritten into a potentially broader grant."
+      },
+      "CeilingEntry": {
+        "type": "object",
+        "description": "What a policy allows of one capability.",
+        "required": [
+          "capability"
+        ],
+        "properties": {
+          "capability": {
+            "$ref": "#/components/schemas/Capability",
+            "description": "The capability."
+          },
+          "limits": {
+            "$ref": "#/components/schemas/CapabilityLimits",
+            "description": "The bounds on a grant's limits."
+          },
+          "maxDurationSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "A grant may not last longer than this.",
+            "minimum": 0
+          },
+          "minCancelWindowSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "A grant's cancel window may not be shorter than this.",
+            "minimum": 0
+          }
+        }
       },
       "ChannelCapability": {
         "type": "string",
@@ -6405,6 +7395,77 @@
           },
           "sourceUrl": {
             "type": "string"
+          }
+        }
+      },
+      "CreateApprovalRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/approval-requests`.",
+        "required": [
+          "category",
+          "step",
+          "expiresAt"
+        ],
+        "properties": {
+          "category": {
+            "type": "string",
+            "description": "The category whose grant decides it."
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ApprovalEvidence"
+            },
+            "description": "What the agent gathered."
+          },
+          "expiresAt": {
+            "type": "string",
+            "description": "When it expires (ISO 8601). Required: a request that waits for ever\nholds a session for ever."
+          },
+          "sessionId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session to park and resume."
+          },
+          "step": {
+            "$ref": "#/components/schemas/ApprovalStep",
+            "description": "What will happen."
+          },
+          "taskId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The task raising it."
+          }
+        }
+      },
+      "CreateCapabilityGrants": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/capability-grants`: grant a session capabilities, by\nprofile name, explicitly, or both.",
+        "required": [
+          "sessionId"
+        ],
+        "properties": {
+          "grants": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GrantSpec"
+            },
+            "description": "Grants spelled out; they apply after the profile's and replace its\ngrant of the same capability."
+          },
+          "profile": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A capability profile of the workspace policy."
+          },
+          "sessionId": {
+            "type": "string",
+            "description": "The session."
           }
         }
       },
@@ -8146,6 +9207,61 @@
             "items": {
               "$ref": "#/components/schemas/EditorWindowInfo"
             }
+          }
+        }
+      },
+      "EmailSuppressionList": {
+        "type": "object",
+        "description": "Response of `GET /api/v1/email/suppressions`.",
+        "required": [
+          "items",
+          "total"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EmailSuppressionView"
+            },
+            "description": "The suppressed addresses of the organization, newest first."
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many."
+          }
+        }
+      },
+      "EmailSuppressionView": {
+        "type": "object",
+        "description": "One suppressed address.",
+        "required": [
+          "address",
+          "reason",
+          "code",
+          "channelId",
+          "suppressedAt"
+        ],
+        "properties": {
+          "address": {
+            "type": "string",
+            "description": "The address."
+          },
+          "channelId": {
+            "type": "string",
+            "description": "The mailbox that learned of it."
+          },
+          "code": {
+            "type": "string",
+            "description": "The DSN status code that caused it; empty for a complaint."
+          },
+          "reason": {
+            "type": "string",
+            "description": "`hard_bounce` (RFC 3464 status 5.x.x) or `complaint` (RFC 5965)."
+          },
+          "suppressedAt": {
+            "type": "string",
+            "description": "When (ISO 8601)."
           }
         }
       },
@@ -10478,6 +11594,15 @@
               "null"
             ]
           },
+          "offset": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Where in the list the page starts, from 0, in place of `page`. Lets a\nreader start a page inside the one before, to see whether the list\nmoved between its requests.",
+            "minimum": 0
+          },
           "org_id": {
             "type": [
               "string",
@@ -10520,6 +11645,76 @@
               "null"
             ],
             "description": "Filter sessions by task ID."
+          }
+        }
+      },
+      "FirstEmailState": {
+        "type": "string",
+        "description": "Where a first message is.",
+        "enum": [
+          "awaiting_approval",
+          "approved",
+          "sending",
+          "sent",
+          "rejected",
+          "expired",
+          "withdrawn",
+          "refused"
+        ]
+      },
+      "FirstEmailStatus": {
+        "type": "object",
+        "description": "A first message and where it is, as the REST API serves it.",
+        "required": [
+          "requestId",
+          "state",
+          "from",
+          "to",
+          "subject",
+          "approval"
+        ],
+        "properties": {
+          "approval": {
+            "$ref": "#/components/schemas/ApprovalRequest",
+            "description": "The approval request, with its audit trail."
+          },
+          "from": {
+            "type": "string",
+            "description": "The mailbox address it leaves from."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why nothing was sent: the rejection's reason, or the refusal's cause."
+          },
+          "requestId": {
+            "type": "string",
+            "description": "The approval request that decides it (the id of this resource)."
+          },
+          "sent": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SentEmailIds",
+                "description": "Set once sent."
+              }
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/FirstEmailState",
+            "description": "Where it is."
+          },
+          "subject": {
+            "type": "string",
+            "description": "The subject."
+          },
+          "to": {
+            "type": "string",
+            "description": "The recipient."
           }
         }
       },
@@ -10845,6 +12040,83 @@
           }
         }
       },
+      "GrantSpec": {
+        "type": "object",
+        "description": "One capability a session is to hold, as a grant request or a default or\nprofile entry asks for it.",
+        "required": [
+          "capability"
+        ],
+        "properties": {
+          "cancelWindowSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Seconds a granted step waits, announced in the inbox, before it\nhappens. Absent: [`DEFAULT_CANCEL_WINDOW_SECONDS`]. `0` runs at once and\nis not announced in the inbox (it is still audited).",
+            "minimum": 0
+          },
+          "capability": {
+            "$ref": "#/components/schemas/Capability",
+            "description": "The capability."
+          },
+          "deny": {
+            "type": "boolean",
+            "description": "Narrow a default away: the session holds nothing of this capability."
+          },
+          "durationSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "For a default or profile entry without `expiresAt`: how long a grant\nmade from it lasts.",
+            "minimum": 0
+          },
+          "expiresAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When it ends (ISO 8601). Absent in a default or profile entry means a\ngrant made from it ends `durationSeconds` after it is made."
+          },
+          "limits": {
+            "$ref": "#/components/schemas/CapabilityLimits",
+            "description": "Its limits."
+          }
+        }
+      },
+      "GrantUse": {
+        "type": "object",
+        "description": "One use of a grant: a step it covered.",
+        "required": [
+          "at",
+          "requestId"
+        ],
+        "properties": {
+          "amountMinor": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The minor units it committed.",
+            "minimum": 0
+          },
+          "at": {
+            "type": "string",
+            "description": "When."
+          },
+          "cancelled": {
+            "type": "boolean",
+            "description": "Whether the step was cancelled; a cancelled use no longer counts\nagainst the period cap."
+          },
+          "requestId": {
+            "type": "string",
+            "description": "The approval request that carried the step."
+          }
+        }
+      },
       "HardCredentialSummary": {
         "type": "object",
         "description": "The hard credentials (second factors) enrolled for the account, on any\ndevice.",
@@ -11133,6 +12405,7 @@
           "ended_turn",
           "permission_gate",
           "login_request",
+          "approval_request",
           "async_feedback"
         ]
       },
@@ -12997,6 +14270,26 @@
           }
         }
       },
+      "MessageTemplate": {
+        "type": "object",
+        "description": "An approved message template: text with `{{field}}` placeholders (field\nnames are lowercase letters, digits and `_`). Agent Harbor renders a\nmessage from it and the values an agent supplies, so the wording is the\nperson's and only the values are the agent's.",
+        "required": [
+          "body"
+        ],
+        "properties": {
+          "body": {
+            "type": "string",
+            "description": "The text, with `{{field}}` placeholders."
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The subject of an email rendered from this template, with\n`{{field}}` placeholders that must be fields of the body. An email's\nsubject is words the counterparty reads too, so a template-covered\nemail takes its subject from here and never from the agent; a template\nwithout one cannot be used to send an email."
+          }
+        }
+      },
       "MilestoneFileProgress": {
         "type": "object",
         "description": "Parsed progress from a single `.milestones.org` file.",
@@ -13999,6 +15292,61 @@
           }
         }
       },
+      "PendingGrant": {
+        "type": "object",
+        "description": "A granted step waiting out its cancel window.",
+        "required": [
+          "grantId",
+          "capability",
+          "runsAt"
+        ],
+        "properties": {
+          "capability": {
+            "$ref": "#/components/schemas/Capability",
+            "description": "The capability it is taken under."
+          },
+          "grantId": {
+            "type": "string",
+            "description": "The grant that covers the step."
+          },
+          "runsAt": {
+            "type": "string",
+            "description": "When the step runs unless cancelled (ISO 8601)."
+          }
+        }
+      },
+      "PeriodCap": {
+        "type": "object",
+        "description": "A spending cap over a trailing period.",
+        "required": [
+          "maxMinor",
+          "windowSeconds"
+        ],
+        "properties": {
+          "maxMinor": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The most a session may commit in the period, in minor units.",
+            "minimum": 0
+          },
+          "windowSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The length of the trailing period, in seconds.",
+            "minimum": 0
+          }
+        }
+      },
+      "PermissionOptionKind": {
+        "type": "string",
+        "description": "The kind of an option a permission gate offers, as ACP's\n[`PermissionOptionKind`](https://agentclientprotocol.com/protocol/tool-calls#permission-options)\nnames it. Answering a gate maps the answer onto these\n(`specs/Agent-Question-Automation.md` § \"Answering a permission gate\").",
+        "enum": [
+          "allow_once",
+          "allow_always",
+          "reject_once",
+          "reject_always"
+        ]
+      },
       "PinnedSandboxProfile": {
         "type": "object",
         "description": "The sandbox profile a contract pins.",
@@ -14066,6 +15414,14 @@
           "linux-aarch64",
           "macos-x86_64",
           "macos-aarch64"
+        ]
+      },
+      "PolicyScope": {
+        "type": "string",
+        "description": "Where a policy applies.",
+        "enum": [
+          "org",
+          "workspace"
         ]
       },
       "PreviewClosure": {
@@ -15461,6 +16817,19 @@
           }
         }
       },
+      "RevokeCapabilityGrant": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/capability-grants/{id}/revoke`.",
+        "properties": {
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why."
+          }
+        }
+      },
       "RevokeLlmProxyDeviceRequest": {
         "type": "object",
         "description": "`POST /api/v1/llm-proxy/devices/{device_id}/revoke` (optional body).",
@@ -16110,6 +17479,106 @@
           }
         }
       },
+      "SendFirstEmailRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/email/outbound`.\n\nThe text is either the agent's own (`text`; a grant limited to templates\nnever covers it, so it waits for a person) or rendered\nby Agent Harbor from an approved template of the workspace policy\n(`template` and `templateFields`; the subject then comes from the\ntemplate too, and `subject` and `text` must be absent).",
+        "required": [
+          "to"
+        ],
+        "properties": {
+          "channelId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The agent mailbox (a `channels` id of the organization) it leaves\nfrom. Absent: the organization's only mailbox."
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ApprovalEvidence"
+            },
+            "description": "What the agent gathered to show the approver."
+          },
+          "expiresAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the approval request expires (ISO 8601). Absent: 24 hours."
+          },
+          "sessionId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session that owns the thread, receives its replies and whose\ngrants may cover the message (an SDK caller's own session is used)."
+          },
+          "subject": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The subject; absent when `template` is used."
+          },
+          "taskId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The task sending it (an SDK caller's own task is used)."
+          },
+          "template": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The approved template to render the message from."
+          },
+          "templateFields": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The values for the template's fields.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The agent's own text; absent when `template` is used."
+          },
+          "to": {
+            "type": "string",
+            "description": "The recipient: one plain address (`dealer@example.test`), no display\nname."
+          }
+        }
+      },
+      "SentEmailIds": {
+        "type": "object",
+        "description": "The ids a sent message left with.",
+        "required": [
+          "messageId",
+          "threadId"
+        ],
+        "properties": {
+          "messageId": {
+            "type": "string",
+            "description": "The RFC 5322 `Message-ID`, without angle brackets."
+          },
+          "threadId": {
+            "type": "string",
+            "description": "The thread it roots (its own `Message-ID`); a reply is matched to it."
+          }
+        }
+      },
       "Session": {
         "allOf": [
           {
@@ -16472,7 +17941,7 @@
               "string",
               "null"
             ],
-            "description": "Provider or execution error for a failed session."
+            "description": "Provider or execution error for a `failed` session, or the first error\nan `interrupted` session's execution recorded, such as\n`agent exited with status N` for an agent that crashed (exited with a\nnon-zero code nobody's stop explains). Absent for every other status."
           },
           "recent_events": {
             "type": "array",
@@ -16711,6 +18180,17 @@
             "type": "string",
             "description": "Human-readable label (required)."
           },
+          "permission": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PermissionOptionKind",
+                "description": "The ACP permission kind the option was offered as, set only on the\noptions of a permission gate (an ACP `session/request_permission`).\nA question whose options carry it is a permission gate\n(`specs/Agent-Question-Automation.md` § \"Answering a permission gate\")."
+              }
+            ]
+          },
           "preview": {
             "type": [
               "string",
@@ -16724,17 +18204,6 @@
               "null"
             ],
             "description": "Optional recommendation hint."
-          },
-          "permission": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/PermissionOptionKind",
-                "description": "The ACP permission kind the option was offered as, set only on the\noptions of a permission gate (an ACP `session/request_permission`).\nA question whose options carry it is a permission gate\n(`specs/Agent-Question-Automation.md` § \"Answering a permission gate\")."
-              }
-            ]
           }
         }
       },
@@ -16821,6 +18290,51 @@
               "minimum": 0
             },
             "description": "The stall category that was recovered (e.g. `interactive`, `deadlock`,\n`busy_loop`, `progress_timeout`). UTF-8 encoded (diagnostics/breakdown)."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionApprovalRequiredEvent": {
+        "type": "object",
+        "description": "Session-lifecycle event: the session parked because an **irreversible\noutward step** it prepared waits on a person's approval\n(`specs/Interactive-Login-Requests.md` § Approval requests, APR-AREQ1).\n\nThe sibling of [`SessionLoginRequiredEvent`] and handled the same way: it is\nemitted **alongside** [`SessionEvent::SessionAwaitingInput`] (see\n[`crate::SessionEvent::approval_required`]) and released **only** by\ndelivering the decision through `Session::deliver` (which emits\n`SessionResumed{deliverer = system}`). The inbox card keys off it,\ncorrelated to the approval request by `request`.",
+        "required": [
+          "request",
+          "category",
+          "summary",
+          "timestamp"
+        ],
+        "properties": {
+          "category": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The Organizational-Context category a decider must hold\n(`publication.approve`, `spend.approve`, `legal.approve`). UTF-8\nencoded."
+          },
+          "request": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The approval request id that opened the wait; correlates with the\n[`SessionAwaitingInputEvent::request`] emitted for the same park.\nUTF-8 encoded for SSZ compatibility."
+          },
+          "summary": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "One line saying what will happen if the step is approved. UTF-8\nencoded."
           },
           "timestamp": {
             "type": "integer",
@@ -19172,6 +20686,52 @@
               }
             ],
             "description": "The first-usage time of the `LlmUsage` record that follows it on the\nrunner's task-manager connection, which the record's shipped layout\ncannot carry ([`SessionLlmUsageEvent::first_usage_at_ms`] is\nJSON-only). A carrier of that connection's protocol, never a stored or\nserved event: the runner sends it in a `SessionEventSeq` frame of\nsequence number 0, which every reader that predates it drops\nunread as a duplicate (`ah_core::task_manager_wire::USAGE_TIMING_CARRIER_SEQ`;\n`specs/Daemon-Hot-Upgrades.md` § Daemon Recording Aggregator), and a\nreader of this build folds into the record that follows\n([`UsageTimingFold`]). Appended last so every earlier SSZ union index\nis unchanged."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionApprovalRequiredEvent",
+                "description": "Session-lifecycle: the session parked because an **irreversible outward\nstep** it prepared waits on a person's approval, awaiting the decision\nvia `Session::deliver`. Emitted alongside `SessionAwaitingInput`,\nmirroring `LoginRequired`. Appended last so every earlier SSZ union\nindex is unchanged. See `specs/Interactive-Login-Requests.md`\n§ Approval requests."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "approval_required"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Session-lifecycle: the session parked because an **irreversible outward\nstep** it prepared waits on a person's approval, awaiting the decision\nvia `Session::deliver`. Emitted alongside `SessionAwaitingInput`,\nmirroring `LoginRequired`. Appended last so every earlier SSZ union\nindex is unchanged. See `specs/Interactive-Login-Requests.md`\n§ Approval requests."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionGitCommitMessageDigestEvent",
+                "description": "Badge attribution: the private message digest of the commit the\npreceding `SessionGitCommitAttributed` named\n(`specs/Public-Telemetry-Badges.md`). Appended last so every earlier\nSSZ union index is unchanged; a reader that does not know it drops it\nand keeps the commit."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "session_git_commit_message_digest"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Badge attribution: the private message digest of the commit the\npreceding `SessionGitCommitAttributed` named\n(`specs/Public-Telemetry-Badges.md`). Appended last so every earlier\nSSZ union index is unchanged; a reader that does not know it drops it\nand keeps the commit."
           }
         ]
       },
@@ -19880,6 +21440,61 @@
           }
         }
       },
+      "SessionGitCommitMessageDigestEvent": {
+        "type": "object",
+        "description": "Badge attribution: the private digest of the message of a commit that a\n[`SessionGitCommitAttributedEvent`] attributed, carried by\n[`SessionEvent::SessionGitCommitMessageDigest`].\n\nEmitted right after the commit event it refines (and after its\n[`SessionGitCommitPatchIdEvent`], when the commit has one), for every\ncommit whose message is not empty. The per-user ledger uses it to count\nonce a commit it cannot match by patch id — one recorded before patch ids\nexisted, a merge, an empty commit — when another form of the same commit\ncarrying the same message was recorded close in time\n(`specs/Public-Telemetry-Badges.md` § \"Commit & PR Deduplication\nLedger\"). The message itself never leaves the executor; the digest is\nprivate like the fingerprints, because a short or common message can be\nconfirmed by hashing a guess. A reader that does not know this event\nstill counts the commit, without that deduplication.",
+        "required": [
+          "session_id",
+          "repo_fingerprint",
+          "commit_sha",
+          "message_digest_sha256",
+          "timestamp"
+        ],
+        "properties": {
+          "commit_sha": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The commit event's `commit_sha`."
+          },
+          "message_digest_sha256": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "64 lowercase hex chars:\n`SHA256(\"ah-badge-msg-v1:\" || canonical message)`, where the canonical\nmessage is the commit's subject and body with line endings, trailing\nwhitespace and surrounding blank lines normalized\n(`ah_badge_attribution::identity::canonical_commit_message`)."
+          },
+          "repo_fingerprint": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The commit event's `repo_fingerprint`."
+          },
+          "session_id": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The session of the commit event this refines. UTF-8 encoded."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The commit event's `timestamp`.",
+            "minimum": 0
+          }
+        }
+      },
       "SessionGitCommitPatchIdEvent": {
         "type": "object",
         "description": "Badge attribution: the blinded patch id of a commit that a\n[`SessionGitCommitAttributedEvent`] attributed, carried by\n[`SessionEvent::SessionGitCommitPatchId`].\n\nEmitted right after the commit event it refines, and only for a commit\nthat has a patch of its own. A reader that does not know this event still\ncounts the commit, without the rebase/cherry-pick deduplication the patch\nid adds.",
@@ -20233,6 +21848,15 @@
               "string",
               "null"
             ]
+          },
+          "offset": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Where in the list `items` starts, from 0, when the request named an\n`offset`. A server that leaves it out paged by `page` instead.",
+            "minimum": 0
           },
           "total": {
             "type": [
@@ -25390,6 +27014,19 @@
           }
         }
       },
+      "WithdrawApprovalRequest": {
+        "type": "object",
+        "description": "Body of `POST /api/v1/approval-requests/{id}/withdraw`; for a granted step in\nits cancel window this is the cancellation.",
+        "properties": {
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it is withdrawn."
+          }
+        }
+      },
       "WithdrawFeedbackResponse": {
         "type": "object",
         "description": "Response body for withdrawing a feedback request.\n\nDELETE /api/v1/tasks/{id}/feedback/{fid} response",
@@ -25888,16 +27525,6 @@
             "description": "Extension version."
           }
         }
-      },
-      "PermissionOptionKind": {
-        "description": "The kind of an option a permission gate offers, as ACP's\n[`PermissionOptionKind`](https://agentclientprotocol.com/protocol/tool-calls#permission-options)\nnames it. Answering a gate maps the answer onto these\n(`specs/Agent-Question-Automation.md` § \"Answering a permission gate\").",
-        "enum": [
-          "allow_once",
-          "allow_always",
-          "reject_once",
-          "reject_always"
-        ],
-        "type": "string"
       }
     }
   }

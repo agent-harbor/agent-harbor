@@ -1324,14 +1324,45 @@ pub struct AhrReadCoverage {
     /// Agent events that map to no timeline event, by `SessionEvent` type
     /// (lifecycle, status, LLM-request and the other non-conversation kinds).
     pub not_imported: BTreeMap<String, usize>,
+    /// Timeline events the target's writer loses from the history its model
+    /// receives, by loss (`thinking`, `text_after_tool_result`, …;
+    /// `ah_agents::session_writer_registry::WriterLoss`). Empty until an
+    /// import records them for its target
+    /// ([`Self::record_writer_losses`]).
+    pub writer_losses: BTreeMap<String, usize>,
+    /// The source tool names the target's writer renames to its own tools,
+    /// with the name it writes. Empty until an import records them
+    /// ([`Self::record_tool_renames`]).
+    pub renamed_tools: BTreeMap<String, String>,
 }
 
 impl AhrReadCoverage {
-    /// Whether every agent event reached the timeline. Conservative: a raw
-    /// native record or an event type the writers have no form for makes the
-    /// import lossy, even when the record held no conversation content.
+    /// Whether every agent event reached the history the target receives.
+    /// Conservative: a raw native record, an event type the writers have no
+    /// form for, or content the target's writer omits makes the import
+    /// lossy, even when the record held no conversation content.
     pub fn lossless(&self) -> bool {
-        self.raw_native_records == 0 && self.not_imported.is_empty()
+        self.raw_native_records == 0
+            && self.not_imported.is_empty()
+            && self.writer_losses.is_empty()
+    }
+
+    /// Record what the target's writer leaves out of the timeline it is
+    /// given (`AhrImportCapability::losses_in`).
+    pub fn record_writer_losses(
+        &mut self,
+        omitted: &BTreeMap<ah_agents::session_writer_registry::WriterLoss, usize>,
+    ) {
+        self.writer_losses = omitted
+            .iter()
+            .map(|(content, count)| (content.as_str().to_string(), *count))
+            .collect();
+    }
+
+    /// Record the tool names the target's writer renames
+    /// (`ah_agents::session_writer_registry::WriterFidelity::renamed_tools`).
+    pub fn record_tool_renames(&mut self, renamed: BTreeMap<String, String>) {
+        self.renamed_tools = renamed;
     }
 }
 
@@ -1664,6 +1695,7 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         | SessionEvent::Participant(_)
         | SessionEvent::ContextInjection(_)
         | SessionEvent::LoginRequired(_)
+        | SessionEvent::ApprovalRequired(_)
         | SessionEvent::LinkSpans(_)
         | SessionEvent::SessionWaitingForRateLimitReset(_)
         | SessionEvent::SessionRateLimitWaitCompleted(_)
@@ -1679,6 +1711,7 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         | SessionEvent::SessionPullRequestAttributed(_)
         | SessionEvent::SessionRepoInventorySample(_)
         | SessionEvent::SessionGitCommitPatchId(_)
+        | SessionEvent::SessionGitCommitMessageDigest(_)
         | SessionEvent::LlmUsage(_)
         | SessionEvent::AgentSessionReport(_)
         | SessionEvent::LlmUsageTiming(_)

@@ -207,7 +207,7 @@ Serves: SVSB-AREQ7, ACCP-AREQ1.
 
 <a id="astr-areq1"></a>
 
-### ASTR-AREQ1: An automatic choice names its strategy, and `auto` is the default
+### ASTR-AREQ1: An automatic choice names its strategy, and `balanced` is the default
 
 Approved by the operator on 2026-11-12.
 
@@ -219,43 +219,47 @@ operator-initiated switch to **Auto**
 the strategies by name, the requests below carry one by name, and the proxy
 host advertises the names it serves.
 
-- **`auto` is the default**, and is what every unnamed choice uses today: the
-  scored selection of [§ Which account a session gets](#which-account-a-session-gets)
-  step 4, with step 5's load fallback. It has no definition other than that
-  step; this section restates none of it. A request that names no strategy
-  uses `auto`.
+- **`balanced` is the default** (title "Balanced (default)"), and is what every
+  unnamed choice uses: the scored selection of
+  [§ Which account a session gets](#which-account-a-session-gets) step 4, with
+  step 5's load fallback. It has no definition other than that step; this
+  section restates none of it. A request that names no strategy uses
+  `balanced`. **`auto` is accepted wherever a strategy name is, as an alias
+  meaning the default strategy**: a request that carries `auto` is handled as
+  one that names `balanced`, and the response and the pickers name `balanced`.
 - **A strategy replaces only the ordering of step 4.** The candidates (active,
   unencrypted, permitted by the policy, not limited), the exclusion of the
   current account on a switch, the per-account cap and step 5 are the same for
   every strategy, and steps 1 to 3 (a named account, the affinity record, the
   device's hint) come before any strategy and are not affected by it.
-- **The set is open.** A strategy is a lowercase kebab-case name; adding one
-  is an amendment to the table below, which gives its ordering and its status.
+- **The set is open.** A strategy is a lowercase kebab-case name; the table
+  below gives each one's ordering.
   A name the proxy host does not serve is refused (`400`
   `remote_proxy_unknown_strategy`, which lists the names it serves).
 
-| Strategy        | Status                                                            | Ordering of step 4                                                                                                                                             |
-| --------------- | ----------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `auto`          | approved by the operator on 2026-11-12 (the default, implemented) | the scored selection of step 4                                                                                                                                 |
-| `highest-limit` | `[status:proposed]`                                               | the account with the most headroom in its binding window first (ties as `auto`); the proxy host's counterpart of the local `--accounts-strategy highest-limit` |
-| `round-robin`   | `[status:proposed]`                                               | the account used least recently by this proxy host's sessions first, so consecutive unnamed choices cycle (the counterpart of the local `round-robin`)         |
+Each strategy below is approved by the operator on 2026-11-12.
+
+| Strategy        | Ordering of step 4                                                                                                                                                                                                                                                        |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `balanced`      | the default: the scored selection of step 4, which weighs the preference tiers (the policy's `preferred-accounts`, then the host's `default-accounts`), each account's live load against the per-account cap, its health back-off and the usage windows of the limit book |
+| `highest-limit` | the account with the most headroom in its binding window first (ties as `balanced`); the proxy host's counterpart of the local `--accounts-strategy highest-limit`                                                                                                        |
+| `round-robin`   | the account used least recently by this proxy host's sessions first, so consecutive unnamed choices cycle (the counterpart of the local `round-robin`)                                                                                                                    |
 
 The local `--accounts-strategy` values `default`, `round-robin`, `highest-limit`
 and `auto` are shipped for launches that select on the device
 ([Credentials-Management.md § Known Gaps](Credentials-Management.md#known-gaps-work-in-progress)).
-`default` prompts or follows the most recently used account, so it is not a
-picker entry. The two names proposed above are those local values, offered here
-for the proxy host's accounts; they are listed in the pickers only once the
-operator approves them, and until then the pickers offer `auto` alone.
+`auto` is the alias of the default strategy `balanced`. `default` prompts or
+follows the most recently used account, so it is not a picker entry. The
+pickers list `balanced`, `highest-limit` and `round-robin`, in that order, as
+the Auto entries.
 
 How a strategy name travels:
 
 - **Operator-initiated switch:** the optional `strategy` field of
   `POST /api/v1/sessions/{id}/account-switch`
   ([REST API § Switch Session Account](REST-Service/API.md#switch-session-account)).
-- **Launch on the proxy host:** 🚧 Proposed, with the first strategy beyond
-  `auto`: the capture-session request gains the optional `selection_strategy`
-  (a name; absent means `auto`), and a host that serves strategies advertises
+- **Launch on the proxy host:** the capture-session request carries the
+  optional `selection_strategy` (a name; absent or `auto` means `balanced`), and a host that serves strategies advertises
   the capability `selection_strategies` with the names. As for the other added
   fields ([§ The capture-session request](#the-capture-session-request)), a
   device sends it only to a host that advertises it.
@@ -778,6 +782,15 @@ It is attributed to no capture session and to no device. Its outcome:
   the next check runs at the next interval. A check never refreshes the
   stored login beyond what a request on it would.
 
+The proxy looks for checks that fall due every 30 seconds, so a check starts
+at most that late; it goes to the host the proxy routes `api.anthropic.com`
+to, follows no redirect, and ends as `inconclusive` (`timeout`) after 30
+seconds. The refusal is Anthropic's, so the check is its Messages API
+request; an account of another provider that carries the mark has no check
+and is `inconclusive` (`unsupported_provider`). The interval in effect when a
+check is scheduled sets its time: a changed key applies from the next check
+on.
+
 Rationale for ending the mark on a re-check: unlike the profile and usage
 endpoints, an inference answer is the very thing the refusal withheld, so
 it is first-hand evidence that the access is back. The operator decided
@@ -794,12 +807,26 @@ and it applies only to accounts the provider is refusing.
 ([§ Evidence](#evidence-and-ah-credentials-status)) gains `rechecks`
 (count), `last_recheck_at_ms`, `last_recheck_outcome` (`refused`,
 `restored`, `inconclusive`) and `last_recheck_detail` (the provider's error
-code or the HTTP status, never a body); an ended refusal episode gains
-`recovered.cause` `recheck` or `verified`. The record of an ended refusal
-episode is kept **30 days** after it ended (other ended episodes: a day), so
-the operator can see when and how it was resolved. A build that predates
-these fields keeps reading the file (unknown fields are kept, as for an
-unknown cause).
+code or the HTTP status, or why the proxy could not make the check, such as
+`timeout`; never a body); an ended refusal episode gains `recovered.cause`
+`recheck` or `verified`. Two more fields keep the schedule apart from the
+mark: `refused_since_ms`, when the organization first refused the account in
+this episode (the mark's own time, `unhealthy_at_ms`, moves with every later
+refusal, because a verification must postdate the latest one), and
+`next_recheck_at_ms`, when the next re-check is due. The proxy sets the
+second at the mark (one interval later) and after each check (one interval
+after it), so the schedule survives a restart and `ah credentials status`
+shows it without knowing the proxy's configuration; a record without it is
+due one interval after `refused_since_ms`. The record of an ended refusal
+episode is kept **30 days** after it ended (other ended episodes: a day; the
+retention applies when the proxy starts and whenever it reads the records, so
+the status and the metrics never show an expired one), so the operator can
+see when and how it was resolved. A build from before these fields cannot
+read a file holding a `recovered.cause` `recheck` (its `ah credentials
+status` then shows no health at all, as it does for the `organization_refused`
+cause above); builds from this one on read a cause or an outcome they do not
+know, and keep the fields they do not know (on a record and at the top of the
+file) when they rewrite it.
 
 **The operator's note.** `ah credentials note <account> <text>` (on the
 proxy host; `--clear` removes it) stores a short free-text note on the
@@ -815,21 +842,35 @@ metric label.
 - `ah credentials status`: AVAILABLE reads `refused by its organization
 since <time>`; the single-account view adds the re-checks (count, the
   last one's time and outcome, the next one's time) and the note; an
-  episode resolved within 30 days reads `refusal resolved <time> by
-<recheck|verification> after <duration>`.
-- The proxy's `accounts` status document carries the same fields.
+  episode resolved within 30 days keeps its block, which reads `refusal
+resolved <time> by <recheck|verification> after <duration>`.
+- The proxy's `accounts` status document carries the same fields for each
+  account: `health_cause`, `refused_since_ms`, `rechecks`,
+  `last_recheck_at_ms`, `last_recheck_outcome`, `last_recheck_detail`,
+  `next_recheck_at_ms`, `resolved_at_ms`, `resolved_by` and the per-outcome
+  counts of the metric as `recheck_outcomes`; absent while they say nothing.
 - Metrics ([Remote-LLM-Proxy.md § Metrics](Remote-LLM-Proxy.md#metrics)):
   `account_health_cause{agent,account,cause}` (1 for the current unhealthy
   cause), `account_refused_since_timestamp_seconds{agent,account}`,
-  `account_refusal_last_recheck_timestamp_seconds{agent,account}`,
+  `account_refusal_last_recheck_timestamp_seconds{agent,account,outcome}`
+  (the outcome of the latest re-check, one series per refused account),
   `account_refusal_rechecks_total{agent,account,outcome}` and
   `account_refusal_resolved_timestamp_seconds{agent,account,cause}` (for
   the 30 days the ended record is kept).
 - Grafana (infra, `services/monitoring/dashboards/agent-harbor-control-plane.json`):
-  a table of refused accounts (account, since, how long, last re-check and
-  outcome) and of refusals resolved in the last 30 days; an alert rule that
-  fires when an account is refused, so the operator learns of it without
-  looking.
+  the tables "Accounts refused by their organization" (account, since, how
+  long, last re-check and its outcome) and "Accounts whose organization
+  refusal ended in the last 30 days" (account, resolved at, by what), both
+  built from the series above with no account named in the dashboard; and
+  the alert `MclAgentHarborLlmProxyAccountOrgRefused`
+  (`infra/services/monitoring/rules/mcl-agent-harbor-org-refusal.yml`,
+  warning, `for: 5m`), which fires for each account whose
+  `account_health_cause{cause="organization_refused"}` is `1` and names
+  it, so the operator learns of it without looking, and resolves when the
+  mark ends. The table's last re-check time and its outcome come from the
+  one series `account_refusal_last_recheck_timestamp_seconds{outcome}`
+  (value: when, label: the outcome), restricted to the accounts currently
+  refused and reduced to one row per account (the latest re-check).
 
 ### Local mode
 
@@ -921,9 +962,10 @@ account a `health` object (the record, `state` as of now, and `why`).
 
 ### Operator-initiated switch
 
-Approved 2026-11-05 (operator). Serves:
-[SVSB-AREQ7](Session-Viewer-Status-Bar.md#svsb-areq7). Amended 2026-11-12
-(operator): the operator chooses the target, or an automatic strategy, in the
+Approved 2026-11-05 (operator); the account picker and the strategy choice
+approved by the operator on 2026-11-12. Serves:
+[SVSB-AREQ7](Session-Viewer-Status-Bar.md#svsb-areq7). The operator chooses
+the target, or an automatic strategy, in the
 [account picker](Credentials-Management.md#account-picker) behind the account
 popup's **Switch Account** button, and confirms the cost.
 
@@ -936,9 +978,9 @@ viewer's account popup (SVSB-AREQ7) or the WebUI's, or with
 - the device's daemon forwards the request through the hub to the proxy host
   that holds the session's capture session; that proxy performs it;
 - without a `target_account`, the account is the one the named strategy
-  chooses ([ASTR-AREQ1](#astr-areq1); `auto`, the scored selection of
+  chooses ([ASTR-AREQ1](#astr-areq1); `balanced`, the scored selection of
   [§ Which account a session gets](#which-account-a-session-gets) step 4, when
-  none is named) under the session's policy, excluding the current and the
+  none or `auto` is named) under the session's policy, excluding the current and the
   limited accounts; a target must be one the policy permits and not limited;
 - the capture session and its affinity record are re-bound as for **switch**
   above (`account_switched`, reason `operator`, recorded as the session event

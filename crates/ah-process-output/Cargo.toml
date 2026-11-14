@@ -1,0 +1,17 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-process-output"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Run a child process and collect its output without std's poll-based reads, which panic on a transient EAGAIN (agent-harbor #681)"
+
+# Std only, so every crate that starts a process can depend on it.
+[dependencies]
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -15,8 +15,9 @@
 //! * `test_enroll_status_reports_remint_activity`
 //! * `test_remint_episode_does_not_disturb_a_sibling_enrollment`
 //!
-//! plus one regression test that belongs with them,
-//! `test_a_failed_handshake_does_not_reset_the_mint_rate_limit`.
+//! plus two regression tests that belong with them,
+//! `test_a_failed_handshake_does_not_reset_the_mint_rate_limit` and
+//! `test_a_hub_closing_the_handshake_reports_its_close_code_and_reason`.
 //!
 //! The last four are the **recovering** pool — one with a
 //! [`RevocationRecovery`] installed — which is the configuration the per-user
@@ -40,6 +41,7 @@
 //!
 //! [`EnrollmentPool`]: ah_cli::server::enrollment_pool::EnrollmentPool
 
+use ah_process_output::ReliableOutput;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -717,6 +719,112 @@ async fn test_a_failed_handshake_does_not_reset_the_mint_rate_limit() -> Result<
 }
 
 // =============================================================================
+// test_a_hub_closing_the_handshake_reports_its_close_code_and_reason
+// =============================================================================
+
+/// Regression: when the access point closes the QUIC connection in the middle
+/// of the `Hello`/`HelloAck` exchange, the daemon must report the close it
+/// received — the QUIC variant, the application error code and the peer's
+/// reason — rather than only "the handshake failed".
+///
+/// It previously did neither: the log printed the outermost `anyhow` context
+/// alone ("open bidi control stream"), a stream read error was flattened to
+/// "connection lost", and the status surface recorded nothing for a failed
+/// handshake. An operator looking at a daemon that failed thousands of
+/// handshakes a day could not tell a hub that refused it from one that was
+/// overloaded or restarting.
+///
+/// The mock reads the executor's `Hello` and then closes the connection with a
+/// known code and a reason that is not clean text, so the test also pins that
+/// the remote reason reaches `ah login status` escaped.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_hub_closing_the_handshake_reports_its_close_code_and_reason() -> Result<()> {
+    ah_connectivity::install_default_crypto_provider();
+    let log = TestLog::create("test_a_hub_closing_the_handshake_reports_its_close_code_and_reason");
+
+    const NAME: &str = "closed-mid-handshake";
+    const CLOSE_CODE: u32 = 0x4842_0007;
+    const CLOSE_REASON: &[u8] = b"hub overloaded\n\x1b[2J";
+    // `sanitize_reason`'s spelling of CLOSE_REASON: control characters escaped.
+    const EXPECTED: &str =
+        "quic application_closed code=0x48420007 reason=\"hub overloaded\\n\\u{1b}[2J\"";
+
+    let ca = Arc::new(generate_test_ca());
+    let server = MockAccessPoint::spawn(&ca).await?;
+    let connector = Arc::new(TestConnector::new(ca.cert.der().to_vec()));
+    let (cert_der, key_der) = issue_leaf(
+        &ca,
+        &format!("spiffe://example.org/ah/executor/{NAME}"),
+        &[],
+        true,
+    )?;
+    connector
+        .insert(
+            NAME,
+            TestSvidBlob {
+                cert_der,
+                key_der,
+                target: server.addr(),
+            },
+        )
+        .await;
+    server.close_on_hello_for(NAME, CLOSE_CODE, CLOSE_REASON).await;
+
+    let pool = EnrollmentPool::new(pool_config(connector.clone()));
+    let remote = format!("https://{}", server.addr());
+    pool.start(&registry_with(vec![entry(NAME, &remote)])).await;
+
+    // Each reconnect clears `last_error` the moment QUIC comes up (`Available`)
+    // and the failed handshake records it again, so the whole expectation is
+    // checked on one snapshot inside the wait: a status read afterwards could
+    // land in that window and see `None`.
+    let handles = pool.handles();
+    let reported = wait_until(Duration::from_secs(30), || {
+        let handles = handles.clone();
+        async move {
+            let map = handles.read().await;
+            match map.get(NAME) {
+                Some(h) => h.current_status().await.last_error.is_some_and(|err| {
+                    err.starts_with("Hello/HelloAck handshake failed: ") && err.contains(EXPECTED)
+                }),
+                None => false,
+            }
+        }
+    })
+    .await;
+    let status = {
+        let map = handles.read().await;
+        map.get(NAME).context("closed-mid-handshake handle")?.current_status().await
+    };
+    let observations = server.observations(NAME).await;
+    log.record(format!(
+        "status = {status:?}; hellos={} heartbeats={}",
+        observations.hellos, observations.heartbeats
+    ));
+
+    // The premise: the close happened during the handshake, after the hub read
+    // a `Hello`, and no connection ever got past it.
+    assert!(
+        observations.hellos >= 1 && observations.heartbeats == 0,
+        "the mock must have closed connections mid-handshake; hellos={} heartbeats={}; {}",
+        observations.hellos,
+        observations.heartbeats,
+        log.context()
+    );
+    assert!(
+        reported,
+        "the daemon's status must say the handshake failed and carry the hub's close \
+         as {EXPECTED:?}, but `ah login status` would have shown {:?}; {}",
+        status.last_error,
+        log.context()
+    );
+
+    pool.shutdown().await;
+    server.shutdown().await;
+    Ok(())
+}
+
+// =============================================================================
 // test_enroll_install_promotes_auto_row_in_place
 // =============================================================================
 
@@ -915,7 +1023,7 @@ async fn test_enroll_install_promotes_auto_row_in_place() -> Result<()> {
         .arg("spiffe")
         .env("HOME", &host.root)
         .env("AH_HOME", &host.root)
-        .output()
+        .reliable_output()
         .context("run ah login --bootstrap-token-file")?;
     log.record(format!(
         "install status={:?}\nstdout={}\nstderr={}",

@@ -12,6 +12,8 @@ use crate::{
     config::Config,
     rest_cli::{RestTargetArgs, print_json, write_stdout_line},
 };
+use ah_process_output::ReliableOutput;
+use ah_process_output::ReliableWaitWithOutput;
 use ah_recorder::{SnapshotBlobPayload, SnapshotPayloadWriter};
 use ah_rest_api_contract::{
     AgentHarborFsManifestEntry, AgentHarborFsManifestEntryKind, AgentHarborFsManifestResponse,
@@ -282,7 +284,7 @@ fn git_changed_paths(workspace: &Path) -> Result<BTreeSet<String>> {
             .arg("-C")
             .arg(workspace)
             .args(["diff", "--name-only", "-z", "HEAD", "--"])
-            .output()
+            .reliable_output()
             .context("failed to run git diff")?,
     )?;
     collect_git_z_paths(
@@ -291,7 +293,7 @@ fn git_changed_paths(workspace: &Path) -> Result<BTreeSet<String>> {
             .arg("-C")
             .arg(workspace)
             .args(["diff", "--cached", "--name-only", "-z", "--"])
-            .output()
+            .reliable_output()
             .context("failed to run git diff --cached")?,
     )?;
 
@@ -299,7 +301,7 @@ fn git_changed_paths(workspace: &Path) -> Result<BTreeSet<String>> {
         .arg("-C")
         .arg(workspace)
         .args(["status", "--porcelain=v2", "-z", "--untracked-files=no"])
-        .output()
+        .reliable_output()
         .context("failed to run git status")?;
     if !status.status.success() {
         bail!(
@@ -358,7 +360,7 @@ fn git_ignored_paths(workspace: &Path, paths: &BTreeSet<String>) -> Result<BTree
             stdin.write_all(&[0])?;
         }
     }
-    let output = child.wait_with_output().context("failed to finish git check-ignore")?;
+    let output = child.reliable_wait_with_output().context("failed to finish git check-ignore")?;
     if !output.status.success() && output.status.code() != Some(1) {
         bail!(
             "git check-ignore failed: {}",

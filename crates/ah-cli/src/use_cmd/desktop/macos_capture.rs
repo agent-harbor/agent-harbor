@@ -443,9 +443,10 @@ pub(crate) fn classify_still_failure(message: &str) -> Option<super::capture::Ca
 
 #[cfg(target_os = "macos")]
 fn run_screencapture(argv: &[String], what: &str) -> Result<()> {
+    use ah_process_output::ReliableOutput;
     let output = std::process::Command::new(SCREENCAPTURE)
         .args(argv)
-        .output()
+        .reliable_output()
         .with_context(|| format!("run {SCREENCAPTURE} {}", argv.join(" ")))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

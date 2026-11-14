@@ -1,0 +1,44 @@
+#+TITLE: devcontainer_oci_image_task_launch_live_uses_production_rest_client_real_ah_target ends with the target session Failed
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ a7e8e49fab2 (clean =origin/agents=), Linux x86_64, Docker runtime
+  :area: crates/ah-rest-server/tests/devcontainer_image_task_launch_live.rs
+  :END:
+
+* Observed
+
+  =just test-rust-package-focused ah-rest-server -E 'binary(devcontainer_image_task_launch_live) & test(=devcontainer_oci_image_task_launch_live_uses_production_rest_client_real_ah_target)'=
+  fails after about 30 s:
+
+  #+begin_example
+  panicked at crates/ah-rest-server/tests/devcontainer_image_task_launch_live.rs:612:5:
+  real target AH session should complete through normal target task/session machinery.
+    left: Failed
+   right: Completed
+  #+end_example
+
+  The test log (=target/test-logs/ah-rest-server/devcontainer-image-task-launch-live/...=)
+  shows the image build, the Nix closure copy and the host health check all
+  succeeding (=build_status=exit status: 0=, =host_health_status=200 OK=) and
+  then the target session =Failed=. The log is truncated at the initial
+  session dump, so the failure reason is not in it. Not investigated further.
+
+* Expected
+
+  Not specified beyond the test's own assertion: a task launched into a
+  devcontainer from an OCI image through the production REST client completes.
+  Proposed: make the log record the terminal session's failure event, then fix
+  the cause it names.
+
+* Evidence
+
+  Fails in the full =ah-rest-server= package run on a changed tree and by name
+  on clean =origin/agents=; the sibling test in the same file that cleans a
+  retained container passes.
+
+* Related
+
+  None found by file name or by =git log -S= over =issues/=.

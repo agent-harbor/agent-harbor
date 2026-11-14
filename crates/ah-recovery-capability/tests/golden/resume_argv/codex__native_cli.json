@@ -1,0 +1,248 @@
+{
+  "cases": {
+    "approval_bypass": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "the CLI's bypass switch --dangerously-bypass-approvals-and-sandbox also bypasses the sandbox setting, which was not requested",
+        "setting": "approval"
+      }
+    },
+    "approval_native": {
+      "launch": {
+        "argv": [
+          "--ask-for-approval",
+          "on-request",
+          "resume",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "CODEX_HOME": "/home/dev/.agent-store",
+          "OPENAI_API_KEY": "<redacted:agent-credential:codex>"
+        },
+        "program": "codex"
+      }
+    },
+    "bypass_both": {
+      "launch": {
+        "argv": [
+          "--dangerously-bypass-approvals-and-sandbox",
+          "resume",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "CODEX_HOME": "/home/dev/.agent-store",
+          "OPENAI_API_KEY": "<redacted:agent-credential:codex>"
+        },
+        "program": "codex"
+      }
+    },
+    "cwd_relative": {
+      "refused": {
+        "error": "cwd_not_absolute"
+      }
+    },
+    "id_latest": {
+      "launch": {
+        "argv": [
+          "resume",
+          "latest"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "CODEX_HOME": "/home/dev/.agent-store",
+          "OPENAI_API_KEY": "<redacted:agent-credential:codex>"
+        },
+        "program": "codex"
+      }
+    },
+    "id_leading_dash": {
+      "launch": {
+        "argv": [
+          "resume",
+          "--",
+          "--help"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "CODEX_HOME": "/home/dev/.agent-store",
+          "OPENAI_API_KEY": "<redacted:agent-credential:codex>"
+        },
+        "program": "codex"
+      }
+    },
+    "id_missing": {
+      "refused": {
+        "error": "missing_native_id"
+      }
+    },
+    "id_nul": {
+      "refused": {
+        "error": "nul_byte",
+        "what": "native id"
+      }
+    },
+    "id_with_spaces": {
+      "launch": {
+        "argv": [
+          "resume",
+          "my session name"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "CODEX_HOME": "/home/dev/.agent-store",
+          "OPENAI_API_KEY": "<redacted:agent-credential:codex>"
+        },
+        "program": "codex"
+      }
+    },
+    "minimal": {
+      "launch": {
+        "argv": [
+          "resume",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "CODEX_HOME": "/home/dev/.agent-store",
+          "OPENAI_API_KEY": "<redacted:agent-credential:codex>"
+        },
+        "program": "codex"
+      }
+    },
+    "model": {
+      "launch": {
+        "argv": [
+          "--model",
+          "test-model-1",
+          "resume",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "CODEX_HOME": "/home/dev/.agent-store",
+          "OPENAI_API_KEY": "<redacted:agent-credential:codex>"
+        },
+        "program": "codex"
+      }
+    },
+    "model_option_like": {
+      "launch": {
+        "argv": [
+          "--model=--dangerously-skip-permissions",
+          "resume",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "CODEX_HOME": "/home/dev/.agent-store",
+          "OPENAI_API_KEY": "<redacted:agent-credential:codex>"
+        },
+        "program": "codex"
+      }
+    },
+    "no_credential_held": {
+      "launch": {
+        "argv": [
+          "resume",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "CODEX_HOME": "/home/dev/.agent-store"
+        },
+        "program": "codex"
+      }
+    },
+    "prompt": {
+      "launch": {
+        "argv": [
+          "resume",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b",
+          "The system restarted; continue the task."
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "CODEX_HOME": "/home/dev/.agent-store",
+          "OPENAI_API_KEY": "<redacted:agent-credential:codex>"
+        },
+        "program": "codex"
+      }
+    },
+    "prompt_option_like": {
+      "launch": {
+        "argv": [
+          "resume",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b",
+          "--",
+          "---\nrecovery: true\n---"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "CODEX_HOME": "/home/dev/.agent-store",
+          "OPENAI_API_KEY": "<redacted:agent-credential:codex>"
+        },
+        "program": "codex"
+      }
+    },
+    "sandbox_bypass": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "the CLI's bypass switch --dangerously-bypass-approvals-and-sandbox also bypasses the approval setting, which was not requested",
+        "setting": "sandbox"
+      }
+    },
+    "sandbox_native": {
+      "launch": {
+        "argv": [
+          "--sandbox",
+          "workspace-write",
+          "resume",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "CODEX_HOME": "/home/dev/.agent-store",
+          "OPENAI_API_KEY": "<redacted:agent-credential:codex>"
+        },
+        "program": "codex"
+      }
+    },
+    "store_path_missing": {
+      "refused": {
+        "error": "missing_path",
+        "role": "native_store_root"
+      }
+    }
+  },
+  "key": "codex/native_cli@0.165.0..=0.165.0",
+  "program": "codex",
+  "revision_id": "codex/native_cli@0.165.0..=0.165.0#r2+sha256:f34bc8f94a17d7c2610a44afe90c0a05f83bb3b4856c959688a7edb92a777a27",
+  "version_boundaries": {
+    "above_max": {
+      "refused": {
+        "key": "codex/native_cli@0.165.0..=0.165.0",
+        "refusal": "version_outside_range",
+        "version": "0.165.1"
+      },
+      "version": "0.165.1"
+    },
+    "at_max": {
+      "selected": "codex/native_cli@0.165.0..=0.165.0#r2+sha256:f34bc8f94a17d7c2610a44afe90c0a05f83bb3b4856c959688a7edb92a777a27",
+      "version": "0.165.0"
+    },
+    "at_min": {
+      "selected": "codex/native_cli@0.165.0..=0.165.0#r2+sha256:f34bc8f94a17d7c2610a44afe90c0a05f83bb3b4856c959688a7edb92a777a27",
+      "version": "0.165.0"
+    },
+    "below_min": {
+      "refused": {
+        "key": "codex/native_cli@0.165.0..=0.165.0",
+        "refusal": "version_outside_range",
+        "version": "0.164.0"
+      },
+      "version": "0.164.0"
+    }
+  }
+}

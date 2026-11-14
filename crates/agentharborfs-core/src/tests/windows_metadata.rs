@@ -364,6 +364,7 @@ fn a_link_reports_its_own_times_by_name_in_a_listing_and_through_its_handle() {
 /// the handle disagreed on it.
 #[test]
 fn a_host_link_copied_up_keeps_the_host_links_times() {
+    use ah_process_output::ReliableOutput;
     let s = Session::new();
     let junction = s.ws("jn");
     let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
@@ -371,7 +372,7 @@ fn a_host_link_copied_up_keeps_the_host_links_times() {
         .args(["/c", "mklink", "/J"])
         .arg(&junction)
         .arg(s.ws("tdir"))
-        .output()
+        .reliable_output()
         .expect("run mklink");
     assert!(output.status.success(), "mklink /J: {output:?}");
     // Its change time differs from its creation time on the host.

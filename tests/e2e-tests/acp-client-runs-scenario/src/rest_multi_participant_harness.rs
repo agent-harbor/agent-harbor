@@ -23,6 +23,7 @@
 //! ACP `session/prompt` request/response, persistence, and moderation stack all
 //! execute production code.
 
+use ah_process_output::ReliableOutput;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -1034,7 +1035,7 @@ fn run_git(cwd: &Path, args: &[&str]) -> Result<()> {
     let out = Command::new("git")
         .args(args)
         .current_dir(cwd)
-        .output()
+        .reliable_output()
         .with_context(|| format!("run git {args:?}"))?;
     if !out.status.success() {
         return Err(anyhow!(

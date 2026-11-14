@@ -1,0 +1,54 @@
+#+TITLE: The musl-static llm-api-proxy fails to build since it reaches alsa-sys through ah-server
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (2026-11-12, in the BPP-M2i review follow-up change on bg-packaging; nix/packages.nix =llm-api-proxy-musl=)
+  :recorded: 2026-11-12
+  :observed_in: agent-harbor bg-packaging at origin/agents cd47959e6c8, =just build-electron-linux-x64= on home-pc (the =stage-electron-linux-portable-cli-x64= step)
+  :area: nix/packages.nix (=llm-api-proxy-musl=, =llm-api-proxy-portable=); crates/llm-api-proxy/Cargo.toml
+  :END:
+
+* Observed
+
+  =just build-electron-linux-x64= stops in
+  =stage-electron-linux-portable-cli-x64=, while Nix builds
+  =llm-api-proxy-musl-static-x86_64-unknown-linux-musl-0.1.0=:
+
+  #+begin_example
+  thread 'main' panicked at /build/cargo-vendor-dir/alsa-sys-0.4.0/build.rs:13:19:
+  pkg-config exited with status code 1
+  > PKG_CONFIG_PATH=.../openssl-static-...-dev/lib/pkgconfig:.../libseccomp-static-...-dev/lib/pkgconfig
+    No package 'alsa' found
+  error: Cannot build '/nix/store/waiy5c7vb5zh0vxn3aqnia45kfxlnj9f-llm-api-proxy-musl-static-x86_64-unknown-linux-musl-0.1.0.drv'.
+  error: Recipe `stage-electron-linux-portable-cli-x64` failed
+  #+end_example
+
+  e5d11e52fab ("viewers write the notification channel through the
+  daemon", 2026-11-08) added =ah-server= to =llm-api-proxy='s
+  dependencies. =cargo tree -p llm-api-proxy -i alsa-sys --target
+  x86_64-unknown-linux-musl= now shows =llm-api-proxy -> ah-server ->
+  ah-rest-server -> ah-voice -> cpal -> alsa -> alsa-sys=. The
+  =llm-api-proxy-musl= derivation gives =pkg-config= only static openssl
+  and libseccomp, so =alsa-sys='s build script finds no =alsa.pc=. The
+  =ah-musl= derivation in the same file already lists the static
+  =alsa-lib= for the same reason. The 2026-11-08 x64 AppImage build, on a
+  tree before e5d11e52fab, built =llm-api-proxy-portable=.
+
+* Expected
+
+  The Linux electron-builder packages bundle a portable =llm-api-proxy=
+  (=scripts/stage-linux-cli-binaries.sh= stages =ah=,
+  =ah-fs-snapshots-daemon= and =llm-api-proxy=), so
+  =llm-api-proxy-portable= must build from the mainline.
+
+* Resolution
+
+  =llm-api-proxy-musl= lists =staticPkgs.alsa-lib.dev= and
+  =staticPkgs.alsa-lib.out=, as =ah-musl= does. Whether =llm-api-proxy=
+  should link the voice stack at all is a separate question for the owner
+  of e5d11e52fab; it was not examined here.
+
+* Related
+
+  - milestones/2026-11-02-Background-Process-Packaging.milestones.org,
+    BPP-M2i (the x64 AppImage rebuild this blocked).

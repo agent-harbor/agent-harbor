@@ -857,7 +857,7 @@ impl AhrEventWriterRegistry {
             .remove(session_id);
         drop(removed);
         let events_path = events_ahr_path(&self.recordings_dir, session_id);
-        match std::fs::remove_file(&events_path) {
+        let removed = match std::fs::remove_file(&events_path) {
             Ok(()) => {
                 debug!(session_id = %session_id, "Truncated AHR events for a re-import");
                 Ok(())
@@ -867,7 +867,15 @@ impl AhrEventWriterRegistry {
                 "removing {} for a re-import",
                 events_path.display()
             ))),
+        };
+        // After the file is gone and before the lock is released: a fold that
+        // began after this count read the recording as it is now, and one that
+        // began before it does not write the row of the recording that went
+        // ([`crate::recording_summaries`]).
+        if let Some(maintainer) = self.recording_summaries.get() {
+            maintainer.truncated(session_id);
         }
+        removed
     }
 
     /// Flush and close a session's cached writer, releasing its `events.ahr`
@@ -1380,10 +1388,13 @@ pub(crate) struct TailTestHooks {
     pub(crate) before_decode: Option<Box<dyn Fn() + Send>>,
 }
 
-/// How many leading bytes of a recording [`SessionEventsTail`] compares to
-/// notice that it was rewritten in place: its first block header's magic,
-/// version, header length and first timestamp.
-const TAIL_HEAD_LEN: usize = 16;
+/// How many leading bytes of a recording, and bytes before the offset read
+/// up to, [`SessionEventsTail`] compares to notice that it was rewritten in
+/// place or replaced. The first block header's magic, version, header length
+/// and first timestamp are 16 bytes, which a re-import of the same session
+/// written in the same instant repeats; the compressed bytes after them do
+/// not repeat unless the first block's events do.
+const TAIL_HEAD_LEN: usize = 256;
 
 /// The session events one [`SessionEventsTail::read_new`] found.
 #[derive(Debug, Default)]
@@ -1580,8 +1591,8 @@ impl SessionEventsTail {
             };
             if self.offset == 0
                 || !(reopened || self.stalled.is_some())
-                || (read_head(&self.path, file, len)? == self.head
-                    && read_boundary(&self.path, file, self.offset)? == self.boundary)
+                || (head_matches(&self.path, file, len, &self.head)?
+                    && boundary_matches(&self.path, file, self.offset, &self.boundary)?)
             {
                 return Ok(());
             }
@@ -1617,16 +1628,18 @@ impl SessionEventsTail {
         visit: &mut impl FnMut(TailBlock),
     ) -> Result<()> {
         let mut handle: &File = file;
-        let head = read_head(&self.path, file, len)?;
         if self.offset > 0
-            && (head != self.head || read_boundary(&self.path, file, self.offset)? != self.boundary)
+            && (!head_matches(&self.path, file, len, &self.head)?
+                || !boundary_matches(&self.path, file, self.offset, &self.boundary)?)
         {
             // Rewritten in place (a recorder that created its file again), or
             // another file than the one read: the offset is not a block
             // boundary of these contents.
             self.rewind(visit);
         }
-        self.head = head;
+        // Read again, now that a file that has grown has more bytes to
+        // compare next time.
+        self.head = read_head(&self.path, file, len)?;
 
         let mut retried = false;
         loop {
@@ -1737,6 +1750,40 @@ impl SessionEventsTail {
         self.event_count = 0;
         visit(TailBlock::Restart);
     }
+}
+
+/// Whether the first bytes of `file` (`len` bytes long), at `path`, are
+/// `stored`: as many as `stored` has, which is fewer than [`TAIL_HEAD_LEN`]
+/// when the recording was shorter when `stored` was read, or when `stored`
+/// is of a row written with a shorter head. A file shorter than `stored`, and
+/// no `stored` at all, are not it.
+fn head_matches(path: &Path, file: &File, len: u64, stored: &[u8]) -> Result<bool> {
+    if stored.is_empty() || len < stored.len() as u64 {
+        return Ok(false);
+    }
+    let mut handle: &File = file;
+    let mut head = vec![0; stored.len()];
+    handle
+        .seek(SeekFrom::Start(0))
+        .and_then(|_| handle.read_exact(&mut head))
+        .with_context(|| format!("Failed to read events AHR file at {}", path.display()))?;
+    Ok(head == stored)
+}
+
+/// Whether the bytes of `file` at `path` before `offset` are `stored`, as
+/// many as `stored` has (see [`head_matches`]).
+fn boundary_matches(path: &Path, file: &File, offset: u64, stored: &[u8]) -> Result<bool> {
+    let len = stored.len() as u64;
+    if stored.is_empty() || len > offset {
+        return Ok(false);
+    }
+    let mut handle: &File = file;
+    let mut boundary = vec![0; stored.len()];
+    handle
+        .seek(SeekFrom::Start(offset - len))
+        .and_then(|_| handle.read_exact(&mut boundary))
+        .with_context(|| format!("Failed to read events AHR file at {}", path.display()))?;
+    Ok(boundary == stored)
 }
 
 /// The first [`TAIL_HEAD_LEN`] bytes of `file` (`len` bytes long), at `path`.

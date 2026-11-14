@@ -652,7 +652,7 @@ impl AgentRecheck {
     /// `now`, under the installed root `installed`: [`Self::split`], each
     /// stale session judged, then [`Self::store`]. The daemon does the same
     /// with its lock released around the judging ([`upgrade_marks_source`]).
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn pending(
         &mut self,
         session_ids: &[String],

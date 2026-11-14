@@ -68,6 +68,7 @@
 #![cfg(target_os = "linux")]
 #![allow(clippy::disallowed_methods)] // tests print diagnostics (repo convention)
 
+use ah_process_output::ReliableOutput;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -227,7 +228,7 @@ fn snapshots_of(dataset: &str, deployment: &str) -> Vec<OwnedSnapshot> {
             "name,ah:owner,ah:branch,ah:lease-id,ah:lifecycle",
             dataset,
         ])
-        .output()
+        .reliable_output()
         .expect("zfs list");
     String::from_utf8_lossy(&out.stdout)
         .lines()
@@ -607,7 +608,7 @@ fn launch_claude_with(
         "ah claude {:?} (recorded: {})",
         launch.fs_snapshots_args, launch.recorded
     );
-    let out = command.output().expect("run ah claude");
+    let out = command.reliable_output().expect("run ah claude");
     log.output(&what, &out);
     let text = std::fs::read_to_string(&observed).unwrap_or_default();
     log.note(format!("observed: {text}"));
@@ -796,7 +797,10 @@ fn require_one_snapshot(
     log: &mut Log,
 ) -> Vec<OwnedSnapshot> {
     let before = scenario.snapshots();
-    let out = scenario.snapshot_command(repo, args).output().expect("ah agent fs snapshot");
+    let out = scenario
+        .snapshot_command(repo, args)
+        .reliable_output()
+        .expect("ah agent fs snapshot");
     log.output(
         &format!("precondition: ah agent fs snapshot {args:?}"),
         &out,
@@ -991,7 +995,7 @@ fn the_snapshot_command_is_a_clean_no_op_when_disabled() {
         if let Some(continuous) = continuous {
             command.env("AH_CONTINUOUS_SNAPSHOTS", continuous);
         }
-        let out = command.output().expect("ah agent fs snapshot");
+        let out = command.reliable_output().expect("ah agent fs snapshot");
         log.output(case, &out);
         let taken = scenario.snapshots_since(&before);
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -1079,7 +1083,7 @@ fn an_opencode_launch_that_did_not_opt_in_writes_no_snapshot_plugin() {
             .arg("edit some files")
             .current_dir(checkout.path())
             .env("AH_OPENCODE_BINARY", &opencode);
-        let out = command.output().expect("run ah opencode");
+        let out = command.reliable_output().expect("run ah opencode");
         log.output(&format!("ah opencode {flag:?}"), &out);
         let cwd = std::fs::read_to_string(agent_dir.join("cwd")).unwrap_or_default();
         let seen = std::fs::read_to_string(agent_dir.join("plugin")).unwrap_or_default();
@@ -1121,7 +1125,7 @@ fn a_retained_snapshot_of_a_subdirectory_of_a_dataset_is_refused() {
 
     let out = scenario
         .snapshot_command(&scenario.repo(), &["--fs-snapshots", "zfs"])
-        .output()
+        .reliable_output()
         .expect("snapshot in a subdirectory");
     log.output("snapshot of a subdirectory", &out);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1144,7 +1148,7 @@ fn a_retained_snapshot_of_a_subdirectory_of_a_dataset_is_refused() {
     // Control: the dataset's own mount point is the session's to snapshot.
     let out = scenario
         .snapshot_command(&scenario.pool.mount, &["--fs-snapshots", "zfs"])
-        .output()
+        .reliable_output()
         .expect("snapshot at the dataset root");
     log.output("snapshot at the dataset root", &out);
     if !out.status.success() || scenario.snapshots().len() != 1 {
@@ -1174,7 +1178,7 @@ fn retained_snapshots_past_the_bounds_are_collected_without_an_ah_daemon() {
                 &["--fs-snapshots", "zfs", "--label", &format!("old-{n}")],
             )
             .env("AH_ZFS_LEASE_TTL_SECS", "1")
-            .output()
+            .reliable_output()
             .expect("seed snapshot");
         log.output(&format!("seed snapshot {n}"), &out);
         if !out.status.success() {
@@ -1198,7 +1202,7 @@ fn retained_snapshots_past_the_bounds_are_collected_without_an_ah_daemon() {
         .env("AH_LEAK_GC_RETAINED_MAX_PER_DATASET", "1")
         .env("AH_LEAK_GC_RETAINED_MIN_AGE_SECS", "0")
         .env("AH_LOG_LEVEL", "warn")
-        .output()
+        .reliable_output()
         .expect("triggering snapshot");
     log.output("triggering snapshot", &out);
     if !out.status.success() {
@@ -1284,7 +1288,7 @@ fn gc_zfs_snapshots_destroys_daemon_created_snapshots_without_root() {
                 &["--fs-snapshots", "zfs", "--label", &format!("gc-{n}")],
             )
             .env("AH_ZFS_LEASE_TTL_SECS", "1")
-            .output()
+            .reliable_output()
             .expect("seed snapshot");
         log.output(&format!("seed {n}"), &out);
         if !out.status.success() {
@@ -1310,7 +1314,7 @@ fn gc_zfs_snapshots_destroys_daemon_created_snapshots_without_root() {
         if let Some(socket) = socket {
             command.env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", socket);
         }
-        let out = command.output().expect("ah gc zfs-snapshots");
+        let out = command.reliable_output().expect("ah gc zfs-snapshots");
         log.output(what, &out);
         out
     };

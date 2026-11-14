@@ -717,6 +717,19 @@ pub struct ServerConfig {
     /// Empty by default: a server with no Manager LLM evaluates nothing.
     pub manager_evaluation: crate::evaluation_scheduler::ManagerEvaluationSlot,
 
+    /// What the server's configuration resolved `manager.agent` and
+    /// `manager.model` to (`specs/Configuration.md` → `[manager]` Section),
+    /// or why it has no Manager agent. `None` when the server resolved none:
+    /// the standalone server and tests. Reported by
+    /// `GET /api/v1/manager/status` while no Manager is installed
+    /// ([`crate::evaluation_scheduler::evaluation_status`]).
+    pub manager_agent: Option<
+        Result<
+            ah_core::agent_selection::ManagerAgentChoice,
+            crate::evaluation_scheduler::ManagerAgentUnresolved,
+        >,
+    >,
+
     /// The Managers' claims on inbox items (`specs/Manager-Agent.md` § The
     /// evaluation scheduler, "No double decisions"): taken through
     /// `POST /api/v1/inbox/items/{itemId}/claim` and by the evaluation
@@ -1363,6 +1376,7 @@ impl Default for ServerConfig {
             account_limits_hub: None,
             fleet_upstream: Default::default(),
             manager_evaluation: Default::default(),
+            manager_agent: None,
             inbox_claims: Default::default(),
             breakage_reports: None,
             rendezvous_url: None,
@@ -1672,6 +1686,18 @@ pub async fn resolve_database_configuration_with(
     selectors: &DbLayerSelectors<'_>,
     extra: Vec<InjectedLayer>,
 ) -> anyhow::Result<config_core::Resolved> {
+    let mut injected = assemble_db_injected_layers(db, selectors)
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to assemble database config layers: {e}"))?;
+    injected.extend(extra);
+    merge_database_layers(&injected)
+}
+
+/// Merge already-assembled database layers (and caller-built ones) the way
+/// [`resolve_database_configuration_with`] does: the server has no client
+/// files, so the file layers point at paths that do not exist. Synchronous,
+/// so a caller can run it off the async workers.
+pub fn merge_database_layers(injected: &[InjectedLayer]) -> anyhow::Result<config_core::Resolved> {
     let paths = config_core::paths::Paths {
         system: std::path::PathBuf::from("/nonexistent/ah-server-db-only-system.toml"),
         user: std::path::PathBuf::from("/nonexistent/ah-server-db-only-user.toml"),
@@ -1679,11 +1705,7 @@ pub async fn resolve_database_configuration_with(
         repo_user: None,
         cli_config: None,
     };
-    let mut injected = assemble_db_injected_layers(db, selectors)
-        .await
-        .map_err(|e| anyhow::anyhow!("failed to assemble database config layers: {e}"))?;
-    injected.extend(extra);
-    config_core::load_all_with_injected(&paths, None, &injected)
+    config_core::load_all_with_injected(&paths, None, injected)
 }
 
 /// The part of `resolved` the database layers set: every leaf value whose

@@ -4,6 +4,7 @@
 //! Live, non-skipping BuildKit regression for the dependency-first Layer-3
 //! cache boundary. Invoke only through the dedicated Just target.
 
+use ah_process_output::ReliableOutput;
 use std::{
     any::Any,
     fs::{self, File, OpenOptions},
@@ -584,7 +585,7 @@ fn logged_output(log: &mut File, program: &str, args: &[&str]) -> Result<Output>
     log.flush()?;
     let output = Command::new(program)
         .args(args)
-        .output()
+        .reliable_output()
         .with_context(|| format!("spawn {program} {:?}", args))?;
     writeln!(log, "status={}", output.status)?;
     log.write_all(b"stdout:\n")?;

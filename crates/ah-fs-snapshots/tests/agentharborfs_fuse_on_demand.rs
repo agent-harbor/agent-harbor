@@ -188,3 +188,103 @@ fn agentharborfs_fuse_on_demand_reports_daemon_not_the_mount_probe() -> Result<(
     );
     Ok(())
 }
+
+/// Two *different* workspaces branched concurrently each get their own
+/// on-demand host at their own per-workspace mount point, instead of the second
+/// colliding on a single default mount with "FUSE host already mounted
+/// elsewhere" (issue 2026-11-12-ah-claude-agentharborfs-on-linux-uses-one-\
+/// global-mount-point-...). On the pre-fix code the second branch-create fails
+/// `AlreadyMounted`; the per-workspace mount point plus the daemon's multi-mount
+/// map let both coexist.
+#[serial_test::file_serial(agentharborfs)]
+#[test]
+fn agentharborfs_fuse_on_demand_distinct_workspaces_do_not_collide() -> Result<()> {
+    if !std::path::Path::new("/dev/fuse").exists() {
+        info!("Skipping distinct-workspaces test: /dev/fuse is absent");
+        return Ok(());
+    }
+    let harness = match agentharborfs::FuseHarness::new_isolated() {
+        Ok(harness) => harness,
+        Err(err) => {
+            info!("Skipping distinct-workspaces test: harness unavailable ({err})");
+            return Ok(());
+        }
+    };
+    let _daemon = match harness.ensure_daemon_running() {
+        Ok(guard) => guard,
+        Err(err) => {
+            info!("Skipping distinct-workspaces test: daemon/host unavailable ({err})");
+            return Ok(());
+        }
+    };
+    let _socket_env = EnvGuard::set("AH_FS_SNAPSHOTS_DAEMON_SOCKET", harness.socket_path());
+    // Deliberately clear the mount-point override (empty = unset) so the
+    // provider derives a per-workspace mount point — the behaviour under test.
+    // An explicit override would pin one mount point for both workspaces.
+    let _clear_mount_env =
+        EnvGuard::set("AGENTHARBORFS_FUSE_MOUNT_POINT", std::path::Path::new(""));
+
+    let ws1 = tempfile::Builder::new().prefix("agentharborfs-ws1-").tempdir()?;
+    std::fs::write(ws1.path().join("README.md"), "workspace one")?;
+    let ws2 = tempfile::Builder::new().prefix("agentharborfs-ws2-").tempdir()?;
+    std::fs::write(ws2.path().join("README.md"), "workspace two")?;
+
+    let provider = AgentHarborFsProvider::with_mode(AgentHarborFsMode::Fuse);
+
+    let a = match provider.prepare_writable_workspace(ws1.path(), WorkingCopyMode::CowOverlay) {
+        Ok(ws) => ws,
+        Err(err) => {
+            let msg = err.to_string();
+            assert!(
+                !msg.contains("already mounted elsewhere"),
+                "first workspace should mount, not collide: {msg}"
+            );
+            info!("Skipping distinct-workspaces test: first mount unavailable ({msg})");
+            return Ok(());
+        }
+    };
+
+    // The second, DIFFERENT workspace must also mount — not collide.
+    let b = match provider.prepare_writable_workspace(ws2.path(), WorkingCopyMode::CowOverlay) {
+        Ok(ws) => ws,
+        Err(err) => {
+            let msg = err.to_string();
+            assert!(
+                !msg.contains("already mounted elsewhere"),
+                "second distinct workspace collided on a single mount point (regression): {msg}"
+            );
+            info!("Skipping distinct-workspaces test: second mount unavailable ({msg})");
+            provider.cleanup(&a.cleanup_token).ok();
+            return Ok(());
+        }
+    };
+
+    assert_eq!(a.provider, SnapshotProviderKind::AgentHarborFs);
+    assert_eq!(b.provider, SnapshotProviderKind::AgentHarborFs);
+
+    // Distinct mount roots: the branch exec_path is `<mount>/branches/<id>`.
+    let root_a = a.exec_path.parent().and_then(|p| p.parent());
+    let root_b = b.exec_path.parent().and_then(|p| p.parent());
+    assert!(
+        root_a.is_some() && root_b.is_some(),
+        "exec paths under a branches dir"
+    );
+    assert_ne!(
+        root_a, root_b,
+        "the two workspaces must mount at different points, got {root_a:?} and {root_b:?}"
+    );
+
+    // Each overlay reads through its own workspace's lower layer.
+    assert_eq!(
+        std::fs::read_to_string(a.exec_path.join("README.md"))?.trim(),
+        "workspace one"
+    );
+    assert_eq!(
+        std::fs::read_to_string(b.exec_path.join("README.md"))?.trim(),
+        "workspace two"
+    );
+
+    provider.cleanup(&a.cleanup_token)?;
+    provider.cleanup(&b.cleanup_token)?;
+    Ok(())
+}

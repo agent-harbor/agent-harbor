@@ -283,25 +283,61 @@ pub fn posix_single_quote(word: &str) -> String {
 }
 
 /// The copy-pasteable POSIX shell command that resumes `session_id` in
-/// Claude Code: `cd '<cwd>' && claude --resume <session-id>`, followed by the
-/// quoted `prompt` when one is given (Claude Code takes a prompt argument
-/// after `--resume`; R7's re-arm prompt travels this way).
+/// Claude Code: `cd '<cwd>' && claude --resume <session-id>`, followed by
+/// `-- '<prompt>'` when a prompt is given (R7's re-arm prompt travels this
+/// way). The words after `cd` are the recovery capability registry's direct
+/// resume ([`resume_display_command`]).
 ///
-/// `cwd` is printed canonical, as Claude Code will see it. The session ID is
-/// quoted only when it needs to be (a Claude Code ID is a UUID and never
-/// does).
-pub fn claude_resume_command(cwd: &Path, session_id: &str, prompt: Option<&str>) -> String {
+/// `cwd` is printed canonical, as Claude Code will see it.
+///
+/// # Errors
+///
+/// The registry's recipe refuses the id (not a UUID) or the prompt.
+pub fn claude_resume_command(
+    cwd: &Path,
+    session_id: &str,
+    prompt: Option<&str>,
+) -> Result<String, String> {
     let cwd = canonical_working_directory(cwd);
+    resume_display_command(
+        ah_domain_types::AgentSoftware::Claude,
+        &cwd,
+        session_id,
+        prompt,
+    )
+}
+
+/// The copy-pasteable POSIX shell command that resumes `native_id` in
+/// `software` from `cwd`: `cd '<cwd>' && <program> <words>`, the words being
+/// the registry recipe's direct resume
+/// (`ah_recovery_capability::LaunchRecipe::direct_argv`), each quoted for a
+/// POSIX shell only where it needs to be. It is text for a person to paste;
+/// nothing launches from it.
+///
+/// # Errors
+///
+/// `software` has no native resume recipe, or the recipe refuses the id or
+/// the prompt.
+pub fn resume_display_command(
+    software: ah_domain_types::AgentSoftware,
+    cwd: &Path,
+    native_id: &str,
+    prompt: Option<&str>,
+) -> Result<String, String> {
+    let resume = ah_recovery_capability::registry()
+        .native_resume(software)
+        .map_err(|refusal| refusal.to_string())?;
+    let words = resume.direct_argv(native_id, prompt).map_err(|error| error.to_string())?;
     let mut command = format!(
-        "cd {} && claude --resume {}",
+        "cd {} && {}",
         posix_single_quote(&cwd.to_string_lossy()),
-        shell_words::quote(session_id)
+        shell_words::quote(resume.program())
     );
-    if let Some(prompt) = prompt {
+    for word in &words {
         command.push(' ');
-        command.push_str(&posix_single_quote(prompt));
+        command.push_str(&shell_words::quote(word));
     }
-    command
+    Ok(command)
 }
 
 #[cfg(test)]
@@ -464,7 +500,7 @@ mod tests {
     fn resume_command_quotes_the_cwd_for_a_posix_shell() {
         let id = "7d3c6a52-1f0e-4b7a-9b1e-2a6f0c1d9e11";
         let cwd = Path::new("/nonexistent/it's a dir/$HOME");
-        let command = claude_resume_command(cwd, id, None);
+        let command = claude_resume_command(cwd, id, None).expect("a UUID renders");
         assert_eq!(
             command,
             format!(r#"cd '/nonexistent/it'\''s a dir/$HOME' && claude --resume {id}"#)
@@ -480,7 +516,8 @@ mod tests {
                 id
             ]
         );
-        let with_prompt = claude_resume_command(cwd, id, Some("re-create 'cron'"));
+        let with_prompt =
+            claude_resume_command(cwd, id, Some("re-create 'cron'")).expect("a prompt renders");
         assert_eq!(
             shell_words::split(&with_prompt).expect("parses").last().map(String::as_str),
             Some("re-create 'cron'")

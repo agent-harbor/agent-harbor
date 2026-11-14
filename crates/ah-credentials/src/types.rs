@@ -511,6 +511,46 @@ pub struct Account {
     /// this device has seen its entry; `None` before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<crate::vault_account::AccountVaultView>,
+
+    /// The operator's short note on the account (`ah credentials note`;
+    /// RLP-AREQ7): typically why the provider refuses it and who resolves
+    /// it. Free text of at most [`MAX_NOTE_CHARS`] characters on one line,
+    /// local to this host's registry (never synced), shown by `ah credentials
+    /// status` and never exported as a metric label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+
+    /// When [`Self::note`] was written (Unix ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_at_ms: Option<i64>,
+}
+
+/// The longest operator note, in characters (`ah credentials note`).
+pub const MAX_NOTE_CHARS: usize = 500;
+
+/// The operator's note text as it is stored: trimmed, non-empty, on one
+/// line (no control character), at most [`MAX_NOTE_CHARS`] characters. The
+/// note is shown on every surface that shows the account, so it is also
+/// not the place for a secret; that is the operator's to keep.
+pub fn normalize_note(text: &str) -> crate::error::Result<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(crate::error::Error::Validation(
+            "a note cannot be empty (use --clear to remove it)".to_string(),
+        ));
+    }
+    let length = text.chars().count();
+    if length > MAX_NOTE_CHARS {
+        return Err(crate::error::Error::Validation(format!(
+            "a note is at most {MAX_NOTE_CHARS} characters; this one has {length}"
+        )));
+    }
+    if text.chars().any(char::is_control) {
+        return Err(crate::error::Error::Validation(
+            "a note is one line without control characters".to_string(),
+        ));
+    }
+    Ok(text.to_string())
 }
 
 impl Account {
@@ -532,6 +572,8 @@ impl Account {
             holder: None,
             credentials: Vec::new(),
             vault: None,
+            note: None,
+            note_at_ms: None,
         }
     }
 
@@ -707,6 +749,7 @@ impl AccountRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_process_output::ReliableOutput;
     use serde_json::json;
     use std::io::Write;
     use std::process::Command;
@@ -730,7 +773,7 @@ mod tests {
         } else {
             ("which", "node")
         };
-        if let Ok(out) = Command::new(locator).arg(target).output() {
+        if let Ok(out) = Command::new(locator).arg(target).reliable_output() {
             if out.status.success() {
                 if let Some(line) = String::from_utf8_lossy(&out.stdout).lines().next() {
                     let candidate = std::path::PathBuf::from(line.trim());
@@ -742,7 +785,7 @@ mod tests {
         }
         // Fallback: bare-name probe. If the PATH resolves "node" for us we
         // let Command::new do the same resolution when we actually spawn.
-        if let Ok(out) = Command::new("node").arg("--version").output() {
+        if let Ok(out) = Command::new("node").arg("--version").reliable_output() {
             if out.status.success() {
                 return Some(std::path::PathBuf::from("node"));
             }
@@ -1060,7 +1103,7 @@ process.stdout.write(JSON.stringify(record));
             }
         }
         let output = cmd
-            .output()
+            .reliable_output()
             .unwrap_or_else(|err| panic!("run {} {}: {err}", node.display(), tsx_cli.display()));
         let mut log_file = std::fs::OpenOptions::new().append(true).open(&log).expect("open log");
         writeln!(log_file, "node={}", node.display()).unwrap();
@@ -1427,5 +1470,21 @@ usage-percent = 10
             telemetry.verify_notes,
             Some("Connection failed".to_string())
         );
+    }
+
+    #[test]
+    fn a_note_is_trimmed_at_most_500_characters_on_one_line_and_not_empty() {
+        assert_eq!(
+            normalize_note("  unpaid invoice  ").unwrap(),
+            "unpaid invoice"
+        );
+        assert!(
+            normalize_note(&"é".repeat(MAX_NOTE_CHARS)).is_ok(),
+            "500 characters, not bytes"
+        );
+        assert!(normalize_note(&"x".repeat(MAX_NOTE_CHARS + 1)).is_err());
+        assert!(normalize_note("   ").is_err());
+        assert!(normalize_note("two\nlines").is_err());
+        assert!(normalize_note("bell\u{7}").is_err());
     }
 }

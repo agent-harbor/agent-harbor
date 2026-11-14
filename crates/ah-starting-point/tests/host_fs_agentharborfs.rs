@@ -25,6 +25,7 @@
 // AgentHarborFS FUSE provider is available on Linux and macOS.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+use ah_process_output::ReliableOutput;
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::Command;
@@ -65,7 +66,7 @@ fn init_git_repo(dir: &Path) -> String {
         .arg(dir)
         .args(["rev-parse", "HEAD"])
         .current_dir("/")
-        .output()
+        .reliable_output()
         .expect("git rev-parse");
     String::from_utf8(output.stdout).unwrap().trim().to_string()
 }
@@ -79,7 +80,7 @@ fn run_git(dir: &Path, args: &[&str]) {
         .current_dir("/")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .output()
+        .reliable_output()
         .expect("git command failed to execute");
     assert!(
         output.status.success(),

@@ -269,6 +269,18 @@ pub struct AdoptedSessionRow {
 }
 
 impl AdoptedSessionRow {
+    /// The row of `session_id` that `sessions` registered, with no stop-signal
+    /// handling: what a test that settles a real row through
+    /// [`Self::settle`] needs.
+    #[cfg(test)]
+    pub(crate) fn for_tests(sessions: crate::run_sessions::RunSessions, session_id: &str) -> Self {
+        Self {
+            sessions,
+            session_id: session_id.to_string(),
+            stop_signals: None,
+        }
+    }
+
     /// Where the row lives, which the launch hands to
     /// `AgentStartArgs::adopted_session_row` so that a launch ending in
     /// `process::exit` settles it first ([`settle_adopted_session_row`]).
@@ -421,35 +433,48 @@ impl LaunchAdoption {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdoptedRunEnd {
     /// The agent exited successfully: the row reads `completed`.
+    ///
+    /// No end of an agent reads `failed`: an unsuccessful exit nobody
+    /// stopped is [`Self::Interrupted`] (`specs/Session-Activity-States.md`
+    /// § How an execution ends, decision 2), and a failure the launch
+    /// observes itself is settled from its result
+    /// ([`AdoptedSessionRow::settle`]).
     Succeeded,
-    /// The agent failed on its own: the row reads `failed`.
-    Failed,
-    /// The launch was told to terminate (`SIGTERM`, the sandbox's `SIGQUIT`,
-    /// or a `SIGINT` its agent then exited on) and stopped its agent: the row
-    /// reads `stopped`, the status `ah session stop` writes for the same fact.
+    /// The launch was told to stop (the sandbox's `SIGQUIT`, or a `SIGINT`
+    /// its agent then exited on) and stopped its agent: the row reads
+    /// `stopped`, the status `ah session stop` writes for the same fact.
     Stopped,
-    /// The launch lost its terminal (`SIGHUP`) and its agent with it: nobody
-    /// decided the run stops, so the row reads `interrupted`, a lost
-    /// execution that stays resumable
+    /// The launch lost its terminal (`SIGHUP`) or received a `SIGTERM` (a
+    /// reboot or a logout), and its agent ended with it, or the agent, which
+    /// nobody stopped, died by a signal or exited with a non-zero code (a
+    /// crash): nobody decided the run stops, so the row reads `interrupted`,
+    /// a lost execution that stays resumable
     /// (`specs/Session-Activity-States.md` § A stop or a lost execution does
-    /// not end a session, NI-OD5).
+    /// not end a session, NI-OD5, and § How an execution ends, decisions 1
+    /// and 2).
     Interrupted,
 }
 
 impl AdoptedRunEnd {
-    /// How a run the launch ended on stop signal `signal` reads: a hangup is
-    /// a lost terminal (`interrupted`), any other stop signal a deliberate
-    /// stop (`stopped`).
+    /// How a run the launch ended on stop signal `signal` reads: a hangup or
+    /// a `SIGTERM` is a lost execution (`interrupted`), any other stop signal
+    /// (`SIGINT`, the sandbox's `SIGQUIT`) a deliberate stop (`stopped`).
+    ///
+    /// A launch cannot tell a reboot's or a logout's `SIGTERM` from any
+    /// other. A daemon that stops the launch with one (`ah session stop` of a
+    /// detached launch) writes `stopping` to the row before it signals, and
+    /// the settlement keeps that stop over this `interrupted`
+    /// (`crate::detach::settle_interrupted_launch_session`).
     ///
     /// `signal` is a C `int` (`std::ffi::c_int`, what `libc::c_int` names on
     /// Unix): `libc` is a dependency on Unix only.
     pub fn of_stop_signal(signal: std::ffi::c_int) -> Self {
-        // Windows has no hangup signal: every stop there is deliberate.
+        // Windows has neither signal: every stop there is deliberate.
         #[cfg(unix)]
-        const HANGUP: Option<std::ffi::c_int> = Some(libc::SIGHUP);
+        const LOST: [std::ffi::c_int; 2] = [libc::SIGHUP, libc::SIGTERM];
         #[cfg(not(unix))]
-        const HANGUP: Option<std::ffi::c_int> = None;
-        if HANGUP == Some(signal) {
+        const LOST: [std::ffi::c_int; 0] = [];
+        if LOST.contains(&signal) {
             Self::Interrupted
         } else {
             Self::Stopped
@@ -473,11 +498,11 @@ pub async fn settle_adopted_session_row(location: &AdoptedRowLocation, end: Adop
     )
     .await;
     match end {
-        AdoptedRunEnd::Succeeded | AdoptedRunEnd::Failed => {
+        AdoptedRunEnd::Succeeded => {
             crate::detach::settle_launch_session(
                 sessions.as_ref(),
                 &location.session_id,
-                terminal_outcome(end == AdoptedRunEnd::Succeeded),
+                terminal_outcome(true),
             )
             .await;
         }
@@ -1134,5 +1159,32 @@ mod tests {
             DaemonRow::Unreadable,
             "an unreadable row must not be classified as absent (which registers over it)"
         );
+    }
+
+    /// NI-M7 (1): a launch that received a `SIGTERM` (a reboot, a logout)
+    /// or a `SIGHUP` lost its execution, `interrupted`; a `SIGINT` (a
+    /// person's Ctrl-C) and the sandbox's `SIGQUIT` are deliberate stops,
+    /// `stopped`. Every settlement of a launch's row reads its stop signal
+    /// through this one rule.
+    ///
+    /// @tag session-lifecycle
+    /// @tag unit
+    /// @spec specs/Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_ni_m7_1_a_launchs_sigterm_is_interrupted_and_its_sigint_or_sigquit_stopped() {
+        for (signal, end) in [
+            (libc::SIGTERM, AdoptedRunEnd::Interrupted),
+            (libc::SIGHUP, AdoptedRunEnd::Interrupted),
+            (libc::SIGINT, AdoptedRunEnd::Stopped),
+            (libc::SIGQUIT, AdoptedRunEnd::Stopped),
+        ] {
+            assert_eq!(
+                AdoptedRunEnd::of_stop_signal(signal),
+                end,
+                "signal {signal}"
+            );
+        }
     }
 }

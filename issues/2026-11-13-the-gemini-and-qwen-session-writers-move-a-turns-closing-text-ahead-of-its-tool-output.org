@@ -1,0 +1,58 @@
+#+TITLE: The Gemini and Qwen session writers move a turn's closing text ahead of its tool output
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ a7e8e49fab (agents)
+  :area: crates/ah-agents/src/gemini_session/session_writer.rs, crates/ah-agents/src/qwen_session/session_writer.rs
+  :END:
+
+* Observed
+
+  An AHR of one turn (a user message, the assistant text =Listing them.=, a =Bash=
+  call whose result is =FSA7-TOOL-OUTPUT-2b9e=, then the closing assistant text
+  =FSA7-LAST-ASSISTANT-5f0a done.=) written with =ah session resume-ahr --agent gemini=
+  (or =qwen=) and read back with =ah session-file inspect --agent gemini --events=
+  gives:
+
+  #+begin_example
+  user_message   "FSA7-FIRST-USER-7c1d list the files"
+  agent_message  "Listing them.\nFSA7-LAST-ASSISTANT-5f0a done."
+  tool_use       run_shell_command {"command":"ls"}
+  tool_result    "FSA7-TOOL-OUTPUT-2b9e"
+  #+end_example
+
+  The closing text, which answered the tool output, now precedes the call. The
+  Claude Code, Codex, goose, opencode and Grok Build writers keep the order. Both
+  writers append every assistant text of a turn to the turn's one =gemini=
+  (=assistant=) message (=ensure_gemini= / =ensure_assistant= in
+  =events_to_messages=), and a message's text precedes its tool calls.
+
+* Expected
+
+  =specs/Agent-Session-Supervision.md= §7.3: an import that "changes the semantics
+  of recorded context" is lossy and needs an explicit approval. The capability now
+  declares the reorder (=WriterLoss::TextAfterToolResult=), so such an import is
+  reported lossy and the continuation preflight refuses it; it would be lossless if
+  the writer opened a new model message for text that follows a tool result.
+
+* Evidence
+
+  =just test-rust-package-focused ah-cli test_session_supervision_ahr_continuation=
+  on the M2 P3 tree, which checks each writer's declared losses against the session
+  it writes. Before the reorder was declared, the test reported (log
+  =crates/ah-cli/target/test-logs/session-supervision-ahr-import/checkpoint-round-trip-*.log=):
+  =qwen: ["FSA7-FIRST-USER-7c1d", "FSA7-LAST-ASSISTANT-5f0a", "FSA7-TOOL-OUTPUT-2b9e"]=.
+
+* Suggested direction
+
+  Start a new =gemini= / =assistant= message for assistant text that follows a tool
+  call in the same turn, if the formats' readers and the agents accept two
+  consecutive model messages (unverified), then drop =TextAfterToolResult= from the
+  two writers' =HISTORY_LOSSES=. The round-trip test then requires the source order.
+
+* Related
+
+  =milestones/Agent-Session-Supervision.milestones.org= M2 (versioned
+  =AhrImportCapability=).

@@ -283,19 +283,98 @@ For a local launch, native discovery is fail-closed and requires all of:
    Grok's UUIDv7 session directory, but MUST NOT be synthesized from discovery
    time or a mutable filesystem timestamp. Implementations MUST bound accepted
    future clock skew; an arbitrarily future timestamp is not ownership proof.
-3. Before spawning the child, the recorder holds an exclusive advisory lease
-   for every `(native session root, agent, canonical workspace)` tuple it will
-   inspect. A concurrent launch against the same workspace and shared native
-   home fails before spawn. Concurrent launches against different workspaces,
-   or the same workspace with distinct isolated native homes, remain valid.
-   The lease is Agent Harbor state and is never written into the native home:
-   with `--home-isolation host` that home is the caller's own (Agent Harbor
-   writes nothing under it; Credentials-Management.md § "Stored accounts with
-   the host HOME"). It is a lock file in one per-user directory that no
-   environment variable moves, so recorders with different `AH_HOME`s, state
-   roots, `TMPDIR`s or build channels still contend on it (the native home it
-   guards is shared by every channel; Local-State-Channels.md § "State
-   roots"):
+3. **Every recording follows its own child's sessions, and each native
+   session is followed by one recording** (operator decision, 2026-11-12).
+   A shared native home can hold the sessions of several live agents of the
+   same workspace at once: `ah implement --loop rigid` runs its reviewers
+   concurrently with one agent in one in-place workspace, and two host-home
+   launches share `~/.claude`. Rules 1, 2 and 4 cannot tell their new
+   sessions apart, so the recorder also asks which process runs each one.
+   Each agent's native store declares how it maps a session to the process
+   that runs it, beside its session roots (`native_session_process_map`,
+   `crates/ah-agents`):
+   - **Claude Code**: its live-session registry,
+     `<config dir>/sessions/<pid>.json`, which a running Claude Code keeps
+     naming its `pid`, the `sessionId` it runs and its process start time,
+     and removes when it exits (Fleet-Session-Archive.md §5, "Owned by a
+     live process", rule 1, observed in Claude Code 2.1.272 to 2.1.312). An
+     entry counts only for a live process this host can check: a reused pid
+     (another start time) or an entry of another PID domain names nobody;
+   - **Codex** (Linux): the process that holds the rollout open
+     (`/proc/<pid>/fd`); Codex keeps its rollout open while it runs (observed
+     in 0.154 and 0.162). This map names the child only: recorders hold a
+     candidate open too while they check it, so a rollout no process of the
+     child holds is unmapped, never another's;
+   - **every other agent** (Gemini, Qwen, Copilot, Goose, OpenCode, Grok,
+     AntiGravity), and Codex elsewhere: none.
+
+   A session that rules 1, 2 and 4 accept is then **its child's** when the
+   map names the recorded agent (the PTY child) or a process it started for
+   it, and no other live recording's agent lies between them; **another's**
+   when the map names any other live process, or a process of another
+   recording's agent that runs inside this recording's (an agent that runs
+   `ah review` or `ah agent record` itself: each session belongs to the
+   nearest recording), and then it is never forwarded and is not a second
+   session of this launch (it is neither ambiguous nor a reason to stop
+   forwarding); and **unmapped** when the map names no process (an agent
+   without a map, an entry not written yet or already gone, a process this
+   host cannot check). Off Unix only the agent's own pid is known, not the
+   processes it started, so a process that is not the agent itself names
+   nothing there. To place a session between nested recordings, each
+   recording writes its agent's pid into the lease file it holds once it has
+   started the agent; while another live recording of the tuple names no
+   agent yet, no session is taken as the child's. The recorder
+   reads the map on every discovery pass from launch on, and keeps what it
+   learnt: a session once named for a process of its child stays its
+   child's after that process exits, and one once named for another process
+   stays another's.
+
+   An unmapped session may be followed only by a recording that has been
+   alone on its `(native session root, agent, canonical workspace)` tuple
+   since it started, so that a session no map names is still followed by
+   one recording at most. Before spawning the child, the recorder takes,
+   for every such tuple it will inspect:
+   - the tuple's **exclusive advisory lease**, when no other recording holds
+     it. It is then the tuple's **first recording**, and follows unmapped
+     sessions while no other recording has joined the tuple since its
+     launch;
+   - otherwise, for an agent that declares a session map, a **companion
+     lease**: a lock file of its own beside the tuple's lease, which it holds
+     exclusively for its lifetime. It follows only its child's sessions,
+     never an unmapped one. A first recording reads the companion leases on
+     every discovery pass before it takes an unmapped session: once a
+     companion lease has existed since its launch, it takes only its
+     child's, as a companion does. Companion leases are not removed by their
+     recorders; a recording that takes the tuple's lease removes those no
+     one holds and that have been unchanged for a minute, which belong to
+     recordings that ended before it started (a younger one may be a
+     companion's that has not locked it yet);
+   - for an agent without a session map, nothing: the tuple's lease is held,
+     the recorder cannot tell its child's sessions from the holder's, and it
+     runs without native ingestion, as before. Its classes that only the
+     transcript would report are unobservable
+     (Session-Activity-States.md § Where the state is computed and how it
+     travels).
+
+   So no recording of an agent that declares a session map loses its
+   transcript to another recording, and no native session is forwarded by
+   two recordings: the map names one process, two recordings' children are
+   disjoint process trees, and an unmapped session is followed only by the
+   one recording that was alone when it appeared. Every session a recording
+   follows is listed once, under that recording, in the ledger that
+   `ah session import --upload` skips (Fleet-Session-Archive.md §3,
+   "Exclusions"), so none is uploaded twice either. A concurrent launch
+   against different workspaces, or the same workspace with distinct
+   isolated native homes, takes another tuple's lease and is unaffected.
+
+   The leases are Agent Harbor state and are never written into the native
+   home: with `--home-isolation host` that home is the caller's own (Agent
+   Harbor writes nothing under it; Credentials-Management.md § "Stored
+   accounts with the host HOME"). They are lock files in one per-user
+   directory that no environment variable moves, so recorders with
+   different `AH_HOME`s, state roots, `TMPDIR`s or build channels still
+   meet there (the native home they guard is shared by every channel;
+   Local-State-Channels.md § "State roots"):
    - macOS: `ah-native-session-leases/` in the per-user temporary directory
      `confstr(_CS_DARWIN_USER_TEMP_DIR)` reports (`/var/folders/…/T/`), which
      the system creates for that user alone;
@@ -306,17 +385,31 @@ For a local launch, native discovery is fail-closed and requires all of:
      too, and one that only some recorders use would not exclude the others;
    - Windows: `<FOLDERID_LocalAppData>\ah-native-session-leases\`.
 
-   The file is named by a digest of the agent, the root's canonical path and
-   the canonical workspace. The root is keyed by path rather than filesystem
+   The tuple's lease file is named by a digest of the agent, the root's
+   canonical path and the canonical workspace, and a companion lease by the
+   same digest and a name of its own (`<lease>.companion-<id>.lock`). The root is keyed by path rather than filesystem
    identity because it may not exist yet: a launch before the agent first
    creates it and a launch after must contend on one lease. Lease files are
    not removed on release, since removing a lock file races with the next
-   locker. Temporary-directory cleaners remove files by age
+   locker; the one exception is a first recording removing the companion
+   leases no one holds, each while it holds that file's lock. Temporary-directory cleaners remove files by age
    (`systemd-tmpfiles` at 10 days by default for `/tmp`; macOS `dirhelper` at
    3 days), so a lease is held only while its path still names the locked
    file: the recorder checks this after locking, and a running watcher
-   refreshes the file's times hourly and fails closed if the file was removed
+   refreshes its files' times hourly and fails closed if the file was removed
    or replaced.
+
+   > **Operator decision, 2026-11-13: the mechanism is confirmed.** It was
+   > this design's reading of the decision of 2026-11-12 until then. Each
+   > recording is pinned to its own agent process through the agent's session
+   > registry (its session map). A contended lease joins, as a companion, for
+   > an agent whose session store maps sessions to processes (Claude Code
+   > today), and otherwise the recording reports the classes its transcript
+   > would give as unknown, never as zero. The lease files and the ledger of
+   > recorded native sessions that `ah session import --upload` skips stay
+   > outside the AHR. The decision names Claude Code; Codex's map on Linux
+   > (its open rollout, above) predates it and is kept as written, a
+   > question put to the operator on 2026-11-13.
 
 4. A pre-spawn baseline limits replay and descriptor use, but is only an
    additional boundary and never ownership proof by itself. Without an expected
@@ -361,9 +454,49 @@ For a local launch, native discovery is fail-closed and requires all of:
    offset, the
    same declared session and workspace (the launch time boundary does not
    apply: the session predates the launch by construction), and an event
-   whose offset is before the start fails the source closed. Every other
-   baseline file stays ineligible. Discovery evaluates a
-   poll's candidates as a set: more than one launch-valid session ID is
+   whose offset is before the start fails the source closed. A second
+   exception (approved: operator, 2026-11-11) is a session the recorded
+   launch's own arguments continue: `codex resume` / `codex exec resume`
+   with a session ID (a UUID) or `--last`, and `opencode --session <id>` /
+   `-s <id>` / `--continue` / `-c` (`ah_agents::launch_resume`). The
+   recorder names it before the child starts, from the launch's own
+   arguments, so the expected native session ID is still supplied before
+   spawn: the ID the arguments give, else the launch workspace's most
+   recently updated session in the baseline among those the agent itself
+   picks from, as the agent picks it: only interactive sessions (`cli`,
+   `vscode`) for `codex resume --last` without `--include-non-interactive`
+   (with it also `exec` and `mcp`; every source for
+   `codex exec resume --last`), only top-level sessions for
+   `opencode --continue`. None is
+   named when two candidates tie, when the agent's pick is not a top-level
+   session (a Codex sub-agent's or forked thread), or when the arguments do
+   not tie the session to the workspace or to one ID (`--all`, a session
+   name, the resume picker, `--fork`, `--continue` with `--session`). The
+   named session is followed only when it is the one top-level baseline
+   session of the launch's workspace with that ID that the agent wrote to
+   after the launch started (a rollout grown past its baseline length, as
+   the same object; an OpenCode session file rewritten or given a message,
+   or a shared-store row updated or given a message since the launch), from
+   its state at launch: a rollout from its baseline length with its
+   `session_meta` header sent first (Codex appends to it without a new
+   one), an OpenCode session with only the messages created since the
+   launch started (its history boundary). Each forwarded event is
+   revalidated as for the named transcript (same object, same declared
+   session and workspace). A launch that names a transcript with
+   `--follow-native-session` follows that one instead. The named session
+   is followed only as rule 3 allows for a new one: when the session map
+   names this recording's child for it, or, unmapped, by a first recording
+   still alone on its tuple, so a companion never continues the session
+   another recording's agent is running. A second launch-valid root session
+   of this recording's own still fails closed.
+   What this admits that the rule otherwise excludes is an unrecorded
+   process (the user running the agent directly with the same home and
+   workspace) continuing that one session during the recording: its turns
+   are ingested into this recording. Every other baseline file stays
+   ineligible. Discovery evaluates a
+   poll's candidates as a set, leaving out every session rule 3 makes
+   another's, or unmapped where this recording may not follow one: more
+   than one launch-valid session ID is
    ambiguous and emits nothing. One discovered session ID is pinned for the
    lifetime of the watcher; if another launch-valid ID appears later, all
    forwarding stops. One exception: the session a Claude Code agent goes on
@@ -380,7 +513,7 @@ For a local launch, native discovery is fail-closed and requires all of:
    forwarding once it has gone unnamed for 5 s; without one (another agent,
    an older Claude Code, an agent in its own PID namespace, whose entry this
    host cannot check), and once the agent has exited, it stops all
-   forwarding at once, as before. The lease remains held until all per-file
+   forwarding at once, as before. The leases remain held until all per-file
    forwarders stop.
 5. Discovery canonicalizes roots, pins each root's filesystem identity while
    acquiring its lease, and rejects session-file symlinks. A replaced root

@@ -26,6 +26,7 @@ name = "container_test_orchestrator"
 path = "src/main.rs"
 
 [dependencies]
+ah-process-output = { workspace = true }
 anyhow = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

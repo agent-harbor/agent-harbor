@@ -870,6 +870,17 @@ for each session file:
     every thread of the process is set (`/proc/self/task`), and threads
     started later inherit them. `[import] upload = false` turns uploading off
     on the host.
+  - **Limits on the server (FSA13).** The client's limits protect the host,
+    not the server, so the server does not depend on them: whatever the hosts'
+    `[import]` settings and however many hosts import at once, it rebuilds one
+    session's index entry at a time, in bounded transactions (§4 "How a
+    rebuild writes"), and a finalize answers once its rebuild is written, so
+    an importer waits for the index instead of piling work onto it. Appends
+    are not limited: an imported session's append writes its frames and one
+    small row, and its index work happens at the finalize. Authentication and
+    token introspection read through connections no writer holds
+    (`Database::read_pool`; REST-Service/API.md § "Remote LLM Proxy"), so
+    they answer while an import writes.
   - **A converter that dies.** Release builds abort on a panic. A marker
     names each session while it is converted (`converting/` in the state
     directory), with the file's fingerprint and how many conversions of the
@@ -961,6 +972,51 @@ stores, searches and excerpts entries).
     entry, or builds the entry whole when there is none;
   - every `recording/finalize`, imported or live, rebuilds the entry from the
     whole `events.ahr`.
+
+- **How a rebuild writes (FSA13).** A rebuild never holds the database's
+  writer for a whole entry, never runs on the server's async workers, and
+  rebuilds take turns:
+  - rendering, sealing and tokenizing the entry run on the blocking pool
+    (`EncryptedChatHistoryStore::prepare_session_index`);
+  - it writes the entry row first, marked as covering no recording
+    sequence (`PENDING_SOURCE_SEQ`, -1; the blind-index rows reference the
+    entry, a foreign key on PostgreSQL); then its blind-index rows in
+    transactions of at most 1,000 rows (`SESSION_INDEX_WRITE_BATCH_ROWS`),
+    each committed on its own: first the tokens the session's index does not
+    hold yet, then the removal of those the new entry lacks; and last the
+    recording sequence the entry covers, unless a live append changed the
+    entry meanwhile (`replace_session_index_in_batches`). The rows the
+    session holds are read by session id alone (`idx_chat_blind_index_session`)
+    and a stale row is deleted by its full key, so no statement plans on the
+    tenant's whole range of `idx_chat_blind_index_org_token`, which SQLite
+    would choose without `sqlite_stat1` (#676); a rebuild that changes
+    nothing writes only its entry row. A live append to a
+    marked entry keeps it marked: its rows are incomplete until a rebuild
+    ends, so the next search's catch-up rebuilds it. On SQLite a rebuild
+    leaves the writer free for 100 ms before each batch: SQLite's busy
+    handler makes a waiting writer sleep and retry (every 100 ms once it has
+    waited a quarter of a second) instead of queueing it, so a rebuild that
+    began its next batch at once would win the writer every time. A rebuild
+    that stops part-way leaves its entry marked, so the next search's
+    catch-up rebuilds it; until the rebuild ends a search can miss the
+    session for a word whose rows are not written yet, and rejects one whose
+    rows are not deleted yet against the decrypted entry. A re-import still
+    deletes the entry and its tokens in its own transaction (Re-import
+    below);
+  - one rebuild runs at a time per server. A rebuild waits for its turn
+    after it holds its session's events lock, and holds nothing else while
+    it waits. A finalize answers once its rebuild is written, so the turn is
+    the server's admission limit on imports (§3 "Bulk import", Limits):
+    hosts uploading at once take turns on the index, and at most one
+    rendered entry is in memory.
+
+  Why: on SQLite a rebuild was one transaction that wrote the whole entry,
+  up to 327,680 blind-index rows (in practice 25,000 to 70,000 per session),
+  and held SQLite's only writer for seconds even on a fast disk. Every other
+  writer waited behind it holding a pooled connection, until the pool had
+  none left and reads waited as well, device-token introspection among them
+  (FSA13: introspection p99 4.0 s, worst 8.8 s locally; up to 6.9 s on the
+  fleet hub under one throttled import).
 
   An indexing failure never fails the upload. The flag is on in the daemon
   (`ah server start`) and the standalone `ah-rest-server`, whose history key

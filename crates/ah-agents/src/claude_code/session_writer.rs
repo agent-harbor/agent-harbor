@@ -45,6 +45,7 @@
 //! - Claude Code session format: Based on reverse engineering of Claude Code CLI session files
 //! - UUID v4 specification: RFC 4122 (https://tools.ietf.org/html/rfc4122)
 
+use crate::session_writer_registry::WriterLoss;
 use ah_core::{
     AgentSessionWriter, AgentType, ObservedEventKind, ObservedEventTimeline, Result as AhResult,
     SessionFileContent, SessionMetadata,
@@ -637,6 +638,18 @@ impl VersionStamp {
 }
 
 impl ClaudeCodeSessionWriter {
+    /// What this writer loses of the history the model receives
+    /// ([`crate::session_writer_registry::production_writer_fidelity`]): it skips thinking (it
+    /// is not stored in a session file) and the observed side effects that map to no session
+    /// entry.
+    pub const HISTORY_LOSSES: &'static [WriterLoss] = &[
+        WriterLoss::Thinking,
+        WriterLoss::FileModification,
+        WriterLoss::TerminalCommand,
+        WriterLoss::SubAgentBoundary,
+        WriterLoss::LlmRequest,
+    ];
+
     /// Create a new Claude Code session writer.
     ///
     /// # Arguments

@@ -1,0 +1,33 @@
+#+TITLE: test_sandboxed_terminal_with_network_enabled fails on this host
+
+* Issue
+  :PROPERTIES:
+  :status: filed
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ a7e8e49fab (agents)
+  :area: crates/ah-agents/tests/sandbox_integration_tests.rs (test_sandboxed_terminal_with_network_enabled)
+  :END:
+
+* Observed
+
+  #+begin_example
+  thread 'test_sandboxed_terminal_with_network_enabled' panicked at crates/ah-agents/tests/sandbox_integration_tests.rs:433:5:
+  assertion `left == right` failed: Network request should succeed when allow_network is enabled. Exit code: Some(1)
+    left: Some(1)
+   right: Some(0)
+  #+end_example
+
+* Expected
+
+  Not yet investigated: whether the sandbox blocks the request or the host has no
+  route to the URL the test fetches.
+
+* Evidence
+
+  =just test-rust-package ah-agents -E 'test(spawn_injects_shim_and_redirect_env) | test(test_sandboxed_terminal_with_network_enabled)'=
+  in a clean worktree of =origin/agents= (a7e8e49fab), 2026-11-13; the same failure in
+  the full =just test-rust-package ah-agents= of the M2 P3 tree.
+
+* Related
+
+  [[file:2026-11-13-spawn-injects-shim-and-redirect-env-fails-when-the-test-runs-under-a-host-command-trace-shim.org]]

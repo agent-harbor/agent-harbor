@@ -242,9 +242,37 @@ pub struct NotificationEvent {
     /// what [`Self::superseded`] reads it as.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub supersession: Option<SupersessionKind>,
+    /// On a `session.finished` only: the session's `SessionStatus` word as
+    /// it ended (`completed`, `failed`, `cancelled`, `stopped` or
+    /// `interrupted`). Absent on every other event and on a line whose end
+    /// cannot be read (`specs/Agent-Notification-Channel.md` § Event shape;
+    /// `specs/Session-Activity-States.md` § How an execution ends,
+    /// decision 3).
+    ///
+    /// Derived from the stored row, like [`Self::supersession`], not stored:
+    /// the queue's table is validated column for column by every build that
+    /// opens it, so a new column would make a build one pin older refuse the
+    /// store (see [`crate::agent_session_producers::session_end_of`]).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub status: Option<String>,
+    /// On a `session.finished` only: whether the session can be resumed,
+    /// `true` exactly for `stopped` and `interrupted`, and `false` for a
+    /// deleted session's notice. Present exactly when [`Self::status`] is.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub resumable: Option<bool>,
 }
 
 impl NotificationEvent {
+    /// This event with [`Self::status`] and [`Self::resumable`] read from
+    /// what it says, as the queue hands every event out.
+    #[must_use]
+    pub fn with_session_end(mut self) -> Self {
+        let end = crate::agent_session_producers::session_end_of(&self);
+        self.status = end.map(|(status, _)| status.to_string());
+        self.resumable = end.map(|(_, resumable)| resumable);
+        self
+    }
+
     /// The event this one supersedes, and how; `None` for an ordinary event.
     #[must_use]
     pub fn superseded(&self) -> Option<(EventId, SupersessionKind)> {
@@ -426,6 +454,8 @@ mod tests {
             retracted: false,
             supersedes: None,
             supersession: None,
+            status: None,
+            resumable: None,
         };
         let json = serde_json::to_value(&event).expect("serialize");
         assert_eq!(json["id"], serde_json::json!(41));
@@ -452,6 +482,8 @@ mod tests {
             id: 42,
             supersedes: Some(41),
             supersession: Some(SupersessionKind::Retraction),
+            status: None,
+            resumable: None,
             summary: "retraction: event 41 (session.failed) no longer applies".to_string(),
             ..event.clone()
         };
@@ -474,6 +506,8 @@ mod tests {
             id: 43,
             supersedes: Some(41),
             supersession: Some(SupersessionKind::Replacement),
+            status: None,
+            resumable: None,
             ..event.clone()
         };
         let json = serde_json::to_value(&replacement).expect("serialize replacement");

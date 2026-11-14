@@ -1122,7 +1122,13 @@ enum ConnectionOutcome {
     /// the two together let one transport hiccup between two refusals restart
     /// the mint schedule at zero, which is precisely the unthrottled mint loop
     /// the limit exists to prevent.
-    HandshakeFailed,
+    ///
+    /// Carries the failure, already rendered for the status surface: when the
+    /// access point closed the connection or a stream, the QUIC close code and
+    /// its sanitized reason
+    /// ([`ah_connectivity::quic_close::describe_error_chain`]), which is what
+    /// tells a refused identity from an overloaded or restarted hub.
+    HandshakeFailed(String),
     /// The server refused the identity itself (§2.4.1 long absence). Carries the
     /// refusal the peer sent, for the status surface.
     IdentityRefused(String),
@@ -1278,13 +1284,17 @@ async fn run_enrollment_task(
                         remint_attempts = 0;
                         attempt = 1;
                     }
-                    ConnectionOutcome::HandshakeFailed => {
+                    ConnectionOutcome::HandshakeFailed(failure) => {
                         // Same reconnect treatment, but the episode counter
                         // stands: nothing here says the server would accept
                         // this identity.
                         let mut s = status.write().await;
                         s.state = RuntimeState::Degraded;
                         s.stable_id = None;
+                        // Say why on the status surface (`ah login status`):
+                        // without it a hub that closes every handshake leaves
+                        // the row looking merely "degraded".
+                        s.record_error(format!("Hello/HelloAck handshake failed: {failure}"));
                         drop(s);
                         attempt = 1;
                     }
@@ -1785,13 +1795,21 @@ async fn drive_connection(
             return ConnectionOutcome::IdentityRefused(reason);
         }
         Err(err) => {
+            // `%err` alone would print only the outermost context ("open bidi
+            // control stream") and drop the reason the access point gave for
+            // closing. Keep the whole chain, with the QUIC close (variant,
+            // code, sanitized peer reason) both in the text and as fields.
+            let (failure, close) = ah_connectivity::quic_close::describe_error_chain(&err);
             warn!(
                 component = "ah-enrollment-pool",
                 enrollment = %name,
-                error = %err,
+                error = %failure,
+                close_kind = close.as_ref().map(|c| c.kind),
+                close_code = close.as_ref().and_then(|c| c.code),
+                close_reason = close.as_ref().and_then(|c| c.reason.as_deref()),
                 "Hello/HelloAck handshake failed; treating as disconnect"
             );
-            return ConnectionOutcome::HandshakeFailed;
+            return ConnectionOutcome::HandshakeFailed(failure);
         }
     }
 
@@ -2574,9 +2592,9 @@ async fn send_hello_and_await_ack(
                 }
             }
             Ok(None) => break,
-            Err(err) => {
-                anyhow::bail!("HelloAck read error: {}", err);
-            }
+            // Keep the `quinn::ReadError` in the chain rather than flattening
+            // it into text: it carries the connection's close code and reason.
+            Err(err) => return Err(anyhow::Error::new(err).context("read HelloAck reply")),
         }
     }
     if buf.is_empty() {
@@ -3902,6 +3920,8 @@ pub mod production_connector {
 
     #[cfg(test)]
     mod tests {
+        #[cfg(unix)]
+        use ah_process_output::ReliableOutput;
         use std::path::{Path, PathBuf};
 
         use super::{
@@ -4561,7 +4581,7 @@ pub mod production_connector {
                         .args(["--exact", &test_path, "--nocapture", "--test-threads=1"])
                         .env(PERMISSIVE_UMASK_CHILD_ENV, &test_path)
                         .env(PERMISSIVE_UMASK_DONE_ENV, &done)
-                        .output()
+                        .reliable_output()
                         .expect("spawn the permissive-umask child");
                 assert!(
                     output.status.success() && done.exists(),

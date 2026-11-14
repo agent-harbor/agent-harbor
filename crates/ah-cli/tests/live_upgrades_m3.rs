@@ -28,6 +28,7 @@
 //! Each test writes its own log under `target/test-logs/ah-cli/<suite>/` and
 //! names it (with its size) in every failure message.
 
+use ah_process_output::ReliableOutput;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
@@ -714,7 +715,7 @@ fn raw_mode_is_back_after_the_tui_exits() {
     let raw = wait_for(Duration::from_secs(30), || {
         let stty = Command::new("stty")
             .args(["-F", &pane_tty, "-a"])
-            .output()
+            .reliable_output()
             .expect("run stty on the pane");
         mode = String::from_utf8_lossy(&stty.stdout).to_string();
         mode.contains("-icanon") && mode.contains("-echo")

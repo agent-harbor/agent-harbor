@@ -491,156 +491,18 @@ impl AgentLaunchConfig {
         self
     }
 
-    /// Generate the command line arguments for launching the agent.
+    /// The command line arguments that launch the agent over this
+    /// configuration: the agent-native resume arguments
+    /// ([`Self::resume_args`]), `--cwd <workspace>` for the launchers that
+    /// take one, and [`Self::extra_args`].
     ///
-    /// This method returns the CLI arguments that should be used to launch
-    /// the agent with the forked session. The exact format depends on the
-    /// agent type.
+    /// # Errors
     ///
-    /// # Returns
-    ///
-    /// A vector of command line argument strings.
-    pub fn to_cli_args(&self) -> Vec<String> {
-        let mut args = Vec::new();
-
-        // Add resume flag if applicable
-        if self.resume_mode {
-            let session_path_arg =
-                self.session_file_path.as_ref().map(|path| path.to_string_lossy().to_string());
-            let resume_target = if self.agent_type == AgentType::Grok {
-                self.resume_identifier.clone()
-            } else {
-                self.resume_identifier.clone().or_else(|| session_path_arg.clone())
-            };
-
-            if let Some(session_path) = &self.session_file_path {
-                match self.agent_type {
-                    AgentType::ClaudeCode => {
-                        // Claude Code resumes by session ID; a path is only
-                        // meaningful to the legacy snapshot layout, which sets
-                        // no identifier.
-                        args.push("--resume".to_string());
-                        args.push(
-                            self.resume_identifier
-                                .clone()
-                                .unwrap_or_else(|| session_path.to_string_lossy().to_string()),
-                        );
-                    }
-                    AgentType::Codex => {
-                        // `codex` (interactive and `exec` alike) resumes with
-                        // the `resume [SESSION_ID]` subcommand, where the ID
-                        // is the thread UUID the writer stored in the
-                        // rollout's `session_meta` header and file name; it
-                        // has no `--session` option. The Codex launcher puts
-                        // these arguments after its own options, where
-                        // `codex` parses a subcommand, and the prompt (if
-                        // any) after them, as `resume`'s `[PROMPT]`. Without
-                        // an ID, `--last` resumes the most recent thread in
-                        // the `CODEX_HOME` `codex` runs with; the Codex writer
-                        // always reports the ID, so a fork never relies on it.
-                        args.push("resume".to_string());
-                        match &self.resume_identifier {
-                            Some(id) => args.push(id.clone()),
-                            None => args.push("--last".to_string()),
-                        }
-                    }
-                    AgentType::Goose => {
-                        // goose (`session` and `run` alike) resumes with
-                        // `-r, --resume`, naming the session by
-                        // `--session-id <id>` (the ID the writer stored in
-                        // `sessions.db`); it has no `--session` option, and
-                        // `--path` would take the ID from the file stem
-                        // (`sessions`). Without an ID it resumes the most
-                        // recent session, which in a fork's store is the only
-                        // one.
-                        args.push("--resume".to_string());
-                        if let Some(id) = &self.resume_identifier {
-                            args.push("--session-id".to_string());
-                            args.push(id.clone());
-                        }
-                    }
-                    AgentType::OpenCode => {
-                        // opencode (TUI, `run` and `attach` alike) continues a
-                        // session by ID with `-s, --session <id>`; it has no
-                        // `--resume` and no file-path form. The ID is the one
-                        // the session writer stored in `opencode.db`.
-                        if let Some(id) = &self.resume_identifier {
-                            args.push("--session".to_string());
-                            args.push(id.clone());
-                        }
-                    }
-                    AgentType::AntiGravity => {
-                        // `agy` resumes only by `--conversation=<id>` from its
-                        // `conversations/<id>.db` store, which no fork writes,
-                        // so it is restored by prompt replay
-                        // (`agent_restore_support`) and has no resume spelling.
-                    }
-                    AgentType::Gemini => {
-                        // Gemini discovers `ConversationRecord` JSONL files in
-                        // its per-project chats directory and resumes by the
-                        // native session ID, never by an arbitrary file path.
-                        if let Some(id) = &self.resume_identifier {
-                            args.push("--resume".to_string());
-                            args.push(id.clone());
-                        }
-                    }
-                    AgentType::Qwen => {
-                        // Qwen Code (a Gemini CLI fork) diverged from gemini's
-                        // `--session-file`: it persists a claude-code-style
-                        // parentUuid JSONL at
-                        // `~/.qwen/projects/<sanitize(cwd)>/chats/<sessionId>.jsonl`
-                        // and RESUMES BY SESSION ID via `-r <id>` (discovered by
-                        // scanning the project chats dir). The session file is
-                        // named `<sessionId>.jsonl`, so the file stem is the id.
-                        // See `ah_agents::qwen_session::QwenSessionWriter`.
-                        let id = self.resume_identifier.clone().or_else(|| {
-                            session_path.file_stem().map(|stem| stem.to_string_lossy().to_string())
-                        });
-                        if let Some(id) = id {
-                            args.push("-r".to_string());
-                            args.push(id);
-                        }
-                    }
-                    AgentType::Copilot => {
-                        // Copilot session reading is supported, but no native
-                        // session writer/fork registration exists yet. Do not
-                        // invent a file-path resume spelling here.
-                    }
-                    AgentType::Cursor => {
-                        // Cursor sessions are read (`cursor_session`), but
-                        // there is no Cursor session writer to resume from.
-                    }
-                    AgentType::Muse => {
-                        // Muse resumes by session id (`muse resume <ref>`,
-                        // `muse exec --session-id <uuid>`), but Agent Harbor
-                        // has no Muse session writer yet (Muse campaign M5/M7),
-                        // so a fork has no session to name here.
-                    }
-                    AgentType::CopilotChat | AgentType::Windsurf | AgentType::Zed => {
-                        // IDE chat stores Agent Harbor reads
-                        // (`copilot_chat_session`, the Windsurf Cascade
-                        // trajectories, `zed_session`) but has no writer
-                        // for: there is no CLI to resume them with.
-                    }
-                    AgentType::Grok => {
-                        if let Some(target) = resume_target {
-                            args.push("--resume".to_string());
-                            args.push(target);
-                        }
-                    }
-                    AgentType::MockAgent | AgentType::Unknown(_) => {
-                        // Generic --resume flag for unknown agents
-                        args.push("--resume".to_string());
-                        args.push(session_path.to_string_lossy().to_string());
-                    }
-                }
-            } else if self.agent_type == AgentType::Grok {
-                if let Some(target) = resume_target {
-                    args.push("--resume".to_string());
-                    args.push(target);
-                }
-            }
-        }
+    /// [`Self::resume_args`]'s: a configuration in resume mode whose resume
+    /// the recovery capability registry cannot render is refused, never
+    /// launched fresh or with a guessed spelling.
+    pub fn to_cli_args(&self) -> Result<Vec<String>, ResumeArgsError> {
+        let mut args = self.resume_args()?;
 
         // Gemini uses the child process working directory and does not expose
         // a `--cwd` option. Other launchers accept the explicit path flag.
@@ -652,8 +514,126 @@ impl AgentLaunchConfig {
         // Add any extra arguments
         args.extend(self.extra_args.clone());
 
-        args
+        Ok(args)
     }
+
+    /// The agent-native arguments that resume this configuration's session:
+    /// the registry recipe's selection of the conversation
+    /// (`ah_recovery_capability::LaunchRecipe::passthrough_args`), which an
+    /// `ah <agent>` launcher hands the agent after its own `--` (`claude
+    /// --resume <id>`, `codex resume <thread>`, `goose … --resume --session-id
+    /// <id>`, `opencode --session <id>`). Empty when the configuration is not
+    /// in resume mode.
+    ///
+    /// The spelling comes only from the recovery capability registry
+    /// ([`resume_recipe`]); an agent without a native resume recipe there is
+    /// refused rather than given a generic `--resume`.
+    ///
+    /// # Errors
+    ///
+    /// The agent has no recipe, the configuration names no native session id
+    /// for it, or the id does not fit the recipe (a non-UUID for Claude Code,
+    /// an option-like id the agent's parser cannot take).
+    pub fn resume_args(&self) -> Result<Vec<String>, ResumeArgsError> {
+        if !self.resume_mode {
+            return Ok(Vec::new());
+        }
+        let agent = self.agent_type.display_name().to_string();
+        let recipe = seeded_resume_recipe(&self.agent_type).map_err(|refusal| {
+            ResumeArgsError::NoRecipe {
+                agent: agent.clone(),
+                refusal,
+            }
+        })?;
+        let native_id =
+            self.native_resume_id().ok_or_else(|| ResumeArgsError::MissingNativeId {
+                agent: agent.clone(),
+            })?;
+        recipe
+            .passthrough_args(&native_id)
+            .map_err(|error| ResumeArgsError::Render { agent, error })
+    }
+
+    /// The native id the agent resumes: [`Self::resume_identifier`]. The test
+    /// mock agent alone resumes by its session file's path.
+    fn native_resume_id(&self) -> Option<String> {
+        match self.agent_type {
+            AgentType::MockAgent => self.resume_identifier.clone().or_else(|| {
+                self.session_file_path.as_ref().map(|path| path.to_string_lossy().into_owned())
+            }),
+            _ => self.resume_identifier.clone(),
+        }
+    }
+}
+
+/// Why [`AgentLaunchConfig::resume_args`] cannot render a resume.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ResumeArgsError {
+    /// The agent has no native resume recipe in the recovery capability
+    /// registry.
+    #[error("{agent} has no native resume recipe: {refusal}")]
+    NoRecipe {
+        /// The agent's display name.
+        agent: String,
+        /// Why the registry refused it.
+        refusal: String,
+    },
+    /// The agent resumes by native session id and the configuration names
+    /// none.
+    #[error("{agent} resumes by its native session id, and none was recorded for this launch")]
+    MissingNativeId {
+        /// The agent's display name.
+        agent: String,
+    },
+    /// The recipe refused the id.
+    #[error("the resume of {agent} cannot be rendered: {error}")]
+    Render {
+        /// The agent's display name.
+        agent: String,
+        /// The recipe's refusal.
+        error: ah_recovery_capability::RenderError,
+    },
+}
+
+/// [`resume_recipe`] when Agent Harbor also writes the session it resumes
+/// (`ah_recovery_capability::Registry::seeded_resume`): the recipe a launch
+/// configuration in resume mode, which always resumes a session Agent Harbor
+/// wrote, renders. `agy`, Copilot, Cursor and Muse have a native resume and no
+/// session writer, so a configuration forced into resume mode for them is
+/// refused instead of pointed at a store nothing wrote.
+pub fn seeded_resume_recipe(
+    agent: &AgentType,
+) -> Result<ah_recovery_capability::ResumeRecipe<'static>, String> {
+    if *agent == AgentType::MockAgent {
+        return Ok(ah_recovery_capability::test_only::mock_agent_resume());
+    }
+    match agent.software() {
+        Some(software) => ah_recovery_capability::registry()
+            .seeded_resume(software)
+            .map_err(|refusal| refusal.to_string()),
+        None => resume_recipe(agent),
+    }
+}
+
+/// The native resume recipe of `agent` in the recovery capability registry
+/// (`ah_recovery_capability`), or why it has none: the IDE chat stores and
+/// unknown agents have no registry entry, and an entry may resume by protocol
+/// only. The mock agent's recipe is the registry's test-only one.
+pub fn resume_recipe(
+    agent: &AgentType,
+) -> Result<ah_recovery_capability::ResumeRecipe<'static>, String> {
+    if *agent == AgentType::MockAgent {
+        return Ok(ah_recovery_capability::test_only::mock_agent_resume());
+    }
+    let software = agent.software().ok_or_else(|| {
+        format!(
+            "no recovery capability is registered for {}",
+            agent.display_name()
+        )
+    })?;
+    ah_recovery_capability::registry()
+        .native_resume(software)
+        .map_err(|refusal| refusal.to_string())
 }
 
 /// Result of a session fork operation.
@@ -769,7 +749,7 @@ pub enum ForkError {
         /// The agent that was asked for.
         agent: AgentType,
         /// Why its native store rules an in-place fork out.
-        reason: &'static str,
+        reason: String,
     },
 
     /// An in-place fork was asked for with a relative directory.
@@ -983,20 +963,28 @@ pub struct InPlaceForkTarget {
 /// covers, so that fork-mechanism selection
 /// (`ah_agents::agent_fork::select_fork_mechanism`) never chooses
 /// reconstruction for an agent the reconstruction then refuses.
-pub fn in_place_fork_unsupported_reason(agent: &AgentType) -> Option<&'static str> {
+pub fn in_place_fork_unsupported_reason(agent: &AgentType) -> Option<String> {
+    // An agent the forker cannot restore by resuming is not reconstructed in
+    // place either; the registry says which agents those are.
+    if let AgentRestoreSupport::Stateless { reason } = agent_restore_support(agent) {
+        return Some(reason);
+    }
+    // Of those that resume, which store layouts reconstruction covers.
     match agent {
         // One native file per session ID: a fresh ID never touches the
         // parent's history.
         AgentType::ClaudeCode | AgentType::Gemini | AgentType::Qwen => None,
         AgentType::Goose | AgentType::OpenCode => {
-            Some("its native store is one database shared by every session")
+            Some("its native store is one database shared by every session".to_string())
         }
         // Codex keeps one rollout per thread, but it forks natively
         // (`codex exec fork`, the app-server's `thread/fork`), which
         // reproduces its own rollout exactly; a reconstructed rollout would
         // only approximate it, so none is written.
-        AgentType::Codex => Some("Codex forks natively, so its rollout is not reconstructed"),
-        _ => Some("no resumable per-session native file layout is known for it"),
+        AgentType::Codex => {
+            Some("Codex forks natively, so its rollout is not reconstructed".to_string())
+        }
+        _ => Some("no resumable per-session native file layout is known for it".to_string()),
     }
 }
 
@@ -1006,7 +994,7 @@ pub fn in_place_fork_unsupported_reason(agent: &AgentType) -> Option<&'static st
 ///
 /// No agent Agent Harbor integrates exposes first-class checkpoints, so the
 /// catalog ([`agent_restore_support`]) declares only the two levels in use.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentRestoreSupport {
     /// The agent resumes a prior session from artifacts the forker writes:
     /// the fork is launched in resume mode over the trimmed session.
@@ -1015,68 +1003,37 @@ pub enum AgentRestoreSupport {
     /// launches it fresh and replays the prompt turns instead, with a warning.
     Stateless {
         /// Why the agent cannot resume a fork.
-        reason: &'static str,
+        reason: String,
     },
 }
 
-/// The per-agent restore catalog: the level at which
-/// [`SessionForker::fork_session_with_messages`] restores `agent`'s state.
-///
-/// A `Resume` agent must have a resume spelling in
-/// [`AgentLaunchConfig::to_cli_args`] that the agent's CLI actually accepts.
+/// The level at which [`SessionForker::fork_session_with_messages`] restores
+/// `agent`'s state, read from the recovery capability registry
+/// (`ah_recovery_capability::Registry::seeded_resume`): `Resume` exactly when
+/// the agent has a native resume recipe **and** Agent Harbor writes the
+/// session it resumes (a production session writer, §7.3 of
+/// `specs/Agent-Session-Supervision.md`). Everything else (no recipe, no
+/// writer, no registry entry at all) is `Stateless` with the registry's
+/// reason, so an unknown agent is restored by prompt replay and never
+/// launched with a guessed resume spelling. The mock agent resumes through
+/// the registry's test-only recipe.
 pub fn agent_restore_support(agent: &AgentType) -> AgentRestoreSupport {
-    match agent {
-        AgentType::ClaudeCode
-        | AgentType::Codex
-        | AgentType::Goose
-        | AgentType::OpenCode
-        | AgentType::Gemini
-        | AgentType::Qwen
-        | AgentType::Grok
-        | AgentType::MockAgent
-        | AgentType::Unknown(_) => AgentRestoreSupport::Resume,
-        // `agy` resumes only by conversation ID (`--conversation=<id>`), from
-        // its SQLite/protobuf `conversations/<id>.db` store. The forker writes
-        // only the `brain/<id>/` transcript, which `agy` keeps as a mirror and
-        // never loads (docs/research/AntiGravity-Session-File-Format.md,
-        // "Forks").
-        AgentType::AntiGravity => AgentRestoreSupport::Stateless {
-            reason: "agy resumes a conversation only from its conversations/<id>.db store, \
-                     which Agent Harbor does not write",
-        },
-        // `copilot` resumes with `--resume[=<id>]`, but Agent Harbor has no
-        // Copilot session writer, so a fork has no session for it to resume.
-        AgentType::Copilot => AgentRestoreSupport::Stateless {
-            reason: "Agent Harbor has no Copilot session writer to produce a session for \
-                     copilot --resume",
-        },
-        // `cursor-agent --resume <id>` reads its own `chats/<md5>/<id>/store.db`,
-        // which Agent Harbor reads but does not write.
-        AgentType::Cursor => AgentRestoreSupport::Stateless {
-            reason: "Agent Harbor has no Cursor session writer to produce a store for \
-                     cursor-agent --resume",
-        },
-        // `muse` resumes by session id from `$XDG_DATA_HOME/muse/sessions/`,
-        // but the Muse session writer lands only with its campaign's M5/M7.
-        AgentType::Muse => AgentRestoreSupport::Stateless {
-            reason: "Agent Harbor has no Muse session writer yet to produce a session for \
-                     muse resume",
-        },
-        // VS Code reopens a Copilot Chat session from its own
-        // `chatSessions/<id>.json[l]`, and Windsurf a Cascade from its sealed
-        // `cascade/<id>.pb`; Agent Harbor reads both and writes neither.
-        AgentType::CopilotChat => AgentRestoreSupport::Stateless {
-            reason: "Agent Harbor has no VS Code Copilot Chat session writer; chat sessions \
-                     are reopened in VS Code",
-        },
-        AgentType::Windsurf => AgentRestoreSupport::Stateless {
-            reason: "Agent Harbor has no Windsurf Cascade writer; Cascade conversations are \
-                     reopened in Windsurf",
-        },
-        // Zed reopens a thread from its own `threads.db`; Agent Harbor reads
-        // it and writes none.
-        AgentType::Zed => AgentRestoreSupport::Stateless {
-            reason: "Agent Harbor has no Zed thread writer; agent threads are reopened in Zed",
+    if *agent == AgentType::MockAgent {
+        return AgentRestoreSupport::Resume;
+    }
+    let Some(software) = agent.software() else {
+        return AgentRestoreSupport::Stateless {
+            reason: format!(
+                "no recovery capability is registered for {}, so Agent Harbor knows no native \
+                 resume for it",
+                agent.display_name()
+            ),
+        };
+    };
+    match ah_recovery_capability::registry().seeded_resume(software) {
+        Ok(_) => AgentRestoreSupport::Resume,
+        Err(refusal) => AgentRestoreSupport::Stateless {
+            reason: refusal.to_string(),
         },
     }
 }
@@ -1403,7 +1360,7 @@ impl SessionForker {
         //    resumed agent takes the last one as its launch prompt instead
         //    (`AgentLaunchConfig::pending_turn`), so it is left out of the file.
         let restore_support = agent_restore_support(&agent_type);
-        let (file_turns, pending_turn) = match restore_support {
+        let (file_turns, pending_turn) = match &restore_support {
             AgentRestoreSupport::Resume => match injected_messages.split_last() {
                 Some((last, earlier)) => (earlier, Some(last.clone())),
                 None => (injected_messages, None),
@@ -1642,7 +1599,8 @@ impl SessionForker {
             other => {
                 return Err(ForkError::InPlaceUnsupported {
                     agent: other.clone(),
-                    reason: "no resumable per-session native file layout is known for it",
+                    reason: "no resumable per-session native file layout is known for it"
+                        .to_string(),
                 });
             }
         };
@@ -2967,7 +2925,7 @@ mod tests {
             workspace_path.to_string_lossy().as_ref()
         );
 
-        let args = forked.launch_config.to_cli_args();
+        let args = forked.launch_config.to_cli_args().unwrap();
         let resume_pos = args.iter().position(|arg| arg == "--resume").expect("--resume arg");
         assert_eq!(
             args.get(resume_pos + 1).map(String::as_str),
@@ -3183,7 +3141,7 @@ mod tests {
         let slug = registry["projects"][project_key.as_str()]
             .as_str()
             .expect("registered Gemini project slug");
-        let args = forked.launch_config.to_cli_args();
+        let args = forked.launch_config.to_cli_args().unwrap();
         writeln!(
             log.file,
             "workspace={}\nregistry={}\nslug={}\nsession={}\nargs={args:?}\nenv={:?}",
@@ -3363,12 +3321,25 @@ mod tests {
         assert!(config.resume_identifier.is_none());
         assert!(config.env_vars.is_empty());
 
-        // Test CLI args generation
-        let args = config.to_cli_args();
-        assert!(args.contains(&"--resume".to_string()));
-        assert!(args.contains(&"/workspace/.claude/session.jsonl".to_string()));
-        assert!(args.contains(&"--cwd".to_string()));
-        assert!(args.contains(&"/workspace".to_string()));
+        // Claude Code resumes by its session UUID (the registry recipe);
+        // without one the resume is refused, never handed the file's path.
+        assert!(matches!(
+            config.to_cli_args(),
+            Err(ResumeArgsError::MissingNativeId { .. })
+        ));
+        let args = config
+            .with_resume_identifier("0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b")
+            .to_cli_args()
+            .unwrap();
+        assert_eq!(
+            args,
+            [
+                "--resume",
+                "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b",
+                "--cwd",
+                "/workspace"
+            ]
+        );
     }
 
     /// Test AgentLaunchConfig with extra arguments.
@@ -3380,9 +3351,10 @@ mod tests {
             PathBuf::from("/workspace"),
             PathBuf::from("/workspace/.claude/session.jsonl"),
         )
+        .with_resume_identifier("0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b")
         .with_extra_args(vec!["--model", "claude-sonnet"]);
 
-        let args = config.to_cli_args();
+        let args = config.to_cli_args().unwrap();
         assert!(args.contains(&"--model".to_string()));
         assert!(args.contains(&"claude-sonnet".to_string()));
     }
@@ -3592,14 +3564,17 @@ mod tests {
                 "/workspace/.codex/sessions/2026/10/18/rollout-2026-10-18T07-05-09-0199f0a0-1111-7222-8333-444455556666.jsonl",
             ),
         );
-        assert_eq!(
-            config.to_cli_args(),
-            ["resume", "--last", "--cwd", "/workspace"],
-            "without an ID codex resumes the most recent thread"
+        assert!(
+            matches!(
+                config.to_cli_args(),
+                Err(ResumeArgsError::MissingNativeId { .. })
+            ),
+            "without an ID codex is refused, never told to resume the most recent thread"
         );
         let args = config
             .with_resume_identifier("0199f0a0-1111-7222-8333-444455556666")
-            .to_cli_args();
+            .to_cli_args()
+            .unwrap();
         assert_eq!(
             args,
             [
@@ -3617,12 +3592,14 @@ mod tests {
             PathBuf::from("/workspace"),
             PathBuf::from("/workspace/.local/share/goose/sessions/sessions.db"),
         );
-        assert_eq!(
-            config.to_cli_args(),
-            ["--resume", "--cwd", "/workspace"],
-            "without an ID goose resumes its only session"
+        assert!(
+            matches!(
+                config.to_cli_args(),
+                Err(ResumeArgsError::MissingNativeId { .. })
+            ),
+            "without an ID goose is refused, never told to resume the most recent session"
         );
-        let args = config.with_resume_identifier("20260101_1").to_cli_args();
+        let args = config.with_resume_identifier("20260101_1").to_cli_args().unwrap();
         assert_eq!(
             args,
             [
@@ -3642,7 +3619,7 @@ mod tests {
             PathBuf::from("/workspace/.local/share/opencode/opencode.db"),
         )
         .with_resume_identifier("ses_fork01");
-        let args = config.to_cli_args();
+        let args = config.to_cli_args().unwrap();
         let session_pos = args.iter().position(|arg| arg == "--session").expect("--session");
         assert_eq!(
             args.get(session_pos + 1).map(String::as_str),
@@ -3673,14 +3650,13 @@ mod tests {
         let with_id = plain.clone().with_resume_identifier("conv-1");
         for config in [plain, with_id] {
             assert!(config.resume_mode);
-            let args = config.to_cli_args();
+            // The registry has agy's recipe but no writer for the store it
+            // reads, so a forced resume is refused rather than rendered.
+            let refused = config.to_cli_args();
             assert!(
-                !args.iter().any(|arg| arg == "--resume" || arg.starts_with("--conversation")),
-                "AntiGravity launch args must carry no resume flag: {args:?}"
-            );
-            assert!(
-                !args.iter().any(|arg| arg.ends_with("transcript_full.jsonl")),
-                "AntiGravity launch args must not pass the transcript path: {args:?}"
+                matches!(&refused, Err(ResumeArgsError::NoRecipe { refusal, .. })
+                    if refusal.contains("conversations/<id>.db")),
+                "AntiGravity launch args must carry no resume flag: {refused:?}"
             );
         }
     }
@@ -3766,7 +3742,7 @@ mod tests {
             )
             .await
             .expect("AntiGravity restore");
-        let args = forked.launch_config.to_cli_args();
+        let args = forked.launch_config.to_cli_args().unwrap();
         writeln!(
             log.file,
             "method={:?} warning={:?} args={args:?} turns={:?}",
@@ -3850,7 +3826,7 @@ mod tests {
         assert_eq!(forked.restore_warning, None);
         assert!(forked.launch_config.resume_mode);
         assert!(forked.launch_config.replay_turns.is_empty());
-        let args = forked.launch_config.to_cli_args();
+        let args = forked.launch_config.to_cli_args().unwrap();
         let session_pos = args.iter().position(|arg| arg == "--session").expect("--session");
         assert_eq!(
             args.get(session_pos + 1).map(String::as_str),
@@ -3903,7 +3879,7 @@ mod tests {
         );
         assert!(forked.session_file_path.is_file(), "the rollout is written");
         assert_eq!(
-            forked.launch_config.to_cli_args()[..2],
+            forked.launch_config.to_cli_args().unwrap()[..2],
             ["resume".to_string(), thread_id.to_string()]
         );
         // The launcher carries the rollout into the CODEX_HOME Codex runs with
@@ -3951,7 +3927,7 @@ mod tests {
         .with_resume_identifier("019f171f-0030-7b31-a0af-f54f704f7c2a")
         .with_env_var("GROK_HOME", "/workspace/.grok");
 
-        let args = config.to_cli_args();
+        let args = config.to_cli_args().unwrap();
         let resume_pos = args.iter().position(|arg| arg == "--resume").expect("--resume");
         assert_eq!(
             args.get(resume_pos + 1).map(String::as_str),
@@ -3962,15 +3938,18 @@ mod tests {
             "Grok --resume must use the UUID, not the session file path: {args:?}"
         );
 
-        let missing_identifier_args = AgentLaunchConfig::new_for_fork(
+        let missing_identifier = AgentLaunchConfig::new_for_fork(
             AgentType::Grok,
             PathBuf::from("/workspace"),
             PathBuf::from("/workspace/.grok/sessions/%2Fworkspace/session-id/chat_history.jsonl"),
         )
         .to_cli_args();
         assert!(
-            !missing_identifier_args.iter().any(|arg| arg.ends_with("chat_history.jsonl")),
-            "Grok launch args must never fall back to a chat_history path: {missing_identifier_args:?}"
+            matches!(
+                missing_identifier,
+                Err(ResumeArgsError::MissingNativeId { .. })
+            ),
+            "Grok launch args must never fall back to a chat_history path: {missing_identifier:?}"
         );
     }
 
@@ -4027,7 +4006,7 @@ mod tests {
             )
         );
         assert!(fork.session_file_path.exists());
-        let args = fork.launch_config.to_cli_args();
+        let args = fork.launch_config.to_cli_args().unwrap();
         assert!(
             args.windows(2)
                 .any(|pair| pair[0] == "--resume" && pair[1] == fork.fork_session_id),

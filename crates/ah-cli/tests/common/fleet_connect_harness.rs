@@ -41,6 +41,7 @@
 #![allow(clippy::disallowed_methods)]
 #![allow(clippy::print_stderr)]
 
+use ah_process_output::ReliableOutput;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -903,7 +904,7 @@ impl UserHost {
         let output = self
             .command()
             .args(args)
-            .output()
+            .reliable_output()
             .with_context(|| format!("run ah {}", args.join(" ")))?;
         log.record(format!(
             "$ ah {}\nstatus={:?}\n--- stdout ---\n{}\n--- stderr ---\n{}\n",

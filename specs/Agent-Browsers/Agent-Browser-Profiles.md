@@ -1,3 +1,5 @@
+<!-- cspell:words bücher bcher myshop -->
+
 ## Agent Browser Profiles — Minimal Convention (v0)
 
 ### Scope
@@ -33,6 +35,15 @@ Override (highest precedence): `AGENT_BROWSER_PROFILES_DIR`
   profiles) accepts exactly the names `ah browser-profiles create` accepts. The Electron
   automation host's copy of the pattern is kept identical by a test in that crate.
 - Reserved name: `default` — used when the caller does not specify a profile.
+- **Choosing among profiles for a service.** When the caller names no profile and several
+  profiles offer the same chat service (`ah ask`, the ask endpoint), a profile whose cookie
+  store holds that service's unexpired session cookies is chosen over one that only lists the
+  service in `metadata.json` (`login_expectations` or `authenticated_origins`). Among equals,
+  `default` is preferred, then the first name alphabetically. A listed origin says the
+  profile was logged in once, not that its session is present now: `ah credentials pull`
+  refuses a device-bound (DBSC) session, so a `default` profile that also holds Google
+  cookies can list `https://chatgpt.com` while its ChatGPT cookies stay on the other device.
+  A profile that only lists the service is still used when no profile holds its cookies.
 - Applications should fail fast on invalid names and print the resolved absolute path.
   Commands that enumerate the profiles directory rather than take a name
   (`ah credentials push`, `ah chat-history backfill --browser-profile all`) never drop a
@@ -191,10 +202,98 @@ v2 field definitions:
   }
   ```
 
+- `siteModes` (object, optional): the operator's per-site modes
+  ([Browser-Command.md BRW-AREQ3](../Browser-Automation/Browser-Command.md#brw-areq3-look-like-one-consistent-person-captchas-go-to-a-granted-solver-or-to-the-person-each-site-has-a-mode-statusapproved)).
+  See [Site modes](#site-modes) below.
+
 Readers must continue to honor v1 files unchanged. A v1→v2 in-place
 migration adds the new fields with conservative defaults (no platform
 bindings, fingerprint synthesized from the existing user-data-dir);
 the migration is idempotent.
+
+#### Site modes
+
+`siteModes` says, per site, what an agent driving this profile may do there.
+It is written by the operator (by editing `metadata.json`); Agent Harbor reads
+it and never rewrites it.
+
+```json
+"siteModes": {
+  "default": "agent",
+  "sites": [
+    { "site": "shop.example", "mode": "read-only" },
+    { "site": "forum.shop.example", "mode": "agent" },
+    { "site": "auction.example.net", "mode": "operator-only", "note": "terms forbid agents" }
+  ]
+}
+```
+
+Modes:
+
+| Mode            | An agent may…                                                                                                                                                                                                                                                                                                                                                                                            |
+| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `agent`         | use the site fully, within the session's capabilities.                                                                                                                                                                                                                                                                                                                                                   |
+| `read-only`     | send only requests whose method is safe in the sense of [RFC 9110 §9.2.1](https://www.rfc-editor.org/rfc/rfc9110#section-9.2.1) (`GET`, `HEAD`, `OPTIONS`, `TRACE`): open pages, follow links, search with a form submitted by `GET`, fetch. A `POST` form, a `POST`/`PUT`/`PATCH`/`DELETE` fetch or XHR, a beacon and a WebSocket (`ws:`/`wss:`, which can write over its `GET` handshake) are refused. |
+| `operator-only` | send no request to the site at all (agents only read alert mail about it).                                                                                                                                                                                                                                                                                                                               |
+
+Fields:
+
+- `default` (string, optional): the mode of every host no entry covers.
+  Absent: `agent`. An operator who wants agents to only read everywhere except
+  named sites sets `"default": "read-only"`.
+- `sites` (array, optional): entries `{ "site": <host>, "mode": <mode> }`.
+  Unknown keys in an entry (such as `note`) are ignored.
+
+How `site` is matched:
+
+- `site` is a **host**, not a URL: a domain name, an IPv4 address, or an IPv6
+  address (`::1` or `[::1]`). A scheme, port, path, query, `@` or wildcard
+  (`*`) is rejected. A mode applies to the host on every scheme (`http`,
+  `https`, `ws`, `wss`) and every port.
+- Hosts are compared after the
+  [WHATWG URL host parser](https://url.spec.whatwg.org/#host-parsing), as
+  browsers parse them: case-insensitively, with internationalized names in
+  their ASCII (`xn--`) form ([UTS #46](https://www.unicode.org/reports/tr46/)),
+  IPv4 shorthands such as `127.1` read as `127.0.0.1`, and one trailing dot
+  ignored. `Shop.Example.`, `shop.example` and `SHOP.example` are the same
+  site; `bücher.example` and `xn--bcher-kva.example` are the same site.
+  Leading and trailing spaces in `site` are ignored.
+- A domain covers itself and every subdomain, on label boundaries:
+  `shop.example` covers `www.shop.example` and `a.b.shop.example`, not
+  `myshop.example` or `shop.example.test`. When several entries cover a host,
+  the most specific (longest) one wins, whatever their order, so a subdomain
+  can have a mode different from its parent.
+- Matching does not consult the Public Suffix List: an entry naming a
+  public suffix (`example`) covers every site under it.
+- An IP address covers exactly that address. Domain entries never match an
+  IP address and IP entries never match a domain, even when one resolves to
+  the other. An IPv4-mapped IPv6 address (`::ffff:127.0.0.1`) is the IPv4
+  address it maps ([RFC 4291 §2.5.5.2](https://www.rfc-editor.org/rfc/rfc4291#section-2.5.5.2)),
+  in an entry and in a request alike.
+- A request whose host has an empty label (`.shop.example`, `shop..example`,
+  `shop.example..`) cannot be matched against the entries, though a browser
+  may still reach a site through it. It gets the most restrictive mode the
+  profile gives any host.
+- Two entries that normalize to the same host are an error.
+
+A mode is decided by the request's destination host, not by the page that
+sends it: a page on an `agent` site cannot `POST` to a `read-only` site or
+load anything from an `operator-only` one.
+
+The modes bind every agent-driven use of the profile (`ah browser`, `ah ask`,
+the chat-history backfill, the sign-in checks, the forwarding-setup window),
+not the person's own use of it; which paths are which is listed in
+[Browser-Command.md § Site modes](../Browser-Automation/Browser-Command.md#site-modes).
+`siteModes` is validated strictly, and every agent-driven path fails closed:
+it refuses to drive a profile whose `siteModes` is malformed (an unknown mode,
+a URL in `site`, a duplicate), and reports which entry is wrong. The rest of the metadata stays readable, so a typo there does not break
+commands that never drive a page. Enforcement is described in
+[Browser-Command.md § Site modes](../Browser-Automation/Browser-Command.md#site-modes).
+The grammar has one owner on each side, `crates/agent-browser-profiles/src/site_modes.rs`
+(the CLI's parsing and checks) and `electron-app/src/main/browser-automation/site-modes.ts`
+(the automation host, which reads `metadata.json` itself and enforces it),
+which share the test vectors in `tests/fixtures/browser-site-modes/vectors.json`
+for parsing, normalization, matching and request decisions.
 
 ### Environment Variables
 
@@ -337,6 +436,21 @@ session may be present without a usable keyring).
    Chromium browser keeps cookies under `…/chromium/Default/Cookies`, while an
    Electron `session.fromPath(…/chromium)` reads `…/chromium/Cookies` — hence the
    explicit `--from-path`/`--to-path`.
+
+4. **Write cookie rows the way Chromium does.** Agent Harbor writes cookies into a
+   profile's store (`credentials pull`, `copy-cookies`, imports) and Electron then reads and
+   updates the same store. Chromium's store (version 24) keys a row by `host_key`,
+   `top_frame_site_key`, `has_cross_site_ancestor`, `name`, `path`, `source_scheme` and
+   `source_port`, and records an unpartitioned cookie (empty `top_frame_site_key`) with
+   `has_cross_site_ancestor = 1`. Agent Harbor writes an unpartitioned cookie with
+   `has_cross_site_ancestor = 1`, replaces every row with the same `(host_key, name, path)`,
+   and creates a new store with Chromium's unique index. Otherwise Electron's next update
+   of the cookie misses Agent Harbor's row and adds a second one, and the store holds two
+   rows for one cookie; in a store with the older unique constraint the update fails
+   instead and the renewed cookie is lost. Rows written before this rule (an
+   unpartitioned row with `has_cross_site_ancestor = 0`) are brought to Chromium's form
+   whenever Agent Harbor writes to the store: one that has a twin with 1 is removed, and
+   the rest are set to 1.
 
 **Security note:** plaintext cookie storage trades on-disk confidentiality for
 portability. It is acceptable only because agent browser profiles are already

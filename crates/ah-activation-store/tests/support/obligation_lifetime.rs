@@ -519,3 +519,37 @@ fn test_activation_immutable_publication_preserves_exact_temporary_collision() {
         child.finish();
     }
 }
+
+/// An idempotent retry of a payload pin must report the references that are
+/// persisted, not freshly built ones. The retry runs more than one clock
+/// second after the first call so the regression is deterministic: a rebuilt
+/// reference carries a later `created_at_unix_seconds` and the receipts differ.
+#[test]
+fn test_activation_pin_retry_receipt_reports_the_persisted_references() {
+    let mut log =
+        TestLog::new("test_activation_pin_retry_receipt_reports_the_persisted_references");
+    let temp = TempDir::new().unwrap();
+    let store = ActivationStore::open(temp.path().join("store")).unwrap();
+    let version = VersionId::new("version").unwrap();
+    stage_payload(&store, &version, "owned", &mut log);
+    let values = vec![payload(&store, "version")];
+    let obligation = state("session");
+    let request = || {
+        SessionObligationPayloadPinRequest::new(
+            "obligation",
+            "capsule",
+            &obligation,
+            &values,
+            "private-capability",
+        )
+    };
+    let first = store.pin_session_obligation_payloads(request()).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let retry = store.pin_session_obligation_payloads(request()).unwrap();
+    assert_eq!(first.references(), retry.references());
+    writeln!(
+        log.file,
+        "retry after 1.1s returned the persisted references unchanged"
+    )
+    .unwrap();
+}

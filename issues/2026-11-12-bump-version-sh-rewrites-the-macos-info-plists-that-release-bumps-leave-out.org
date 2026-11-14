@@ -1,0 +1,79 @@
+#+TITLE: bump-version.sh rewrites the two macOS Info.plists, the checklist lists them, and every release bump leaves them out
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-12
+  :observed_in: agent-harbor agents @ 1909ba6abc (code read); release bumps e02ab8096 (0.6.17), fa112aba76 (0.6.16) and the 0.6.x bumps before them; the 0.6.17 release agent's account, as relayed by the operator
+  :area: scripts/bump-version.sh (=update_info_plist=, =INFO_PLIST_FILES=; =just set-version=); docs/Release-Checklist.md § "Code Preparation"; apps/macos/AgentHarbor/AgentHarbor/Info.plist; adapters/macos/xcode/AgentHarborFSKitExtension/AgentHarborFSKitExtension/Info.plist
+  :END:
+
+* Observed
+
+  The tool, the checklist and the bumps that are actually committed
+  disagree about the two macOS =Info.plist= files.
+
+  - *The tool rewrites them.* =scripts/bump-version.sh= lists both files in
+    =INFO_PLIST_FILES=. Its header says it updates "macOS Info.plist files
+    (CFBundleShortVersionString and CFBundleVersion)". =update_info_plist=
+    sets =CFBundleShortVersionString= to major.minor. It also reads the
+    current =CFBundleVersion= and writes it plus one, so even a patch bump
+    within 0.6 changes both files (=1= to =2=). On macOS it writes them
+    with =/usr/libexec/PlistBuddy=, which the 0.6.17 release agent reported
+    also reorders the keys. The reorder is from that report; it was not
+    re-run here.
+  - *The checklist asks for them.* docs/Release-Checklist.md § "Code
+    Preparation", "Version numbers updated in relevant files", includes
+    "=Info.plist= (macOS app version)".
+  - *The bumps leave them out.* =git show --stat= of =e02ab8096= (0.6.17)
+    and =fa112aba76= (0.6.16) lists 22 files each and neither plist. Neither
+    plist has changed since =7b53cc5ac8= ("chore(release): Bump version to
+    0.6.0"), which moved =CFBundleShortVersionString= from =0.2= to =0.6=
+    and left =CFBundleVersion= at =1=. None of the 15 version bumps since
+    then, 0.6.1 to 0.6.17 (=git log --grep='Bump version' 7b53cc5ac8..=),
+    touches them. Both
+    files are still at =0.6= / =1= on agents.
+  - The 0.6.17 release agent reverted the tool's plist changes by hand
+    before committing the bump (reported, not reproduced).
+
+  So every bump either commits a =CFBundleVersion= increment that no
+  earlier bump made, or reverts part of what the bump tool wrote.
+
+* Expected
+
+  Not specified which of the three is right. No spec says whether these
+  plists carry the release version or whether the bundle build number must
+  grow on each release. Proposed: the tool and the checklist agree with
+  each other and with what a bump commits. Either the tool stops touching
+  the plists (and the checklist line goes), or bumps commit what the tool
+  writes and the tool writes it without reordering keys. Whichever is
+  chosen, a bump should need no hand reverts.
+
+* Evidence
+
+  - =scripts/bump-version.sh=: header comment, =INFO_PLIST_FILES=,
+    =update_info_plist=.
+  - =git show --stat e02ab8096=, =git show --stat fa112aba76=.
+  - =git log --format='%h %as %s' -- apps/macos/AgentHarbor/AgentHarbor/Info.plist=
+    (latest is =7b53cc5ac8=, 2026-09-20), and the same for the FSKit
+    extension's plist.
+  - =git show 7b53cc5ac8 -- apps/macos/AgentHarbor/AgentHarbor/Info.plist=.
+
+  Not verified: whether any build reads these two plists' version keys.
+  The DMG's app bundle is produced by electron-builder, which writes its own
+  =Info.plist= from =electron-app/package.json=. The roles of the
+  =apps/macos/AgentHarbor= host app and the FSKit extension in a release
+  were not traced.
+
+* Suggested direction
+
+  First find whether the shipped FSKit extension takes its
+  =CFBundleVersion= from this file. If it does, a fixed =1= across releases
+  may matter to macOS's extension registration, and the tool's increment is
+  the behaviour to keep. If it does not, the plists can leave the tool.
+
+* Related
+
+  - [[file:2026-11-12-a-release-bump-that-moves-the-platform-pin-has-no-documented-order-that-passes-the-hooks-and-just-repin-webui-deps.org][A release bump that moves the platform pin has no documented order]]:
+    the checklist is silent or out of date about the rest of the bump as
+    well.

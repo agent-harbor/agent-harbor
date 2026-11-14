@@ -11,7 +11,27 @@
 use super::*;
 
 const NOW: u64 = 1_800_000_000_000;
+/// `manager.claim-lifetime`'s default, 10 minutes.
 const LAPSE: u64 = 10 * 60_000;
+
+/// The default lifetime is ten minutes (operator decision, 2026-11-11).
+#[test]
+fn test_the_default_claim_lifetime_is_ten_minutes() {
+    assert_eq!(DEFAULT_CLAIM_LIFETIME, Duration::from_millis(LAPSE));
+    assert_eq!(InboxClaims::default().lifetime(), DEFAULT_CLAIM_LIFETIME);
+}
+
+/// A configured lifetime is the one a claim lasts (`manager.claim-lifetime`,
+/// operator decision, 2026-11-12).
+#[test]
+fn test_a_configured_lifetime_is_how_long_a_claim_lasts() {
+    let claims = InboxClaims::with_lifetime(Duration::from_secs(90));
+    let claim = claims.claim("item", "manager-a", NOW).expect("unclaimed");
+    assert_eq!(claim.expires_at_ms, NOW + 90_000);
+    assert!(claims.holder("item", NOW + 89_999).is_some());
+    assert!(claims.holder("item", NOW + 90_000).is_none());
+    assert!(claims.claim("item", "manager-b", NOW + 90_000).is_ok());
+}
 
 /// An unclaimed item is claimed; the same claimant renews it; another
 /// claimant is refused with the live claim.
@@ -100,5 +120,52 @@ fn test_an_item_leaving_the_inbox_ends_its_claim() {
         claims.lock().get("lapsing"),
         None,
         "a lapsed claim is pruned"
+    );
+}
+
+/// A hold on a session claims each of its items for the holder, including
+/// one that only comes to exist after the hold: another Manager is refused
+/// with the hold, and the holder claims freely. Other sessions' items are
+/// untouched.
+#[test]
+fn test_a_session_hold_claims_its_items_present_and_future() {
+    let claims = InboxClaims::default();
+    claims.hold_session("spawned", "spawned", NOW).expect("unheld");
+    let later_item = format!("spawned@{}", NOW + 5_000);
+    let held = claims.claim(&later_item, "evaluation-scheduler", NOW + 6_000);
+    assert_eq!(
+        held.map_err(|claim| claim.claimant),
+        Err("spawned".to_string()),
+        "another Manager is refused an item of the held session"
+    );
+    assert_eq!(
+        claims.holder(&later_item, NOW + 6_000).map(|claim| claim.claimant),
+        Some("spawned".to_string())
+    );
+    assert!(claims.claim(&later_item, "spawned", NOW + 6_000).is_ok());
+    assert!(claims.claim(&format!("other@{NOW}"), "evaluation-scheduler", NOW).is_ok());
+    // A session whose id merely starts with the held one's is not held.
+    assert!(claims.claim(&format!("spawned-2@{NOW}"), "evaluation-scheduler", NOW).is_ok());
+}
+
+/// A hold lapses like a claim, is released only by its holder, and is
+/// pruned once lapsed.
+#[test]
+fn test_a_session_hold_lapses_and_is_released_by_its_holder() {
+    let claims = InboxClaims::default();
+    claims.hold_session("spawned", "spawned", NOW).expect("unheld");
+    let item = format!("spawned@{NOW}");
+    assert!(!claims.release_session("spawned", "evaluation-scheduler"));
+    assert!(claims.claim(&item, "evaluation-scheduler", NOW + 1).is_err());
+    assert!(claims.release_session("spawned", "spawned"));
+    assert!(claims.claim(&item, "evaluation-scheduler", NOW + 2).is_ok());
+
+    claims.hold_session("lapsing", "lapsing", NOW - LAPSE).expect("unheld");
+    assert!(claims.claim(&format!("lapsing@{NOW}"), "evaluation-scheduler", NOW).is_ok());
+    claims.prune_lapsed(NOW);
+    assert_eq!(
+        claims.lock().get("lapsing@"),
+        None,
+        "a lapsed hold is pruned"
     );
 }

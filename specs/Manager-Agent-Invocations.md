@@ -61,24 +61,26 @@ system fills with the situation's context. Conventions:
   read the authoritative requirements there. This is spec-driven and keeps the goals authoritative
   and versioned. ("developer" = the Agent Harbor user who drives the project; not the end
   users of the software being built.)
-- **☐ Fork-from-Main-Manager execution (`FM-AREQ25`, `FM-AREQ26`).** When the Manager runs as a
-  long-lived canonical session (`@fleet-manager` or `@<plan-slug>`), its cached prefix already
-  holds the three file groups in the workspace root repository
-  ([Manager-Agent.md → Three-Part Context](Manager-Agent.md#the-managers-three-part-context-live-monitor-deltas-and-zero-compaction-rollover)):
+- **☐ Spawn-from-journal execution (`FM-AREQ25`, `FM-AREQ26`; operator decision, 2026-11-13,
+  replacing "Fork-from-Main-Manager execution").** Every invocation situation below spawns a
+  fresh Manager session whose seed holds the three file groups in the workspace root
+  repository, in a fixed order with the journal last and new entries appended, so each spawn
+  reads the previous spawn's prefix from the prompt cache
+  ([Manager-Agent.md → The seed](Manager-Agent.md#the-seed-fixed-order-append-only);
+  [Three-Part Context](Manager-Agent.md#the-managers-three-part-context-live-monitor-deltas-and-zero-compaction-rollover)):
   **(1) The Workspace Index** (`workspace-index-path`, default `.ah/workspace-index.md`),
   **(2) The Manager Behavior Files** (`AGENTS.md`, `.ah/manager/*.md`, `.ah/autonomy.md`), and
   **(3) The Manager Journal** (`manager-journal-dir`, injected into templates as
-  `{{MANAGER_JOURNAL_DIR}}`, defaulting to `.ah/manager-journal`), kept current in-context by
-  `ah agent monitor`. Every invocation situation below runs in a **short-lived fork of that
-  canonical Manager session**, inheriting its warm prompt cache, and enforces two rules:
-  1. **Read before deciding**: The fork MUST read all relevant spec files discovered in the
+  `{{MANAGER_JOURNAL_DIR}}`, defaulting to `.ah/manager-journal`). Each spawned session
+  enforces two rules:
+  1. **Read before deciding**: The session MUST read all relevant spec files discovered in the
      Workspace Index and all relevant files, commits, milestones, or issues referenced in the
      Manager Journal before deciding or answering.
-  2. **Manager Journal exit contract**: When the fork takes an action, makes a decision, or
+  2. **Manager Journal exit contract**: When the session takes an action, makes a decision, or
      resolves a blocker, it records at most 1–2 short (2–6 line), pointer-rich Org-mode entries
      in `{{MANAGER_JOURNAL_DIR}}/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` (validated by
-     `ah lint`), which `ah agent monitor` delivers back into the canonical Manager session
-     without polluting it with intermediate tool calls.
+     `ah lint`), which the next spawn's seed carries, while its intermediate tool calls stay
+     in its own history.
 
 ## Invocation Situations
 
@@ -146,6 +148,44 @@ system fills with the situation's context. Conventions:
   Index and Manager Journal + the goals/bias/operator-bandwidth signals + any prior
   recommendation — all present or injected. If it must research and none exists, the prompt
   directs it to the recommendation procedure first. ✔
+
+### The evaluation prompt
+
+☐ Not built yet. The evaluation scheduler
+([Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler))
+evaluates a waiting item with the two invocations above: a heartbeat decision for an ended turn,
+and an implementer question for a question. Its prompt tells the Manager the following
+(operator decision, 2026-11-12):
+
+- **No stalling.** Every tool the Manager runs, runs with an appropriate timeout. The scheduler
+  waits for its reply only for `manager.claim-lifetime` and then cancels the evaluation.
+- **It may ask the operator instead, or as well.** The Manager may reframe the question for the
+  operator, or ask the operator any number of additional questions. Those questions go to the
+  operator's inbox. When the operator answers them, the Manager uses that input to answer the
+  question in the original session.
+- **What it weighs.**
+  - The configured autonomy bias (`{{AUTONOMY_BIAS}}`;
+    [Manager-Agent.md → Autonomy bias](Manager-Agent.md#autonomy-bias)).
+  - The model of the developer's time: many concurrent sessions mean a busy developer, which
+    argues for more autonomy (`{{CONCURRENT_USER_SESSIONS}}`, `FM-AREQ30`;
+    [Manager-Agent.md → Self-Adjusting Autonomy](Manager-Agent.md#self-adjusting-autonomy--the-workspace-autonomy-document-ahautonomymd)).
+  - The operator's profile: their technical depth, and which kinds of questions they prefer to
+    answer and which they would rather not
+    ([Agent-Memory.md → Preferences](Agent-Memory.md#preferences-preferencesmd)).
+- **Detailed context with each decision.** Whatever the Manager puts to the operator carries the
+  context the operator needs, at the depth the operator's memory of the session calls for: a
+  session the operator was in recently needs little, one they have not touched for a while needs
+  more ([Inbox-Prioritization.md → The Operator's Memory of a Session](Inbox-Prioritization.md#the-operators-memory-of-a-session)).
+- **The full power of Agent Harbor's feedback collection.** To frame a decision the Manager may
+  use related specs, implementation files, screenshots, videos and mockups, and it may build
+  interactive material: **HTML pages and rich forms** that the operator answers in place
+  ([Agent-Feedback.md](Agent-Feedback.md): the `custom_form` type and rich attachments of
+  [Feedback types](Agent-Feedback.md#feedback-types), [Derived mockups](Agent-Feedback.md#derived-mockups)
+  and [Captured screens](Agent-Feedback.md#captured-screens)). The operator's clarification: this
+  means the advanced mechanisms Agent Harbor already has for collecting feedback, not only links
+  to specs, files, screenshots or videos. The Manager presents a decision through them whenever
+  that saves the operator time, above all where the models of the operator's workload and memory
+  say it is needed.
 
 ### Channel prompts — why one parametric core, not one per platform
 

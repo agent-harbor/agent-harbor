@@ -1,0 +1,90 @@
+#+TITLE: The Windows release uploads every .exe under the Electron release directory, so unpacked app internals become release assets
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-12
+  :observed_in: agent-harbor @ e02ab8096 (tag v0.6.17), release run 42434308640 attempt 2, job "Build Windows installers (x64)" 128700177585; releases v0.6.17 and v0.6.16
+  :area: scripts/collect-windows-artifacts.ps1; .github/workflows/release.yml (=build-windows-x64=, =build-windows-arm64=, the publish job's =files: dist/*=)
+  :END:
+
+* Observed
+
+  =scripts/collect-windows-artifacts.ps1= says it collects "the
+  electron-builder Windows installers (.exe NSIS + .msi) into dist/". It
+  copies every =.exe= and =.msi= found recursively under
+  =electron-app/release/<version>/= into one flat =dist/=:
+
+  #+begin_example
+  Get-ChildItem -Path $releaseDir -Recurse -File |
+    Where-Object { $_.Extension -in @(".exe", ".msi") } |
+    Copy-Item -Destination dist -Force
+  #+end_example
+
+  That directory also holds the unpacked apps, =win-unpacked/= and
+  =win-arm64-unpacked/=. In the x64 job of release run 42434308640 the step
+  printed:
+
+  #+begin_example
+  Collected Windows artifacts:
+       404628795 Agent Harbor 0.6.17 arm64.msi
+       403207272 Agent Harbor 0.6.17.msi
+       763128515 Agent Harbor Setup 0.6.17.exe
+       188787712 Agent Harbor.exe
+         9073664 agentharborfs-winfsp-host.exe
+        33639424 ah-background.exe
+       233145856 ah.exe
+          107520 elevate.exe
+        37297664 llm-api-proxy.exe
+          509952 piper.exe
+  #+end_example
+
+  The upload step sends =dist/*= as the =electron-windows-x64= artifact. The
+  publish job downloads it into its own =dist/= and publishes =dist/*=. So
+  release v0.6.17 carries seven loose files from inside the app as release
+  assets: =Agent.Harbor.exe= (the Electron executable, without its
+  =resources/=), =ah.exe=, =ah-background.exe=, =llm-api-proxy.exe=,
+  =agentharborfs-winfsp-host.exe=, =elevate.exe= and =piper.exe= (from
+  =resources/voice-models/piper/runtime/windows-x86_64/=). v0.6.16 published
+  the same seven.
+
+  The x64 and arm64 unpacked trees hold files with the same names. The flat
+  copy with =-Force= keeps whichever is copied last. In this run, the
+  timestamp of the loose =Agent Harbor.exe= (6:55 PM) matches the x64 app's
+  build step, not the arm64 one (18:56). This is inferred from the
+  timestamps; the file was not inspected.
+
+* Expected
+
+  The script's header and the comment above =build-windows-x64= ("producing
+  the NSIS one-click-disabled installer and the MSI") say the job's output
+  is the installers. [[file:../specs/Packaging.md][Packaging.md]] §
+  "Overview" names the Windows formats as ".exe (NSIS) / .msi". Neither
+  names standalone binaries. Not specified: whether a standalone Windows
+  =ah.exe= should be a release asset. Proposed: collect only the top-level
+  installers (=*.msi=, =* Setup *.exe=, and their =.blockmap= if
+  auto-update needs it). If a standalone Windows CLI is wanted, ship it as
+  its own named, architecture-labelled asset, the way the Linux portable
+  tarball and =ah-macos-arm64.tar.gz= are shipped.
+
+* Evidence
+
+  - =gh api repos/agent-harbor/agent-harbor/actions/jobs/128700177585/logs=,
+    step "Collect Windows artifacts".
+  - =gh release view v0.6.17 --json assets= and
+    =gh release view v0.6.16 --json assets=.
+  - =git show v0.6.17:scripts/collect-windows-artifacts.ps1=.
+
+* Suggested direction
+
+  Limit the =Get-ChildItem= in =collect-windows-artifacts.ps1= to the top
+  level of the release directory, without =-Recurse=, and to the installer
+  names. Then fail if =dist/= ends up holding anything else, so that a
+  regression in the collector is caught. The loose assets of v0.6.16 and
+  v0.6.17 remain on those releases unless someone deletes them.
+
+* Related
+
+  - [[file:2026-11-12-the-windows-x64-release-job-also-builds-and-publishes-arm64-installers-whose-cli-binaries-are-x64.org][The Windows x64 release job also builds and publishes arm64 installers]]:
+    the same job. The arm64 unpacked tree is one of the two this collector
+    flattens.

@@ -7,6 +7,7 @@
 //! color definitions in `scripts/tui_mockup.py`. The Python mockup serves as the
 //! single source of truth for the TUI color palette.
 
+use ah_process_output::ReliableOutput;
 use ah_tui::theme::Theme;
 use ratatui::style::Color;
 use serde::Deserialize;
@@ -75,7 +76,7 @@ fn get_mockup_colors() -> Option<HashMap<String, RgbColor>> {
     let output = Command::new(python)
         .arg(&script_path)
         .arg("--dump-colors")
-        .output()
+        .reliable_output()
         .expect("Failed to execute tui_mockup.py");
 
     if !output.status.success() {

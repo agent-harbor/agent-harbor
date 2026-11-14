@@ -39,6 +39,7 @@
 //! apply the environment, and have the result be a working daemon — is what the
 //! assertions below cover, and it is precisely what a render-only test misses.
 
+use ah_process_output::ReliableOutput;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -129,7 +130,7 @@ fn user_command(user: &UserHost) -> Command {
 fn run_ah(user: &UserHost, args: &[&str], log: &mut TestLog) -> Result<std::process::Output> {
     let output = user_command(user)
         .args(args)
-        .output()
+        .reliable_output()
         .with_context(|| format!("run ah {}", args.join(" ")))?;
     log.record(format!(
         "$ ah {}\nstatus={:?}\n--- stdout ---\n{}\n--- stderr ---\n{}\n",
@@ -1591,7 +1592,7 @@ async fn test_a_scoped_daemon_never_rewrites_the_real_users_registration() -> Re
     let seen_from_the_sandbox: Value = {
         let output = scoped_command()
             .args(["server", "autostart", "status", "--json"])
-            .output()
+            .reliable_output()
             .context("ask the scoped profile what it sees")?;
         log.record(format!(
             "scoped `ah server autostart status` status={:?}\n{}\n{}",

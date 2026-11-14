@@ -58,6 +58,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 #[path = "common/archived_session_fixture.rs"]
 mod archived_session_fixture;
 #[path = "common/failure_log.rs"]
@@ -135,7 +136,7 @@ impl Env {
         let git = Command::new("git")
             .args(["init", "-q", "--initial-branch=main"])
             .current_dir(&env.work)
-            .output()
+            .reliable_output()
             .expect("git init");
         assert!(git.status.success(), "git init: {git:?}");
         env

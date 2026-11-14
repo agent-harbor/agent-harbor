@@ -39,6 +39,7 @@
 //! ID into the DevcontainerManager. This keeps bootstrap exec/copy coverage
 //! focused on externally prepared containers.
 
+use ah_process_output::ReliableOutput;
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -161,7 +162,7 @@ fn start_alpine_container_with_ports(
     args.push("infinity".to_string());
 
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let start_output = std::process::Command::new(bin).args(&arg_refs).output();
+    let start_output = std::process::Command::new(bin).args(&arg_refs).reliable_output();
 
     match &start_output {
         Ok(o) if o.status.success() => {

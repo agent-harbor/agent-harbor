@@ -1220,6 +1220,7 @@ mod tests {
     /// by the query and the listing alike.
     #[test]
     fn a_junction_is_reported_as_itself() {
+        use ah_process_output::ReliableOutput;
         const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
         let dir = tempfile::tempdir().expect("tempdir");
         let target = dir.path().join("target");
@@ -1230,7 +1231,7 @@ mod tests {
             .args(["/c", "mklink", "/J"])
             .arg(&junction)
             .arg(&target)
-            .output()
+            .reliable_output()
             .expect("mklink");
         assert!(status.status.success(), "{status:?}");
         let link = query(&junction).expect("query junction");
@@ -1252,6 +1253,7 @@ mod tests {
     /// link's target as written — and a plain object is no link.
     #[test]
     fn a_link_reports_its_stored_target_and_kind() {
+        use ah_process_output::ReliableOutput;
         let dir = tempfile::tempdir().expect("tempdir");
         let target = dir.path().join("target");
         std::fs::create_dir(&target).unwrap();
@@ -1261,7 +1263,7 @@ mod tests {
             .args(["/c", "mklink", "/J"])
             .arg(&junction)
             .arg(&target)
-            .output()
+            .reliable_output()
             .expect("mklink");
         assert!(status.status.success(), "{status:?}");
         assert_eq!(

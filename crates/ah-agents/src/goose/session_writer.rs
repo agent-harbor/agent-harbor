@@ -60,6 +60,7 @@
 //!
 //! - Goose project: https://github.com/block/goose
 
+use crate::session_writer_registry::WriterLoss;
 use ah_core::agent_paths::goose_sessions_dir;
 use ah_core::{
     AgentSessionWriter, AgentType, ObservedEventKind, ObservedEventTimeline, Result as AhResult,
@@ -338,6 +339,17 @@ fn tool_response_block(id: &str, content: &str, is_error: bool) -> serde_json::V
 pub struct GooseSessionWriter {}
 
 impl GooseSessionWriter {
+    /// What this writer loses of the history the model receives
+    /// ([`crate::session_writer_registry::production_writer_fidelity`]): it skips thinking and
+    /// the observed side effects that map to no message.
+    pub const HISTORY_LOSSES: &'static [WriterLoss] = &[
+        WriterLoss::Thinking,
+        WriterLoss::FileModification,
+        WriterLoss::TerminalCommand,
+        WriterLoss::SubAgentBoundary,
+        WriterLoss::LlmRequest,
+    ];
+
     /// Create a new Goose session writer.
     pub fn new() -> Self {
         Self {}

@@ -38,6 +38,7 @@
 //! The gated cell at the end uses a real agent, per the spec's Testing
 //! section.
 
+use ah_process_output::ReliableOutput;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -105,7 +106,7 @@ impl IssueRepository {
             .arg(self.issues_dir())
             .current_dir(self.path())
             .env("NO_COLOR", "1")
-            .output()
+            .reliable_output()
             .expect("ah lint runs");
         let text = format!(
             "{}{}",

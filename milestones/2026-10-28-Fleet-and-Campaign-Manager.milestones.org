@@ -4,10 +4,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Publish signed configuration and its matching record lock through normal hooks; restore deferred integration drafts, then complete remaining FM1 oq integration at fb039741fdb769aa62fb90ef61d9a7bf5ca4a0cc and approved bootstrap/per-entry gate before FM2
-  :last_updated: 2026-11-05
+  :next_steps: Review and land the per-entry approval gate; obtain approval for the CLI and Configuration spec entries; then oq integration, journal schema and bootstrap-index before FM2
+  :last_updated: 2026-11-08
   :current_milestone: FM1
-  :executive_summary: FM1P complete; configuration reconciled onto 5ae5294681 with current bounded checks and strict hooks passed. Normal source/lock publication, remaining FM1 integration and approved bootstrap/approval-gate implementation are pending. Historical b7 full-CLI and 63f1e9fb docs failures remain separately attributed.
+  :executive_summary: FM1 configuration is published. The per-entry specification approval gate is implemented with its spec amendment and passing domain and real-CLI tests, awaiting review and landing. oq integration, the Manager Journal schema and ah spec bootstrap-index remain; FM1 stays in_progress.
   :END:
 
 * Introduction
@@ -33,6 +33,9 @@ Every authoritative requirement in `specs/Manager-Agent.md` (`FM-AREQ1` through 
 - `FM10`: Observed Session Tree (`ah session tree --observed`), Multiplexer Capability Tiers (`MuxCapabilities`), 3-Group Session Views & Fleet Overview (`FM-AREQ11`, `FM-AREQ20`, `FM-AREQ21`, `FM-AREQ25`)
 - `FM11`: Variant Sweeps (`--shared-context-fork`), Multi-Agent Variant Execution, Day-1 Engineering Starter Packs & Issue-Tracker Work Intake (`FM-AREQ9`, `FM-AREQ10`, `FM-AREQ26`, `FM-AREQ27`, `FM-AREQ28`)
 - `FM12`: Repeatable Empirical Upstream Prompt-Cache Validation Suite (`just probe-prompt-cache-expectations`) (`FM-AREQ8`, `FM-AREQ9`, `FM-AREQ12`)
+- `FM13`: The Manager visualizer: every active spawned Manager session as a tab, tmux-style (`FM-AREQ4`, `FM-AREQ25`)
+
+The operator decision of 2026-11-13 (=specs/Manager-Agent.md= `FM-AREQ22`..`FM-AREQ28`) retires the long-lived canonical Manager session: each event spawns a Manager session seeded from the journal in a fixed, append-only order, and the zero-compaction rolling restart becomes the decision of when that seed starts over from a shifted journal baseline. The deliverables of `FM2`, `FM3`, `FM4`, `FM5` and `FM12` that build on the canonical session (file-group deltas delivered in-context, forks of `@fleet-manager` or `@<plan-slug>`, Fork-to-Distill, fork cache probes) are superseded where they say so, and are re-planned against the spawn model before they start. How a session is spawned with its seed is under evaluation separately (the Manager session mechanisms section of =specs/Manager-Agent.md=).
 
 Execution follows the operator's schedule below. The =:depends_on:= properties are authoritative for admission to each milestone. =fm-mgr= assigns executors after checking fleet capacity; the schedule makes no host allocations.
 
@@ -45,6 +48,7 @@ Execution follows the operator's schedule below. The =:depends_on:= properties a
 | Wave 5 | `FM5` ∥ `FM7` ∥ `FM9` | Distillation, session review/rewind, and inbox/navigation once each milestone's dependencies are complete. |
 | Wave 6 | `FM10` | Observed session trees and multiplexer views after `FM8` and `FM9`. |
 | Wave 7 | `FM12` | Empirical prompt-cache probes after `FM2`, `FM4`, `FM5`, and `FM11`. |
+| Wave 8 | `FM13` | The Manager visualizer, after the spawn model works (Inbox Prioritization `M6`, which carries the Manager's evaluation path). |
 
 Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-Org-Chart.milestones.org][Workspace Templates and Org Chart]], [[file:2026-10-22-Department-SaaS-Connectors.milestones.org][Department SaaS Connectors]], [[file:2026-10-22-Spend-Circuit-Breakers.milestones.org][Spend Circuit Breakers]], [[file:2026-10-22-OpenTelemetry-Observability-Export.milestones.org][OpenTelemetry Observability Export]], [[file:2026-10-22-Public-Telemetry-Badges.milestones.org][Public Telemetry Badges]], [[file:2026-10-22-One-Click-Cloud-Launchers.milestones.org][One-Click Cloud Launchers]], and [[file:2026-10-22-Login-First-Onboarding-and-Vault-Sync.milestones.org][Login-First Onboarding and Vault Sync]]. =fm-mgr= coordinates their allocation. The current implementation queue remains =FM1=, then =FM2=.
 
@@ -64,6 +68,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 - [ ] FM10: Observed Session Tree, Multiplexer Capability Tiers, 3-Group Session Views & Fleet Overview
 - [ ] FM11: Variant Sweeps (--shared-context-fork), Multi-Agent Variants, Starter Packs & Issue-Tracker Intake
 - [ ] FM12: Repeatable Empirical Upstream Prompt-Cache Validation Suite (just probe-prompt-cache-expectations)
+- [ ] FM13: The Manager Visualizer, a Multiplexer of Active Spawned Manager Sessions
 
 ** FM0: Specification and Prompt Alignment for Fleet & Campaign Manager
    :PROPERTIES:
@@ -171,9 +176,24 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - =specs/Spec-Index-Agent.md= (`§Workspace Index`)
     - spec: ah-lib/specs/Milestones-Files.md
       sections: Review Record; per-entry specification approval gate
-      summary: Operator approved retaining only per-entry approval and retiring the obsolete M0/FM0 checkbox gate. Governing amendment and implementation remain pending after the isolated configuration change.
+      summary: Completion requires every Spec Changes entry of the target milestone to be approved or editorial under the default required policy (advisory reports pending entries); approval dates are strict ASCII YYYY-MM-DD calendar dates, and the obsolete M0/FM0 checkbox gate is retired.
       commits: pending
       approval: approved 2026-11-04 by operator (relayed by fm-mgr)
+    - spec: specs/CLI/milestone.md
+      sections: ah milestone check; ah milestone complete
+      summary: check and complete add a fourth gate, per-entry specification approval, driven by the layered [milestones] spec-approval policy; complete re-checks an already completed target; --diff-base is marked not implemented.
+      commits: pending
+      approval: pending
+    - spec: specs/CLI/review.md
+      sections: ah review milestone
+      summary: ah review milestone applies the same per-entry specification approval gate and layered policy as ah milestone complete, including for an already completed target.
+      commits: pending
+      approval: pending
+    - spec: specs/Configuration.md
+      sections: [milestones] Section
+      summary: Documents the [milestones] spec-approval key ("required" by default, or "advisory") that selects whether pending Spec Changes entries refuse milestone completion.
+      commits: pending
+      approval: pending
     - spec: specs/Spec-Index-Agent.md
       sections: Workspace Index; ah spec bootstrap-index
       summary: Operator approved .result/fm1-bootstrap-index-proposal.md as written, including explicit --output outside the workspace. Governing amendment and implementation remain pending after the isolated configuration change.
@@ -194,7 +214,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       - `ah-lib/specs/manager-journal.schema.toml`: declaratively specifies required/optional `:PROPERTIES:` keys, allowed enums/patterns (`:SCOPE:` in `["fleet", "campaign", "repo"]`), conditional property rules (`:CAMPAIGN:` required when `:SCOPE: campaign`; `:REPOS:` required when `:SCOPE: repo`; `:REFS:` non-empty coordinate list), and body line limits (`max_lines = 12`, warning above `6`), wrapped in `crates/ah-domain-types/src/manager_journal.rs` (new) and `packages/workflow-sdk/src/manager-journal.ts` (new).
     - [ ] Register `manager-journal-entry` in `ALL_RULES` (`crates/ah-cli/src/lint/rules.rs` and `crates/ah-cli/src/lint.rs`):
       - `manager-journal-entry`: invokes `oq_core::validate` via `ah_domain_types::manager_journal::validate_journal_entry` (driven by `manager-journal.schema.toml`) on `.ah/manager-journal/**/*.org` files.
-    - [ ] Implement and verify the approved per-entry specification approval gate in `crates/ah-cli/src/milestone.rs`; an M0/FM0 checkbox is not an approval requirement.
+    - [X] Implement and verify the approved per-entry specification approval gate in `crates/ah-cli/src/milestone.rs`; an M0/FM0 checkbox is not an approval requirement.
     - [ ] Extend `crates/ah-cli/src/spec.rs` and `ah-lib/workflows/spec.ts` with `ah spec bootstrap-index [--workspace <path>] [--output <path>]` (handling `"bootstrap-index"` alongside `"status"` in `SpecArgs` while preserving positional `ah spec [<target>]`), which scans the workspace root repository and inner project repositories (`README*`, `specs/`, `ah-lib/specs/`) to deterministically generate or refresh `.ah/workspace-index.md` (`# Part 1 — Workspace & Project Overview` + `# Part 2 — Specification Index`) and `.ah/manager-journal/standing-state.org`.
 
 *** Verification
@@ -222,9 +242,13 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       status: pending
     - test_name: test_milestone_per_entry_spec_approval_gate
       file: crates/ah-cli/src/milestone.rs
-      description: Pending test of the approved per-entry specification approval gate: pending non-editorial changes reject completion, approved/editorial changes satisfy it, and M0/FM0 checkbox state does not control approval.
-      status: pending
-      falsifying_mutation: Bypassing a required pending entry approval fails the rejection assertion
+      description: Domain test of the per-entry specification approval gate over a real Org fixture: pending non-editorial changes reject completion in required mode and are reported in advisory mode, approved/editorial changes satisfy it (including in a second Spec Changes section), malformed approvals (signed/extended years, non-calendar dates, missing fields, duplicates, embedded examples) are rejected, and a checked M0 neither approves nor is required for approval.
+      status: passed
+      falsifying_mutation: Bypassing the required-mode pending check fails the rejection assertion
+    - test_name: test_milestone_per_entry_spec_approval_real_cli
+      file: crates/ah-cli/tests/milestone_spec_approval.rs
+      description: Real compiled CLI test of ah milestone complete/check and ah review milestone with layered and explicit configuration: pending entries refuse completion with the file unchanged, approved/editorial entries complete it, advisory mode reports pending entries, malformed dates and invalid configuration are rejected, and a checked M0 does not approve M1.
+      status: passed
     - test_name: e2e_cli_spec_bootstrap_index_and_ah_lint_journal
       file: crates/ah-cli/tests/spec_bootstrap_and_journal_lint.rs
       description: Higher-layer CLI integration test running `ah spec bootstrap-index` on a multi-repo fixture workspace, verifying `.ah/workspace-index.md` and `.ah/manager-journal/standing-state.org` are created, and running `ah lint` on both valid and invalid journal entries and milestone files.
@@ -232,38 +256,21 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
       vacuity_guard: Asserts `.ah/workspace-index.md` contains both `# Part 1` and `# Part 2` headings and links every fixture spec file
 
 *** Implementation Details
-    - Current merged-tree configuration verification completed 2026-11-05 on =63f1e9fb032e3b35a8c81f86b4cc9519a9641969=: canonical regeneration returned 0 with the reviewed snapshot unchanged; both named defaults tests passed. ALL types 338/338 and core 123/123 passed with zero skips through the normal no-filter package-focused recipe (read-only source audit proves no repository-helper binaries are needed). The real Manager CLI integration executed and passed, covering the rebuilt executable and provenance-based startup; all six selected existing CLI configuration unit cases passed. Both-workspace Rust lint and explicit nine-file =prek= returned 0. Exact current receipts, source hashes, recipe/contract audits and preservation proofs are in workspace-root =.repro/fm1-config-reconcile-20261105T003510Z/=. No current full-CLI result is claimed.
-    - Current documentation lint is accurately separate: its natural recipe returned 1 for 15 CSpell findings in two files equal to current HEAD and outside this patch. Markdown lint passed; existing nonfatal link checking returned 2; Vale/Mermaid were not reached after spelling failed. Operator policy treats these unrelated untouched findings as nonblocking; the files, filters and expectations were not fixed, retried or waived. Historical b7 natural recipe 0/link 2/Vale error remains historical and does not verify new upstream docs.
-    - 2026-11-05 protected reconciliation: independent and root reviews passed the isolated b7 patch before fresh upstream advancement. Reviewed bytes/modes, raw index and patches were backed up and retained in reviewed-only stash =f9d42f25f3667084a4ffb6c1184ad9c8073f7534=. Normal fetch/rebase reached =63f1e9fb032e3b35a8c81f86b4cc9519a9641969=; actual Git three-way application restored exactly the same nine bytes/modes before this status update. All eight product/test/schema files remain reviewed-exact. All 38 original drafts/stashes/backups, the 31 deferred paths and 879 record-store files/index/refs remain preserved. Evidence is at workspace-root =.repro/fm1-config-reconcile-20261105T003510Z/=.
-    - Historical pre-resumption progress: canonical schema regeneration returned 0 and reproduced the reviewed snapshot; the named types default test executed and passed. The named core command returned 78 at the unchanged disk preflight before any tests: 17 GiB free, 20 GiB required. No threshold override or cache/store cleanup was performed. At that checkpoint core/full-package/CLI/Rust-hook verification awaited operator capacity recovery; the subsequent current results are recorded above.
-    - Historical capacity-blocked checkpoint 2026-11-05: normal disk preflight prevents the remaining current-tree tests (17 GiB free versus 20 GiB required, actual exit 78 before test execution). Current documentation lint returned 1: Markdown passed, nonfatal link check returned 2, and CSpell found 15 items in two files unchanged by this patch (=specs/Fleet-Monitoring.md= and =specs/Public-Telemetry-Badges.md=); Vale/Mermaid were not reached. Those documentation findings are unrelated/nonblocking under operator policy and were not fixed or retried. No further test/build/lint gates will run until actual capacity recovery. All six FM1 verifications remain pending on this checkpoint; the previously reviewed eight implementation/test/schema files remain byte/mode exact.
-    - Capacity restored and verification resumed 2026-11-05: fresh measurements of both =/home= and =/home/zahary/.cache/ah/cargo-target/ddb816f1b996134c= show about 73 GB available on the same filesystem, above the unchanged 20 GiB preflight. No agent cleanup, threshold, profile or setting change was used. Pending current-tree commands resume with new labels; the earlier 78 remains a preflight-only historical receipt. Current validation subsequently completed as recorded above; the original preflight receipt remains unchanged.
-    - Current-base configuration validation is complete locally; independent reconciliation/gate review remains required before landing. Configuration contract, types/core source, loader/merge, direct serialization/schema dependencies and features, owning recipes, single profile and tool declarations are unchanged. Existing budget/null mutation proofs remain bound to identical implementation/test/schema bytes and dependency features; they are not rerun solely for unrelated CLI additions. Current compiler/schema/loading tests covered the new CLI dependency graph and provenance-based startup selection. No baseline build, broad CLI repeat to revisit old failures, new ignore/filter/timeout change, source commit or push is authorized here.
-    - 2026-11-04 configuration isolation: all 38 unfinished source paths were hash/mode checked and retained in stash =0a3a959d91502d775900832b01bc7eef39c79b0f= plus =.repro/fm1-config-20261104T130837Z/draft-backup/= at the workspace root. Only seven configuration draft paths were restored; the other 31 paths remain retained, including the intentional parser deletion. The original stash and earlier backups remain intact.
-    - Configuration implementation shares Manager context/autonomy/campaign/distillation/fleet and existing Manager LLM-policy definitions between build-time and runtime schemas; existing =llm_policy::= public imports remain re-exports. Fleet journal resolution inherits the configured context path when its override is absent. CLI typed accessors and a real layered-loading/CLI test are added. No governing specification was amended.
-    - Historical validation on =b7f2fe46c3a8a58a1e41cb602e1eac2b25ab4d55= (not current merged-tree acceptance): canonical =just regen-config-schema=, both required named tests and the real CLI integration passed. The final fleet-default control regenerated a disposable snapshot canonically, failed both actual named assertions with =left: 120000= / =right: 200000=, restored production source/snapshot exactly and passed both positive reruns (=mutation-control-proof.json=). Full final-byte package runs passed =ah-config-types= (338/338) and =config-core= (123/123). =ah-cli= returned exit 100: 5846 run, 5772 passed, 74 failures whose source/call-path classification is bound to that b7 tree, 20 pre-existing static skips; the new Manager CLI test ran and passed in that full run. No baseline tree, failure retry/filter, ignored-test expansion or timeout change was used. Those historical failures, source/call-path proofs and actual receipts are under workspace-root =.repro/fm1-config-20261104T130837Z/=. Operator policy treats unrelated untouched failures as nonblocking; that historical CLI package is not reported green, and no current-base CLI package result is inferred. Upstream has since changed =task.rs= and =durable_execution_m5.rs=, so these 74 classifications are not transferred to the new base.
-    - Historical b7 checks completed 2026-11-05 local time; they do not verify new upstream documentation or the merged graph. =just lint-rust= passed both AH and platform workspaces on unchanged final product bytes. The extra =just conf-schema-validate= returned 127 because the unchanged declared Nix shell lacks AJV; its unchanged scope is =specs/Schemas/*.json= plus protocol goldens, excluding the generated configuration snapshot. This is an unrelated tooling failure, not a passing or skipped validation. The spec-lint recipe returned 0: Markdown lint, spelling and Mermaid validation completed successfully. Its existing nonfatal link check returned 2 and reproduced the recorded =specs/Public -> .= recursion issue; its warning-only Vale stage printed =EvalSymlinks: too many links=, so no separate style pass is claimed. Metadata listing returned 0 and verifies 5866 listed cases: 5846 matched and the exact 20 ignored cases, each matched to unchanged source attributes/reasons and the unchanged single profile. The new Manager case is matched and not ignored. Explicit changed/untracked-file =prek= returned 0, including strict workspace Clippy across tests/all targets/all features, formatting, SPDX and this plan's milestone lint. Its existing file filters had no applicable cspell/Markdown/WebUI inputs; no filter was changed. =full-cli-static-skips-final-proof.json= and =explicit-files-prek-final-q84u758q.result.json= retain actual results. The normal full shell remains rooted; its tool-declaration files are unchanged upstream. Current graph compilation and gates are being rerun.
-    - Nullable-parent compatibility: both generated schemas accept absent and explicit null Manager/fleet parents while retaining direct nested diagnostics. Shared nullable-object helpers preserve the existing optional JSON input contract. The production merge policy is unchanged: a null overlay retains an existing lower section; without a lower table the typed optional view is None. Final CLI coverage exercises real flag and database-fragment loading for both cases.
-    - The null regression control restored only the draft's nonnullable Manager annotations, regenerated the disposable snapshot canonically, and reached a failing named null-input behavior assertion; exact restoration passed (=null-compatibility-control-proof.json=). The required 200000→120000 control was rerun after final source/prose stabilization: both actual named tests failed the literal budget assertion after canonical mutated regeneration, exact restoration and both positive checks passed. Pre-correction evidence is retained separately.
-    - The obsolete pre-null-correction package attempt was gracefully cancelled by root direction after its owned process group was rechecked. Actual exit 130 and all seven completed helper profile receipts are retained in =pre-null-package.cancelled.json=; it is neither a failed test nor a passing final package gate. Those b7-byte package, Rust/spec lint and explicit-file hook receipts are complete with the actual historical outcomes above. Subsequent receipts capture before/after hashes of all eight product/test/schema paths; =final-source-stability-proof.json= verifies they still match current bytes.
-    - The first new config-core run exposed an overly strict diagnostic assertion for the existing nullable LLM-policy schema. The corrected test still proves both schemas and typed extraction reject its unknown key and diagnostics name the relevant policy path. Every new closed table additionally requires the exact unexpected key in its diagnostic. Production diagnostics and existing tests were unchanged; failed and corrected receipts are retained.
-    - Operator decisions of 2026-11-04 approve the bootstrap proposal as written and the per-entry gate only. The exact relayed approval text is retained above; it has no feedback ID, and =commits: pending= claims no amendment commit. The governing amendment and those implementations are subsequent work, outside this configuration patch.
-    - Retained 2026-11-03 integration-draft history (not current-tree acceptance): Rust and npm consume public oq at immutable revision =a50a4e323e97a338772e04d0eb63171bc915baae=. Clean npm Git-source installation built the actual Rust WASM after declaring =wasm32-unknown-unknown= in the existing Agent Harbor Rust 1.94.1 Nix toolchain; no local-path dependency or JavaScript parser substitute was used.
-    - The retained integration draft includes configuration types/defaults, config-core schema/snapshot, CLI typed views, both declarative Org assets, native Manager Journal wrapper/discovery/runtime overlay wiring, and official-WASM workflow helpers. Within that retained draft, the production TypeScript general Org driver is retired; its committed pre-migration implementation survives only as a frozen test oracle.
-    - Historical draft notes recorded passes for the named native journal rejection test, the named two-schema/query/mutation/overlay test, and the ah-config-types named configuration/default test. Two official-WASM journal tests passed exact parsed-field/diagnostic, warning-only, 20-line body, lossless edit, runtime-schema, and schema-failure controls. These historical draft results are not current-tree validation and do not claim the still-pending full FM1 acceptance below.
-    - Historical draft notes also record that native full-corpus ordered diagnostics were captured from unchanged committed =ed60c1bf93= code into a literal fixture. Public parser comparisons retain every original semantic field and expose actual oq/legacy differences; expected outputs have not been regenerated from the new parser. Full native/WASM document, source-coordinate, and schema-diagnostic parity is an additional test, not the semantic oracle.
-
-    - Landing checkpoint 2026-11-05: independent review passed and the original signed configuration commit =7b017fd948= completed normal hooks. Mechanical signed rebase onto =5ae529468153a13e1fc4aec6dd87347f9342e92e= preserves the upstream =ManagerConfig.auto_answer_timing= field, separate credential-intervention types and FM5 ownership note; all nine original feature hunks have identical added/deleted lines. Canonical schema regeneration, both named Manager configuration tests, the real Manager CLI integration and all six selected legacy CLI configuration cases returned 0 on the resulting tree, with the normal new test-daemon cleanup active. Current explicit nine-file hooks returned 0, including strict workspace Clippy and actual milestone lint. The prior complete types/core package results remain attributed to =63f1e9fb=; semantic mutation controls remain retained historical proofs for unchanged Manager behavior, not newly executed controls. No baseline tree or full CLI repeat was built. Normal source/record publication is pending at this checkpoint; full FM1 remains in progress. Exact receipts and preservation proofs are under workspace-root =.repro/fm1-config-publish-20261105T155618Z/= and =.repro/fm1-config-reconcile-20261105T003510Z/=.
+    - Configuration (deliverable 1) is signed and published on =origin/agents= as =a52db5fb6bab5e1761c0f59aabb86d70834a69ad= (record-store lock =274ecb183c=). It shares the Manager context/autonomy/campaign/distillation/fleet and existing LLM-policy types between build-time and runtime schemas, adds CLI typed accessors, and inherits the fleet journal path from the configured context path. Both named configuration tests and the real layered-loading CLI test pass.
+    - Per-entry specification approval gate (operator decision 2026-11-04; the M0/FM0 checkbox graduation gate is retired): =[milestones] spec-approval= (="required"= default, or ="advisory"=) is a string-only =SpecApprovalMode= in =crates/ah-config-types/src/milestones.rs=, wired into both config schemas and =specs/config.schema.expected.json=. =crates/ah-cli/src/milestone.rs= parses every list entry of each direct =Spec Changes*= subsection (record paragraphs only; nested blocks/lists cannot grant approval), requires =spec=/=summary=/=commits=/=approval=, rejects duplicate fields and malformed approvals in both modes, and accepts only =pending=, =editorial= or =approved YYYY-MM-DD by <who> (feedback <id>)= / =(relayed by <relay>)=. The date must be ten ASCII characters naming a real calendar day; signed/extended years and non-calendar dates are rejected. =ah milestone complete= and =ah review milestone= apply the gate to the target (including an already-completed target); =ah milestone check= applies it to completed milestones only. The governing contract is amended in =ah-lib/specs/Milestones-Files.md= § Review Record, =specs/CLI/milestone.md=, =specs/CLI/review.md= and =specs/Configuration.md= § =[milestones]=; =--diff-base= remains proposed and is marked NOT IMPLEMENTED.
+    - Retained 2026-11-03 integration drafts (not current-tree acceptance): Rust and npm consumed public oq at =a50a4e323e97a338772e04d0eb63171bc915baae=; the draft adds both declarative Org schemas, the native Manager Journal wrapper and official-WASM workflow helpers, and retires the TypeScript general Org driver (kept only as a frozen test oracle). The 31 deferred draft paths remain in retained stash =2e7420b3d0c761ce022876e5be4b50071522092a=.
 
 *** Outstanding Tasks
-    - [X] Independent reconciliation/configuration gate review is complete, and the configuration source commit is signed and verified. Source/lock publication remains pending at this commit checkpoint; full FM1 remains in progress. Current bounded configuration checks and normal hooks passed; the separately attributed historical CLI/documentation failures are not converted to current passes.
-    - [ ] Consume verified FM1P revision =fb039741fdb769aa62fb90ef61d9a7bf5ca4a0cc= in the final AH Rust/npm pins and validate parser/schema/CLI integration. The standalone compatibility, warm producer, and source-archive defects are resolved; AH acceptance and canonical platform lock alignment remain pending.
-    - [ ] Before journal acceptance, reconcile the retained 12-line/warn-above-6 draft with the governing 2–6 body-line contract and route discovery through custom journal paths. Those preserved drafts were not changed or accepted by this configuration step.
-    - [ ] Resume the owning AH Markdown-example exemption over oq keyword data and fix the documented closing-fence suppression bug with positive/rejection twins; never add Markdown masking or altered heading semantics to oq.
-    - [ ] Amend the governing bootstrap-index contract and implement the operator-approved .result/fm1-bootstrap-index-proposal.md as written, including explicit --output outside the workspace, optional oracle preservation and unchanged existing manual journal bytes. Approval is recorded above; implementation remains pending.
-    - [ ] Amend the governing approval contract and implement the approved per-entry gate only. The obsolete M0/FM0 checkbox gate and its former test expectation are retired; no gate implementation is claimed by this configuration patch.
-    - [ ] Coordinate the reusable Windows Rust WASM standard-library prerequisite in its owning toolchain source and reconcile the platform consumer lock graph through its repository rules; no consumer downloader/rustup or hand-edited lock workaround is authorized.
-    - [ ] Finish all required package, CLI, parser, typecheck, lint, and explicit changed/untracked-file hook gates after the source prerequisite, then independently review before marking any composite FM1 deliverable complete. Public website/theme and artifact-store onboarding decisions remain outside this integration checkpoint.
+    - [X] Configuration published on =origin/agents= as =a52db5fb6bab5e1761c0f59aabb86d70834a69ad= with record-store lock =274ecb183c=.
+    - [ ] Land the per-entry approval gate through independent review and a source commit; then replace =commits: pending= in the Milestones-Files.md Spec Changes entry with the real commit.
+    - [ ] Obtain operator approval for the pending =specs/CLI/milestone.md=, =specs/CLI/review.md= and =specs/Configuration.md= Spec Changes entries (async feedback request); FM1 cannot complete while they are pending.
+    - [ ] Convert FM1's three unstructured Spec Changes entries (=specs/Manager-Agent.md=, =specs/Spec-Index-Agent.md=, =specs/Repository-Layout.md=) into structured records once their amendments land; the gate rejects unstructured entries. Completed FM0 and FM1P also carry unstructured entries, so =ah milestone check= on this file fails gate 4 until they are converted.
+    - [ ] Consume verified FM1P revision =fb039741fdb769aa62fb90ef61d9a7bf5ca4a0cc= in the final AH Rust/npm pins and validate parser/schema/CLI integration (oq integration).
+    - [ ] Before journal acceptance, reconcile the retained 12-line/warn-above-6 journal draft with the governing 2–6 body-line contract and route discovery through custom journal paths.
+    - [ ] Resume the AH Markdown-example exemption over oq keyword data and fix the closing-fence suppression bug with positive/rejection twins; never add Markdown masking or altered heading semantics to oq.
+    - [ ] Amend the governing bootstrap-index contract and implement the operator-approved =.result/fm1-bootstrap-index-proposal.md= as written (explicit =--output= outside the workspace, optional oracle preservation, unchanged existing manual journal bytes).
+    - [ ] Coordinate the reusable Windows Rust WASM standard-library prerequisite in its owning toolchain source and reconcile the platform consumer lock graph through its repository rules.
+    - [ ] Run the remaining FM1 package, CLI, parser, typecheck, lint and hook gates for the oq/journal/bootstrap work, then review independently before marking those deliverables complete.
 
 *** Modules to Study & Entry Points
     - =crates/ah-config-types/src/lib.rs= & =crates/config-core/src/schema.rs= — Configuration types and schema validation
@@ -278,6 +285,8 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - =crates/ah-config-types/src/llm_policy.rs= — Existing Manager policy API re-exports
     - =crates/config-core/build.rs= — Checked-in schema generation from shared Manager types
     - =specs/config.schema.expected.json= — Generated configuration schema snapshot
+    - =crates/ah-config-types/src/milestones.rs= — =[milestones]= policy, including =spec-approval=
+    - =crates/ah-cli/tests/milestone_spec_approval.rs= — Real-CLI per-entry approval gate coverage (fixture in =crates/ah-cli/tests/fixtures/per-entry-spec-approval.milestones.org=)
     - =crates/ah-cli/src/config.rs= — CLI typed Manager configuration views
     - =crates/ah-cli/tests/manager_configuration.rs= — Real layered-loading and CLI positive/rejection coverage
     - =ah-lib/specs/milestones-file.schema.toml= (new)
@@ -299,6 +308,8 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
    :depends_on: FM1
    :complexity: large
    :END:
+
+   /Superseded in part (operator decision, 2026-11-13; =specs/Manager-Agent.md= =FM-AREQ23=, =FM-AREQ25=): there is no long-lived Manager session to deliver file-group deltas into; a new entry or edit reaches the next spawn's seed (§ The seed). Re-plan against the spawn model before starting./
 
    Implement the Three-Part Manager Context file watchers and startup hash reconciliation (`manager_journal.entry`, `workspace_index.delta`, `manager_behavior.delta`), extend `ah agent monitor` with `--until-event` and `--scope <all|fleet|campaign:<slug>|repo:<name>>` across both SQLite and the sandbox drain socket, add turn-boundary re-arming in `llm-api-proxy`, and implement cross-agent `--seed-from <session-id|@alias>` context cloning (`FM-AREQ8`, `FM-AREQ12`).
 
@@ -374,6 +385,9 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
    :depends_on: FM2
    :complexity: large
    :END:
+
+   /Superseded in part (operator decision, 2026-11-13; =specs/Manager-Agent.md= =FM-AREQ23=, =FM-AREQ25=): the fleet and campaign managers are no long-lived sessions; each event spawns one from the journal, and what holds a role, its alias and its registry entry is open (=specs/Manager-Agent.md= § Manager Roles). Re-plan against the spawn model before starting./
+
 
    Implement the Two-Tier Persistent Manager hierarchy (`@fleet-manager` and `@<plan-slug>`), the 4-stage Initiative Pipeline (`Specify -> Approve -> Plan -> Assign`, `FM-AREQ1`), cross-campaign conflict/duplication detection (`FM-AREQ2`), proactive fleet operational problem solving (`FM-AREQ3`), milestone-bounded campaign autonomy and completion gates (`FM-AREQ4`), dynamic management reorganization (`ah manager assign|list|retire` and self-organization, `FM-AREQ5`, `FM-AREQ19`), sticky conversations (`FM-AREQ30`), and provenance-logged cross-session steering (`FM-AREQ31`). Supersedes `2026-10-06-Enabled-Practices.milestones.org#EP12`.
 
@@ -459,6 +473,8 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
    :complexity: large
    :END:
 
+   /Superseded in part (operator decision, 2026-11-13; =specs/Manager-Agent.md= =FM-AREQ23=, =FM-AREQ25=): `--loop smart` spawns a Manager session from the journal at each decision point instead of forking a canonical `@<plan-slug>` session; the Gate-Then-Nudge exit contract and pre-teardown preservation are unaffected. Re-plan against the spawn model before starting./
+
    Implement the Fork-from-Main-Manager execution model for `--loop smart` across both the native loop driver (`packages/loop-driver/src/strategies/smart-loop.ts`) and the `ah-lib` loop (`ah-lib/loops/implement.ts`), enforce the mandatory Manager Journal exit contract with Gate-Then-Nudge verification (`FM-AREQ12`), and implement pre-teardown experience preservation before any worker or sub-agent session is archived or deleted (`FM-AREQ13`).
 
 *** Spec Changes
@@ -517,6 +533,9 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
    :depends_on: FM4
    :complexity: large
    :END:
+
+   /Superseded in part (operator decision, 2026-11-13; =specs/Manager-Agent.md= =FM-AREQ23=, =FM-AREQ25=): the distillation step spawns a Manager session from the journal (`Spawn-to-Distill`) instead of forking the Manager's session; the review sidebar is unaffected. Re-plan against the spawn model before starting./
+
 
    Wire the `Fork-to-Distill` workflow (`ah-lib/agents/manager/Distill-Operator-Message.md`) into `ManagerSituation` and inbound operator message handling to capture durable operator statements into Project `AREQs`, Manager Behavior Files, or Host Memory (`FM-AREQ12`, `FM-AREQ13`), and build the Post-Hoc Review Sidebar (`ReviewRecord`, `Spec Changes` with 1-click Undo / Request Changes via index-free Git plumbing, `Wide-Blast-Radius Changes`, `Deliverables & Verification`, and `Reopen Milestone`) in REST and WebUI (`FM-AREQ7`, `FM-AREQ11`).
 
@@ -1006,6 +1025,8 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
    :complexity: medium
    :END:
 
+   /Superseded in part (operator decision, 2026-11-13; =specs/Manager-Agent.md= =FM-AREQ23=, =FM-AREQ25=): probes 2 and 3 assume forks of a warm canonical Manager and monitor deltas into it. Under the spawn model the simulator and scenario mode prove only the seed logic, on the captured requests and never on cache-read tokens; the provider's cache is proven by the real-mode probe and by the live per-spawn Manager cache-hit ratio from the proxy usage feed (§ Verifying the cached prefix). Re-plan against the spawn model before starting./
+
    Build a repeatable, dual-mode empirical prompt-cache validation harness (`scripts/probe_prompt_cache_expectations.py` and `just probe-prompt-cache-expectations`, following `scripts/probe_account_cache_affinity.py`) that runs deterministically against `llm-api-proxy`'s virtual-clock cache simulator in CI (`--mode simulator`) and can be re-run on demand or on a periodic schedule with real provider accounts (`--mode real --confirm-real-spend`) to verify that upstream LLM caching behaviors across all surfaces in `crates/ah-llm-cost/data/cache-surfaces.toml` still match our architectural expectations (`FM-AREQ8`, `FM-AREQ9`, `FM-AREQ12`).
 
 *** Spec Changes
@@ -1049,3 +1070,29 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - =tests/e2e-tests/acp-client-runs-scenario/tests/agent_fork.rs=
     - =specs/3rd-Party-Agents/Prompt-Caching.md=
     - =docs/research/Prompt-Cache-Lifetimes/README.md=
+
+** FM13: The Manager Visualizer, a Multiplexer of Active Spawned Manager Sessions
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :external_prereqs: 2026-10-14-Inbox-Prioritization.milestones.org#M6
+   :complexity: medium
+   :END:
+
+   A view that shows every currently active spawned Manager session of a workspace's Manager at once, one tab per session, with the real third-party TUI output of each as the session viewer shows it and a tab strip at the bottom like tmux (operator, 2026-11-13). Spec only for now: it is built after the spawn model works, by another session, and may be built on Agent Harbor's own multiplexer, =ah-mux-ah=.
+
+*** Spec Changes
+    - =specs/Manager-Agent.md= (`§The Manager visualizer`, `FM-AREQ4`, `FM-AREQ25`)
+
+*** Deliverables
+    - [ ] A tab per active spawned Manager session (evaluation, conversation, wake, distillation step), showing the session's real third-party TUI output as the session viewer does.
+    - [ ] A bottom tab strip naming each tab by the event that spawned it and its state; a session that ends drops its tab, and a new spawn adds one.
+    - [ ] A view only: it spawns, ends and answers nothing the session viewer could not.
+
+*** Verification
+    - test_name: e2e_manager_visualizer_tabs_follow_spawned_sessions
+      file: crates/ah-tui/tests/manager_visualizer.rs
+      description: Spawning two Manager sessions from scenario files adds two tabs showing their TUI output; ending one removes its tab.
+      status: pending
+      allowed_mocks: LLM API Proxy scenario mock for the LLM only
+      negative_control: A non-Manager session started meanwhile gets no tab

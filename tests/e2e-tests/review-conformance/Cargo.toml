@@ -33,6 +33,7 @@ path = "mod.rs"
 harness = true
 
 [dependencies]
+ah-process-output = { workspace = true }
 # Only the scripted agent binary above uses it.
 serde_json = { workspace = true }
 

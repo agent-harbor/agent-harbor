@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
-"""A scripted ACP agent on stdio, for test_brain_amend.py.
+"""A scripted ACP agent on stdio, for test_brain_amend.py (and the brain
+bench's provider-limit tests, latency/tests/test_brain_limit.py).
 
 It speaks the part of the Agent Client Protocol that brain.py's AcpAgent
 uses (https://agentclientprotocol.com/protocol/overview): `initialize`,
@@ -25,6 +26,22 @@ FAKE_ACP_GATES/<cancel_gate> exists, as a real agent takes a while to wind
 a turn down after session/cancel. The voice warm-up prompt
 ("Reply to this message with just: Ready.") is answered "Ready." at once.
 
+With "limit": {"text", "on": "warmup" | "thinker", "error_kind"} in the
+script, the prompts it names (the warm-up, or every prompt after it) fail as
+claude-agent-acp 0.52.0 fails a turn the Claude Agent SDK refused for the
+account's usage limit (dist/acp-agent.js, runConsumer: the text streamed as an
+agent_message_chunk, then a JSON-RPC internal error, code -32603, message
+"Internal error: <text>", data {"errorKind": <error_kind>}; no data when
+error_kind is null, as an adapter without errorKind sends). Seen so on
+2026-11-12 with the text "You've hit your weekly limit · resets ...".
+
+When brain.py runs with --trace (OTEL_EXPORTER_OTLP_LOGS_ENDPOINT set, as
+telemetry.claude_code_env sets it for Claude Code), each prompt also posts
+the OpenTelemetry log event Claude Code would: an api_request for an
+answered prompt, an api_error with status 429 for a refused one (as the
+2026-11-12 brain traces recorded), so brain.py's breakdown has model
+telemetry.
+
 Every prompt, cancel and result is appended to FAKE_ACP_LOG (JSON lines),
 so the test can see what the brain sent and when it cancelled.
 """
@@ -35,6 +52,7 @@ import re
 import sys
 import threading
 import time
+import urllib.request
 
 SCRIPT = json.load(open(os.environ["FAKE_ACP_SCRIPT"])) if os.environ.get("FAKE_ACP_SCRIPT") else {"rules": []}
 GATES = os.environ.get("FAKE_ACP_GATES", ".")
@@ -61,6 +79,21 @@ def update(session, body):
     send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session, "update": body}})
 
 
+def otel(name, **attrs):
+    """Post one Claude Code log event to brain.py's receiver (--trace only)."""
+    endpoint = os.environ.get("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")
+    if not endpoint:
+        return
+    attributes = [{"key": "event.name", "value": {"stringValue": name}}] + [
+        {"key": k, "value": {"intValue": str(v)} if isinstance(v, int) else {"stringValue": str(v)}}
+        for k, v in attrs.items()]
+    body = {"resourceLogs": [{"scopeLogs": [{"logRecords": [
+        {"timeUnixNano": str(int(time.time() * 1e9)), "body": {"stringValue": f"claude_code.{name}"},
+         "attributes": attributes}]}]}]}
+    req = urllib.request.Request(endpoint, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+    urllib.request.urlopen(req, timeout=10).read()
+
+
 def choose(text):
     """The script rule for this prompt, or None (the default reply)."""
     users = [line for line in text.splitlines() if line.startswith("User")]
@@ -80,7 +113,12 @@ def prompt(request_id, params):
     session = params["sessionId"]
     text = "".join(p.get("text", "") for p in params.get("prompt", []))
     record(event="prompt", id=request_id, text=text)
-    if "Reply to this message with just: Ready." in text:
+    limit = SCRIPT.get("limit")
+    warmup = "Reply to this message with just: Ready." in text
+    if limit and (limit.get("on") == "thinker") != warmup:
+        refuse(request_id, session, limit)
+        return
+    if warmup:
         reply, rule = "Ready.", None
     else:
         rule = choose(text)
@@ -106,11 +144,26 @@ def prompt(request_id, params):
         time.sleep(0.01)
     if stop == "end_turn":
         update(session, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}})
+        otel("api_request", model="fake", duration_ms=20, ttft_ms=10, query_source="sdk")
     with state_lock:
         if state["active"] == request_id:
             state["active"] = None
     record(event="result", id=request_id, stop_reason=stop)
     send({"jsonrpc": "2.0", "id": request_id, "result": {"stopReason": stop}})
+
+
+def refuse(request_id, session, limit):
+    """The turn refused for the usage limit, as claude-agent-acp relays it."""
+    otel("api_error", model="fake", status_code=429, duration_ms=20, query_source="sdk")
+    update(session, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": limit["text"]}})
+    error = {"code": -32603, "message": f"Internal error: {limit['text']}"}
+    if limit.get("error_kind"):
+        error["data"] = {"errorKind": limit["error_kind"]}
+    with state_lock:
+        if state["active"] == request_id:
+            state["active"] = None
+    record(event="result", id=request_id, stop_reason="error", limit=True)
+    send({"jsonrpc": "2.0", "id": request_id, "error": error})
 
 
 def main():

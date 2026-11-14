@@ -60,6 +60,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -439,16 +440,19 @@ fn e2e_cli_recorder_wrapped_agent_start_stores_configured_priority() {
 /// Twin, first in the same fixture: the same failing launch on its own exits
 /// non-zero, which gives the code the agent's failure produces. Under the
 /// recorder that code is the recorder's own exit status, and the row the launch
-/// registered reads `failed` (with its level) straight from the daemon
-/// database — not after a daemon restart, whose startup sweep would answer
-/// `stopped` for a row nobody settled.
+/// registered reads `interrupted` (with its level: a non-zero exit nobody
+/// stopped is a crash, `specs/Session-Activity-States.md` § How an execution
+/// ends, decision 2) straight from the daemon database — not after a daemon
+/// restart, whose startup sweep would answer `interrupted` for a row nobody
+/// settled.
 ///
 /// @tag inbox-prioritization
 /// @tag e2e
 /// @spec specs/Inbox-Prioritization.md#lifecycle
 #[test]
-fn e2e_cli_recorder_wrapped_agent_start_failing_agent_settles_failed() {
-    let fixture = Fixture::new("e2e_cli_recorder_wrapped_agent_start_failing_agent_settles_failed");
+fn e2e_cli_recorder_wrapped_agent_start_failing_agent_settles_interrupted() {
+    let fixture =
+        Fixture::new("e2e_cli_recorder_wrapped_agent_start_failing_agent_settles_interrupted");
     fixture.configure_default_priority("high");
     let missing = fixture.root.path().join("no-such-scenario.yaml");
     let failing_agent = format!(
@@ -477,8 +481,8 @@ fn e2e_cli_recorder_wrapped_agent_start_failing_agent_settles_failed() {
     );
     assert_eq!(
         fixture.terminal_row(&session_id),
-        ("high".to_string(), "failed".to_string()),
-        "the row of a launch whose agent failed is settled failed, at its level"
+        ("high".to_string(), "interrupted".to_string()),
+        "the row of a launch whose agent exited non-zero is settled interrupted, at its level"
     );
 }
 
@@ -926,7 +930,8 @@ fn e2e_cli_recorder_wrapped_sandboxed_agent_start_settles_completed() {
 /// [`e2e_cli_recorder_wrapped_sandboxed_agent_start_settles_completed`] with
 /// an agent that fails (mock-agent given a scenario file that does not
 /// exist): the recorder reports the launch's failure, and the row reads
-/// `failed`, at its level, straight from the daemon database.
+/// `interrupted` (a non-zero exit nobody stopped, NI-M7 (2)), at its level,
+/// straight from the daemon database.
 ///
 /// @tag inbox-prioritization
 /// @tag e2e
@@ -934,9 +939,10 @@ fn e2e_cli_recorder_wrapped_sandboxed_agent_start_settles_completed() {
 /// @spec specs/Inbox-Prioritization.md#lifecycle
 #[cfg(target_os = "linux")]
 #[test]
-fn e2e_cli_recorder_wrapped_sandboxed_agent_start_failing_agent_settles_failed() {
-    let fixture =
-        Fixture::new("e2e_cli_recorder_wrapped_sandboxed_agent_start_failing_agent_settles_failed");
+fn e2e_cli_recorder_wrapped_sandboxed_agent_start_failing_agent_settles_interrupted() {
+    let fixture = Fixture::new(
+        "e2e_cli_recorder_wrapped_sandboxed_agent_start_failing_agent_settles_interrupted",
+    );
     fixture.configure_default_priority("high");
     let missing = fixture.root.path().join("no-such-scenario.yaml");
     let failing_agent = format!(
@@ -960,8 +966,9 @@ fn e2e_cli_recorder_wrapped_sandboxed_agent_start_failing_agent_settles_failed()
     );
     assert_eq!(
         fixture.terminal_row(&session_id),
-        ("high".to_string(), "failed".to_string()),
-        "the row of a sandboxed launch whose agent failed is settled failed, at its level"
+        ("high".to_string(), "interrupted".to_string()),
+        "the row of a sandboxed launch whose agent exited non-zero is settled interrupted, at \
+         its level"
     );
 }
 
@@ -1702,7 +1709,7 @@ impl Drop for LlmProxy {
 // ---------------------------------------------------------------------------
 
 /// The statuses a session ends in (`ah session list`'s `status`).
-const TERMINAL_STATUSES: &[&str] = &["completed", "failed", "cancelled", "stopped"];
+const TERMINAL_STATUSES: &[&str] = &["completed", "failed", "cancelled", "stopped", "interrupted"];
 
 /// One session as `ah --json session list` reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2143,7 +2150,7 @@ fn process_chain(pid: u32, stop: u32) -> Vec<u32> {
 fn ps_field(pid: u32, field: &str) -> Option<String> {
     let reported = Command::new("ps")
         .args(["-ww", "-o", &format!("{field}="), "-p", &pid.to_string()])
-        .output()
+        .reliable_output()
         .ok()?;
     let value = String::from_utf8_lossy(&reported.stdout).trim().to_string();
     (reported.status.success() && !value.is_empty()).then_some(value)
@@ -2180,7 +2187,7 @@ fn is_running(pid: u32) -> bool {
 fn descendants_of(ancestor: u32) -> Vec<u32> {
     let listed = Command::new("ps")
         .args(["-A", "-o", "pid=,ppid="])
-        .output()
+        .reliable_output()
         .map(|listed| String::from_utf8_lossy(&listed.stdout).into_owned())
         .unwrap_or_default();
     let links: Vec<(u32, u32)> = listed
@@ -2990,7 +2997,7 @@ impl Fixture {
                 "-F",
                 "#{window_id} #{window_name}",
             ])
-            .output()
+            .reliable_output()
             .expect("list the task windows");
         let mut printed = String::new();
         for line in String::from_utf8_lossy(&listed.stdout).lines() {
@@ -3011,7 +3018,7 @@ impl Fixture {
                     "-t",
                     window,
                 ])
-                .output()
+                .reliable_output()
                 .expect("capture a task window");
             printed.push_str(&String::from_utf8_lossy(&captured.stdout));
         }
@@ -3081,7 +3088,7 @@ impl Fixture {
                 "-F",
                 "#{window_name}",
             ])
-            .output()
+            .reliable_output()
             .map(|listed| {
                 String::from_utf8_lossy(&listed.stdout)
                     .lines()
@@ -3352,7 +3359,7 @@ fn git(dir: &Path, args: &[&str]) {
         .env("GIT_AUTHOR_EMAIL", "fixture@test.invalid")
         .env("GIT_COMMITTER_NAME", "fixture")
         .env("GIT_COMMITTER_EMAIL", "fixture@test.invalid")
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| panic!("git {args:?} in {}: {error}", dir.display()));
     assert!(
         output.status.success(),

@@ -28,6 +28,7 @@ use ah_fs_snapshots::leak_gc::{
     RetentionPolicy, SweepSettings, SystemOwnerProbe, SystemZfsQuery, ZfsDestroyer as _, ZfsObject,
     holders, read_inventory, sweep,
 };
+use ah_process_output::ReliableOutput;
 use std::collections::HashSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -53,7 +54,7 @@ fn fail(log: &Path, message: &str) -> ! {
 fn zfs_names() -> Vec<String> {
     Command::new("zfs")
         .args(["list", "-H", "-o", "name", "-t", "filesystem,snapshot"])
-        .output()
+        .reliable_output()
         .map(|out| String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect())
         .unwrap_or_default()
 }
@@ -150,7 +151,7 @@ fn a_crash_between_allocation_and_the_owner_worker_is_still_collected() {
         .env("RUST_LOG", "warn")
         .env_remove("AH_BRANCH_ID")
         .env_remove("AH_BRANCH_PATH")
-        .output()
+        .reliable_output()
         .expect("run the launcher");
     let _ = writeln!(
         log,

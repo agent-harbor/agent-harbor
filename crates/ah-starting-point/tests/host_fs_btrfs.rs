@@ -18,6 +18,7 @@
 // Btrfs is only available on Linux.
 #![cfg(target_os = "linux")]
 
+use ah_process_output::ReliableOutput;
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::Command;
@@ -58,7 +59,7 @@ fn init_git_repo(dir: &Path) -> String {
     let output = Command::new("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(dir)
-        .output()
+        .reliable_output()
         .expect("git rev-parse");
     String::from_utf8(output.stdout).unwrap().trim().to_string()
 }
@@ -70,7 +71,7 @@ fn run_git(dir: &Path, args: &[&str]) {
         .current_dir(dir)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .output()
+        .reliable_output()
         .expect("git command failed to execute");
     assert!(
         output.status.success(),

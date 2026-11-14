@@ -16,7 +16,9 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tracing::{error, info, warn};
 
 mod process;
-pub use process::{AgentProcessHandle, ContainedCommand, ContainedOutcome};
+pub use process::{
+    AgentProcessHandle, ContainedCommand, ContainedOutcome, SpawnObserver, SpawnedRoot,
+};
 
 const AGENT_PROCESS_OUTPUT_TAIL_BYTES: usize = 8192;
 const AGENT_PROCESS_OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -232,6 +234,87 @@ fn insert_outer_recorder_args(args: &mut Vec<String>, extra: Vec<String>) {
 
 fn insert_outer_recorder_metadata_args(args: &mut Vec<String>, env_vars: &[(String, String)]) {
     insert_outer_recorder_args(args, recorder_metadata_args_from_env(env_vars));
+}
+
+/// The one place an agent launcher's final command line is assembled:
+/// [`AgentExecutor::get_agent_command`], the sandbox/extra arguments, and the
+/// recorder output-path and native-home rewrites. Both the real spawn and the
+/// supervision capsule projection call it, so they cannot disagree.
+#[allow(clippy::too_many_arguments)]
+fn assemble_launch_command(
+    config_file: Option<String>,
+    mcp_config_path: Option<String>,
+    session_id: &str,
+    agent_type: &str,
+    model: &str,
+    prompt: &str,
+    working_copy_mode: WorkingCopyMode,
+    cwd: Option<&Path>,
+    snapshot_id: Option<String>,
+    task_manager_socket_path: Option<&Path>,
+    session_socket_path: Option<&Path>,
+    env_vars: &[(String, String)],
+    extra_cli_args: Vec<String>,
+    headless: bool,
+) -> Result<Vec<String>, String> {
+    // A temporary executor only to reach the shared command builder.
+    let temp_executor = AgentExecutor::new(AgentExecutionConfig {
+        config_file,
+        mcp_config_path,
+        recording_disabled: false, // Not relevant for temp executor
+    });
+    let with_recording = true;
+    let mut command_args = temp_executor.get_agent_command(
+        session_id,
+        agent_type,
+        model,
+        prompt,
+        working_copy_mode,
+        None, // fs_snapshots: default None for backwards compatibility
+        cwd,
+        snapshot_id,
+        with_recording,
+        with_recording, // persist only when recording is enabled
+        task_manager_socket_path.map(|p| p.to_string_lossy().to_string()).as_deref(),
+        session_socket_path,
+        headless, // Pass through headless flag for REST API execution without TTY
+    )?;
+
+    // Append extra CLI arguments (e.g., sandbox configuration args).
+    //
+    // The special `__enable_sandbox` sentinel signals that sandbox should be
+    // enabled for a launcher/ACP command (which has sandbox on by default).
+    // In this case, we remove the `--no-sandbox` flag that `get_agent_command`
+    // added, rather than passing `--sandbox` (which launchers don't accept).
+    if !extra_cli_args.is_empty() {
+        let has_enable_sandbox = extra_cli_args.iter().any(|a| a == "__enable_sandbox");
+        if has_enable_sandbox {
+            command_args.retain(|a| a != "--no-sandbox");
+        }
+        let filtered: Vec<String> =
+            extra_cli_args.into_iter().filter(|a| a != "__enable_sandbox").collect();
+        if !filtered.is_empty() {
+            let redacted = redact_cli_args_for_diagnostics(&filtered);
+            info!(
+                extra_args_count = filtered.len(),
+                extra_args = %redacted.join(" "),
+                "Appending extra CLI arguments to agent command"
+            );
+            command_args.extend(filtered);
+        }
+    }
+
+    if let Some(recording_path) = recording_path_from_agent_env(env_vars, session_id) {
+        if rewrite_out_file_arg(&mut command_args, &recording_path) {
+            info!(
+                session_id = %session_id,
+                out_file = %recording_path.display(),
+                "Using AH_HOME override for agent recording path"
+            );
+        }
+    }
+    insert_outer_recorder_native_home_args(&mut command_args, env_vars);
+    Ok(command_args)
 }
 
 /// Native-session location overrides that the outer recorder must see as
@@ -1216,6 +1299,91 @@ impl AgentExecutor {
         extra_cli_args: Vec<String>,
         headless: bool,
     ) -> Result<AgentProcessHandle> {
+        self.spawn_agent_process_observed(
+            session_id,
+            agent_type,
+            model,
+            prompt,
+            working_copy_mode,
+            cwd,
+            snapshot_id,
+            task_manager_socket_path,
+            session_socket_path,
+            env_vars,
+            env_remove,
+            extra_cli_args,
+            headless,
+            None,
+        )
+        .await
+    }
+
+    /// The complete command line [`Self::spawn_agent_process_observed`] would
+    /// execute for these inputs, without executing anything. Supervision
+    /// projects this (never the live argv, which carries the prompt and any
+    /// credential handed over on it) into the launch capsule, so the capsule
+    /// and the spawn are derived by one function and cannot drift.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_launch_command(
+        &self,
+        session_id: &str,
+        agent_type: &str,
+        model: &str,
+        prompt: &str,
+        working_copy_mode: WorkingCopyMode,
+        cwd: Option<&Path>,
+        snapshot_id: Option<String>,
+        task_manager_socket_path: Option<&Path>,
+        session_socket_path: Option<&Path>,
+        env_vars: &[(String, String)],
+        extra_cli_args: &[String],
+        headless: bool,
+    ) -> Result<Vec<String>, String> {
+        let (config_file, mcp_config_path) = {
+            let config = self.config.lock().unwrap();
+            (config.config_file.clone(), config.mcp_config_path.clone())
+        };
+        assemble_launch_command(
+            config_file,
+            mcp_config_path,
+            session_id,
+            agent_type,
+            model,
+            prompt,
+            working_copy_mode,
+            cwd,
+            snapshot_id,
+            task_manager_socket_path,
+            session_socket_path,
+            env_vars,
+            extra_cli_args.to_vec(),
+            headless,
+        )
+    }
+
+    /// [`Self::spawn_agent_process_with_env_scrubbed`] that additionally
+    /// reports the started root process to `on_spawned`, from the owning task,
+    /// as soon as the operating system accepted the spawn. When the launcher
+    /// cannot be started the observer is never called and the returned handle
+    /// resolves with the failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_agent_process_observed(
+        &self,
+        session_id: &str,
+        agent_type: &str,
+        model: &str,
+        prompt: &str,
+        working_copy_mode: WorkingCopyMode,
+        cwd: Option<&Path>,
+        snapshot_id: Option<String>,
+        task_manager_socket_path: Option<std::path::PathBuf>,
+        session_socket_path: Option<std::path::PathBuf>,
+        env_vars: Vec<(String, String)>,
+        env_remove: Vec<String>,
+        extra_cli_args: Vec<String>,
+        headless: bool,
+        on_spawned: Option<SpawnObserver>,
+    ) -> Result<AgentProcessHandle> {
         let session_id = session_id.to_string();
         let agent_type = agent_type.to_string();
         let model = model.to_string();
@@ -1225,6 +1393,7 @@ impl AgentExecutor {
         let config_file = config.config_file.clone();
         let mcp_config_path = config.mcp_config_path.clone();
         let session_socket_path = session_socket_path.clone();
+        drop(config);
 
         // Build the command: ah agent record --session-id <id> -- <agent_command>
         #[cfg(test)]
@@ -1234,76 +1403,29 @@ impl AgentExecutor {
         let handle = AgentProcessHandle::spawn(move |cancel| async move {
             info!("Spawning agent process for session {}", session_id);
 
-            // Get the command arguments from the shared method
-            let mut command_args = {
-                // Create a temporary executor to get the command (since we can't call async methods in spawn)
-                let temp_config = AgentExecutionConfig {
-                    config_file: config_file.clone(),
-                    mcp_config_path: mcp_config_path.clone(),
-                    recording_disabled: false, // Not relevant for temp executor
-                };
-                let temp_executor = AgentExecutor::new(temp_config);
-                let with_recording = true;
-                match temp_executor.get_agent_command(
-                    &session_id,
-                    &agent_type,
-                    &model,
-                    &prompt,
-                    working_copy_mode,
-                    None, // fs_snapshots: default None for backwards compatibility
-                    cwd.as_deref(),
-                    snapshot_id,
-                    with_recording,
-                    with_recording, // persist only when recording is enabled
-                    task_manager_socket_path
-                        .as_ref()
-                        .map(|p| p.to_string_lossy().to_string())
-                        .as_deref(),
-                    session_socket_path.as_deref(),
-                    headless, // Pass through headless flag for REST API execution without TTY
-                ) {
-                    Ok(args) => args,
-                    Err(e) => {
-                        error!("Failed to get agent command: {}", e);
-                        return AgentProcessOutcome::failure(None, e);
-                    }
+            // The one command assembly the supervision capsule projects too.
+            let command_args = match assemble_launch_command(
+                config_file,
+                mcp_config_path,
+                &session_id,
+                &agent_type,
+                &model,
+                &prompt,
+                working_copy_mode,
+                cwd.as_deref(),
+                snapshot_id,
+                task_manager_socket_path.as_deref(),
+                session_socket_path.as_deref(),
+                &env_vars,
+                extra_cli_args,
+                headless,
+            ) {
+                Ok(args) => args,
+                Err(e) => {
+                    error!("Failed to get agent command: {}", e);
+                    return AgentProcessOutcome::failure(None, e);
                 }
             };
-
-            // Append extra CLI arguments (e.g., sandbox configuration args).
-            //
-            // The special `__enable_sandbox` sentinel signals that sandbox should be
-            // enabled for a launcher/ACP command (which has sandbox on by default).
-            // In this case, we remove the `--no-sandbox` flag that `get_agent_command`
-            // added, rather than passing `--sandbox` (which launchers don't accept).
-            if !extra_cli_args.is_empty() {
-                let has_enable_sandbox = extra_cli_args.iter().any(|a| a == "__enable_sandbox");
-                if has_enable_sandbox {
-                    command_args.retain(|a| a != "--no-sandbox");
-                }
-                let filtered: Vec<String> =
-                    extra_cli_args.into_iter().filter(|a| a != "__enable_sandbox").collect();
-                if !filtered.is_empty() {
-                    let redacted = redact_cli_args_for_diagnostics(&filtered);
-                    info!(
-                        extra_args_count = filtered.len(),
-                        extra_args = %redacted.join(" "),
-                        "Appending extra CLI arguments to agent command"
-                    );
-                    command_args.extend(filtered);
-                }
-            }
-
-            if let Some(recording_path) = recording_path_from_agent_env(&env_vars, &session_id) {
-                if rewrite_out_file_arg(&mut command_args, &recording_path) {
-                    info!(
-                        session_id = %session_id,
-                        out_file = %recording_path.display(),
-                        "Using AH_HOME override for agent recording path"
-                    );
-                }
-            }
-            insert_outer_recorder_native_home_args(&mut command_args, &env_vars);
 
             info!(
                 "Executing command: {}",
@@ -1319,6 +1441,7 @@ impl AgentExecutor {
                 command_args,
                 env_vars,
                 env_remove,
+                on_spawned,
                 cancel,
                 #[cfg(test)]
                 worker_phase,

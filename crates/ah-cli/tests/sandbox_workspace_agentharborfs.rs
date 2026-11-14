@@ -39,6 +39,7 @@
 
 //! Integration tests for sandbox workspace preparation
 
+use ah_process_output::ReliableOutput;
 use ci_skip_tracker::skip_in_ci;
 use std::fs;
 use std::io::Write;
@@ -104,7 +105,9 @@ fn test_sandbox_workspace_git() {
         "git provider test",
     ]);
 
-    let output = cmd.output().expect("Failed to run ah sandbox with git snapshot provider");
+    let output = cmd
+        .reliable_output()
+        .expect("Failed to run ah sandbox with git snapshot provider");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -137,8 +140,9 @@ fn test_sandbox_workspace_git() {
         "disable test",
     ]);
 
-    let output_disable =
-        cmd_disable.output().expect("Failed to run ah sandbox with disable command");
+    let output_disable = cmd_disable
+        .reliable_output()
+        .expect("Failed to run ah sandbox with disable command");
     let stdout_disable = String::from_utf8_lossy(&output_disable.stdout);
     let stderr_disable = String::from_utf8_lossy(&output_disable.stderr);
 
@@ -209,7 +213,9 @@ echo "GIT_SANDBOX_SCRIPT_EXECUTED"
         script.path().to_string_lossy().as_ref(),
     ]);
 
-    let output = cmd.output().expect("Failed to run git snapshot isolation sandbox command");
+    let output = cmd
+        .reliable_output()
+        .expect("Failed to run git snapshot isolation sandbox command");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -268,7 +274,7 @@ fn test_macos_sandbox_integration() {
         "macOS sandbox test",
     ]);
 
-    let output = cmd.output().expect("Failed to run macOS sandbox command");
+    let output = cmd.reliable_output().expect("Failed to run macOS sandbox command");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -306,7 +312,8 @@ fn test_macos_sandbox_integration() {
         "network enabled test",
     ]);
 
-    let output_network = cmd_network.output().expect("Failed to run network-enabled sandbox");
+    let output_network =
+        cmd_network.reliable_output().expect("Failed to run network-enabled sandbox");
     let stdout_network = String::from_utf8_lossy(&output_network.stdout);
     let stderr_network = String::from_utf8_lossy(&output_network.stderr);
 
@@ -344,7 +351,7 @@ fn test_macos_sandbox_integration() {
         "filesystem test",
     ]);
 
-    let output_fs = cmd_fs.output().expect("Failed to run filesystem sandbox");
+    let output_fs = cmd_fs.reliable_output().expect("Failed to run filesystem sandbox");
     let stdout_fs = String::from_utf8_lossy(&output_fs.stdout);
     let stderr_fs = String::from_utf8_lossy(&output_fs.stderr);
 
@@ -412,8 +419,9 @@ echo "FILESYSTEM_RESTRICTION_TEST_PASSED"
         &temp_script_path.to_string_lossy(),
     ]);
 
-    let output_restrict =
-        cmd_fs_restrict.output().expect("Failed to run filesystem restriction test");
+    let output_restrict = cmd_fs_restrict
+        .reliable_output()
+        .expect("Failed to run filesystem restriction test");
     let stdout_restrict = String::from_utf8_lossy(&output_restrict.stdout);
     let stderr_restrict = String::from_utf8_lossy(&output_restrict.stderr);
 
@@ -501,7 +509,7 @@ fn test_ah_macos_launcher_binary_wrapper() {
     args.extend_from_slice(&["--", "echo", "launcher binary test"]);
     cmd.args(args);
 
-    let output = cmd.output().expect("Failed to run ah-macos-launcher binary");
+    let output = cmd.reliable_output().expect("Failed to run ah-macos-launcher binary");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -541,7 +549,7 @@ fn test_ah_macos_launcher_binary_wrapper() {
     args_network.extend_from_slice(&["--", "echo", "network launcher test"]);
     cmd_network.args(args_network);
 
-    let output_network = cmd_network.output().expect("Failed to run network launcher");
+    let output_network = cmd_network.reliable_output().expect("Failed to run network launcher");
     let stdout_network = String::from_utf8_lossy(&output_network.stdout);
     let stderr_network = String::from_utf8_lossy(&output_network.stderr);
 
@@ -582,7 +590,7 @@ fn test_ah_macos_launcher_binary_wrapper() {
     args_wd.extend_from_slice(&["--", "pwd"]);
     cmd_wd.args(args_wd);
 
-    let output_wd = cmd_wd.output().expect("Failed to run working directory launcher");
+    let output_wd = cmd_wd.reliable_output().expect("Failed to run working directory launcher");
     let stdout_wd = String::from_utf8_lossy(&output_wd.stdout);
     let stderr_wd = String::from_utf8_lossy(&output_wd.stderr);
 
@@ -762,7 +770,8 @@ fn test_sandbox_agentharborfs_daemon_reuse() {
                     &test_script_path.to_string_lossy(),
                 ]);
 
-                let sandbox_output = sandbox_cmd.output().expect("Failed to run sandbox command");
+                let sandbox_output =
+                    sandbox_cmd.reliable_output().expect("Failed to run sandbox command");
 
                 let stdout = String::from_utf8_lossy(&sandbox_output.stdout);
                 let stderr = String::from_utf8_lossy(&sandbox_output.stderr);
@@ -864,7 +873,7 @@ fn test_sandbox_agentharborfs_daemon_reuse() {
                     ]);
 
                     let verify_output =
-                        verify_cmd.output().expect("Failed to run verify sandbox command");
+                        verify_cmd.reliable_output().expect("Failed to run verify sandbox command");
                     let verify_stdout = String::from_utf8_lossy(&verify_output.stdout);
                     let verify_stderr = String::from_utf8_lossy(&verify_output.stderr);
 
@@ -956,7 +965,9 @@ fn test_sandbox_workspace_agentharborfs_managed() {
             "agentharborfs managed test",
         ]);
 
-        let output = cmd.output().expect("Failed to run ah sandbox with managed agentharborfs");
+        let output = cmd
+            .reliable_output()
+            .expect("Failed to run ah sandbox with managed agentharborfs");
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
 

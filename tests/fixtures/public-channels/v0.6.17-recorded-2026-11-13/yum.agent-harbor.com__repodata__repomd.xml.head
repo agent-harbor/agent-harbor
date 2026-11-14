@@ -1,0 +1,13 @@
+HTTP/1.1 200 Connection Established
+
+HTTP/2 200 
+date: Thu, 12 Nov 2026 22:09:21 GMT
+content-type: text/xml; charset=utf-8
+content-length: 3094
+cache-control: no-store, max-age=0, must-revalidate
+etag: "e7e923a9ee246f30991f2150989e7c2f"
+last-modified: Sun, 08 Nov 2026 13:43:01 GMT
+accept-ranges: bytes
+server: cloudflare
+cf-cache-status: DYNAMIC
+

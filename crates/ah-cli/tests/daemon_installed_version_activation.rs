@@ -10,6 +10,7 @@
 use ah_activation_store::{ActivationStore, LiveReference, LiveReferenceKind, VersionId};
 use ah_cli::Commands;
 use ah_cli::daemon::InstalledVersionStorageMode;
+use ah_process_output::ReliableOutput;
 use serde_json::Value;
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -304,7 +305,7 @@ fn daemon_activate_installed_version_managed_updates_current_version() {
             "--pid-file",
             pid_file.to_str().expect("pid file utf8"),
         ])
-        .output()
+        .reliable_output()
         .expect("run old managed ah server activate-installed-version");
     write_output(&mut log, "old_managed", &old_output);
     assert!(
@@ -340,7 +341,7 @@ fn daemon_activate_installed_version_managed_updates_current_version() {
             "--pid-file",
             pid_file.to_str().expect("pid file utf8"),
         ])
-        .output()
+        .reliable_output()
         .expect("run new managed ah server activate-installed-version");
     write_output(&mut log, "new_managed", &new_output);
     assert!(
@@ -631,7 +632,7 @@ fn daemon_activate_root_hidden_alias_remains_compatible() {
     let mut log = TestLog::new("daemon_activate_root_hidden_alias_remains_compatible");
     let help = Command::new(assert_cmd::cargo::cargo_bin!("ah"))
         .args(["server", "--help"])
-        .output()
+        .reliable_output()
         .expect("run ah server --help");
     write_output(&mut log, "help", &help);
     assert!(
@@ -670,7 +671,7 @@ fn daemon_activate_root_hidden_alias_remains_compatible() {
             "--pid-file",
             pid_file.to_str().expect("pid file utf8"),
         ])
-        .output()
+        .reliable_output()
         .expect("run hidden activate-root alias");
     write_output(&mut log, "alias", &alias_output);
     assert!(
@@ -703,7 +704,7 @@ fn home_manager_module_orchestrates_nix_activate_installed_version() {
     let module_parse = Command::new("nix-instantiate")
         .arg("--parse")
         .arg(&module_path)
-        .output()
+        .reliable_output()
         .expect("run nix-instantiate --parse on home-manager module");
     write_output(&mut log, "module_parse", &module_parse);
     assert!(
@@ -719,7 +720,7 @@ fn home_manager_module_orchestrates_nix_activate_installed_version() {
         .arg("--strict")
         .arg("--expr")
         .arg(HOME_MANAGER_EVAL_EXPR)
-        .output()
+        .reliable_output()
         .expect("run nix-instantiate --eval on home-manager module");
     write_output(&mut log, "eval", &eval);
     assert!(
@@ -790,7 +791,7 @@ fn home_manager_module_orchestrates_nix_activate_installed_version() {
     let exports_parse = Command::new("nix-instantiate")
         .arg("--parse")
         .arg(&exports_path)
-        .output()
+        .reliable_output()
         .expect("run nix-instantiate --parse on nixos-modules.nix");
     write_output(&mut log, "exports_parse", &exports_parse);
     assert!(
@@ -841,7 +842,7 @@ fn nixos_module_switch_does_not_restart_live_user_daemon() {
         .arg("--strict")
         .arg("--expr")
         .arg(NIXOS_USER_DAEMON_EVAL_EXPR)
-        .output()
+        .reliable_output()
         .expect("run nix-instantiate --eval on NixOS user daemon module");
     write_output(&mut log, "nixos_user_daemon_eval", &eval);
     assert!(
@@ -949,7 +950,7 @@ fn eval_module_expr(expr: &str, label: &str, log: &mut TestLog) -> Value {
         .arg("--strict")
         .arg("--expr")
         .arg(expr)
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| panic!("run nix-instantiate --eval for {label}: {error}"));
     write_output(log, label, &eval);
     assert!(
@@ -1141,6 +1142,7 @@ fn nix_modules_install_the_startup_service_the_cli_manages() {
 #[cfg(target_os = "macos")]
 #[test]
 fn darwin_activation_uses_launch_agent_without_rust_nix_logic() {
+    use ah_process_output::ReliableOutput;
     let mut log = TestLog::new("darwin_activation_uses_launch_agent_without_rust_nix_logic");
     let repo = repo_root();
     let module_path = repo.join("nix/darwin-module.nix");
@@ -1153,7 +1155,7 @@ fn darwin_activation_uses_launch_agent_without_rust_nix_logic() {
         .arg("--strict")
         .arg("--expr")
         .arg(DARWIN_EVAL_EXPR)
-        .output()
+        .reliable_output()
         .expect("run nix-instantiate --eval on Darwin module");
     write_output(&mut log, "darwin_eval", &eval);
     assert!(
@@ -1422,7 +1424,7 @@ in {
 
     let output = Command::new("nix-instantiate")
         .args(["--eval", "--strict", "--json", "-E", &expr])
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| panic!("run nix-instantiate: {error}; {}", log.failure_hint()));
     write_output(&mut log, "legacy_package_sets_eval", &output);
     assert!(
@@ -1611,7 +1613,7 @@ fn nixpkgs_package_exports_same_activation_contract() {
         .arg("--strict")
         .arg("--expr")
         .arg(NIXPKGS_NIXOS_EVAL_EXPR)
-        .output()
+        .reliable_output()
         .expect("run nix-instantiate --eval on nixpkgs module");
     write_output(&mut log, "nixpkgs_module_eval", &eval);
     assert!(
@@ -2033,7 +2035,7 @@ fn run_external_immutable_activation(
             "--pid-file",
             pid_file.to_str().expect("pid file utf8"),
         ])
-        .output()
+        .reliable_output()
         .expect("run ah server activate-installed-version");
     write_output(log, label, &output);
     output
@@ -2057,7 +2059,7 @@ fn run_cleanup_managed(
             "--activation-store",
             activation_store.to_str().expect("activation store utf8"),
         ])
-        .output()
+        .reliable_output()
         .expect("run ah server cleanup-installed-version --storage-mode managed");
     write_output(log, label, &output);
     output
@@ -2081,7 +2083,7 @@ fn run_cleanup_external_immutable(
             "--activation-store",
             activation_store.to_str().expect("activation store utf8"),
         ])
-        .output()
+        .reliable_output()
         .expect("run ah server cleanup-installed-version --storage-mode external-immutable");
     write_output(log, label, &output);
     output
@@ -2116,7 +2118,7 @@ fn assert_nix_file_parses(path: &Path, log: &mut TestLog, label: &str) {
     let output = Command::new("nix-instantiate")
         .arg("--parse")
         .arg(path)
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| {
             panic!(
                 "run nix-instantiate --parse on {}: {error}; {}",

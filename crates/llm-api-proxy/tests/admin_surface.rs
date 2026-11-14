@@ -35,6 +35,7 @@
 //! - The device tokens, admin tokens, session API keys and provider keys are
 //!   throwaway test values; nothing here touches a real credential.
 
+use ah_process_output::ReliableOutput;
 #[cfg(unix)]
 #[path = "support/rotating_provider.rs"]
 mod rotating_provider;
@@ -269,7 +270,7 @@ async fn provider_with_limit_headers(dir: &Path) -> (ProviderSim, i64) {
 
 /// Every family `serve-remote` exports (`specs/Remote-LLM-Proxy.md`
 /// § Metrics), without the prefix.
-const SERVE_REMOTE_FAMILIES: [&str; 25] = [
+const SERVE_REMOTE_FAMILIES: [&str; 30] = [
     "requests_total",
     "active_requests",
     "request_duration_seconds",
@@ -277,6 +278,12 @@ const SERVE_REMOTE_FAMILIES: [&str; 25] = [
     "rate_limit_wait_seconds_total",
     "account_healthy",
     "account_health_state",
+    // RLP-AREQ7: an account its organization refuses and the re-checks of it.
+    "account_health_cause",
+    "account_refused_since_timestamp_seconds",
+    "account_refusal_last_recheck_timestamp_seconds",
+    "account_refusal_rechecks_total",
+    "account_refusal_resolved_timestamp_seconds",
     "account_limited",
     "account_window_utilization_ratio",
     "account_window_reset_timestamp_seconds",
@@ -365,7 +372,7 @@ async fn serve_remote_admin_listen_without_admin_auth_refuses_to_start() {
         .args(["--public-name", PUBLIC_NAME, "--device-tokens"])
         .arg(&setup.tokens_file)
         .args(["--admin-listen", "127.0.0.1:0"])
-        .output()
+        .reliable_output()
         .expect("run serve-remote");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "serve-remote started: {stderr}");
@@ -788,7 +795,7 @@ async fn serve_remote_admin_token_file_must_be_owner_only() {
         .arg(&setup.tokens_file)
         .arg("--admin-token-file")
         .arg(&token_file)
-        .output()
+        .reliable_output()
         .expect("run serve-remote");
     let stderr = String::from_utf8_lossy(&output.stderr);
     log.line(format!(
@@ -1493,7 +1500,7 @@ async fn proxy_admin_listen_without_admin_auth_refuses_to_start() {
             "--admin-listen",
             "127.0.0.1:0",
         ])
-        .output()
+        .reliable_output()
         .expect("run proxy");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "proxy started: {stderr}");

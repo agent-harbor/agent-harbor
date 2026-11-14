@@ -16,6 +16,7 @@
 
 #![cfg(target_os = "linux")]
 
+use ah_process_output::ReliableOutput;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::Command;
@@ -160,7 +161,7 @@ fn ah_health_reports_leaked_zfs_objects_with_age_size_and_remediation() {
         if json {
             command.arg("--json");
         }
-        command.output().expect("run ah health")
+        command.reliable_output().expect("run ah health")
     };
 
     let out = run(true);

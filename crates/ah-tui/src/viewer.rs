@@ -234,6 +234,10 @@ pub struct ViewerContextBreakdown {
     /// Where the cost popup's checkbox persists its choice
     /// (`tui.status-bar.cost`); `None` keeps it for this viewer only.
     cost_config_path: Option<std::path::PathBuf>,
+    /// `tui.status-bar.gutter`: the row's gutter measured from the recorded
+    /// agent's screen, or set (`specs/Session-Viewer-Status-Bar.md`
+    /// SVSB-AREQ5).
+    gutter: crate::view::status_bar::GutterSetting,
 }
 
 /// The one-row status bar of a standalone viewer whose session uses the
@@ -276,6 +280,7 @@ impl ViewerContextBreakdown {
             cost_popup: false,
             cost_rects: None,
             cost_config_path: settings.status_bar_config_path.clone(),
+            gutter: settings.status_bar_gutter(),
         }
     }
 
@@ -290,10 +295,12 @@ impl ViewerContextBreakdown {
     }
 
     /// Show the usage source's `N% ctx` and cost segments in `view_model`'s
-    /// status row (none when no source is attached).
+    /// status row (none when no source is attached), in the configured
+    /// gutter.
     pub fn apply_to(&self, view_model: &mut SessionViewerViewModel) {
         view_model.set_footer_context_percent(self.usage.context_percent());
         view_model.set_footer_cost(self.usage.cost_segment());
+        view_model.set_status_row_gutter_setting(self.gutter);
     }
 
     /// Whether the context breakdown popup is open.
@@ -583,7 +590,8 @@ impl ViewerEventLoop {
 
     /// [`Self::set_session_usage`] showing the cost figure and rate window
     /// `settings` configure (`tui.status-bar.cost`,
-    /// `tui.status-bar.cost-rate-window`).
+    /// `tui.status-bar.cost-rate-window`), with the status-row gutter they
+    /// configure (`tui.status-bar.gutter`, see [`ViewerContextBreakdown`]).
     pub fn set_session_usage_with_settings(
         &mut self,
         usage: crate::view_model::context_breakdown::SessionUsage,

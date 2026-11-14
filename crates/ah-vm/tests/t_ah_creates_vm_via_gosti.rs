@@ -55,6 +55,7 @@
 // console by design (specs/Logging-Guidelines.md, test exceptions).
 #![allow(clippy::disallowed_methods)]
 
+use ah_process_output::ReliableOutput;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -682,7 +683,7 @@ fn t_ah_creates_vm_via_gosti_fixture_interop() {
             .args(args)
             .env("VMH_FIXTURE_STATE_DIR", work.path())
             .env("PATH", gosti.vm_harness.parent().expect("bin dir"))
-            .output()
+            .reliable_output()
             .expect("run vm-harness-fixture")
     };
     let created = fixture(&["create_vm", "fx-vm"]);

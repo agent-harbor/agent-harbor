@@ -83,6 +83,8 @@
 #![cfg(unix)]
 #![allow(clippy::disallowed_methods)]
 
+use ah_process_output::ReliableOutput;
+use ah_process_output::ReliableWaitWithOutput;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -259,16 +261,25 @@ impl Supervised {
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-qm", "the change under review"]);
 
+        // What the stand-in agent records goes INSIDE the workspace: the one
+        // directory every sandbox posture lets the agent write
+        // (specs/Agent-Notification-Channel.md, ANC-AREQ2). The macOS profile
+        // grants the workspace and the launch's own temporary directory, not
+        // the fixture's root beside it, and the cells must not pass by
+        // widening the profile for a test.
+        let records = repo.join(".fixture-records");
+        std::fs::create_dir_all(&records).expect("create the stand-in's record directory");
+
         let log = root.path().join(format!("{name}.log"));
         Self {
             daemon: PrivateDaemon::new(ah_home.clone()),
-            agent_env: root.path().join("agent-environment.txt"),
-            confirm_stdout: root.path().join("confirm.stdout"),
-            confirm_stderr: root.path().join("confirm.stderr"),
-            confirm_status: root.path().join("confirm.status"),
-            withdraw_stdout: root.path().join("withdraw.stdout"),
-            withdraw_stderr: root.path().join("withdraw.stderr"),
-            withdraw_status: root.path().join("withdraw.status"),
+            agent_env: records.join("agent-environment.txt"),
+            confirm_stdout: records.join("confirm.stdout"),
+            confirm_stderr: records.join("confirm.stderr"),
+            confirm_status: records.join("confirm.status"),
+            withdraw_stdout: records.join("withdraw.stdout"),
+            withdraw_stderr: records.join("withdraw.stderr"),
+            withdraw_status: records.join("withdraw.status"),
             root,
             ah_home,
             database,
@@ -558,7 +569,7 @@ fn git(dir: &Path, args: &[&str]) {
         .arg("-C")
         .arg(dir)
         .args(args)
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| panic!("run git {args:?}: {error}"));
     assert!(
         output.status.success(),
@@ -589,7 +600,7 @@ fn run_bounded(mut command: Command, what: &str) -> std::process::Output {
             None => std::thread::sleep(Duration::from_millis(100)),
         }
     }
-    child.wait_with_output().expect("collect the output")
+    child.reliable_wait_with_output().expect("collect the output")
 }
 
 /// Every `issue.confirmed` in `database`, whatever session it is addressed to.
@@ -1415,7 +1426,7 @@ fn test_a_confirmed_issues_follow_up_command_resolves_with_no_selector() {
             .args(argv)
             .current_dir(&repo)
             .env("NO_COLOR", "1")
-            .output()
+            .reliable_output()
             .expect("the advertised command runs");
         (
             output.status.success(),

@@ -929,6 +929,15 @@ async fn run() -> Result<()> {
                 args.clone().run(config_result.config.research.as_ref()).await
             }
             AgentCommands::Audit(args) => ah_cli::agent::audit::execute(args.clone()).await,
+            AgentCommands::SendEmail(args) => {
+                // Sent = 0; nothing sent (rejected, expired, withdrawn,
+                // suppressed) = 2 with the reason printed; any failure = 1.
+                let status = ah_cli::agent::send_email::execute(args.clone()).await?;
+                if status == 0 {
+                    return Ok(());
+                }
+                std::process::exit(status);
+            }
             AgentCommands::RequestSudo(args) => {
                 // The grant/deny outcome is carried by the process exit code
                 // (0 = granted, non-zero = denied/error), per the spec.
@@ -1140,7 +1149,7 @@ async fn run() -> Result<()> {
                 cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
                     std::env::current_dir().expect("cannot determine current directory")
                 });
-            ah_cli::milestone::run(args, &repo_root).await
+            ah_cli::milestone::run(args, &repo_root, &config_result.config).await
         }
         Some(Commands::StartingPoints(args)) => args.run(&config_result.config).await,
         Some(Commands::Session { subcommand }) => {

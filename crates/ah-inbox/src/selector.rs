@@ -35,17 +35,20 @@ pub enum InboxItemKind {
     PermissionGate,
     /// The agent waits on a login.
     LoginRequest,
+    /// The agent waits on a person's approval of an irreversible outward step.
+    ApprovalRequest,
     /// The agent asked for feedback and keeps working.
     AsyncFeedback,
 }
 
 impl InboxItemKind {
     /// Every kind, in the table's order.
-    pub const ALL: [InboxItemKind; 5] = [
+    pub const ALL: [InboxItemKind; 6] = [
         InboxItemKind::BlockedQuestion,
         InboxItemKind::EndedTurn,
         InboxItemKind::PermissionGate,
         InboxItemKind::LoginRequest,
+        InboxItemKind::ApprovalRequest,
         InboxItemKind::AsyncFeedback,
     ];
 
@@ -63,6 +66,7 @@ impl InboxItemKind {
             InboxItemKind::EndedTurn => "ended_turn",
             InboxItemKind::PermissionGate => "permission_gate",
             InboxItemKind::LoginRequest => "login_request",
+            InboxItemKind::ApprovalRequest => "approval_request",
             InboxItemKind::AsyncFeedback => "async_feedback",
         }
     }

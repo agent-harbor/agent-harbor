@@ -15,6 +15,7 @@
 //! Each test writes its full output to its own log file and prints only the
 //! log's path and size, on failure.
 
+use ah_process_output::ReliableOutput;
 use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -118,7 +119,7 @@ fn cargo_check_with_channel(
         .env("CARGO_TERM_COLOR", "never");
     log.record(format!("$ {command:?}"));
     let output = command
-        .output()
+        .reliable_output()
         .unwrap_or_else(|error| panic!("could not run {cargo}: {error}"));
     log.record(format!("exit: {:?}", output.status));
     log.record(format!(

@@ -84,14 +84,30 @@ const GENESIS_RAW_BYTE_CHECKSUMS_2026_09_21: [&str; 2] = [
     "9801d5e95123763554538ec792d6b29527a5ea47a503ded45dfab7d33cff0535d16a09bc2913ef8d5928c2daf7a8f3a9",
 ];
 
+/// The one migration this crate may apply out of order: a pending version
+/// below an already-recorded one, which the forward-only runner otherwise
+/// refuses as back-dated.
+///
+/// `20261107000500_spend_ledger` landed on `agents` after
+/// `20261111000100_recording_summaries` had already reached released
+/// databases, so every database that applied the latter first sees the former
+/// as back-dated. The migration cannot be renumbered (its SQL is pinned by the
+/// manifest and the databases that recorded it hold its checksum), so the
+/// operator tolerated the order on 2026-11-13 as an explicit exception to
+/// `docs/Database-Migrations.md` rule 2. Nothing else may be added here; a
+/// different back-dated migration must still be refused.
+///
+/// Issue: `issues/2026-11-13-a-back-dated-spend-ledger-migration-landed-on-agents-and-breaks-in-place-db-upgrades.org`.
+pub const BACK_DATED_ALLOWANCE: &[i64] = &[20261107000500];
+
 /// Everything the shared runner needs to know about this crate's database.
 pub const MIGRATION_CONFIG: MigrationConfig<'static> =
-    MigrationConfig::new(&LEGACY_PRODUCT_MARKER_TABLES).with_transition(TransitionPolicy::new(&[
-        RawChecksumTransition {
+    MigrationConfig::new(&LEGACY_PRODUCT_MARKER_TABLES)
+        .with_transition(TransitionPolicy::new(&[RawChecksumTransition {
             version: GENESIS_VERSION,
             raw_checksums_hex: &GENESIS_RAW_BYTE_CHECKSUMS_2026_09_21,
-        },
-    ]));
+        }]))
+        .with_back_dated_allowance(BACK_DATED_ALLOWANCE);
 
 impl From<ah_db_migrations::Error> for crate::Error {
     fn from(error: ah_db_migrations::Error) -> Self {
@@ -232,6 +248,7 @@ mod tests {
             &set,
             &[applied_with_raw_byte_checksum(&genesis)],
             transition,
+            &[],
         )
         .unwrap();
         assert!(plan.pending.is_empty());
@@ -253,7 +270,8 @@ mod tests {
                 ..applied(&genesis, true)
             };
             assert_eq!(recorded.checksum.len(), MIGRATION_CHECKSUM_LEN);
-            let plan = plan_migrations(&set, std::slice::from_ref(&recorded), transition).unwrap();
+            let plan =
+                plan_migrations(&set, std::slice::from_ref(&recorded), transition, &[]).unwrap();
             assert_eq!(plan.checksum_upgrades.len(), 1);
             assert_eq!(plan.checksum_upgrades[0].from, recorded.checksum);
             assert_eq!(
@@ -265,7 +283,7 @@ mod tests {
         // Any other checksum is a modification, transition or not.
         let mut other = applied_with_raw_byte_checksum(&genesis);
         other.checksum[47] ^= 0x01;
-        let error = plan_migrations(&set, &[other], transition).unwrap_err().to_string();
+        let error = plan_migrations(&set, &[other], transition, &[]).unwrap_err().to_string();
         assert!(error.contains("has been modified"), "{error}");
 
         // Only genesis is eligible: a later migration recorded with a raw-byte
@@ -279,6 +297,7 @@ mod tests {
                 applied_with_raw_byte_checksum(&later),
             ],
             transition,
+            &[],
         )
         .unwrap_err()
         .to_string();

@@ -8,7 +8,7 @@
 //!
 //! A view describes its row as a [`StatusRow`]: its widgets in template order
 //! with the point where the right-aligned group starts (the template's
-//! `{spacer}`, § Layout), and the gutter its agent uses ([`status_row_inset`],
+//! `{spacer}`, § Layout), and the gutter its agent uses ([`resolve_status_row_gutter`],
 //! § Gutters). [`render_status_row`] lays it out at the row's width, giving
 //! up whole widgets in the order of § "When the row is too narrow"
 //! ([`NARROWING_STEPS`], [`GIVE_UP_ORDER`]), so no label is ever cut
@@ -28,6 +28,7 @@
 //! chips and the scroll position are not in the row (§ Not in the row).
 
 use ah_domain_types::AgentSoftware;
+pub use ah_recorder::screen_gutter::{Gutter, MAX_GUTTER};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
@@ -46,14 +47,42 @@ pub const DEFAULT_STATUS_ROW_INSET: u16 = 1;
 
 /// The gutter table (`specs/Session-Viewer-Status-Bar.md` § Gutters,
 /// SVSB-AREQ5): the blank columns each third-party agent keeps at the edges of
-/// its own rows, which the native views' status row matches at both ends so
-/// it lines up with the agent's footer. Claude Code starts its rows (its
+/// its own rows. The native views' status row uses it at both ends until a
+/// gutter has been measured from the agent's own screen
+/// ([`resolve_status_row_gutter`]). Claude Code starts its rows (its
 /// `⏵⏵ bypass permissions` line, its prompt box) at the third column.
 pub const STATUS_ROW_INSETS: &[(AgentSoftware, u16)] = &[(AgentSoftware::Claude, 2)];
 
-/// The gutter of a native view of a session of `agent`, from
-/// [`STATUS_ROW_INSETS`]; [`DEFAULT_STATUS_ROW_INSET`] for an agent not in it
-/// or an unknown one.
+/// `tui.status-bar.gutter` (`specs/Session-Viewer-Status-Bar.md`
+/// § Configuration): the native views' gutter measured from the agent's
+/// screen, or set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GutterSetting {
+    /// `"auto"` (the default): measured (SVSB-AREQ5).
+    #[default]
+    Auto,
+    /// `<n>` or `[<left>, <right>]`, each 0 to [`MAX_GUTTER`].
+    Fixed(Gutter),
+}
+
+/// The native views' status-row gutter (SVSB-AREQ5, § Gutters): the
+/// configured one when `setting` sets one; otherwise the gutter `measured`
+/// from the agent's screen ([`ah_recorder::TerminalState::measured_gutter`]),
+/// or, until one has been, the gutter table's `fallback_inset` at both ends.
+pub fn resolve_status_row_gutter(
+    setting: GutterSetting,
+    measured: Option<Gutter>,
+    fallback_inset: u16,
+) -> Gutter {
+    match setting {
+        GutterSetting::Fixed(gutter) => gutter,
+        GutterSetting::Auto => measured.unwrap_or(Gutter::both(fallback_inset)),
+    }
+}
+
+/// The gutter table's inset for a native view of a session of `agent`
+/// ([`STATUS_ROW_INSETS`]); [`DEFAULT_STATUS_ROW_INSET`] for an agent not in
+/// it or an unknown one. The fallback of [`resolve_status_row_gutter`].
 pub fn status_row_inset(agent: Option<AgentSoftware>) -> u16 {
     agent
         .and_then(|agent| {
@@ -352,20 +381,21 @@ fn approximate_pieces<K: Clone>(
 
 /// A view's status row: its widgets in template order, the first `spacer`
 /// of them forming the left group and the rest the right-aligned group
-/// (§ Layout), with `inset` blank columns at both ends (§ Gutters).
+/// (§ Layout), with the `gutter`'s blank columns at its two ends (§ Gutters).
 #[derive(Debug, Clone)]
 pub struct StatusRow<K> {
-    pub inset: u16,
+    pub gutter: Gutter,
     pub widgets: Vec<StatusWidget<K>>,
     pub spacer: usize,
 }
 
 impl<K> StatusRow<K> {
-    /// A row of `left` and `right`, each in template order, with `inset`.
-    /// Widgets that are not shown at the moment are simply left out (`None`),
-    /// taking no space and no separator.
+    /// A row of `left` and `right`, each in template order, with `gutter`
+    /// (a column count gives the same gutter at both ends). Widgets that are
+    /// not shown at the moment are simply left out (`None`), taking no space
+    /// and no separator.
     pub fn new(
-        inset: u16,
+        gutter: impl Into<Gutter>,
         left: impl IntoIterator<Item = Option<StatusWidget<K>>>,
         right: impl IntoIterator<Item = Option<StatusWidget<K>>>,
     ) -> Self {
@@ -373,7 +403,7 @@ impl<K> StatusRow<K> {
         let spacer = widgets.len();
         widgets.extend(right.into_iter().flatten());
         Self {
-            inset,
+            gutter: gutter.into(),
             widgets,
             spacer,
         }
@@ -469,7 +499,7 @@ fn row_width<K>(row: &StatusRow<K>, plan: &[Option<usize>]) -> usize {
     let left = group_width(left, left_plan);
     let right = group_width(right, right_plan);
     let spacer = if left > 0 && right > 0 { MIN_SPACER } else { 0 };
-    2 * usize::from(row.inset) + left + spacer + right
+    usize::from(row.gutter.left) + left + spacer + right + usize::from(row.gutter.right)
 }
 
 /// Apply one narrowing step to `plan`.
@@ -579,32 +609,32 @@ pub fn render_status_row<K: Clone>(
     let (left_plan, right_plan) = plan.split_at(row.spacer);
     let left_width = group_width(left, left_plan);
     let right_width = group_width(right, right_plan);
-    let inset = usize::from(row.inset);
+    let (gutter_left, gutter_right) = (usize::from(row.gutter.left), usize::from(row.gutter.right));
 
     let mut spans = Vec::new();
     let mut hits = Vec::new();
     // `plan_row` guarantees the groups fit beside both gutters; on a row too
     // narrow for the gutters themselves nothing is shown and it stays blank.
     if left_width + right_width > 0 {
-        spans.push(Span::raw(" ".repeat(inset)));
+        spans.push(Span::raw(" ".repeat(gutter_left)));
         push_group(
             &mut spans,
             &mut hits,
             left,
             left_plan,
-            area.x.saturating_add(row.inset),
+            area.x.saturating_add(row.gutter.left),
             area.y,
             theme,
         );
-        let spacer = width.saturating_sub(2 * inset + left_width + right_width);
+        let spacer = width.saturating_sub(gutter_left + left_width + right_width + gutter_right);
         spans.push(Span::raw(" ".repeat(spacer)));
         let right_x = area
             .x
-            .saturating_add(u16::try_from(inset + left_width + spacer).unwrap_or(u16::MAX));
+            .saturating_add(u16::try_from(gutter_left + left_width + spacer).unwrap_or(u16::MAX));
         push_group(
             &mut spans, &mut hits, right, right_plan, right_x, area.y, theme,
         );
-        spans.push(Span::raw(" ".repeat(inset)));
+        spans.push(Span::raw(" ".repeat(gutter_right)));
     }
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(Style::default().bg(theme.bg)),
@@ -624,7 +654,7 @@ pub fn fitted_left_group_spans<K: Clone>(
     max_width: usize,
 ) -> Vec<Span<'static>> {
     let row = StatusRow {
-        inset: 0,
+        gutter: Gutter::both(0),
         spacer: widgets.len(),
         widgets,
     };
@@ -637,7 +667,7 @@ pub fn fitted_left_group_spans<K: Clone>(
 
 /// Draw the live recorder's relay notice (`specs/ah-agent-record.md` § "Relay
 /// guarantees"), `⚠ <notice>`, at the left edge of the status row `area`
-/// after the row's `inset`, in the warning color, and return the rest of the
+/// after the row's left gutter `inset`, in the warning color, and return the rest of the
 /// row for the widgets. The notice has priority over every widget: on a row
 /// too narrow for both it keeps the whole row, clipped at its end
 /// (`specs/Session-Viewer-Status-Bar.md` § "When the row is too narrow").
@@ -898,6 +928,54 @@ mod tests {
                 "inset {inset}"
             );
         }
+    }
+
+    /// A gutter measured or configured differently at the two ends
+    /// (SVSB-AREQ5): the left group starts after the left one, the right
+    /// group ends before the right one, and the row's width budget counts
+    /// both.
+    #[test]
+    fn status_row_keeps_different_gutters_at_its_two_ends() {
+        for (left, right) in [(0u16, 3u16), (3, 0), (4, 1)] {
+            let mut row = full_row(0, false, FsSnapshotMode::Enabled);
+            row.gutter = Gutter { left, right };
+            let (cells, _) = render(160, &row);
+            let text = text(&cells);
+            let first = cells.iter().position(|c| c != " ").expect("drawn");
+            let last = cells.iter().rposition(|c| c != " ").expect("drawn");
+            assert_eq!(first, usize::from(left), "{text}");
+            assert_eq!(last, 160 - 1 - usize::from(right), "{text}");
+            assert!(text.trim_end().ends_with(CAPTION), "{text}");
+        }
+        // The narrowing counts both gutters: the full row needs exactly its
+        // groups, the narrowest spacer and the two gutters.
+        let mut row = full_row(0, false, FsSnapshotMode::Enabled);
+        let plain = row_width(&row, &vec![Some(0); row.widgets.len()]);
+        row.gutter = Gutter { left: 1, right: 3 };
+        assert_eq!(
+            row_width(&row, &vec![Some(0); row.widgets.len()]),
+            plain + 4
+        );
+    }
+
+    /// The configured gutter wins; `"auto"` takes the measurement, and the
+    /// table's inset until there is one.
+    #[test]
+    fn the_resolved_gutter_prefers_the_setting_then_the_measurement() {
+        let measured = Some(Gutter { left: 0, right: 1 });
+        let fixed = GutterSetting::Fixed(Gutter::both(3));
+        assert_eq!(
+            resolve_status_row_gutter(fixed, measured, 2),
+            Gutter::both(3)
+        );
+        assert_eq!(
+            resolve_status_row_gutter(GutterSetting::Auto, measured, 2),
+            Gutter { left: 0, right: 1 }
+        );
+        assert_eq!(
+            resolve_status_row_gutter(GutterSetting::Auto, None, 2),
+            Gutter::both(2)
+        );
     }
 
     /// The gutter table: Claude Code 2, every other agent and an unknown one 1.

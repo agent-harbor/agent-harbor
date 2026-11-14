@@ -21,6 +21,7 @@
 
 #![cfg(unix)]
 
+use ah_process_output::ReliableOutput;
 use std::{
     collections::HashMap,
     fs::{self, File, metadata},
@@ -86,7 +87,7 @@ fn run_git(workspace: &Path, args: &[&str]) -> anyhow::Result<()> {
         .current_dir(workspace)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
-        .output()?;
+        .reliable_output()?;
     anyhow::ensure!(
         output.status.success(),
         "git {} failed: {}",

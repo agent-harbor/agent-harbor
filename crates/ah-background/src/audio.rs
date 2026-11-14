@@ -7,6 +7,7 @@
 //! `ah task --voice-prompt-file` so transcription, domain correction, intent
 //! parsing, and Manager Agent routing stay in the same path as the CLI.
 
+use ah_process_output::ReliableOutput;
 use std::{
     ffi::OsString,
     fs,
@@ -254,7 +255,7 @@ impl AudioCommandRunner for AhCliAudioCommandRunner {
         let output = Command::new(&self.ah_bin)
             .args(&args)
             .stdin(Stdio::null())
-            .output()
+            .reliable_output()
             .with_context(|| {
                 format!(
                     "failed to run `{} task create --voice-prompt-file {} --print-voice-prompt`",

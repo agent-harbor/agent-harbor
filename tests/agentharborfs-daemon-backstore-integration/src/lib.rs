@@ -6,6 +6,8 @@
 //! This test suite verifies that the AgentHarborFS daemon can start with different
 //! backstore configurations and provides correct backstore status information.
 
+#[cfg(test)]
+use ah_process_output::ReliableOutput;
 #[cfg(unix)]
 use std::io::{Read, Write};
 #[cfg(unix)]
@@ -291,7 +293,7 @@ fn execute_test_scenario(
         .env("AGENTHARBORFS_INTERPOSE_FAIL_FAST", "1");
 
     info!(scenario, "Running test scenario");
-    let output = cmd.output().expect("Failed to execute test scenario");
+    let output = cmd.reliable_output().expect("Failed to execute test scenario");
     output.status
 }
 

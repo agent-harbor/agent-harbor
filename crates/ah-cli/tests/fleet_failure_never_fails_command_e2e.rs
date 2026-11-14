@@ -31,6 +31,7 @@
 //! for its full 30-second budget. The daemon has to become ready, and the
 //! user's work has to run to completion, while that mint is still outstanding.
 
+use ah_process_output::ReliableOutput;
 use std::io::Read as _;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -202,7 +203,7 @@ fn git(repo: &Path, args: &[&str]) -> Result<()> {
     let output = Command::new("git")
         .args(args)
         .current_dir(repo)
-        .output()
+        .reliable_output()
         .with_context(|| format!("run git {args:?}"))?;
     anyhow::ensure!(
         output.status.success(),
@@ -277,7 +278,7 @@ impl Fixture {
         let output = self
             .command()
             .args(args)
-            .output()
+            .reliable_output()
             .with_context(|| format!("run ah {}", args.join(" ")))?;
         log.record(format!(
             "$ ah {}\nstatus={:?}\n--- stdout ---\n{}\n--- stderr ---\n{}\n",

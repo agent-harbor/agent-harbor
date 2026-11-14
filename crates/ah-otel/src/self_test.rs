@@ -32,6 +32,14 @@ use crate::{
 /// Spans in the synthetic trace (`ah.campaign`, `ah.session`, the LLM span).
 pub const SYNTHETIC_SPANS: u64 = 3;
 
+/// The model the synthetic LLM span names: Agent Harbor's own Anthropic API
+/// model, from the one module that holds built-in model names
+/// (`ah_domain_types::model_defaults`, `specs/Model-Selection.md`), so a
+/// model change never leaves a stale name behind here. The span stands for a
+/// call Agent Harbor makes itself; which model it names does not matter to
+/// the self-test, which checks export and redaction.
+pub const SYNTHETIC_MODEL: &str = ah_domain_types::model_defaults::ANTHROPIC;
+
 /// The prefix of every canary: a GitHub-token shape the shared credential
 /// detectors also recognise, so a scanner that misses the known value still
 /// has a second chance.
@@ -169,7 +177,11 @@ pub fn emit_synthetic_campaign_trace(
         ids.session.clone(),
         Some(ids.campaign.span_id),
     );
-    let mut llm = SpanRecord::child_of(&ids.session, "chat claude-sonnet-4-5", SpanKind::Client);
+    let mut llm = SpanRecord::child_of(
+        &ids.session,
+        format!("chat {SYNTHETIC_MODEL}"),
+        SpanKind::Client,
+    );
     for span in [&mut campaign, &mut session, &mut llm] {
         for (key, value) in common {
             span.set_attribute(key, value);
@@ -177,7 +189,7 @@ pub fn emit_synthetic_campaign_trace(
     }
     llm.set_attribute("gen_ai.operation.name", "chat");
     llm.set_attribute("gen_ai.system", "anthropic");
-    llm.set_attribute("gen_ai.request.model", "claude-sonnet-4-5");
+    llm.set_attribute("gen_ai.request.model", SYNTHETIC_MODEL);
     llm.set_attribute("gen_ai.usage.input_tokens", 2168_i64);
     llm.set_attribute("gen_ai.usage.output_tokens", 40_i64);
     llm.set_attribute("ah.cost.usd", 0.00864);
@@ -195,7 +207,7 @@ pub fn emit_synthetic_campaign_trace(
     let base = || {
         vec![
             Attribute::new("gen_ai.system", "anthropic"),
-            Attribute::new("gen_ai.request.model", "claude-sonnet-4-5"),
+            Attribute::new("gen_ai.request.model", SYNTHETIC_MODEL),
             Attribute::new("ah.role", "implementer"),
             Attribute::new("ah.campaign_id", campaign_key.as_str()),
         ]

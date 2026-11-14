@@ -69,7 +69,11 @@ pub struct ClaudeTaskLedger {
 impl ClaudeTaskLedger {
     /// The classes the ledger observes. A runner that feeds the ledger every
     /// transcript line can read them as known; one that does not must keep
-    /// them unobservable (OD-19 (c)).
+    /// them unobservable (OD-19 (c)). The recorder starts its record with
+    /// them unobservable and makes them known
+    /// ([`Signal::ClassesObserved`](crate::Signal::ClassesObserved)) once its
+    /// session watcher follows the agent's current main transcript and has
+    /// read it to its end (`specs/Session-Activity-States.md` T0).
     ///
     /// It observes every class. The main agent's tool calls are among them:
     /// each `tool_use` is a started execution until its `tool_result` (LU-M5),
@@ -432,6 +436,21 @@ fn task_ends(text: &str, out: &mut Vec<Signal>) {
             out.push(Signal::TaskEnded { id: id.to_owned() });
         }
     }
+}
+
+/// The ids of the tasks `text` ends (T4): each `<task-notification>` block
+/// with a `<task-id>` and an ending `<status>`, read as the ledger reads them.
+/// A block without a status (a Monitor event) ends nothing.
+pub(crate) fn ended_task_ids(text: &str) -> Vec<String> {
+    let mut signals = Vec::new();
+    task_ends(text, &mut signals);
+    signals
+        .into_iter()
+        .filter_map(|signal| match signal {
+            Signal::TaskEnded { id } => Some(id),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The trimmed text of the first `<name>…</name>` in `text`.

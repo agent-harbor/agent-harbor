@@ -4,6 +4,7 @@
 //! Regression tests for the error guidance of the local session conversion
 //! commands.
 
+use ah_process_output::ReliableOutput;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,7 +28,10 @@ fn write_log(test_name: &str, stdout: &[u8], stderr: &[u8]) -> PathBuf {
 }
 
 fn assert_fails_with_guidance(test_name: &str, args: &[&str], expected: &[&str]) {
-    let output = Command::new(ah_bin()).args(args).output().expect("ah command should run");
+    let output = Command::new(ah_bin())
+        .args(args)
+        .reliable_output()
+        .expect("ah command should run");
     let combined = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),

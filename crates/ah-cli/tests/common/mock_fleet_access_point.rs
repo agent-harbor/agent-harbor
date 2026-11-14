@@ -76,6 +76,11 @@ struct MockState {
     /// different paths through the supervisor, and a test that cannot
     /// interleave them cannot show that one does not corrupt the other's state.
     reject_every_other_hello: HashSet<String>,
+    /// Executor ids whose `Hello` is answered by closing the whole QUIC
+    /// connection with this application error code and reason instead of any
+    /// `HelloAck` — what a hub that refuses, is overloaded or is shutting down
+    /// looks like to the executor mid-handshake.
+    close_on_hello: HashMap<String, (u32, Vec<u8>)>,
     observations: HashMap<String, ExecutorObservations>,
 }
 
@@ -245,6 +250,17 @@ impl MockAccessPoint {
         self.state.lock().await.reject_every_other_hello.insert(executor_id.to_string());
     }
 
+    /// Answer every `Hello` from `executor_id` by closing the connection with
+    /// the application error `code` and `reason` (raw bytes, so a test can
+    /// send a reason that is not clean text) instead of a `HelloAck`.
+    pub async fn close_on_hello_for(&self, executor_id: &str, code: u32, reason: &[u8]) {
+        self.state
+            .lock()
+            .await
+            .close_on_hello
+            .insert(executor_id.to_string(), (code, reason.to_vec()));
+    }
+
     /// Everything the mock has observed from one executor id.
     pub async fn observations(&self, executor_id: &str) -> ExecutorObservations {
         let state = self.state.lock().await;
@@ -334,8 +350,9 @@ async fn answer_hello(
         executor_id = hello.executor_id.clone();
     }
 
-    let (refuse, reject_attempt) = {
+    let (refuse, reject_attempt, close_with) = {
         let mut state = state.lock().await;
+        let close_with = state.close_on_hello.get(&executor_id).cloned();
         let revoked = state.revoked.contains(&executor_id);
         let alternating = state.reject_every_other_hello.contains(&executor_id);
         let obs = state.observations.entry(executor_id.clone()).or_default();
@@ -350,9 +367,14 @@ async fn answer_hello(
         if let Some(serial) = serial {
             obs.serials.push(serial);
         }
-        (refuse, reject_attempt)
+        (refuse, reject_attempt, close_with)
     };
     *who.lock().await = Some(executor_id);
+
+    if let Some((code, reason)) = close_with {
+        conn.close(quinn::VarInt::from_u32(code), &reason);
+        return;
+    }
 
     let ack = if reject_attempt {
         HelloAck {

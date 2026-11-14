@@ -8,6 +8,7 @@
 //! and branch detection.
 
 use ah_core::AgentTasks;
+use ah_process_output::ReliableOutput;
 use ah_repo::VcsRepo;
 use std::fs;
 use tempfile::TempDir;
@@ -37,7 +38,7 @@ fn setup_test_repo() -> (TempDir, VcsRepo) {
     let output = std::process::Command::new("git")
         .args(["init"])
         .current_dir(repo_path)
-        .output()
+        .reliable_output()
         .expect("Failed to initialize git repo");
 
     assert!(output.status.success(), "Git init failed");
@@ -46,13 +47,13 @@ fn setup_test_repo() -> (TempDir, VcsRepo) {
     std::process::Command::new("git")
         .args(["config", "user.name", "Test User"])
         .current_dir(repo_path)
-        .output()
+        .reliable_output()
         .expect("Failed to set git user.name");
 
     std::process::Command::new("git")
         .args(["config", "user.email", "test@example.com"])
         .current_dir(repo_path)
-        .output()
+        .reliable_output()
         .expect("Failed to set git user.email");
 
     // Create initial commit
@@ -60,13 +61,13 @@ fn setup_test_repo() -> (TempDir, VcsRepo) {
     std::process::Command::new("git")
         .args(["add", "README.md"])
         .current_dir(repo_path)
-        .output()
+        .reliable_output()
         .expect("Failed to add README");
 
     std::process::Command::new("git")
         .args(["commit", "-m", "Initial commit"])
         .current_dir(repo_path)
-        .output()
+        .reliable_output()
         .expect("Failed to create initial commit");
 
     let repo = VcsRepo::new(repo_path).expect("Failed to create VcsRepo");
@@ -101,7 +102,7 @@ async fn test_on_task_branch_true_after_agent_branch_commit() {
     std::process::Command::new("git")
         .args(["checkout", "-b", "agent-test-branch"])
         .current_dir(repo.root())
-        .output()
+        .reliable_output()
         .expect("Failed to create branch");
 
     let agent_tasks = AgentTasks::new(repo.root()).expect("Failed to create AgentTasks");
@@ -118,7 +119,7 @@ async fn test_on_task_branch_true_after_agent_branch_commit() {
             "Start-Agent-Branch: agent-test-branch",
         ])
         .current_dir(repo.root())
-        .output()
+        .reliable_output()
         .expect("Failed to create the agent branch-start commit");
     assert!(out.status.success(), "commit failed: {out:?}");
 
@@ -151,14 +152,14 @@ async fn test_setup_autopush() {
             "https://github.com/test/repo.git",
         ])
         .current_dir(repo.root())
-        .output()
+        .reliable_output()
         .expect("Failed to add remote");
 
     // Create and checkout a new branch for the task
     std::process::Command::new("git")
         .args(["checkout", "-b", "agent-test-branch"])
         .current_dir(repo.root())
-        .output()
+        .reliable_output()
         .expect("Failed to create branch");
 
     let agent_tasks = AgentTasks::new(repo.root()).expect("Failed to create AgentTasks");
@@ -175,7 +176,7 @@ async fn test_setup_autopush() {
             "Start-Agent-Branch: agent-test-branch\nTarget-Remote: https://github.com/test/repo.git",
         ])
         .current_dir(repo.root())
-        .output()
+        .reliable_output()
         .expect("Failed to create the agent branch-start commit");
     assert!(out.status.success(), "commit failed: {out:?}");
 
@@ -188,7 +189,7 @@ async fn test_setup_autopush() {
     let remote = std::process::Command::new("git")
         .args(["remote", "get-url", "target_remote"])
         .current_dir(repo.root())
-        .output()
+        .reliable_output()
         .expect("Failed to read target_remote");
     assert!(remote.status.success(), "target_remote missing: {remote:?}");
     assert_eq!(

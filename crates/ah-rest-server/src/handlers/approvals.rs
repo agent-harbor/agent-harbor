@@ -1,0 +1,1236 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Approval requests (`specs/Interactive-Login-Requests.md` § Approval requests
+//! and session capabilities, APR-AREQ1, APR-AREQ2 and APR-AREQ4).
+//!
+//! An approval request is a kind of the durable request the login handlers
+//! (`handlers/login.rs`) serve: the same store (`login_requests`, row kind
+//! `approval`), the same lifecycle (`Pending → Completed | Expired |
+//! Withdrawn`), the same resume through `Session::deliver`, and a REST
+//! resource that a requester without a session long-polls.
+//!
+//! A step the session holds a capability for (`handlers/capabilities.rs`) needs
+//! no person: the request is announced in the inbox and waits the grant's
+//! cancel window, then completes on the grant's authority; a person cancels it
+//! (`withdraw`) until then. A window of `0` completes the request at once
+//! without an inbox notice. Either way the use is audited on the grant and on
+//! the request.
+//!
+//! Who may decide. The decision is a person's, and a person holding the
+//! request's Organizational-Context category: [`resolve_caller`] tells a
+//! person from an agent by the credential (an SDK token or a JWT with the
+//! `agent` role is an agent's), and the category is checked against the
+//! caller's grants resolved by [`crate::grantee_resolver::GranteeResolver`]
+//! from the authenticated principal and the merged org configuration, never
+//! from a header. An attempt that fails either check is refused with `403`
+//! and audited on the request, which stays as it was.
+//!
+//! Routes:
+//! - POST /api/v1/approval-requests                    - raise a request
+//! - GET  /api/v1/approval-requests                    - list requests
+//! - GET  /api/v1/approval-requests/{id}               - get one (long-poll target)
+//! - POST /api/v1/approval-requests/{id}/decision      - approve, edit-and-approve or reject
+//! - POST /api/v1/approval-requests/{id}/withdraw      - withdraw (cancel a granted step)
+
+use crate::error::{ServerError, ServerResult};
+use crate::handlers::login::deliver_system_message_to_session;
+use crate::handlers::session_capabilities::{cancel_use, reserve_cover};
+use crate::middleware::tenant::{AuthenticatedTenantPrincipal, RequestPrincipal};
+use crate::sdk_auth::SdkAuthContext;
+use crate::state::AppState;
+use ah_local_db::{
+    CreateApprovalRequestParams, LoginRequestFilter, LoginRequestId, LoginRequestRecord,
+    LoginRequestStore, LoginStatus as DbStatus, RequestKind, TenantContext,
+};
+use ah_rest_api_contract::org::RequestCategory;
+use ah_rest_api_contract::{
+    APPROVAL_CATEGORIES, ApprovalActorKind, ApprovalAuditEntry, ApprovalAuditEvent,
+    ApprovalDecisionRecord, ApprovalDecisionRequest, ApprovalDocument, ApprovalListQuery,
+    ApprovalOutcome, ApprovalRequest, ApprovalRequestLinks, ApprovalRequestList, ApprovalStep,
+    ApprovalStepKind, ApprovalVerdict, CreateApprovalRequest, LoginStatus, PendingGrant,
+    SessionEvent, WithdrawApprovalRequest,
+};
+use axum::{
+    Extension, Json,
+    extract::{Path, Query, State},
+};
+use chrono::{DateTime, SecondsFormat, Utc};
+use tracing::warn;
+
+/// The timestamp format the store compares lexicographically
+/// (ISO 8601, UTC, milliseconds).
+pub(crate) fn timestamp(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+pub(crate) fn now_timestamp() -> String {
+    timestamp(Utc::now())
+}
+
+// =============================================================================
+// Who is calling
+// =============================================================================
+
+/// The caller of an approval route: who, and whether a person or an agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Caller {
+    /// A stable identity for the audit trail.
+    pub id: String,
+    /// Person or agent.
+    pub kind: ApprovalActorKind,
+    /// For an SDK-token caller, the task the token is scoped to: an agent sees
+    /// and withdraws only its own task's requests.
+    pub task_scope: Option<String>,
+}
+
+/// Tell a person from an agent by the credential the request carried.
+///
+/// An SDK token (`Authorization: AhSdkToken …`, the credential a session's
+/// agent holds) is an agent's, as is a JWT carrying the `agent` role. Anything
+/// else is a person: the authenticated user of the request, or, in a local
+/// single-user server with no authentication, the developer at the keyboard.
+/// The distinction comes from the credential the server validated, never from
+/// a header the caller sets.
+pub fn resolve_caller(
+    principal: &RequestPrincipal,
+    tenant_principal: &AuthenticatedTenantPrincipal,
+    sdk: Option<&SdkAuthContext>,
+) -> Caller {
+    if let Some(sdk) = sdk {
+        return Caller {
+            id: format!("agent:{}", sdk.subject),
+            kind: ApprovalActorKind::Agent,
+            task_scope: Some(sdk.task_id.clone()),
+        };
+    }
+    if let Some(claims) = principal.0.as_ref() {
+        let is_agent = claims.roles.iter().any(|role| role == "agent");
+        return Caller {
+            id: if is_agent {
+                format!("agent:{}", claims.sub)
+            } else {
+                claims.sub.clone()
+            },
+            kind: if is_agent {
+                ApprovalActorKind::Agent
+            } else {
+                ApprovalActorKind::Person
+            },
+            task_scope: None,
+        };
+    }
+    Caller {
+        id: tenant_principal.user_id.clone().unwrap_or_else(|| "local-user".to_string()),
+        kind: ApprovalActorKind::Person,
+        task_scope: None,
+    }
+}
+
+/// Refuse a caller that is not a person.
+pub(crate) fn require_person(caller: &Caller, message: &str) -> ServerResult<()> {
+    if caller.kind == ApprovalActorKind::Person {
+        Ok(())
+    } else {
+        tracing::warn!(
+            target: "ah_audit",
+            event = "agent_refused",
+            actor = %caller.id,
+            reason = message,
+            "an agent's credential was refused"
+        );
+        Err(ServerError::Forbidden(message.to_string()))
+    }
+}
+
+/// Whether the caller holds `category`, resolved from the authenticated
+/// principal and the merged org configuration (a solo single-user developer
+/// holds every category; an authenticated principal holds what its roles
+/// grant; anything unbound holds nothing).
+pub(crate) async fn caller_holds(
+    state: &AppState,
+    tenant: &TenantContext,
+    principal: &RequestPrincipal,
+    category: RequestCategory,
+) -> bool {
+    let (_role, authority) =
+        state.grantee_resolver.resolve(principal.0.as_ref(), tenant, None, None).await;
+    authority.authenticated && authority.bound_identity && authority.holds(category)
+}
+
+// =============================================================================
+// Documents and conversions
+// =============================================================================
+
+fn parse_category(raw: &str) -> ServerResult<RequestCategory> {
+    RequestCategory::parse(raw)
+        .filter(|category| APPROVAL_CATEGORIES.contains(category))
+        .ok_or_else(|| {
+            ServerError::BadRequest(format!(
+                "category must be one of publication.approve, spend.approve, legal.approve; got '{raw}'"
+            ))
+        })
+}
+
+pub(crate) fn parse_expiry(raw: &str) -> ServerResult<String> {
+    let at = DateTime::parse_from_rfc3339(raw.trim())
+        .map_err(|error| ServerError::BadRequest(format!("expiresAt is not ISO 8601: {error}")))?
+        .with_timezone(&Utc);
+    if at <= Utc::now() {
+        return Err(ServerError::BadRequest(
+            "expiresAt is already past".to_string(),
+        ));
+    }
+    Ok(timestamp(at))
+}
+
+pub(crate) fn parse_id(raw: &str) -> ServerResult<LoginRequestId> {
+    raw.parse::<i64>()
+        .map(LoginRequestId)
+        .map_err(|_| ServerError::BadRequest(format!("Invalid request ID: '{raw}'")))
+}
+
+pub(crate) fn approval_document(record: &LoginRequestRecord) -> ServerResult<ApprovalDocument> {
+    let value = record.approval.clone().ok_or_else(|| {
+        ServerError::BadRequest(format!(
+            "request {} carries no approval document",
+            record.id
+        ))
+    })?;
+    serde_json::from_value(value)
+        .map_err(|error| ServerError::BadRequest(format!("malformed approval document: {error}")))
+}
+
+pub(crate) fn contract_status(status: DbStatus) -> LoginStatus {
+    match status {
+        DbStatus::Pending => LoginStatus::Pending,
+        DbStatus::Completed => LoginStatus::Completed,
+        DbStatus::Expired => LoginStatus::Expired,
+        DbStatus::Withdrawn => LoginStatus::Withdrawn,
+    }
+}
+
+pub(crate) fn parse_status_filter(raw: Option<&String>) -> ServerResult<Option<DbStatus>> {
+    raw.map(|status| {
+        status
+            .parse::<DbStatus>()
+            .map_err(|_| ServerError::BadRequest(format!("unknown status '{status}'")))
+    })
+    .transpose()
+}
+
+fn request_links(id: &str) -> ApprovalRequestLinks {
+    let base = format!("/api/v1/approval-requests/{id}");
+    ApprovalRequestLinks {
+        self_link: base.clone(),
+        decision: format!("{base}/decision"),
+        withdraw: format!("{base}/withdraw"),
+    }
+}
+
+pub(crate) fn request_response(record: &LoginRequestRecord) -> ServerResult<ApprovalRequest> {
+    let document = approval_document(record)?;
+    let id = record.id.0.to_string();
+    Ok(ApprovalRequest {
+        links: request_links(&id),
+        id,
+        status: contract_status(record.status),
+        category: document.category,
+        step: document.step,
+        evidence: document.evidence,
+        task_id: record.task_id.clone(),
+        session_id: record.session_id.clone(),
+        requested_by: document.requested_by,
+        created_at: record.created_at.clone(),
+        completed_at: record.completed_at.clone(),
+        expires_at: record.expires_at.clone(),
+        decision: document.decision,
+        covered_by: document.covered_by,
+        pending_grant: document.pending_grant,
+        audit: document.audit,
+    })
+}
+
+/// Whether `expires_at` (a store timestamp) is before now. A missing expiry
+/// never lapses.
+pub(crate) fn is_past(expires_at: Option<&str>) -> bool {
+    expires_at.is_some_and(|expiry| expiry < now_timestamp().as_str())
+}
+
+pub(crate) fn audit_entry(
+    event: ApprovalAuditEvent,
+    caller: Option<&Caller>,
+    grant: Option<&str>,
+    detail: Option<String>,
+) -> ApprovalAuditEntry {
+    ApprovalAuditEntry {
+        at: now_timestamp(),
+        event,
+        actor: caller.map(|caller| caller.id.clone()),
+        actor_kind: caller.map(|caller| caller.kind).unwrap_or(ApprovalActorKind::System),
+        grant: grant.map(str::to_string),
+        detail,
+    }
+}
+
+/// Append `entry` to the `audit` array of a stored document.
+pub(crate) fn push_audit(
+    document: &mut serde_json::Value,
+    entry: &ApprovalAuditEntry,
+) -> ah_local_db::Result<()> {
+    let entry = serde_json::to_value(entry).map_err(|error| {
+        ah_local_db::Error::generic(format!("unserializable audit entry: {error}"))
+    })?;
+    let object = document
+        .as_object_mut()
+        .ok_or_else(|| ah_local_db::Error::generic("approval document is not an object"))?;
+    object
+        .entry("audit")
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()))
+        .as_array_mut()
+        .ok_or_else(|| ah_local_db::Error::generic("approval audit is not an array"))?
+        .push(entry);
+    Ok(())
+}
+
+pub(crate) fn set_field<T: serde::Serialize>(
+    document: &mut serde_json::Value,
+    key: &str,
+    value: &T,
+) -> ah_local_db::Result<()> {
+    let value = serde_json::to_value(value)
+        .map_err(|error| ah_local_db::Error::generic(format!("unserializable {key}: {error}")))?;
+    document
+        .as_object_mut()
+        .ok_or_else(|| ah_local_db::Error::generic("approval document is not an object"))?
+        .insert(key.to_string(), value);
+    Ok(())
+}
+
+/// A store error from a guarded step that found the request not pending, as the
+/// `400` the login transitions answer with.
+pub(crate) fn store_error(error: ah_local_db::Error) -> ServerError {
+    let message = error.to_string();
+    if message.contains("Cannot transition") {
+        ServerError::Conflict(message)
+    } else {
+        ServerError::Database(error)
+    }
+}
+
+// =============================================================================
+// Loading with scope
+// =============================================================================
+
+/// The approval request `raw_id`, expired on the spot if its expiry has
+/// passed (so a requester long-polling the resource sees `Expired` without
+/// waiting for the sweep). `NotFound` for another kind, another tenant, or an
+/// SDK caller's other task.
+pub(crate) async fn load_request(
+    state: &AppState,
+    tenant: &TenantContext,
+    caller: &Caller,
+    raw_id: &str,
+) -> ServerResult<LoginRequestRecord> {
+    let id = parse_id(raw_id)?;
+    let store = LoginRequestStore::new(state.db.as_ref(), tenant);
+    let record = store
+        .get(id)
+        .await?
+        .filter(|record| record.kind == RequestKind::Approval)
+        .filter(|record| match &caller.task_scope {
+            Some(task) => record.task_id.as_deref() == Some(task.as_str()),
+            None => true,
+        })
+        .ok_or_else(|| ServerError::NotFound(format!("Approval request '{raw_id}' not found")))?;
+    // A granted step whose cancel window has run out runs now.
+    let record = settle_granted_step(state, tenant, &record, &now_timestamp())
+        .await
+        .unwrap_or(record);
+    if record.is_pending() && is_past(record.expires_at.as_deref()) {
+        return Ok(expire_record(state, tenant, &record).await.unwrap_or(record));
+    }
+    Ok(record)
+}
+
+// =============================================================================
+// Expiry
+// =============================================================================
+
+/// Move a pending approval request, grant or policy that is past its
+/// expiry to `Expired`, auditing it. An approval request's parked session is
+/// released with a message saying nothing was approved, so the waiting
+/// session observes the expiry (APR-AREQ2: the same lifecycle and resume as a
+/// login request). Returns the updated record, or `None` if it was no longer
+/// pending (another step won the race).
+pub(crate) async fn expire_record(
+    state: &AppState,
+    tenant: &TenantContext,
+    record: &LoginRequestRecord,
+) -> Option<LoginRequestRecord> {
+    let store = LoginRequestStore::new(state.db.as_ref(), tenant);
+    let pending_grant = approval_document(record).ok().and_then(|d| d.pending_grant);
+    let detail = record.expires_at.clone().map(|at| format!("expired at {at}"));
+    let entry = audit_entry(ApprovalAuditEvent::Expired, None, None, detail);
+    let updated = store
+        .update_approval(record.id, |current, document| {
+            if !current.is_pending() {
+                return Err(ah_local_db::Error::generic(format!(
+                    "Cannot transition login request in '{}' status",
+                    current.status
+                )));
+            }
+            push_audit(document, &entry)?;
+            if current.kind == RequestKind::Approval {
+                set_field(document, "pendingGrant", &serde_json::Value::Null)?;
+            }
+            Ok(Some(DbStatus::Expired))
+        })
+        .await;
+    let updated = match updated {
+        Ok(updated) => updated,
+        Err(error) => {
+            warn!(request_id = %record.id, error = %error, "approval expiry: not applied");
+            return None;
+        }
+    };
+    if updated.kind == RequestKind::Approval {
+        if let Some(pending) = &pending_grant {
+            cancel_use(
+                state,
+                tenant,
+                &pending.grant_id,
+                &updated.id.to_string(),
+                "expired",
+            )
+            .await;
+        }
+        if let Some(session_id) = updated.session_id.as_deref() {
+            let message = format!(
+                "Approval request {} expired without a decision. The step was not approved; do not take it.",
+                updated.id
+            );
+            release_session(
+                state,
+                session_id,
+                pending_grant.is_some(),
+                Some(&message),
+                &updated.id.to_string(),
+            )
+            .await;
+        }
+    }
+    Some(updated)
+}
+
+// =============================================================================
+// Raise
+// =============================================================================
+
+/// POST /api/v1/approval-requests
+///
+/// An agent (or a person on its behalf) raises an approval request for an
+/// irreversible outward step (APR-AREQ1). The request carries the step's exact
+/// content, the evidence, the category a decider must hold and an expiry. If a
+/// capability grant of the session covers the step (APR-AREQ4) no person
+/// decides it: with a cancel window of `0` the response is already `Completed`
+/// and names the grant in `coveredBy`; with a window it stays `Pending` with a
+/// `pendingGrant` saying when it runs, the session's inbox announces it, and a
+/// person can cancel it until then.
+pub async fn create_approval_request(
+    Extension(tenant): Extension<TenantContext>,
+    Extension(principal): Extension<RequestPrincipal>,
+    Extension(tenant_principal): Extension<AuthenticatedTenantPrincipal>,
+    sdk: Option<Extension<SdkAuthContext>>,
+    State(state): State<AppState>,
+    Json(body): Json<CreateApprovalRequest>,
+) -> ServerResult<Json<ApprovalRequest>> {
+    let caller = resolve_caller(&principal, &tenant_principal, sdk.as_ref().map(|s| &s.0));
+    let record = raise_approval(&state, &tenant, &caller, sdk.as_ref().map(|s| &s.0), body).await?;
+    Ok(Json(request_response(&record)?))
+}
+
+/// Raise an approval request for `caller` (the body of
+/// [`create_approval_request`], shared with the other server paths that take an
+/// irreversible outward step, such as the first email to a new address). Applies
+/// a covering capability grant of the session, and returns the stored request
+/// after it.
+pub(crate) async fn raise_approval(
+    state: &AppState,
+    tenant: &TenantContext,
+    caller: &Caller,
+    sdk: Option<&SdkAuthContext>,
+    body: CreateApprovalRequest,
+) -> ServerResult<LoginRequestRecord> {
+    let category = parse_category(&body.category)?;
+    let expires_at = parse_expiry(&body.expires_at)?;
+
+    // `renderedFromTemplate` is Agent Harbor's statement, never the caller's.
+    // When the agent supplies template fields, the text is rendered here from
+    // the workspace's approved template; text the agent wrote itself, even
+    // under a template's name, stays free text and is never covered by a
+    // template-limited grant (APR-AREQ4).
+    let mut body = body;
+    body.step.rendered_from_template = false;
+    if let Some(values) = body.step.template_fields.clone() {
+        render_step_from_template(state, tenant, &mut body.step, &values).await?;
+    }
+    let step = &body.step;
+    if step.summary.trim().is_empty() {
+        return Err(ServerError::BadRequest(
+            "step.summary cannot be empty".to_string(),
+        ));
+    }
+    if step.kind == ApprovalStepKind::Message {
+        let has_text = step.text.as_deref().is_some_and(|text| !text.trim().is_empty());
+        let has_recipient = step.counterparty.as_deref().is_some_and(|c| !c.trim().is_empty());
+        if !has_text || !has_recipient {
+            return Err(ServerError::BadRequest(
+                "a message step needs its exact text and its recipient (step.text, step.counterparty)"
+                    .to_string(),
+            ));
+        }
+    }
+
+    // An agent's request belongs to the task its token is scoped to.
+    let (task_id, session_id) = match (&caller.task_scope, sdk) {
+        (Some(task), Some(sdk)) => (
+            Some(task.clone()),
+            body.session_id.clone().or(sdk.session_id.clone()),
+        ),
+        _ => (body.task_id.clone(), body.session_id.clone()),
+    };
+
+    let document = ApprovalDocument {
+        category: category.as_str().to_string(),
+        step: body.step.clone(),
+        evidence: body.evidence.clone(),
+        requested_by: Some(caller.id.clone()),
+        decision: None,
+        covered_by: None,
+        pending_grant: None,
+        audit: vec![audit_entry(
+            ApprovalAuditEvent::Raised,
+            Some(caller),
+            None,
+            None,
+        )],
+    };
+    let store = LoginRequestStore::new(state.db.as_ref(), tenant);
+    let record = store
+        .create_approval(&CreateApprovalRequestParams {
+            kind: RequestKind::Approval,
+            task_id,
+            session_id,
+            owner: Some(caller.id.clone()),
+            approval: serde_json::to_value(&document)
+                .map_err(|error| ServerError::BadRequest(error.to_string()))?,
+            expires_at: Some(expires_at),
+        })
+        .await?;
+
+    // A session's capability may cover the step; a step without a session has
+    // no grants.
+    let mut record = record;
+    if let Some(session_id) = record.session_id.clone() {
+        let request_id = record.id.0.to_string();
+        if let Some(covered) = reserve_cover(
+            state,
+            tenant,
+            &session_id,
+            category,
+            &body.step,
+            &request_id,
+        )
+        .await?
+        {
+            record = apply_cover(state, tenant, &record, &covered).await.unwrap_or(record);
+        }
+    }
+    Ok(record)
+}
+
+/// Render a message step's text from the workspace's approved template and the
+/// agent's field values, and mark it as rendered by Agent Harbor.
+async fn render_step_from_template(
+    state: &AppState,
+    tenant: &TenantContext,
+    step: &mut ApprovalStep,
+    values: &std::collections::BTreeMap<String, String>,
+) -> ServerResult<()> {
+    if step.kind != ApprovalStepKind::Message {
+        return Err(ServerError::BadRequest(
+            "templateFields apply to a message step only".to_string(),
+        ));
+    }
+    if step.text.is_some() {
+        return Err(ServerError::BadRequest(
+            "a step rendered from a template carries no text of the agent's: send templateFields or text, not both"
+                .to_string(),
+        ));
+    }
+    let name = step.template.clone().filter(|name| !name.trim().is_empty()).ok_or_else(|| {
+        ServerError::BadRequest(
+            "templateFields need the template's name (step.template)".to_string(),
+        )
+    })?;
+    let template = crate::handlers::session_capabilities::workspace_template(state, tenant, &name)
+        .await?
+        .ok_or_else(|| {
+            ServerError::BadRequest(format!(
+                "'{name}' is not an approved template of the workspace policy"
+            ))
+        })?;
+    let text = template.render(values).map_err(ServerError::BadRequest)?;
+    step.text = Some(text);
+    step.rendered_from_template = true;
+    Ok(())
+}
+
+/// Carry out a cover reserved for `request`: a window of `0` completes it at
+/// once, a longer window announces it and sets when it runs. On failure the
+/// request stays pending for a person (the reserved use is given back).
+async fn apply_cover(
+    state: &AppState,
+    tenant: &TenantContext,
+    request: &LoginRequestRecord,
+    covered: &crate::handlers::session_capabilities::Covered,
+) -> Option<LoginRequestRecord> {
+    let store = LoginRequestStore::new(state.db.as_ref(), tenant);
+    let request_id = request.id.0.to_string();
+    let grant_note = format!(
+        "capability {:?} of grant {}",
+        covered.capability, covered.grant_id
+    );
+    let result = if covered.window_seconds == 0 {
+        let used = audit_entry(
+            ApprovalAuditEvent::Used,
+            None,
+            None,
+            Some(format!("{grant_note}, no cancel window")),
+        );
+        let decided_by = format!("capability-grant:{}", covered.grant_id);
+        let grant_id = covered.grant_id.clone();
+        store
+            .update_approval(request.id, |current, document| {
+                complete_on_grant(current, document, &decided_by, &grant_id, &used)
+            })
+            .await
+    } else {
+        let runs_at = timestamp(
+            Utc::now()
+                + chrono::Duration::seconds(
+                    i64::try_from(covered.window_seconds).unwrap_or(i64::MAX / 2),
+                ),
+        );
+        let pending = PendingGrant {
+            grant_id: covered.grant_id.clone(),
+            capability: covered.capability,
+            runs_at: runs_at.clone(),
+        };
+        let announced = audit_entry(
+            ApprovalAuditEvent::Announced,
+            None,
+            None,
+            Some(format!("{grant_note}; runs at {runs_at} unless cancelled")),
+        );
+        store
+            .update_approval(request.id, |current, document| {
+                if !current.is_pending() {
+                    return Err(ah_local_db::Error::generic(
+                        "Cannot transition: not pending",
+                    ));
+                }
+                set_field(document, "pendingGrant", &pending)?;
+                push_audit(document, &announced)?;
+                Ok(None)
+            })
+            .await
+    };
+    match result {
+        Ok(updated) => {
+            if covered.window_seconds > 0 {
+                if let (Some(session_id), Ok(document)) =
+                    (updated.session_id.as_deref(), approval_document(&updated))
+                {
+                    announce_to_session(
+                        state,
+                        session_id,
+                        &updated,
+                        &document,
+                        covered.window_seconds,
+                    )
+                    .await;
+                }
+            }
+            Some(updated)
+        }
+        Err(error) => {
+            warn!(request_id = %request_id, error = %error, "a granted step could not be applied; a person must approve it");
+            cancel_use(
+                state,
+                tenant,
+                &covered.grant_id,
+                &request_id,
+                "could not be applied",
+            )
+            .await;
+            None
+        }
+    }
+}
+
+/// Complete `current` on the authority of a grant: the decision, the covering
+/// grant and the audit entry; no pending window remains.
+fn complete_on_grant(
+    current: &LoginRequestRecord,
+    document: &mut serde_json::Value,
+    decided_by: &str,
+    grant_id: &str,
+    entry: &ApprovalAuditEntry,
+) -> ah_local_db::Result<Option<DbStatus>> {
+    if !current.is_pending() {
+        return Err(ah_local_db::Error::generic(format!(
+            "Cannot transition login request in '{}' status",
+            current.status
+        )));
+    }
+    let text = document
+        .pointer("/step/text")
+        .and_then(|text| text.as_str())
+        .map(str::to_string);
+    let decision = ApprovalDecisionRecord {
+        outcome: ApprovalOutcome::Approved,
+        decided_by: decided_by.to_string(),
+        decided_at: now_timestamp(),
+        approved_text: text,
+        edited: false,
+        reason: None,
+    };
+    set_field(document, "decision", &decision)?;
+    set_field(document, "coveredBy", &grant_id)?;
+    set_field(document, "pendingGrant", &serde_json::Value::Null)?;
+    push_audit(document, entry)?;
+    Ok(Some(DbStatus::Completed))
+}
+
+/// Run a granted step whose cancel window has run out: complete it on the
+/// grant's authority and resume the session that waits on it. `None`: nothing
+/// was due (not pending, no window, not yet `now`).
+pub(crate) async fn settle_granted_step(
+    state: &AppState,
+    tenant: &TenantContext,
+    record: &LoginRequestRecord,
+    now: &str,
+) -> Option<LoginRequestRecord> {
+    if record.kind != RequestKind::Approval || !record.is_pending() {
+        return None;
+    }
+    let document = approval_document(record).ok()?;
+    let pending = document.pending_grant.clone()?;
+    if pending.runs_at.as_str() > now {
+        return None;
+    }
+    let store = LoginRequestStore::new(state.db.as_ref(), tenant);
+    let used = audit_entry(
+        ApprovalAuditEvent::Used,
+        None,
+        None,
+        Some(format!(
+            "the cancel window of grant {} ran out; the step runs",
+            pending.grant_id
+        )),
+    );
+    let decided_by = format!("capability-grant:{}", pending.grant_id);
+    let updated = store
+        .update_approval(record.id, |current, stored| {
+            // Only the window still pending may run: a person's decision or a
+            // cancellation that won the race cleared it.
+            if stored.get("pendingGrant").is_none_or(|value| value.is_null()) {
+                return Err(ah_local_db::Error::generic(
+                    "Cannot transition: window already settled",
+                ));
+            }
+            complete_on_grant(current, stored, &decided_by, &pending.grant_id, &used)
+        })
+        .await
+        .ok()?;
+    if let (Some(session_id), Ok(document)) =
+        (updated.session_id.as_deref(), approval_document(&updated))
+    {
+        let decision = document.decision.as_ref()?;
+        let message = decision_message(&updated, &document, decision);
+        release_session(
+            state,
+            session_id,
+            true,
+            Some(&message),
+            &updated.id.to_string(),
+        )
+        .await;
+    }
+    Some(updated)
+}
+
+/// One pass over the granted steps whose cancel windows have run out, for the
+/// periodic sweep (and tests that drive a deterministic `now`). Returns the ids
+/// that ran. Tenant-scoped to the default tenant, as the expiry sweep is.
+pub async fn run_granted_step_sweep_at(state: &AppState, now: String) -> Vec<String> {
+    let tenant = TenantContext::default();
+    let store = LoginRequestStore::new(state.db.as_ref(), &tenant);
+    let pending = match store
+        .list(&LoginRequestFilter {
+            kind: Some(RequestKind::Approval),
+            status: Some(DbStatus::Pending),
+            ..Default::default()
+        })
+        .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            warn!(error = %error, "granted-step sweep: list failed");
+            return Vec::new();
+        }
+    };
+    let mut ran = Vec::new();
+    for record in pending {
+        if let Some(done) = settle_granted_step(state, &tenant, &record, &now).await {
+            ran.push(done.id.0.to_string());
+        }
+    }
+    ran
+}
+
+/// Announce a granted step in the session's inbox: it waits its cancel window
+/// and a person can cancel it there. The inbox is a fold over the session's
+/// events, so the announcement is the same `ApprovalRequired` event an agent's
+/// own park emits.
+async fn announce_to_session(
+    state: &AppState,
+    session_id: &str,
+    record: &LoginRequestRecord,
+    document: &ApprovalDocument,
+    window_seconds: u64,
+) {
+    let summary = format!(
+        "{} (runs in {} s unless you cancel it)",
+        document.step.summary, window_seconds
+    );
+    let event = SessionEvent::approval_required(
+        record.id.0.to_string(),
+        document.category.clone(),
+        summary,
+        u64::try_from(Utc::now().timestamp_millis()).unwrap_or_default(),
+    );
+    if let Err(error) = state.session_store.add_session_event(session_id, event).await {
+        warn!(session_id, error = %error, "a granted step could not be announced in the inbox");
+    }
+}
+
+/// Resume the session a request parked, with `message`. A step the server
+/// announced itself (`announced`) also records the release the inbox folds on.
+async fn release_session(
+    state: &AppState,
+    session_id: &str,
+    announced: bool,
+    message: Option<&str>,
+    request_id: &str,
+) {
+    if announced {
+        let event = SessionEvent::session_resumed(
+            ah_rest_api_contract::SessionDeliverer::System,
+            u64::try_from(Utc::now().timestamp_millis()).unwrap_or_default(),
+        );
+        if let Err(error) = state.session_store.add_session_event(session_id, event).await {
+            warn!(session_id, error = %error, "the release of an announced step could not be recorded");
+        }
+    }
+    if let Some(message) = message {
+        deliver_system_message_to_session(state, session_id, message, request_id).await;
+    }
+}
+
+// =============================================================================
+// Read
+// =============================================================================
+
+/// GET /api/v1/approval-requests
+pub async fn list_approval_requests(
+    Extension(tenant): Extension<TenantContext>,
+    Extension(principal): Extension<RequestPrincipal>,
+    Extension(tenant_principal): Extension<AuthenticatedTenantPrincipal>,
+    sdk: Option<Extension<SdkAuthContext>>,
+    State(state): State<AppState>,
+    Query(query): Query<ApprovalListQuery>,
+) -> ServerResult<Json<ApprovalRequestList>> {
+    let caller = resolve_caller(&principal, &tenant_principal, sdk.as_ref().map(|s| &s.0));
+    let store = LoginRequestStore::new(state.db.as_ref(), &tenant);
+    let records = store
+        .list(&LoginRequestFilter {
+            kind: Some(RequestKind::Approval),
+            status: parse_status_filter(query.status.as_ref())?,
+            session_id: query.session_id.clone(),
+            ..Default::default()
+        })
+        .await?;
+    let mut items = Vec::new();
+    for record in records {
+        if let Some(task) = &caller.task_scope {
+            if record.task_id.as_deref() != Some(task.as_str()) {
+                continue;
+            }
+        }
+        let record = if record.is_pending() && is_past(record.expires_at.as_deref()) {
+            expire_record(&state, &tenant, &record).await.unwrap_or(record)
+        } else {
+            record
+        };
+        items.push(request_response(&record)?);
+    }
+    let total = items.len() as i64;
+    Ok(Json(ApprovalRequestList { items, total }))
+}
+
+/// GET /api/v1/approval-requests/{id}
+///
+/// The resource a requester without a session long-polls: `Pending` until a
+/// person answers, then `Completed` with the decision, or `Expired` or
+/// `Withdrawn`.
+pub async fn get_approval_request(
+    Extension(tenant): Extension<TenantContext>,
+    Extension(principal): Extension<RequestPrincipal>,
+    Extension(tenant_principal): Extension<AuthenticatedTenantPrincipal>,
+    sdk: Option<Extension<SdkAuthContext>>,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ServerResult<Json<ApprovalRequest>> {
+    let caller = resolve_caller(&principal, &tenant_principal, sdk.as_ref().map(|s| &s.0));
+    let record = load_request(&state, &tenant, &caller, &id).await?;
+    Ok(Json(request_response(&record)?))
+}
+
+// =============================================================================
+// Decide
+// =============================================================================
+
+/// Record a refused attempt on the request (it stays as it was) and answer
+/// `403`.
+async fn refuse(
+    state: &AppState,
+    tenant: &TenantContext,
+    record: &LoginRequestRecord,
+    caller: &Caller,
+    category: &str,
+    reason: &str,
+) -> ServerError {
+    let entry = audit_entry(
+        ApprovalAuditEvent::Refused,
+        Some(caller),
+        None,
+        Some(reason.to_string()),
+    );
+    let store = LoginRequestStore::new(state.db.as_ref(), tenant);
+    if let Err(error) = store
+        .update_approval(record.id, |_current, document| {
+            push_audit(document, &entry)?;
+            Ok(None)
+        })
+        .await
+    {
+        warn!(request_id = %record.id, error = %error, "approval refusal could not be audited");
+    }
+    tracing::warn!(
+        target: "ah_audit",
+        event = "approval_refused",
+        request_id = %record.id,
+        actor = %caller.id,
+        category = category,
+        reason = reason,
+        "approval attempt refused"
+    );
+    ServerError::Forbidden(reason.to_string())
+}
+
+/// POST /api/v1/approval-requests/{id}/decision
+///
+/// A person holding the request's category approves it, edits a text step and
+/// approves it, or rejects it with a reason. An agent's credential, or a person
+/// without the grant, is refused and the attempt audited; the request stays
+/// `Pending`. The decision is audited and delivered to the parked session
+/// through `Session::deliver`, which resumes it.
+pub async fn decide_approval_request(
+    Extension(tenant): Extension<TenantContext>,
+    Extension(principal): Extension<RequestPrincipal>,
+    Extension(tenant_principal): Extension<AuthenticatedTenantPrincipal>,
+    sdk: Option<Extension<SdkAuthContext>>,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<ApprovalDecisionRequest>,
+) -> ServerResult<Json<ApprovalRequest>> {
+    let caller = resolve_caller(&principal, &tenant_principal, sdk.as_ref().map(|s| &s.0));
+    let record = load_request(&state, &tenant, &caller, &id).await?;
+    let document = approval_document(&record)?;
+    let category = parse_category(&document.category)?;
+
+    // No agent approves a request it or another agent raised (APR-AREQ2).
+    if caller.kind != ApprovalActorKind::Person {
+        return Err(refuse(
+            &state,
+            &tenant,
+            &record,
+            &caller,
+            &document.category,
+            "an agent's credential cannot decide an approval request; a person holding the grant must",
+        )
+        .await);
+    }
+    // Only a person holding the named grant may approve it.
+    if !caller_holds(&state, &tenant, &principal, category).await {
+        return Err(refuse(
+            &state,
+            &tenant,
+            &record,
+            &caller,
+            &document.category,
+            &format!(
+                "deciding this request needs the {} grant",
+                document.category
+            ),
+        )
+        .await);
+    }
+
+    if !record.is_pending() {
+        return Err(ServerError::Conflict(format!(
+            "Cannot decide approval request in '{}' status",
+            record.status
+        )));
+    }
+
+    // What the decision says, validated before anything is written.
+    let reason = body
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(str::to_string);
+    let (outcome, approved_text, edited, event) = match body.decision {
+        ApprovalVerdict::Reject => {
+            if body.edited_text.is_some() {
+                return Err(ServerError::BadRequest(
+                    "editedText applies to an approval, not a rejection".to_string(),
+                ));
+            }
+            if reason.is_none() {
+                return Err(ServerError::BadRequest(
+                    "a rejection needs a reason".to_string(),
+                ));
+            }
+            (
+                ApprovalOutcome::Rejected,
+                None,
+                false,
+                ApprovalAuditEvent::Rejected,
+            )
+        }
+        ApprovalVerdict::Approve => match (&document.step.text, &body.edited_text) {
+            (None, Some(_)) => {
+                return Err(ServerError::BadRequest(
+                    "only a step with text can be edited before it is approved".to_string(),
+                ));
+            }
+            (Some(_), Some(edited)) if edited.trim().is_empty() => {
+                return Err(ServerError::BadRequest(
+                    "editedText cannot be empty".to_string(),
+                ));
+            }
+            (Some(original), Some(edited)) => {
+                let changed = edited != original;
+                (
+                    ApprovalOutcome::Approved,
+                    Some(edited.clone()),
+                    changed,
+                    if changed {
+                        ApprovalAuditEvent::EditedAndApproved
+                    } else {
+                        ApprovalAuditEvent::Approved
+                    },
+                )
+            }
+            (original, None) => (
+                ApprovalOutcome::Approved,
+                original.clone(),
+                false,
+                ApprovalAuditEvent::Approved,
+            ),
+        },
+    };
+
+    let decision = ApprovalDecisionRecord {
+        outcome,
+        decided_by: caller.id.clone(),
+        decided_at: now_timestamp(),
+        approved_text: approved_text.clone(),
+        edited,
+        reason: reason.clone(),
+    };
+    let entry = audit_entry(
+        event,
+        Some(&caller),
+        Some(&document.category),
+        reason.clone(),
+    );
+    let store = LoginRequestStore::new(state.db.as_ref(), &tenant);
+    let updated = store
+        .update_approval(record.id, |current, stored| {
+            if !current.is_pending() {
+                return Err(ah_local_db::Error::generic(format!(
+                    "Cannot transition login request in '{}' status",
+                    current.status
+                )));
+            }
+            set_field(stored, "decision", &decision)?;
+            // A person's answer ends a granted step's cancel window.
+            set_field(stored, "pendingGrant", &serde_json::Value::Null)?;
+            push_audit(stored, &entry)?;
+            Ok(Some(DbStatus::Completed))
+        })
+        .await
+        .map_err(store_error)?;
+
+    // A rejected granted step never runs: its use is given back.
+    if let (Some(pending), ApprovalOutcome::Rejected) = (&document.pending_grant, outcome) {
+        cancel_use(
+            &state,
+            &tenant,
+            &pending.grant_id,
+            &updated.id.to_string(),
+            "rejected",
+        )
+        .await;
+    }
+    // Resume the parked session with the decision.
+    if let Some(session_id) = updated.session_id.as_deref() {
+        let message = decision_message(&updated, &document, &decision);
+        release_session(
+            &state,
+            session_id,
+            document.pending_grant.is_some(),
+            Some(&message),
+            &updated.id.to_string(),
+        )
+        .await;
+    }
+    Ok(Json(request_response(&updated)?))
+}
+
+/// What the resumed agent is told.
+fn decision_message(
+    record: &LoginRequestRecord,
+    document: &ApprovalDocument,
+    decision: &ApprovalDecisionRecord,
+) -> String {
+    match decision.outcome {
+        ApprovalOutcome::Rejected => format!(
+            "Approval request {} was rejected: {}. Do not take this step: {}",
+            record.id,
+            decision.reason.as_deref().unwrap_or("no reason given"),
+            document.step.summary
+        ),
+        ApprovalOutcome::Approved => {
+            let mut message = format!(
+                "Approval request {} was approved by a person. You may take this step: {}",
+                record.id, document.step.summary
+            );
+            if let Some(text) = &decision.approved_text {
+                message.push_str(if decision.edited {
+                    "\nThe approver edited the text; send exactly this text:\n"
+                } else {
+                    "\nSend exactly this text:\n"
+                });
+                message.push_str(text);
+            }
+            message
+        }
+    }
+}
+
+// =============================================================================
+// Withdraw
+// =============================================================================
+
+/// POST /api/v1/approval-requests/{id}/withdraw
+///
+/// The requester gives up on the step (or a person cancels it from the card).
+/// The request becomes `Withdrawn` and is audited; a person's withdrawal also
+/// releases the parked session with a message saying the step was not
+/// approved, while the requester's own needs none.
+pub async fn withdraw_approval_request(
+    Extension(tenant): Extension<TenantContext>,
+    Extension(principal): Extension<RequestPrincipal>,
+    Extension(tenant_principal): Extension<AuthenticatedTenantPrincipal>,
+    sdk: Option<Extension<SdkAuthContext>>,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Option<Json<WithdrawApprovalRequest>>,
+) -> ServerResult<Json<ApprovalRequest>> {
+    let caller = resolve_caller(&principal, &tenant_principal, sdk.as_ref().map(|s| &s.0));
+    let record = load_request(&state, &tenant, &caller, &id).await?;
+    let reason = body
+        .and_then(|Json(body)| body.reason)
+        .map(|reason| reason.trim().to_string())
+        .filter(|reason| !reason.is_empty());
+    // Cancelling a granted step in its window is its own audit event.
+    let pending = approval_document(&record)?.pending_grant;
+    let event = if pending.is_some() {
+        ApprovalAuditEvent::Cancelled
+    } else {
+        ApprovalAuditEvent::Withdrawn
+    };
+    let entry = audit_entry(event, Some(&caller), None, reason);
+    let store = LoginRequestStore::new(state.db.as_ref(), &tenant);
+    let updated = store
+        .update_approval(record.id, |current, document| {
+            if !current.is_pending() {
+                return Err(ah_local_db::Error::generic(format!(
+                    "Cannot transition login request in '{}' status",
+                    current.status
+                )));
+            }
+            set_field(document, "pendingGrant", &serde_json::Value::Null)?;
+            push_audit(document, &entry)?;
+            Ok(Some(DbStatus::Withdrawn))
+        })
+        .await
+        .map_err(store_error)?;
+    if let Some(pending) = &pending {
+        cancel_use(
+            &state,
+            &tenant,
+            &pending.grant_id,
+            &updated.id.to_string(),
+            "cancelled",
+        )
+        .await;
+    }
+    if let Some(session_id) = updated.session_id.as_deref() {
+        // A person's withdrawal releases the parked session; the requester's own
+        // needs no message. A step the server announced is released in the
+        // inbox either way.
+        let message = (caller.kind == ApprovalActorKind::Person).then(|| {
+            format!(
+                "Approval request {} was withdrawn by a person. The step was not approved; do not take it.",
+                updated.id
+            )
+        });
+        release_session(
+            &state,
+            session_id,
+            pending.is_some(),
+            message.as_deref(),
+            &updated.id.to_string(),
+        )
+        .await;
+    }
+    Ok(Json(request_response(&updated)?))
+}

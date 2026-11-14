@@ -4,6 +4,7 @@
 //! E2E tests verifying that sandbox and MCP flags are correctly wired through
 //! clap and visible in `ah codex --help` output.
 
+use ah_process_output::ReliableOutput;
 use std::process::Command;
 
 use launcher_commands_e2e::resolve_ah_bin;
@@ -16,7 +17,7 @@ fn codex_help_output() -> String {
     let output = Command::new(&ah_bin)
         .args(["codex", "--help"])
         .env("NO_COLOR", "1")
-        .output()
+        .reliable_output()
         .unwrap_or_else(|e| panic!("Failed to run ah binary at {:?}: {}", ah_bin, e));
 
     assert!(

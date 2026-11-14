@@ -30,6 +30,15 @@
 //!   written by an older [`FOLD_VERSION`]: the recordings written before the
 //!   rows existed, and changes whose notification was lost.
 //!
+//! A fold that began reading a recording before a re-import truncated it must
+//! not leave the old recording's row: the registry counts truncations per
+//! session ([`RecordingSummaryMaintainer::truncated`]), and a fold keeps its
+//! row only if none was counted since it began reading, checked before the
+//! write and again after it, which may have waited for the re-import's
+//! transaction. Only the registry this maintainer is installed in counts: a
+//! truncation by another process sharing the recordings directory is noticed
+//! by the stored position's checks alone.
+//!
 //! Only a single-user server lists sessions from their recordings, so only
 //! one keeps the rows ([`start`]).
 
@@ -52,7 +61,7 @@ use crate::state::AppState;
 /// The version of the fold's rules. Raise it when the fold
 /// ([`LegacySessionEventSummary::observe`]) or what a row holds changes: the
 /// backfill then folds every recording again from its start.
-pub const FOLD_VERSION: i64 = 1;
+pub const FOLD_VERSION: i64 = 2;
 
 /// How many recordings are folded at once, on the blocking pool, where the
 /// session event streams and the history loads decode too.
@@ -78,6 +87,15 @@ pub struct RecordingSummaryMaintainer {
     /// recording before its session was deleted cannot write the row back
     /// after the deletion removed it.
     row_writes: tokio::sync::Mutex<()>,
+    /// How many truncations (re-imports) of each session's recording the
+    /// registry made, so far: a fold that read a recording before one does not
+    /// keep its row ([`Self::write_fold`]). Only truncated sessions have an
+    /// entry.
+    truncations: Mutex<HashMap<String, u64>>,
+    /// Called once after a fold wrote its row, before it checks for a
+    /// truncation: lets a test make one happen there.
+    #[cfg(test)]
+    after_row_write: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Told when [`Self::folding`] empties, for [`Self::settle`].
     settled: tokio::sync::Notify,
     /// Told when the maintainer is dropped, which ends the backfill task.
@@ -156,6 +174,9 @@ impl RecordingSummaryMaintainer {
             folding: Mutex::new(HashMap::new()),
             folds: tokio::sync::Semaphore::new(FOLDS_AT_ONCE),
             row_writes: tokio::sync::Mutex::new(()),
+            truncations: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            after_row_write: Mutex::new(None),
             settled: tokio::sync::Notify::new(),
             dropped: Arc::new(tokio::sync::Notify::new()),
         }
@@ -172,55 +193,99 @@ impl RecordingSummaryMaintainer {
             }
             folding.insert(session_id.to_string(), false);
         }
-        let maintainer = Arc::clone(self);
-        let session_id = session_id.to_string();
-        self.runtime
-            .spawn(async move { maintainer.fold_until_current(session_id).await });
+        // Made before the spawn and moved into the task: it ends the session's
+        // entry in `folding` however the task ends, a task that never ran
+        // included (its runtime shut down).
+        let run = FoldRun {
+            maintainer: Arc::clone(self),
+            session_id: session_id.to_string(),
+            finished: false,
+        };
+        self.runtime.spawn(async move { run.fold_until_current().await });
     }
 
-    /// Fold `session_id`'s recording until no change arrived during the last
-    /// fold.
-    async fn fold_until_current(self: Arc<Self>, session_id: String) {
-        loop {
-            match self.folds.acquire().await {
-                Ok(_permit) => self.fold(&session_id).await,
-                // Never closed.
-                Err(_) => return,
-            }
-            let mut folding = self.folding.lock().unwrap_or_else(|poison| poison.into_inner());
-            match folding.get_mut(&session_id) {
-                Some(changed) if *changed => *changed = false,
-                _ => {
-                    folding.remove(&session_id);
-                    if folding.is_empty() {
-                        self.settled.notify_waiters();
-                    }
-                    return;
-                }
+    /// Take `session_id` out of [`Self::folding`], and tell [`Self::settle`]
+    /// when that empties it.
+    /// Returns whether a change was waiting for another fold.
+    fn finish_folding(&self, session_id: &str) -> bool {
+        let mut folding = self.folding.lock().unwrap_or_else(|poison| poison.into_inner());
+        let changed = folding.remove(session_id).unwrap_or(false);
+        if folding.is_empty() {
+            self.settled.notify_waiters();
+        }
+        changed
+    }
+
+    /// Returns whether the fold must be made again.
+    async fn fold(&self, session_id: &str) -> bool {
+        match self.try_fold(session_id).await {
+            Ok(again) => again,
+            Err(error) => {
+                warn!(
+                    session_id = %session_id,
+                    "keeping the summary of a recording failed: {error:#}"
+                );
+                false
             }
         }
     }
 
-    async fn fold(&self, session_id: &str) {
-        if let Err(error) = self.try_fold(session_id).await {
-            warn!(
-                session_id = %session_id,
-                "keeping the summary of a recording failed: {error:#}"
-            );
-        }
-    }
-
-    async fn try_fold(&self, session_id: &str) -> anyhow::Result<()> {
+    /// Fold `session_id`'s recording and write its row. Returns whether the
+    /// fold must be made again because it was overtaken ([`Self::write_fold`]).
+    async fn try_fold(&self, session_id: &str) -> anyhow::Result<bool> {
         if !ahr_events::is_safe_session_id_component(session_id) {
-            return Ok(());
+            return Ok(false);
         }
+        // Before the recording is read: a truncation after this is seen by
+        // the check before the write.
+        let truncations = self.truncations(session_id);
+        let folded = self.read_fold(session_id).await?;
+        self.write_fold(session_id, truncations, folded).await
+    }
+
+    /// How many truncations of `session_id`'s recording the registry made so
+    /// far.
+    fn truncations(&self, session_id: &str) -> u64 {
+        let truncations = self.truncations.lock().unwrap_or_else(|poison| poison.into_inner());
+        truncations.get(session_id).copied().unwrap_or(0)
+    }
+
+    /// The registry truncated `session_id`'s recording (a re-import), after it
+    /// removed the file and while it holds the session's events lock.
+    pub(crate) fn truncated(&self, session_id: &str) {
+        let mut truncations = self.truncations.lock().unwrap_or_else(|poison| poison.into_inner());
+        *truncations.entry(session_id.to_string()).or_insert(0) += 1;
+    }
+
+    /// What the recording of `session_id` makes of its stored row. Reads the
+    /// recording without its events lock.
+    async fn read_fold(&self, session_id: &str) -> anyhow::Result<Folded> {
         let stored = RecordingSummaries::get(&self.pool, session_id).await?;
         let recordings_dir = self.recordings_dir.clone();
         let owned_id = session_id.to_string();
-        let folded =
+        Ok(
             tokio::task::spawn_blocking(move || fold_recording(&recordings_dir, &owned_id, stored))
-                .await?;
+                .await?,
+        )
+    }
+
+    /// Write what [`Self::read_fold`] made of the recording. `truncations` is
+    /// [`Self::truncations`] from before the read; returns whether the fold
+    /// must be made again.
+    async fn write_fold(
+        &self,
+        session_id: &str,
+        truncations: u64,
+        folded: Folded,
+    ) -> anyhow::Result<bool> {
         let _row_writes = self.row_writes.lock().await;
+        // A re-import truncated a recording since this fold began reading:
+        // what it read may be the old recording's, whose row the re-import
+        // removed. Nothing is written; the fold is made again from the file
+        // as it is now.
+        if self.truncations(session_id) != truncations {
+            return Ok(true);
+        }
         match folded {
             Folded::Unchanged => {}
             Folded::Gone => RecordingSummaries::delete(&self.pool, session_id).await?,
@@ -236,9 +301,25 @@ impl RecordingSummaryMaintainer {
             Folded::Row(row) => {
                 RecordingSummaries::upsert(&self.pool, ah_local_db::DEFAULT_TENANT_ID, &row)
                     .await?;
+                #[cfg(test)]
+                if let Some(hook) =
+                    self.after_row_write.lock().unwrap_or_else(|poison| poison.into_inner()).take()
+                {
+                    hook();
+                }
+                // The write may have waited for the transaction of a re-import
+                // that began after the check above (SQLite has one writer), and
+                // gone through after that transaction removed the row: a
+                // truncation counted by now means the row is the old
+                // recording's. Removed, and folded again from the file as it
+                // is.
+                if self.truncations(session_id) != truncations {
+                    RecordingSummaries::delete(&self.pool, session_id).await?;
+                    return Ok(true);
+                }
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Compare every recording with its row and fold each one that differs:
@@ -306,6 +387,62 @@ impl RecordingSummaryMaintainer {
     }
 }
 
+/// The task that folds one session's recording until no change arrived
+/// during the last fold ([`RecordingSummaryMaintainer::notify`]).
+struct FoldRun {
+    maintainer: Arc<RecordingSummaryMaintainer>,
+    session_id: String,
+    /// Whether the session's entry in `folding` was already removed: by the
+    /// loop, atomically with its last look at the change flag, after which a
+    /// new notification may have made another entry and task that this one
+    /// must not remove.
+    finished: bool,
+}
+
+impl FoldRun {
+    async fn fold_until_current(mut self) {
+        let maintainer = Arc::clone(&self.maintainer);
+        loop {
+            let again = match maintainer.folds.acquire().await {
+                Ok(_permit) => maintainer.fold(&self.session_id).await,
+                // Never closed.
+                Err(_) => return,
+            };
+            if again {
+                continue;
+            }
+            let mut folding =
+                maintainer.folding.lock().unwrap_or_else(|poison| poison.into_inner());
+            match folding.get_mut(&self.session_id) {
+                Some(changed) if *changed => *changed = false,
+                _ => {
+                    folding.remove(&self.session_id);
+                    if folding.is_empty() {
+                        maintainer.settled.notify_waiters();
+                    }
+                    self.finished = true;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for FoldRun {
+    /// The task ended without finishing: it was dropped before it ran, or
+    /// while it ran, because its runtime shut down or it was aborted. A later
+    /// notification must be able to fold the session, and `settle` must not
+    /// wait for a fold that will never end.
+    fn drop(&mut self) {
+        if !self.finished && self.maintainer.finish_folding(&self.session_id) {
+            // A change arrived that this fold was to make another for: a task
+            // that is aborted must not lose it. Where the runtime is gone the
+            // new task is dropped at once, and ends the same way.
+            self.maintainer.notify(&self.session_id);
+        }
+    }
+}
+
 /// What a fold makes of a recording.
 enum Folded {
     /// The row matches the recording.
@@ -335,6 +472,13 @@ struct FoldState {
     selected_model: Option<String>,
     activity: SessionActivity,
     wait: crate::inbox::WaitFold,
+    /// [`LegacySessionEventSummary::agent_exit_recorded`] (fold version 2).
+    #[serde(default)]
+    agent_exit_recorded: bool,
+    /// [`LegacySessionEventSummary::failed_in_latest_execution`] (fold
+    /// version 2).
+    #[serde(default)]
+    failed_in_latest_execution: bool,
 }
 
 /// Fold what was appended to `session_id`'s recording since `stored`.
@@ -435,6 +579,8 @@ fn row_of(
         selected_model: summary.selected_model.clone(),
         activity: summary.activity.clone(),
         wait: summary.wait.clone(),
+        agent_exit_recorded: summary.agent_exit_recorded,
+        failed_in_latest_execution: summary.failed_in_latest_execution,
     };
     RecordingSummaryRecord {
         session_id: session_id.to_string(),
@@ -480,6 +626,8 @@ fn fold_of(row: &RecordingSummaryRecord) -> Option<Fold> {
         first_prompt_title: row.first_prompt_title.clone(),
         selected_model: state.selected_model,
         wait: state.wait,
+        agent_exit_recorded: state.agent_exit_recorded,
+        failed_in_latest_execution: state.failed_in_latest_execution,
     };
     Some(Fold {
         summary,
@@ -724,7 +872,7 @@ mod tests {
     /// them: change this literal and `FOLD_VERSION` together.
     #[test]
     fn the_stored_fold_state_shape_is_pinned_to_the_fold_version() {
-        assert_eq!(FOLD_VERSION, 1, "bump together with the literal below");
+        assert_eq!(FOLD_VERSION, 2, "bump together with the literal below");
         let row = row_of("sess", &Fold::default(), &position(), 0);
         let state: serde_json::Value = serde_json::from_str(&row.fold_state).unwrap();
         let mut keys: Vec<_> = state.as_object().unwrap().keys().map(String::as_str).collect();
@@ -734,7 +882,9 @@ mod tests {
             [
                 "activity",
                 "agent",
+                "agent_exit_recorded",
                 "event_count",
+                "failed_in_latest_execution",
                 "selected_model",
                 "wait",
                 "workspace_path",
@@ -787,5 +937,230 @@ mod tests {
             fold_recording(tmp.path(), "sess", None),
             Folded::Gone
         ));
+    }
+    /// A maintainer with a registry writing through it, over a fresh
+    /// recordings directory and database.
+    async fn maintained(
+        dir: &Path,
+    ) -> (
+        ah_local_db::Database,
+        Arc<RecordingSummaryMaintainer>,
+        ahr_events::AhrEventWriterRegistry,
+    ) {
+        let db = ah_local_db::Database::open_in_memory().await.expect("database");
+        let maintainer = Arc::new(RecordingSummaryMaintainer::new(
+            db.pool().clone(),
+            dir.to_path_buf(),
+            tokio::runtime::Handle::current(),
+        ));
+        let registry = ahr_events::AhrEventWriterRegistry::new(
+            dir.to_path_buf(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        assert!(registry.set_recording_summaries(Arc::clone(&maintainer)));
+        (db, maintainer, registry)
+    }
+
+    fn record(registry: &ahr_events::AhrEventWriterRegistry, session_id: &str, count: u32) {
+        for index in 0..count {
+            registry
+                .write_event(
+                    session_id,
+                    &ah_rest_api_contract::SessionEvent::status(
+                        SessionStatus::Running,
+                        1_000 + u64::from(index),
+                    ),
+                    index,
+                )
+                .expect("write event");
+        }
+        registry.flush_session(session_id);
+    }
+
+    /// A fold that read a recording before its re-import must not write the
+    /// old recording's row after the re-import removed it: nothing would fold
+    /// the new recording until it changed again, and a resumed fold could
+    /// take the old row's state for the new file's.
+    #[tokio::test]
+    async fn a_fold_overtaken_by_a_re_import_does_not_write_its_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, maintainer, registry) = maintained(tmp.path()).await;
+        record(&registry, "sess", 2);
+        maintainer.settle().await;
+
+        // A fold reads the recording of two events ...
+        let truncations = maintainer.truncations("sess");
+        let overtaken = maintainer.read_fold("sess").await.expect("read");
+        // ... and the session is re-imported with one: truncated, its row
+        // removed (in the import's transaction), the new recording written
+        // and folded.
+        registry.truncate_session("sess").expect("truncate");
+        RecordingSummaries::delete(db.pool(), "sess").await.expect("delete");
+        record(&registry, "sess", 1);
+        maintainer.settle().await;
+
+        // Only now does the overtaken fold write.
+        let again = maintainer.write_fold("sess", truncations, overtaken).await.expect("write");
+        assert!(again, "an overtaken fold asks to be made again");
+        maintainer.settle().await;
+        let row = RecordingSummaries::get(db.pool(), "sess").await.expect("get").expect("row");
+        assert_eq!(
+            row.agent_event_count, 1,
+            "the row follows the new recording, not the old"
+        );
+    }
+
+    /// A fold task that never finishes (its runtime shut down, the task
+    /// aborted) must not leave its session marked as folding: later changes
+    /// would never be folded and [`RecordingSummaryMaintainer::settle`] would
+    /// never return.
+    #[tokio::test]
+    async fn a_fold_task_lost_with_its_runtime_does_not_wedge_the_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = ah_local_db::Database::open_in_memory().await.expect("database");
+        // A runtime on its own thread that never runs the task, then is
+        // dropped with it still queued.
+        let (handle_tx, handle_rx) = std::sync::mpsc::channel();
+        let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<()>();
+        let runtime = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
+            handle_tx.send(runtime.handle().clone()).expect("handle");
+            shutdown_rx.recv().expect("shutdown");
+            drop(runtime);
+        });
+        let handle = handle_rx.recv().expect("handle");
+        let maintainer = Arc::new(RecordingSummaryMaintainer::new(
+            db.pool().clone(),
+            tmp.path().to_path_buf(),
+            handle,
+        ));
+        maintainer.notify("lost");
+        shutdown_tx.send(()).expect("shut down");
+        runtime.join().expect("runtime thread");
+
+        tokio::time::timeout(Duration::from_secs(5), maintainer.settle())
+            .await
+            .expect("no fold is pending once its task is gone");
+    }
+    /// A recording rewritten in place with the same length, the same first
+    /// 16 bytes and the same last 16 bytes of what was folded is not the
+    /// recording the row followed: the tail must start again, not resume.
+    #[tokio::test]
+    async fn a_tail_notices_a_rewrite_that_kept_the_first_and_last_16_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_db, _maintainer, registry) = maintained(tmp.path()).await;
+        record(&registry, "sess", 3);
+        let path = ahr_events::events_ahr_path(tmp.path(), "sess");
+        let mut tail = SessionEventsTail::new(path.clone());
+        tail.read_new_blocks(|_| {}).expect("read");
+        let position = tail.position().expect("position");
+        tail.release_file();
+        let len = std::fs::metadata(&path).unwrap().len();
+        assert!(
+            len > 120,
+            "premise: the recording has bytes between the two windows"
+        );
+
+        let mut bytes = std::fs::read(&path).unwrap();
+        // Inside the first 256 bytes, outside the first 16 and the last 16.
+        bytes[100] ^= 0xff;
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mut restarted = false;
+        let mut resumed = SessionEventsTail::resume(path, &position);
+        let _ = resumed.read_new_blocks(|block| restarted |= matches!(block, TailBlock::Restart));
+        assert!(
+            restarted,
+            "a rewritten recording is read again from its start"
+        );
+    }
+    /// A row written with 16-byte windows resumes after an append without a
+    /// fold from the start, and the next row it writes has the wide windows.
+    #[tokio::test]
+    async fn a_row_with_16_byte_windows_resumes_after_an_append() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_db, _maintainer, registry) = maintained(tmp.path()).await;
+        record(&registry, "sess", 3);
+        let path = ahr_events::events_ahr_path(tmp.path(), "sess");
+        let mut tail = SessionEventsTail::new(path.clone());
+        tail.read_new_blocks(|_| {}).expect("read");
+        let mut position = tail.position().expect("position");
+        tail.release_file();
+        position.head.truncate(16);
+        position.boundary = position.boundary[position.boundary.len() - 16..].to_vec();
+
+        record(&registry, "sess", 1);
+        let (mut restarted, mut blocks) = (false, 0);
+        let mut resumed = SessionEventsTail::resume(path, &position);
+        resumed
+            .read_new_blocks(|block| match block {
+                TailBlock::Restart => restarted = true,
+                TailBlock::Block(_) => blocks += 1,
+            })
+            .expect("read");
+        assert!(!restarted, "an unchanged prefix is not a rewrite");
+        assert_eq!(blocks, 1, "only the appended block is decoded");
+        assert_eq!(
+            resumed.position().expect("position").head.len(),
+            256.min(
+                usize::try_from(
+                    std::fs::metadata(ahr_events::events_ahr_path(tmp.path(), "sess"))
+                        .unwrap()
+                        .len()
+                )
+                .unwrap()
+            )
+        );
+    }
+    /// A re-import of one session leaves the folds of the others alone: one
+    /// counter for all would discard, and make again, every fold in flight
+    /// at each re-import of a bulk.
+    #[tokio::test]
+    async fn a_re_import_of_another_session_does_not_overtake_a_fold() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, maintainer, registry) = maintained(tmp.path()).await;
+        record(&registry, "sess", 2);
+        record(&registry, "other", 1);
+        maintainer.settle().await;
+        record(&registry, "sess", 1);
+        let truncations = maintainer.truncations("sess");
+        let folded = maintainer.read_fold("sess").await.expect("read");
+
+        registry.truncate_session("other").expect("truncate");
+        let again = maintainer.write_fold("sess", truncations, folded).await.expect("write");
+        assert!(
+            !again,
+            "another session's truncation does not overtake this fold"
+        );
+        let row = RecordingSummaries::get(db.pool(), "sess").await.expect("get").expect("row");
+        assert_eq!(row.agent_event_count, 3);
+    }
+
+    /// A fold that passed the check and then waited for a re-import's
+    /// transaction writes its row after the row was removed: a truncation
+    /// counted by the time the write is done removes the row again and asks
+    /// for another fold.
+    #[tokio::test]
+    async fn a_row_written_across_a_re_import_is_removed_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (db, maintainer, registry) = maintained(tmp.path()).await;
+        record(&registry, "sess", 2);
+        maintainer.settle().await;
+        // The row is gone (the re-import's transaction removed it), so the
+        // fold of the old recording has a row to write.
+        RecordingSummaries::delete(db.pool(), "sess").await.expect("delete");
+        let truncations = maintainer.truncations("sess");
+        let folded = maintainer.read_fold("sess").await.expect("read");
+        let counting = Arc::clone(&maintainer);
+        *maintainer.after_row_write.lock().unwrap() =
+            Some(Box::new(move || counting.truncated("sess")));
+
+        let again = maintainer.write_fold("sess", truncations, folded).await.expect("write");
+        assert!(again, "the fold is made again");
+        assert_eq!(
+            RecordingSummaries::get(db.pool(), "sess").await.expect("get"),
+            None,
+            "the old recording's row is not left behind"
+        );
     }
 }

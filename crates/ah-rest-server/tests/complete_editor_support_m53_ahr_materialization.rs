@@ -8,6 +8,7 @@
 // Windows.
 #![cfg(not(target_os = "windows"))]
 
+use ah_process_output::ReliableOutput;
 use std::{
     collections::BTreeMap,
     fs::{self, File, metadata},
@@ -123,7 +124,7 @@ async fn wait_for_health(base_url: &str) {
 }
 
 fn run_git(workspace: &Path, args: &[&str]) -> anyhow::Result<()> {
-    let output = Command::new("git").arg("-C").arg(workspace).args(args).output()?;
+    let output = Command::new("git").arg("-C").arg(workspace).args(args).reliable_output()?;
     anyhow::ensure!(
         output.status.success(),
         "git {:?} failed: {}",
@@ -144,7 +145,7 @@ fn run_git_capture(workspace: &Path, args: &[&str], home: &Path) -> anyhow::Resu
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", home.join("gitconfig"))
         .env("HOME", home)
-        .output()?;
+        .reliable_output()?;
     anyhow::ensure!(
         output.status.success(),
         "git {:?} failed: stdout={} stderr={}",
@@ -168,7 +169,7 @@ fn init_git_workspace(root: &Path) -> anyhow::Result<PathBuf> {
         .arg("-C")
         .arg(&workspace)
         .args(["init", "-b", "main"])
-        .output()?;
+        .reliable_output()?;
     if !init.status.success() {
         run_git(&workspace, &["init"])?;
         run_git(&workspace, &["checkout", "-b", "main"])?;

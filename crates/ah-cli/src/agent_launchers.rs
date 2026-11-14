@@ -1847,38 +1847,268 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
         agent_version,
         None,
         CodexCaptureAuth::ScenarioKey,
-        false,
+        WrapperSandbox::None,
     )
 }
 
+/// The sandbox a wrapper that runs the agent (the capture wrapper, or the
+/// remote mode's device relay) runs inside, as far as its notification
+/// endpoint is concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WrapperSandbox {
+    /// No sandbox: the wrapper binds the recorder's advertised socket.
+    None,
+    /// The Linux local (namespace) sandbox, which seals the recorder's socket
+    /// directory read-only: the wrapper binds a socket of its own in the
+    /// sandbox's private `/tmp` and also delivers to the recorder's sink.
+    LinuxNamespace,
+    /// The macOS default (Seatbelt) sandbox, which refuses every `bind(2)` of
+    /// a sandboxed process: the wrapper binds nothing and delivers only to
+    /// the recorder's sink (`specs/LLM-Request-Capture.md`, LRC-AREQ6).
+    MacosSeatbelt,
+}
+
+impl WrapperSandbox {
+    /// The sandbox the launch's local sandbox arm runs its wrapper in on this
+    /// platform, when `sandboxed_locally` (a `--sandbox-type local` launch
+    /// with the sandbox on).
+    pub(crate) fn for_local_launch(sandboxed_locally: bool) -> Self {
+        if !sandboxed_locally {
+            Self::None
+        } else if cfg!(target_os = "linux") {
+            Self::LinuxNamespace
+        } else if cfg!(target_os = "macos") {
+            Self::MacosSeatbelt
+        } else {
+            Self::None
+        }
+    }
+
+    fn is_sandboxed(self) -> bool {
+        self != Self::None
+    }
+}
+
+/// The descriptor number a capture wrapper the macOS default sandbox runs
+/// finds its MITM listener on (`raw-tls-mitm-launch --listen-fd`). Seatbelt
+/// cannot confine a `bind(2)` to loopback (a `local ip "localhost:*"` filter
+/// also admits the wildcard address, so a sandboxed listener would be
+/// reachable from the network), so the profile admits no bind at all and
+/// `ah` binds the listener on `127.0.0.1` outside it and hands it down on
+/// this descriptor (MACSB-AREQ2,
+/// `specs/Sandboxing/Local-Sandboxing-on-macOS.md`). Holding the socket from
+/// the bind to the agent's end also leaves no window in which another process
+/// could take the port the profile names.
+pub(crate) const SEATBELT_MITM_LISTENER_FD: i32 = 3;
+
+/// The inherited listener descriptor the capture wrapper in `args` (the
+/// launch command's arguments, the wrapper's among them) was told to serve
+/// on with `--listen-fd` (MACSB-AREQ2).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn mitm_listen_fd_in_args<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Option<i32> {
+    let wrapper = args.iter().position(|arg| arg.as_ref() == "raw-tls-mitm-launch")?;
+    let tail = &args[wrapper + 1..];
+    let end = tail.iter().position(|arg| arg.as_ref() == "--").unwrap_or(tail.len());
+    tail[..end]
+        .windows(2)
+        .find(|pair| pair[0].as_ref() == "--listen-fd")
+        .and_then(|pair| pair[1].as_ref().to_str()?.parse::<i32>().ok())
+}
+
+/// The proxy variables a capture wrapper the macOS default sandbox runs
+/// clears for its agent when `ah` gave the workload the host-side model
+/// egress relay (MACSB-AREQ2): the relay is the wrapper's own way to its
+/// upstreams, and an agent that honours the proxy variables would otherwise
+/// tunnel to its provider past the capture. They are inserted at the front of
+/// the wrapper's arguments, so an agent that reaches the MITM through these
+/// same variables (Codex, Grok, AntiGravity) keeps its own later templates.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn clear_relay_proxy_env_for_wrapped_agent(args: &mut Vec<String>) {
+    let Some(wrapper) = args.iter().position(|arg| arg == "raw-tls-mitm-launch") else {
+        return;
+    };
+    let templates = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+        .into_iter()
+        .flat_map(|name| ["--child-env-template".to_string(), format!("{name}=")]);
+    args.splice(wrapper + 1..wrapper + 1, templates);
+}
+
+/// The upstream base URLs (and custom backends) of the capture wrapper's
+/// `--route HOST=URL[,backend=URL]` arguments in `args`: where the wrapper
+/// itself connects for the agent's model traffic (MACSB-AREQ2).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn route_upstreams_in_args<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Vec<String> {
+    let Some(wrapper) = args.iter().position(|arg| arg.as_ref() == "raw-tls-mitm-launch") else {
+        return Vec::new();
+    };
+    let tail = &args[wrapper + 1..];
+    let end = tail.iter().position(|arg| arg.as_ref() == "--").unwrap_or(tail.len());
+    let mut upstreams = Vec::new();
+    for pair in tail[..end].windows(2) {
+        if pair[0].as_ref() != "--route" {
+            continue;
+        }
+        let Some(route) = pair[1].as_ref().to_str() else {
+            continue;
+        };
+        let Some((_, targets)) = route.split_once('=') else {
+            continue;
+        };
+        for (index, target) in targets.split(',').enumerate() {
+            let target = target.trim();
+            let url = if index == 0 {
+                Some(target)
+            } else {
+                target.strip_prefix("backend=")
+            };
+            if let Some(url) = url.map(str::trim).filter(|url| !url.is_empty()) {
+                if !upstreams.iter().any(|known: &String| known == url) {
+                    upstreams.push(url.to_string());
+                }
+            }
+        }
+    }
+    upstreams
+}
+
+#[cfg(test)]
+mod wrapper_arg_tests {
+    use super::{
+        SEATBELT_MITM_LISTENER_FD, clear_relay_proxy_env_for_wrapped_agent, mitm_listen_fd_in_args,
+        route_upstreams_in_args,
+    };
+
+    /// MACSB-AREQ2: the launch reads the wrapper's port and its routes'
+    /// upstreams back from the command it built, and nothing of the agent's
+    /// own arguments after `--`.
+    #[test]
+    fn the_wrapper_port_and_route_upstreams_are_read_from_the_wrapper_arguments_only() {
+        let args = [
+            "-c",
+            "exec \"$0\" \"$@\"",
+            "raw-tls-mitm-launch",
+            "--out-dir",
+            "/tmp/x",
+            "--listen-fd",
+            "3",
+            "--route",
+            "api.anthropic.com=https://api.anthropic.com",
+            "--route",
+            "127.0.0.1=https://api.anthropic.com",
+            "--route",
+            "api.openai.com=https://api.openai.com/v1,backend=http://127.0.0.1:8080",
+            "--",
+            "claude",
+            "--listen-fd",
+            "9",
+            "--route",
+            "evil.example=https://evil.example",
+        ];
+        assert_eq!(mitm_listen_fd_in_args(&args), Some(3));
+        assert_eq!(
+            route_upstreams_in_args(&args),
+            vec![
+                "https://api.anthropic.com".to_string(),
+                "https://api.openai.com/v1".to_string(),
+                "http://127.0.0.1:8080".to_string(),
+            ]
+        );
+        let unwrapped = ["claude", "--listen-fd", "9"];
+        assert_eq!(mitm_listen_fd_in_args(&unwrapped), None);
+        assert!(route_upstreams_in_args(&unwrapped).is_empty());
+    }
+
+    /// MACSB-AREQ2: with the relay in the environment, the wrapped agent's
+    /// proxy variables are cleared ahead of the wrapper's own templates, so a
+    /// later template (the MITM proxy of Codex and the static agents) still
+    /// wins, and nothing after `--` is touched.
+    #[test]
+    fn the_relay_proxy_is_cleared_for_the_wrapped_agent_ahead_of_its_own_templates() {
+        let mut args: Vec<String> = [
+            "-c",
+            "exec \"$0\" \"$@\"",
+            "raw-tls-mitm-launch",
+            "--listen-fd",
+            &SEATBELT_MITM_LISTENER_FD.to_string(),
+            "--child-env-template",
+            "HTTPS_PROXY=http://{mitm_addr}",
+            "--",
+            "codex",
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+        clear_relay_proxy_env_for_wrapped_agent(&mut args);
+        let templates: Vec<&str> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "--child-env-template")
+            .map(|pair| pair[1].as_str())
+            .collect();
+        assert_eq!(
+            templates,
+            vec![
+                "HTTPS_PROXY=",
+                "https_proxy=",
+                "ALL_PROXY=",
+                "all_proxy=",
+                "HTTPS_PROXY=http://{mitm_addr}",
+            ]
+        );
+        assert_eq!(args[2], "raw-tls-mitm-launch");
+        assert_eq!(args.last().map(String::as_str), Some("codex"));
+        assert_eq!(
+            mitm_listen_fd_in_args(&args),
+            Some(SEATBELT_MITM_LISTENER_FD)
+        );
+
+        let mut unwrapped = vec!["claude".to_string()];
+        clear_relay_proxy_env_for_wrapped_agent(&mut unwrapped);
+        assert_eq!(unwrapped, vec!["claude".to_string()]);
+    }
+}
+
+/// The notification endpoints of a wrapper that runs the agent: the socket it
+/// binds, if any, and the recorder's sink it connects to, if any.
+pub(crate) type WrapperNotificationEndpoint = (Option<PathBuf>, Option<PathBuf>);
+
 /// Where a wrapper that runs the agent (the capture wrapper, or the remote
 /// mode's device relay) binds its notification socket, and the recorder's
-/// sink it also delivers to: the recorder's inherited `AH_NOTIFICATION_SOCKET`,
-/// or a socket of the launch's own; and inside the Linux local sandbox, which
-/// seals the recorder's socket directory read-only, a socket of the launch's
-/// own plus the recorder's sink (`specs/LLM-Request-Capture.md` § "The
-/// notification sink"). `None` when the launch has nowhere writable for a
-/// socket.
+/// sink it also delivers to (`specs/LLM-Request-Capture.md` § "The
+/// notification sink"):
+///
+/// - unsandboxed, the recorder's inherited `AH_NOTIFICATION_SOCKET`, or a
+///   socket of the launch's own, and no sink;
+/// - inside the Linux local sandbox, which seals the recorder's socket
+///   directory read-only, a socket of the launch's own plus the recorder's
+///   sink;
+/// - inside the macOS default sandbox, which refuses the bind, no socket at
+///   all, only the recorder's sink (LRC-AREQ6). Without a sink such a wrapper
+///   has no notification endpoint and the recorder reports the degraded
+///   capture, as for any capture that never attaches.
+///
+/// `None` when the launch needs a socket and has nowhere writable for one.
 pub(crate) fn request_capture_notification_endpoint(
     session_id: &str,
-    inside_local_sandbox: bool,
-) -> Option<(PathBuf, Option<PathBuf>)> {
-    let notification_sink = inside_local_sandbox
+    sandbox: WrapperSandbox,
+) -> Option<WrapperNotificationEndpoint> {
+    let notification_sink = sandbox
+        .is_sandboxed()
         .then(|| std::env::var_os(ah_core::expected_events_client::NOTIFICATION_SINK_ENV))
         .flatten()
         .filter(|sink| !sink.is_empty())
         .map(PathBuf::from);
-    let inherited = std::env::var_os("AH_NOTIFICATION_SOCKET").filter(|_| {
-        if inside_local_sandbox && notification_sink.is_none() {
-            tracing::info!(
-                "the launch's wrapper runs inside the local sandbox, which seals the \
-                 recorder's notification socket directory read-only, and the recorder offers \
-                 no sink; the wrapper binds its own socket and the recorder will not receive \
-                 its notifications"
-            );
-        }
-        !inside_local_sandbox
-    });
+    if sandbox.is_sandboxed() && notification_sink.is_none() {
+        tracing::info!(
+            ?sandbox,
+            "the launch's wrapper runs inside the local sandbox, which keeps it from binding \
+             the recorder's notification socket, and the recorder offers no sink; the recorder \
+             will not receive its notifications"
+        );
+    }
+    if sandbox == WrapperSandbox::MacosSeatbelt {
+        return Some((None, notification_sink));
+    }
+    let inherited = std::env::var_os("AH_NOTIFICATION_SOCKET").filter(|_| !sandbox.is_sandboxed());
     let notification_socket = match inherited {
         Some(socket) => PathBuf::from(socket),
         None => {
@@ -1889,7 +2119,7 @@ pub(crate) fn request_capture_notification_endpoint(
             socket
         }
     };
-    Some((notification_socket, notification_sink))
+    Some((Some(notification_socket), notification_sink))
 }
 
 // Each argument is an independent launch fact the caller resolved; bundling
@@ -1904,7 +2134,7 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     agent_version: Option<&str>,
     backend_override: Option<&str>,
     codex_auth: CodexCaptureAuth,
-    inside_local_sandbox: bool,
+    sandbox: WrapperSandbox,
 ) -> Option<(String, Vec<String>, String)> {
     // Whether to wrap at all is decided by the caller, through the one shared
     // predicate (`ah_agents::request_capture::transparent_request_capture_enabled`,
@@ -1999,11 +2229,13 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     // wrapper binds its own socket in the sandbox's private temp directory
     // instead, and delivers its notifications by connecting to the
     // recorder's sink, a listener the recorder bound outside the sandbox
-    // (specs/LLM-Request-Capture.md § "The notification sink"). Without a
+    // (specs/LLM-Request-Capture.md § "The notification sink"). A wrapper the
+    // macOS default sandbox runs binds no socket at all, because Seatbelt
+    // refuses the bind, and delivers only to the sink (LRC-AREQ6). Without a
     // sink the recorder reports the degraded capture capability, as it does
     // for every launch whose capture never attaches.
     let (notification_socket, notification_sink) =
-        request_capture_notification_endpoint(session_id, inside_local_sandbox)?;
+        request_capture_notification_endpoint(session_id, sandbox)?;
     let proxy_bin = find_llm_api_proxy_bin()?;
     let (inject_node_ca, inject_curl_ca, inject_codex_ca) = request_capture_ca_injection(agent);
     let acp_wraps_cursor = matches!(agent, AgentSoftware::Acp)
@@ -2023,13 +2255,24 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
         "raw-tls-mitm-launch".to_string(),
         "--out-dir".to_string(),
         out_dir.to_string_lossy().to_string(),
-        "--notification-socket".to_string(),
-        notification_socket.to_string_lossy().to_string(),
         "--inherit-child-stdio".to_string(),
     ];
+    if let Some(socket) = &notification_socket {
+        wrapper_args.push("--notification-socket".to_string());
+        wrapper_args.push(socket.to_string_lossy().to_string());
+    }
     if let Some(sink) = &notification_sink {
         wrapper_args.push("--notification-sink".to_string());
         wrapper_args.push(sink.to_string_lossy().to_string());
+    }
+    // MACSB-AREQ2 (specs/Sandboxing/Local-Sandboxing-on-macOS.md): the macOS
+    // default sandbox admits no `bind(2)`, so the wrapper serves on a
+    // loopback listener the launch binds outside the profile and hands down
+    // on a fixed descriptor; the launch finds this request in these arguments
+    // (`mitm_listen_fd_in_args`) and names the listener's port in the profile.
+    if sandbox == WrapperSandbox::MacosSeatbelt {
+        wrapper_args.push("--listen-fd".to_string());
+        wrapper_args.push(SEATBELT_MITM_LISTENER_FD.to_string());
     }
     // RLP-AREQ2: on macOS the listener signs with the device CA that the
     // installation trusted, so agents that verify only against the system
@@ -2282,11 +2525,14 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     wrapper_args.push(command);
     wrapper_args.extend(args);
 
-    Some((
-        proxy_bin,
-        wrapper_args,
-        notification_socket.to_string_lossy().to_string(),
-    ))
+    // The third element names the endpoint the wrapper's notifications leave
+    // through, for the caller's log: the socket it binds, else the sink it
+    // connects to, else nothing.
+    let notification_endpoint = notification_socket
+        .or(notification_sink)
+        .map(|endpoint| endpoint.to_string_lossy().to_string())
+        .unwrap_or_default();
+    Some((proxy_bin, wrapper_args, notification_endpoint))
 }
 
 /// What an agent-screen collection (Account Limits Dashboard AL19) needs to
@@ -3746,7 +3992,10 @@ impl AgentLaunch {
         // (`specs/CLI/session.md` § `ah session report`). A detached child's
         // report is its launcher's, settled by `run_detachable`.
         let settlement = if foreground {
-            let registration = crate::detach::register_launch_session(
+            // This launch settles its row through the registration's own
+            // handle, so it starts its agent without waiting out the whole
+            // Git baseline of a large workspace (#672).
+            let registration = crate::detach::register_foreground_launch_session(
                 &launch_session,
                 &session_id,
                 crate::detach::FOREGROUND_LAUNCH_ROLE,
@@ -3966,6 +4215,8 @@ define_agent_launcher!(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use ah_process_output::ReliableOutput;
 
     use std::path::{Path, PathBuf};
 
@@ -5199,7 +5450,7 @@ mod tests {
     fn process_is_live(pid: libc::pid_t) -> bool {
         let output = std::process::Command::new("ps")
             .args(["-o", "stat=", "-p", &pid.to_string()])
-            .output()
+            .reliable_output()
             .expect("ps should run");
         if !output.status.success() {
             return false;
@@ -6292,7 +6543,7 @@ mod tests {
                 None,
                 None,
                 CodexCaptureAuth::ScenarioKey,
-                true,
+                WrapperSandbox::LinuxNamespace,
             )
             .expect("wrapper should be configured");
         assert_ne!(
@@ -6315,6 +6566,86 @@ mod tests {
         assert!(
             args.windows(2)
                 .any(|pair| { pair[0] == "--notification-socket" && pair[1] == used_socket })
+        );
+
+        // The same launch run by the macOS default sandbox: Seatbelt refuses
+        // the wrapper every bind, so it is handed no socket at all, only the
+        // recorder's sink (specs/LLM-Request-Capture.md, LRC-AREQ6).
+        let (_program, seatbelt_args, seatbelt_endpoint) =
+            wrap_command_with_transparent_request_capture_backend(
+                AgentSoftware::Codex,
+                "codex".to_string(),
+                vec!["exec".to_string(), "say hi".to_string()],
+                "session",
+                None,
+                None,
+                CodexCaptureAuth::ScenarioKey,
+                WrapperSandbox::MacosSeatbelt,
+            )
+            .expect("wrapper should be configured");
+        assert!(
+            !seatbelt_args.iter().any(|arg| arg == "--notification-socket"),
+            "a Seatbelt-sandboxed wrapper binds no notification socket: {seatbelt_args:?}"
+        );
+        assert!(
+            seatbelt_args
+                .windows(2)
+                .any(|pair| pair[0] == "--notification-sink" && pair[1] == sink),
+            "it delivers to the recorder's sink: {seatbelt_args:?}"
+        );
+        assert_eq!(
+            seatbelt_endpoint, sink,
+            "its notifications leave through the sink"
+        );
+    }
+
+    /// A Seatbelt-sandboxed wrapper whose recorder offers no sink still
+    /// captures (the launch is not refused), with no notification endpoint
+    /// at all: it binds nothing, and the recorder reports the degraded
+    /// capture (LRC-AREQ6).
+    #[test]
+    #[serial_test::serial(env)]
+    fn a_seatbelt_wrapper_without_a_sink_binds_nothing_and_still_wraps() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
+        let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
+        let existing_file = existing_test_file();
+        let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &existing_file);
+        let _shim = EnvGuard::set("AH_CMDTRACE_SHIM_PATH", &existing_file);
+        let _routes = EnvGuard::unset("AH_REQUEST_CAPTURE_ROUTES");
+        let _route = EnvGuard::set(
+            "AH_REQUEST_CAPTURE_ROUTE",
+            "api.openai.com=https://api.openai.com",
+        );
+        let _origins = EnvGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:443");
+        let socket = std::env::temp_dir().join("agent-harbor-test-events.sock");
+        let _socket = EnvGuard::set("AH_NOTIFICATION_SOCKET", &socket.to_string_lossy());
+        let _sink = EnvGuard::unset(ah_core::expected_events_client::NOTIFICATION_SINK_ENV);
+
+        let (_program, args, endpoint) = wrap_command_with_transparent_request_capture_backend(
+            AgentSoftware::Codex,
+            "codex".to_string(),
+            vec!["exec".to_string(), "say hi".to_string()],
+            "session",
+            None,
+            None,
+            CodexCaptureAuth::ScenarioKey,
+            WrapperSandbox::MacosSeatbelt,
+        )
+        .expect("the wrapper is still built");
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg == "--notification-socket" || arg == "--notification-sink"),
+            "no notification endpoint: {args:?}"
+        );
+        assert!(endpoint.is_empty(), "{endpoint}");
+        // MACSB-AREQ2: the listener is bound by the launch and inherited, so
+        // the profile admits no bind and names exactly its port.
+        assert_eq!(
+            mitm_listen_fd_in_args(&args),
+            Some(SEATBELT_MITM_LISTENER_FD),
+            "the Seatbelt wrapper serves on the launch's listener: {args:?}"
         );
     }
 
@@ -6574,7 +6905,7 @@ mod tests {
             None,
             None,
             CodexCaptureAuth::Native,
-            false,
+            WrapperSandbox::None,
         )
         .expect("wrapper should be configured");
 

@@ -37,6 +37,7 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #![allow(clippy::disallowed_methods)]
 
+use ah_process_output::ReliableOutput;
 use std::ffi::CString;
 use std::fs;
 use std::io::Read;
@@ -56,14 +57,14 @@ fn ptrace_scope() -> i32 {
 /// A musl-gcc that can produce a `-static-pie` ET_DYN, or `None`.
 fn find_musl_gcc() -> Option<String> {
     if let Ok(cc) = std::env::var("MUSL_CC") {
-        if Command::new(&cc).arg("--version").output().is_ok() {
+        if Command::new(&cc).arg("--version").reliable_output().is_ok() {
             return Some(cc);
         }
     }
     for cand in ["x86_64-unknown-linux-musl-gcc", "musl-gcc"] {
         if Command::new(cand)
             .arg("--version")
-            .output()
+            .reliable_output()
             .map(|o| o.status.success())
             .unwrap_or(false)
         {
@@ -80,14 +81,14 @@ fn glob_nix_musl_wrapper() -> Result<String, ()> {
     let out = Command::new("sh")
         .arg("-c")
         .arg("ls /nix/store/*x86_64-unknown-linux-musl-gcc-wrapper*/bin/x86_64-unknown-linux-musl-gcc 2>/dev/null")
-        .output()
+        .reliable_output()
         .map_err(|_| ())?;
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let p = line.trim();
         if !p.is_empty()
             && Command::new(p)
                 .arg("--version")
-                .output()
+                .reliable_output()
                 .map(|o| o.status.success())
                 .unwrap_or(false)
         {
@@ -151,7 +152,7 @@ int main(void){
         .args(["-static-pie", "-fPIE", "-O0", "-fno-stack-protector", "-o"])
         .arg(&bin)
         .arg(&src)
-        .output();
+        .reliable_output();
     match out {
         Ok(o) if o.status.success() => Some(bin),
         Ok(o) => {
@@ -169,7 +170,7 @@ int main(void){
 }
 
 fn assert_static_pie(bin: &Path) {
-    if let Ok(out) = Command::new("readelf").arg("-l").arg(bin).output() {
+    if let Ok(out) = Command::new("readelf").arg("-l").arg(bin).reliable_output() {
         let t = String::from_utf8_lossy(&out.stdout);
         assert!(
             !t.contains("INTERP"),
@@ -202,7 +203,7 @@ fn build_shim(dir: &Path) -> Option<PathBuf> {
         .arg(csrc.join("h3_backstop.c"))
         .arg(csrc.join("stackable_linux_bodypatch.c"))
         .arg(csrc.join("h1_freestanding.c"))
-        .output();
+        .reliable_output();
     match out {
         Ok(o) if o.status.success() => Some(so),
         Ok(o) => {
@@ -221,11 +222,11 @@ fn build_shim(dir: &Path) -> Option<PathBuf> {
 
 /// Assert the shim is a zero-DT_NEEDED / zero-undefined-dynsym ET_DYN.
 fn assert_shim_self_contained(so: &Path) {
-    if let Ok(out) = Command::new("readelf").arg("-d").arg(so).output() {
+    if let Ok(out) = Command::new("readelf").arg("-d").arg(so).reliable_output() {
         let t = String::from_utf8_lossy(&out.stdout);
         assert!(!t.contains("(NEEDED)"), "shim has DT_NEEDED:\n{t}");
     }
-    if let Ok(out) = Command::new("readelf").arg("--dyn-syms").arg(so).output() {
+    if let Ok(out) = Command::new("readelf").arg("--dyn-syms").arg(so).reliable_output() {
         let t = String::from_utf8_lossy(&out.stdout);
         let undef: Vec<&str> = t
             .lines()
@@ -534,7 +535,7 @@ fn echo_path() -> String {
             return cand.to_string();
         }
     }
-    if let Ok(o) = Command::new("sh").arg("-c").arg("command -v echo").output() {
+    if let Ok(o) = Command::new("sh").arg("-c").arg("command -v echo").reliable_output() {
         let p = String::from_utf8_lossy(&o.stdout).trim().to_string();
         if !p.is_empty() && Path::new(&p).exists() {
             return p;
@@ -579,7 +580,7 @@ int main(void){{
         .args(["-static-pie", "-fPIE", "-O0", "-fno-stack-protector", "-o"])
         .arg(&bin)
         .arg(&src)
-        .output();
+        .reliable_output();
     match out {
         Ok(o) if o.status.success() => Some(bin),
         Ok(o) => {
@@ -874,7 +875,7 @@ int main(void){{
         .args(["-static-pie", "-fPIE", "-O0", "-fno-stack-protector", "-o"])
         .arg(&bin)
         .arg(&src)
-        .output();
+        .reliable_output();
     match out {
         Ok(o) if o.status.success() => Some(bin),
         Ok(o) => {
@@ -1095,7 +1096,7 @@ int main(void){{
         .args(["-static-pie", "-fPIE", "-O0", "-fno-stack-protector", "-o"])
         .arg(&bin)
         .arg(&src)
-        .output();
+        .reliable_output();
     match out {
         Ok(o) if o.status.success() => Some(bin),
         Ok(o) => {

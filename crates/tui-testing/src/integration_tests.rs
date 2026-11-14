@@ -4,6 +4,7 @@
 //! Integration tests for the TUI testing framework
 
 use crate::TestedTerminalProgram;
+use ah_process_output::ReliableOutput;
 use std::io::{self, Write};
 use std::time::Duration;
 
@@ -96,7 +97,7 @@ fn test_cli_client_help() {
     // small help smoke into a nested-Cargo timeout.
     let output = Command::new(cli_bin)
         .arg("--help")
-        .output()
+        .reliable_output()
         .expect("Failed to execute tui-testing-cmd binary");
 
     // Check that the command succeeded and shows help

@@ -79,11 +79,19 @@ manager's **draft answer** is shown on the item once it exists
 | Ended turn awaiting the user | stopped                    | yes           |
 | Permission gate              | stopped                    | yes           |
 | Login request                | stopped or degraded        | yes           |
+| Approval request             | stopped                    | yes           |
 | Async feedback request       | still working              | no            |
 
 Only a **stopped** session lets its cache age: a running agent keeps refreshing its
 prefix with every request. The cache-warmth boost below therefore applies to the
-first four kinds only. The recency boost applies to the same four.
+first five kinds only. The recency boost applies to the same five.
+
+An approval request is an irreversible outward step an agent prepared and waits
+to take (`Interactive-Login-Requests.md`, APR-AREQ1). Its item shows what will
+happen, the evidence and the expiry, and the person approves it, edits a text
+step and approves it, or rejects it with a reason. Only a person holding the
+request's category decides it, so the Manager never answers one on its own
+authority (`Organizational-Context.md`).
 
 ## Session Priority
 
@@ -792,11 +800,17 @@ evaluated by the server's
 [evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler) (operator
 decision, 2026-11-10):
 
-| Value            | Evaluated                                                                                                                                                                                       |
-| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `elapsed`        | At `time-to-answer` after the item entered the inbox, or when an explicit autonomy curve schedules it ([answering timeline](Agent-Question-Automation.md#the-answering-timeline)). The default. |
-| `cache-deadline` | At `deadline − fire margin` if the user has not answered by then; otherwise as `elapsed`.                                                                                                       |
-| `earliest`       | At whichever of the two comes first.                                                                                                                                                            |
+| Value            | Evaluated                                                                                                                                                                                                                                       |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `elapsed`        | First at the acting point ([Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler)); after an evaluation that defers, where the autonomy curve reaches the acting bias, and at its later changes. The default. |
+| `cache-deadline` | At `deadline − fire margin` if the user has not answered by then and that is no later than the acting point; otherwise as `elapsed`, and a later deadline is still evaluated if the item still waits.                                           |
+| `earliest`       | At whichever of the two comes first.                                                                                                                                                                                                            |
+
+In every mode the item's first evaluation is planned no later than its acting
+point, within `manager.acting-lifetime` of its entry on the elapsed schedule (time
+held excluded) (operator decision, 2026-11-12;
+[Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler)):
+a cache deadline later than that is not waited for.
 
 The cache deadline is used only when the session is `warm`, the confidence is
 `exact` or `estimated`, and the stake is at least `boost-threshold`. On other

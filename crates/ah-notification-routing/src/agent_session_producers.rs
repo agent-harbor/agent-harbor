@@ -66,6 +66,7 @@ use std::time::Duration;
 use crate::agent_admission::{AdmissionAllowlist, AdmissionClass};
 use crate::agent_event::{EventKind, EventSeverity, NewEvent, NotificationEvent};
 use crate::agent_event_queue::{AgentEventQueue, QueueError, Retraction};
+use crate::model::Trust;
 
 /// `session.finished` — the session, or the run, reached a terminal state.
 pub const SESSION_FINISHED: &str = "session.finished";
@@ -200,8 +201,18 @@ pub enum TerminalOutcome {
     Succeeded,
     /// It ran and did not succeed.
     Failed,
-    /// It was stopped before it could decide either way.
+    /// It was stopped before it could decide either way, for good: a
+    /// cancelled session, a run called off, or one whose end nobody recorded.
     Cancelled,
+    /// An operator (or the session's own launch, asked to) stopped it before
+    /// it could decide either way. Dormant: `ah session resume` continues it
+    /// with its context (`specs/Session-Activity-States.md` § How an
+    /// execution ends, decision 3).
+    Stopped,
+    /// Its execution was lost before it could decide either way (a crash, a
+    /// reboot, a lost terminal), and nobody decided it stops. Dormant like
+    /// [`Self::Stopped`], and resumable the same way.
+    Interrupted,
 }
 
 impl TerminalOutcome {
@@ -212,6 +223,38 @@ impl TerminalOutcome {
             Self::Succeeded => "succeeded",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
+            Self::Stopped => "stopped",
+            Self::Interrupted => "interrupted",
+        }
+    }
+
+    /// The session's `SessionStatus` word for this outcome, as a
+    /// `session.finished` event's `status` field carries it: `completed` for
+    /// a success, and the outcome's own word otherwise.
+    #[must_use]
+    pub fn status_word(&self) -> &'static str {
+        match self {
+            Self::Succeeded => "completed",
+            other => other.as_str(),
+        }
+    }
+
+    /// Whether a session that ended this way can be resumed: `true` exactly
+    /// for [`Self::Stopped`] and [`Self::Interrupted`], the dormant statuses
+    /// (`specs/Agent-Notification-Channel.md` § Event shape, `resumable`).
+    #[must_use]
+    pub fn resumable(&self) -> bool {
+        matches!(self, Self::Stopped | Self::Interrupted)
+    }
+
+    /// The outcome a roll-up counts this one as: a run, a fan-out's tally or
+    /// a parent's outcome folds a stopped or interrupted part as it folds a
+    /// cancelled one (decision 3), because the part reached no verdict.
+    #[must_use]
+    pub fn folded(self) -> Self {
+        match self {
+            Self::Stopped | Self::Interrupted => Self::Cancelled,
+            other => other,
         }
     }
 
@@ -250,9 +293,12 @@ impl TerminalOutcome {
         match status.trim().to_ascii_lowercase().as_str() {
             "completed" | "succeeded" => Some(Self::Succeeded),
             "failed" => Some(Self::Failed),
-            // A lost execution keeps the outcome a stop had while it was
-            // written `stopped`; NI-OD5 gives it no meaning of its own here.
-            "cancelled" | "stopped" | "interrupted" => Some(Self::Cancelled),
+            "cancelled" => Some(Self::Cancelled),
+            // Dormant ends keep their own word, so a parent learns the
+            // session can be resumed instead of reading it called off
+            // (decision 3; NI-OD5 had folded both into `cancelled`).
+            "stopped" => Some(Self::Stopped),
+            "interrupted" => Some(Self::Interrupted),
             _ => None,
         }
     }
@@ -268,11 +314,14 @@ impl TerminalOutcome {
     /// reader keying on severity must be able to tell an intended stop from
     /// a crash — the outcome word in the summary says *which* terminal state
     /// was reached, the severity says only whether something went wrong.
+    /// A stop is `Info` for the same reason. An interrupted session is a
+    /// `Warning`: its execution was lost, which is something going wrong,
+    /// even though it can be resumed (decision 3).
     #[must_use]
     pub fn severity(&self) -> EventSeverity {
         match self {
-            Self::Succeeded | Self::Cancelled => EventSeverity::Info,
-            Self::Failed => EventSeverity::Warning,
+            Self::Succeeded | Self::Cancelled | Self::Stopped => EventSeverity::Info,
+            Self::Failed | Self::Interrupted => EventSeverity::Warning,
         }
     }
 }
@@ -367,13 +416,24 @@ impl RunStep {
 /// The worse of two outcomes, used to roll a run up from parts that can each
 /// fail independently. A failure dominates a cancellation, which dominates a
 /// success: the run reports the strongest reason a reader has to look at it.
+///
+/// A stopped or interrupted part ranks as a cancellation (decision 3), but
+/// the side that wins keeps its own word: a session that ended `interrupted`
+/// and whose run steps all succeeded is still `interrupted`, and resumable.
 fn worse_outcome(left: TerminalOutcome, right: TerminalOutcome) -> TerminalOutcome {
-    match (left, right) {
+    let worse = match (left.folded(), right.folded()) {
         (TerminalOutcome::Failed, _) | (_, TerminalOutcome::Failed) => TerminalOutcome::Failed,
         (TerminalOutcome::Cancelled, _) | (_, TerminalOutcome::Cancelled) => {
             TerminalOutcome::Cancelled
         }
         _ => TerminalOutcome::Succeeded,
+    };
+    if left.folded() == worse {
+        left
+    } else if right.folded() == worse {
+        right
+    } else {
+        worse
     }
 }
 
@@ -400,10 +460,12 @@ impl RunTally {
             ..Self::default()
         };
         for verdict in verdicts {
-            match verdict.outcome {
+            match verdict.outcome.folded() {
                 TerminalOutcome::Succeeded => tally.succeeded += 1,
                 TerminalOutcome::Failed => tally.failed += 1,
-                TerminalOutcome::Cancelled => tally.cancelled += 1,
+                TerminalOutcome::Cancelled
+                | TerminalOutcome::Stopped
+                | TerminalOutcome::Interrupted => tally.cancelled += 1,
             }
         }
         tally
@@ -589,6 +651,14 @@ pub fn one_bounded_line(text: &str, max: usize) -> String {
 }
 
 impl FinishedRun {
+    /// Whether the session this run finished can be resumed: it ended
+    /// dormant ([`TerminalOutcome::resumable`]) and was not deleted, since a
+    /// deleted session is gone (decision 3).
+    #[must_use]
+    pub fn resumable(&self) -> bool {
+        self.outcome.resumable() && self.operator_deletion.is_none()
+    }
+
     /// A single session that reached a terminal state: no fan-out, so the
     /// summary states the outcome and no counts.
     pub fn session(
@@ -760,9 +830,14 @@ pub fn finished_summary(run: &FinishedRun) -> String {
     // The cause, for a run that failed: "failed after 1h32m" alone sends the
     // reader to the log for the one fact they need — that a provider limit
     // ended it and when it resets (`specs/Sub-Session-Reporting.md` § "How the
-    // result reaches the parent"). A cancelled run was stopped, not failed, and
-    // the error its signalled tree ended with is not a cause.
-    if run.outcome == TerminalOutcome::Failed {
+    // result reaches the parent"). An interrupted run carries its cause too: a
+    // crash at a usage limit is interrupted (decision 2) and the reader needs
+    // the reset time just the same. A cancelled or stopped run was stopped on
+    // purpose, and the error its signalled tree ended with is not a cause.
+    if matches!(
+        run.outcome,
+        TerminalOutcome::Failed | TerminalOutcome::Interrupted
+    ) {
         if let Some(cause) = &run.cause {
             summary.push_str(&format!(
                 "; {}: {cause:?}",
@@ -789,6 +864,15 @@ pub fn finished_summary(run: &FinishedRun) -> String {
             ));
         }
     }
+    // A dormant session says it can be continued, and with which command, so a
+    // reader that does not know the event's `resumable` field loses nothing
+    // (decision 3). A deleted session is never resumable.
+    if run.resumable() {
+        summary.push_str(&format!(
+            "; it can be resumed: ah session resume {}",
+            run.subject_id
+        ));
+    }
     // Triage without opening the report: the agent's own `outcome:` word, in
     // Agent Harbor's spelling of a closed vocabulary (see `ReportedOutcome`),
     // labelled as the agent's claim.
@@ -802,6 +886,48 @@ pub fn finished_summary(run: &FinishedRun) -> String {
         ));
     }
     summary
+}
+
+/// How the session a `session.finished` event announces ended, and whether it
+/// can be resumed: the event's `status` and `resumable` fields
+/// (`specs/Agent-Notification-Channel.md` § Event shape; decision 3).
+///
+/// Read from the event's own summary, which [`finished_summary`] composes as
+/// `<unit> <subject id> <outcome> …`, with the subject id as its correlation
+/// id. They are derived rather than stored: the queue's table is validated
+/// column for column by every build that opens it, so a new column would make
+/// a build one pin older refuse the whole store, and this reading needs none.
+/// The summary is substrate-composed, so only a substrate `session.finished`
+/// is read; anything else (another kind, an external line, a retraction, a
+/// summary that does not name a known outcome after its subject) has neither
+/// field. A line written before decision 3 reads as what it said: `cancelled`
+/// for a stop, not resumable. A deletion notice is never resumable.
+#[must_use]
+pub fn session_end_of(event: &NotificationEvent) -> Option<(&'static str, bool)> {
+    if event.kind.as_str() != SESSION_FINISHED
+        || event.trust != Trust::Substrate
+        || event.source == crate::agent_event_queue::RETRACTION_SOURCE
+    {
+        return None;
+    }
+    let subject = event.correlation_id.as_deref()?;
+    let after_subject = event
+        .summary
+        .split_once(&format!(" {subject} "))
+        .map(|(_, rest)| rest)
+        .or_else(|| event.summary.strip_prefix(&format!("{subject} ")))?;
+    let word: String = after_subject.chars().take_while(char::is_ascii_lowercase).collect();
+    let outcome = [
+        TerminalOutcome::Succeeded,
+        TerminalOutcome::Failed,
+        TerminalOutcome::Cancelled,
+        TerminalOutcome::Stopped,
+        TerminalOutcome::Interrupted,
+    ]
+    .into_iter()
+    .find(|outcome| outcome.as_str() == word)?;
+    let deleted = event.source == crate::agent_event_queue::SESSION_DELETION_SOURCE;
+    Some((outcome.status_word(), outcome.resumable() && !deleted))
 }
 
 /// Compose the `summary` of a `session.slow` event.
@@ -960,7 +1086,14 @@ impl AgentSessionProgress {
             // The single advertised retrieval command, not a list of artifact
             // paths and not `ah session logs`.
             let event = event.with_follow_up(report_command(&run.subject_id));
-            self.queue.append(org_id, recipient_session, event).await?
+            self.publish_after_dormant_end(
+                org_id,
+                recipient_session,
+                &run.subject_id,
+                run.outcome.status_word(),
+                event,
+            )
+            .await?
         };
 
         // A parent that reads late must not be sent to investigate a completed
@@ -996,6 +1129,56 @@ impl AgentSessionProgress {
     /// is appended at a new id carrying `supersedes`, and a reader that has
     /// not reached the old entry reads only the notice. With no standing
     /// entry it is an ordinary append.
+    /// Publish a `session.finished` for `subject_id`, as a new line when the
+    /// standing one said the session can be resumed.
+    ///
+    /// An append under the same correlation refreshes the standing line in
+    /// place and keeps its id, which suits a cosmetic refresh. But a line
+    /// that said "stopped" or "interrupted, it can be resumed" invites the
+    /// parent to resume the session (decision 3); a parent that did, and has
+    /// read past that line, would never learn how the resumed run ended. So a
+    /// later end replaces it ([`AgentEventQueue::supersede`]), which lands at
+    /// the tail of the queue, as a deletion notice does. The same end
+    /// published again (a retried settlement) refreshes the line in place,
+    /// and any other standing line (an outcome, a deletion notice, none) is
+    /// appended over as before.
+    async fn publish_after_dormant_end(
+        &self,
+        org_id: &str,
+        recipient_session: &str,
+        subject_id: &str,
+        status: &str,
+        event: NewEvent,
+    ) -> Result<NotificationEvent, QueueError> {
+        let standing = self
+            .queue
+            .find_live_correlated(
+                org_id,
+                recipient_session,
+                &session_finished_kind(),
+                subject_id,
+            )
+            .await?;
+        match standing {
+            Some(prior)
+                if session_end_of(&prior)
+                    .is_some_and(|(standing, resumable)| resumable && standing != status) =>
+            {
+                match self.queue.supersede(org_id, recipient_session, prior.id, event.clone()).await
+                {
+                    Ok(replaced) => Ok(replaced.replacement),
+                    // The line stopped standing between the lookup and the
+                    // replacement: append, as `publish_deletion` does.
+                    Err(QueueError::CannotSupersede { .. } | QueueError::UnknownEvent { .. }) => {
+                        self.queue.append(org_id, recipient_session, event).await
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            _ => self.queue.append(org_id, recipient_session, event).await,
+        }
+    }
+
     async fn publish_deletion(
         &self,
         org_id: &str,
@@ -2138,11 +2321,17 @@ mod tests {
             TerminalOutcome::from_status("FAILED"),
             Some(TerminalOutcome::Failed)
         );
-        for cancelled in ["cancelled", "stopped", "interrupted"] {
+        // Each ending keeps its own word: a dormant end is not a
+        // cancellation (decision 3).
+        for (status, outcome) in [
+            ("cancelled", TerminalOutcome::Cancelled),
+            ("stopped", TerminalOutcome::Stopped),
+            ("interrupted", TerminalOutcome::Interrupted),
+        ] {
             assert_eq!(
-                TerminalOutcome::from_status(cancelled),
-                Some(TerminalOutcome::Cancelled),
-                "{cancelled}"
+                TerminalOutcome::from_status(status),
+                Some(outcome),
+                "{status}"
             );
         }
         for running in ["queued", "provisioning", "running", "paused", "resuming"] {

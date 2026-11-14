@@ -15,6 +15,7 @@ name = "inspect_ahr"
 path = "../../tests/tools/inspect_ahr.rs"
 
 [dependencies]
+ah-process-output = { workspace = true }
 
 # Agent Harbor workspace crates
 # OpenTelemetry export (M3): the session span's prevented-halts count and the

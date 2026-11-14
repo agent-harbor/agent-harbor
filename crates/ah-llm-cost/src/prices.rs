@@ -187,6 +187,21 @@ impl CostBreakdown {
             + self.web_search
     }
 
+    /// The total as integer microdollars (`1 USD = 1_000_000`), the unit the
+    /// spend ledger stores and compares against ceilings
+    /// (`specs/Spend-Circuit-Breakers.md` §"Precision and Accounting Rules",
+    /// item 1). Rounded to the nearest microdollar once, from the `f64`
+    /// total of one request, so per-turn rounding never accumulates beyond
+    /// half a microdollar a turn. A total that is not finite or is negative
+    /// (a hand-built breakdown; the price table refuses such rates) is
+    /// `None`, and so is one beyond `u64` microdollars.
+    pub fn total_microdollars(&self) -> Option<u64> {
+        let microdollars = (self.total() * MICRODOLLARS_PER_USD).round();
+        // `u64::MAX as f64` rounds up to 2^64, so the bound is exclusive.
+        (microdollars.is_finite() && (0.0..u64::MAX as f64).contains(&microdollars))
+            .then_some(microdollars as u64)
+    }
+
     pub fn add(&mut self, other: &Self) {
         self.uncached_input += other.uncached_input;
         self.cache_read += other.cache_read;
@@ -257,6 +272,9 @@ pub fn reported_cost_usd(usage: &ah_domain_types::TokenUsage) -> Option<f64> {
 }
 
 const PER_MILLION: f64 = 1_000_000.0;
+
+/// Microdollars per US dollar: the spend ledger's integer unit.
+pub const MICRODOLLARS_PER_USD: f64 = 1_000_000.0;
 
 /// Strip the provider decorations a model id arrives with: a routing prefix
 /// (`anthropic/…`, `models/…`, Bedrock's `anthropic.`), a Vertex `@date`
@@ -492,8 +510,24 @@ impl PriceTable {
         };
         Some((rates, cost))
     }
+
+    /// [`Self::cost`]'s total as integer microdollars
+    /// ([`CostBreakdown::total_microdollars`]); `None` when the request is
+    /// unpriced.
+    pub fn cost_microdollars(
+        &self,
+        model: &str,
+        tokens: &UsageBreakdown,
+        on: Option<NaiveDate>,
+    ) -> Option<u64> {
+        self.cost(model, tokens, on).and_then(|(_, cost)| cost.total_microdollars())
+    }
 }
 
+// The spend enforcer test below runs against real stores: an on-disk SQLite
+// database migrated by `ah-local-db`, its `SpendLedgerStore` and its
+// `AccountLimitStore`, and the built-in price table. No mock, stub or fake
+// stands in for any of them.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -611,5 +645,384 @@ valid_until = "2026-12-31"
         let day = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok();
         assert!(table.prices("m", day("2026-12-31")));
         assert!(!table.prices("m", day("2027-01-01")));
+    }
+
+    /// A subscription account's window utilization of 0-100, as the account
+    /// limits store records a proxy's header reading of a 5-hour window.
+    fn five_hour_reading(
+        account_id: &str,
+        used_percent: f64,
+        observed_at_ms: i64,
+    ) -> ah_account_limits::WindowObservation {
+        use ah_account_limits::{
+            LimitProvider, LimitSource, ObservationId, ResetBasis, WindowKind, WindowObservation,
+            WindowStatus, WindowValues,
+        };
+        WindowObservation {
+            values: WindowValues {
+                account_id: account_id.into(),
+                agent: "claude".into(),
+                limit_provider: LimitProvider::Anthropic,
+                window_kind: WindowKind::Rolling5h,
+                scope: String::new(),
+                label: Some("Current session".into()),
+                used_percent: Some(used_percent),
+                used: None,
+                limit_value: None,
+                unit: None,
+                status: if used_percent >= 80.0 {
+                    WindowStatus::Warning
+                } else {
+                    WindowStatus::Ok
+                },
+                // The window resets three hours after the turn, so it has not
+                // rolled over when the gate reads it.
+                reset_at_ms: Some(TURN_AT_MS + 3 * 3_600_000),
+                window_seconds: Some(18_000),
+                observed_at_ms,
+                source: LimitSource::ProxyHeader,
+                source_detail: Some("anthropic-ratelimit-unified".into()),
+                device_id: "dev-workstation-a".into(),
+                observation_id: ObservationId::generate(observed_at_ms),
+            },
+            observed_at_raw_ms: observed_at_ms,
+            reset_basis: ResetBasis::Absolute,
+        }
+    }
+
+    /// 2026-11-07T10:00:00Z.
+    const TURN_AT_MS: i64 = 1_794_045_600_000;
+
+    /// Subscription turns are held to both the API-equivalent USD caps
+    /// (priced by the table) and the account's live window utilization (from
+    /// the account limits store) under `subscription_accounting = "both"`;
+    /// an unpriced model is refused under a USD cap with
+    /// `unpriced_model_policy = "refuse"`.
+    ///
+    /// @tag spend-circuit-breakers
+    /// @spec specs/Spend-Circuit-Breakers.md#precision-and-accounting-rules-cratesah-llm-cost
+    #[tokio::test]
+    async fn test_spend_enforcer_evaluates_subscription_quota_and_unpriced_models() {
+        use crate::spend::{
+            ScopeSpend, SpendEnforcer, SpendEnforcerPolicy, SpendLimit, SpendNotice, SpendRefusal,
+            SubscriptionAccountingMode, SubscriptionWindowReading, TurnAdmission, TurnRequest,
+            UnpricedModelPolicy,
+        };
+        use ah_domain_types::spend::{SpendScopeKind, SpendTurnUsage, SpendWindowKind};
+        use ah_local_db::{
+            AccountLimitStore, Database, PoolConfig, SpendLedgerStore, SpendRecordOutcome,
+            SpendTurn, SpendTurnScopes,
+        };
+
+        const ORG: &str = "org-spend-enforcer";
+        const ACCOUNT: &str = "claude:work";
+        let table = PriceTable::builtin().expect("table");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Database::open_sqlite_path(&dir.path().join("spend.db"), &PoolConfig::default())
+            .await
+            .expect("open and migrate SQLite");
+
+        // One settled subscription turn, valued at API-equivalent prices:
+        // $0.51 (see `ah-local-db`'s ledger test for the arithmetic).
+        let usage = UsageBreakdown {
+            uncached_input: 10_000,
+            cache_read: 200_000,
+            cache_write_5m: 30_000,
+            cache_write_1h: 20_000,
+            cache_write_default: 0,
+            output: 6_000,
+        };
+        let cost = table.cost_microdollars("claude-opus-5-5", &usage, None);
+        assert_eq!(cost, Some(510_000));
+        let scopes = SpendTurnScopes {
+            org_id: ORG.into(),
+            team_id: None,
+            campaign_id: Some("campaign-1".into()),
+            session_id: "session-1".into(),
+            role: "implementer".into(),
+        };
+        let ledger = SpendLedgerStore::new(db.pool());
+        let recorded = ledger
+            .record_turn(&SpendTurn {
+                scopes: scopes.clone(),
+                request_id: "req-1".into(),
+                provider: "anthropic".into(),
+                model: "claude-opus-5-5".into(),
+                credential_account: Some(ACCOUNT.into()),
+                usage: SpendTurnUsage::from(usage),
+                cost_microdollars: cost,
+                recorded_at_ms: TURN_AT_MS,
+            })
+            .await
+            .expect("record turn");
+        assert!(matches!(recorded, SpendRecordOutcome::Recorded { .. }));
+        let spend: Vec<ScopeSpend> = ledger
+            .turn_rollups(&scopes, TURN_AT_MS)
+            .await
+            .expect("read rollups")
+            .into_iter()
+            .map(|row| ScopeSpend {
+                scope_kind: row.key.scope_kind,
+                scope_id: row.key.scope_id,
+                window: row.key.window_kind,
+                spent_microdollars: row.spent_microdollars,
+                spent_tokens: row.spent_tokens,
+            })
+            .collect();
+
+        // A $10 daily org cap: $0.51 is well under it.
+        let org_daily = SpendLimit {
+            scope_kind: SpendScopeKind::Org,
+            scope_id: ORG.into(),
+            window: SpendWindowKind::Daily,
+            usd_microdollars: Some(10_000_000),
+            tokens: None,
+            soft_warn_percent: 80,
+            hard_limit_percent: 100,
+        };
+        let org_daily_spent = spend
+            .iter()
+            .find(|row| {
+                row.scope_kind == SpendScopeKind::Org && row.window == SpendWindowKind::Daily
+            })
+            .expect("the org's daily rollup")
+            .spent_microdollars;
+        assert_eq!(org_daily_spent, 510_000);
+        assert!(org_daily_spent < org_daily.usd_microdollars.unwrap());
+
+        let enforcer = |accounting: SubscriptionAccountingMode, limits: Vec<SpendLimit>| {
+            SpendEnforcer::new(
+                &table,
+                SpendEnforcerPolicy {
+                    subscription_accounting: accounting,
+                    unpriced_model_policy: UnpricedModelPolicy::Refuse,
+                    subscription_window_max_percent: Some(90),
+                },
+                limits,
+            )
+        };
+        let accounts = AccountLimitStore::new(db.pool());
+        let live_reading = |used_percent: Option<f64>| SubscriptionWindowReading {
+            account_id: ACCOUNT.into(),
+            used_percent,
+        };
+
+        // The account is at 92% of its 5-hour window.
+        accounts
+            .record_observation(
+                ORG,
+                &five_hour_reading(ACCOUNT, 92.0, TURN_AT_MS - 60_000),
+                None,
+                TURN_AT_MS,
+            )
+            .await
+            .expect("record 92% reading");
+        let used = accounts
+            .subscription_window_used_percent(ORG, ACCOUNT, TURN_AT_MS)
+            .await
+            .expect("read utilization");
+        assert_eq!(used, Some(92.0));
+        let at_92 = live_reading(used);
+        let subscription_turn = TurnRequest {
+            model: "claude-opus-5-5",
+            prompt_tokens: 260_000,
+            on: None,
+            subscription: Some(&at_92),
+        };
+
+        // Vacuity guard: under "both", 92% trips the 90% window cap although
+        // USD spend is under its limit.
+        let both = enforcer(SubscriptionAccountingMode::Both, vec![org_daily.clone()]);
+        let decision = both.check_turn_admission(&subscription_turn, &spend);
+        assert_eq!(
+            decision,
+            TurnAdmission::Refused {
+                refusal: SpendRefusal::SubscriptionWindowExhausted {
+                    account_id: ACCOUNT.into(),
+                    used_percent: 92.0,
+                    max_percent: 90,
+                },
+            }
+        );
+        assert_eq!(
+            decision.refusal().map(SpendRefusal::code),
+            Some("budget_exhausted")
+        );
+        // "quota_only" holds the turn to the window as well; "api_equivalent"
+        // does not read it at all.
+        assert!(
+            !enforcer(
+                SubscriptionAccountingMode::QuotaOnly,
+                vec![org_daily.clone()]
+            )
+            .check_turn_admission(&subscription_turn, &spend)
+            .is_admitted()
+        );
+        assert!(
+            enforcer(
+                SubscriptionAccountingMode::ApiEquivalent,
+                vec![org_daily.clone()]
+            )
+            .check_turn_admission(&subscription_turn, &spend)
+            .is_admitted()
+        );
+
+        // Negative control: the same account at 50% and under the USD cap is
+        // admitted, with nothing to warn about.
+        accounts
+            .record_observation(
+                ORG,
+                &five_hour_reading(ACCOUNT, 50.0, TURN_AT_MS - 30_000),
+                None,
+                TURN_AT_MS,
+            )
+            .await
+            .expect("record 50% reading");
+        let used = accounts
+            .subscription_window_used_percent(ORG, ACCOUNT, TURN_AT_MS)
+            .await
+            .expect("read utilization");
+        assert_eq!(used, Some(50.0));
+        let at_50 = live_reading(used);
+        assert_eq!(
+            both.check_turn_admission(
+                &TurnRequest {
+                    subscription: Some(&at_50),
+                    ..subscription_turn
+                },
+                &spend
+            ),
+            TurnAdmission::Admitted { notices: vec![] }
+        );
+        // An account the store has no reading for is admitted and flagged,
+        // never given an estimated percentage.
+        let unknown = live_reading(None);
+        assert_eq!(
+            both.check_turn_admission(
+                &TurnRequest {
+                    subscription: Some(&unknown),
+                    ..subscription_turn
+                },
+                &spend
+            ),
+            TurnAdmission::Admitted {
+                notices: vec![SpendNotice::SubscriptionWindowUnknown {
+                    account_id: ACCOUNT.into(),
+                }],
+            }
+        );
+
+        // The USD dimension is live for the subscription turn under "both":
+        // a cap at the $0.51 already spent trips it, though the window is at
+        // 50%.
+        let at_spend = SpendLimit {
+            usd_microdollars: Some(510_000),
+            ..org_daily.clone()
+        };
+        let tripped = enforcer(SubscriptionAccountingMode::Both, vec![at_spend.clone()])
+            .check_turn_admission(
+                &TurnRequest {
+                    subscription: Some(&at_50),
+                    ..subscription_turn
+                },
+                &spend,
+            );
+        assert!(
+            matches!(
+                tripped.refusal(),
+                Some(SpendRefusal::BudgetExhausted(utilization))
+                    if utilization.spent == 510_000 && utilization.limit == 510_000
+            ),
+            "{tripped:?}"
+        );
+        // ... and ignored under "quota_only".
+        assert!(
+            enforcer(SubscriptionAccountingMode::QuotaOnly, vec![at_spend])
+                .check_turn_admission(
+                    &TurnRequest {
+                        subscription: Some(&at_50),
+                        ..subscription_turn
+                    },
+                    &spend,
+                )
+                .is_admitted()
+        );
+
+        // An unpriced model under a USD cap is refused before the upstream
+        // send under "refuse", whether the turn is API-billed or
+        // subscription-backed under "both".
+        assert!(!table.prices("claude-opus-9", None));
+        let unpriced = TurnRequest {
+            model: "claude-opus-9",
+            prompt_tokens: 1_000,
+            on: None,
+            subscription: None,
+        };
+        let refused = both.check_turn_admission(&unpriced, &spend);
+        assert_eq!(
+            refused,
+            TurnAdmission::Refused {
+                refusal: SpendRefusal::UnpricedModelUnderUsdBudget {
+                    model: "claude-opus-9".into(),
+                    scope_kind: SpendScopeKind::Org,
+                    scope_id: ORG.into(),
+                },
+            }
+        );
+        assert_eq!(
+            refused.refusal().map(SpendRefusal::code),
+            Some("unpriced_model_under_usd_budget")
+        );
+        assert!(
+            !both
+                .check_turn_admission(
+                    &TurnRequest {
+                        subscription: Some(&at_50),
+                        ..unpriced
+                    },
+                    &spend
+                )
+                .is_admitted()
+        );
+        // With no USD cap in force there is nothing to price against.
+        let tokens_only = SpendLimit {
+            usd_microdollars: None,
+            tokens: Some(1_000_000),
+            ..org_daily.clone()
+        };
+        assert!(
+            enforcer(SubscriptionAccountingMode::Both, vec![tokens_only.clone()])
+                .check_turn_admission(&unpriced, &spend)
+                .is_admitted()
+        );
+        // "allow_if_token_capped" admits it only when the USD-capped scope
+        // also carries a finite token cap.
+        let allow_if_token_capped = |limits: Vec<SpendLimit>| {
+            SpendEnforcer::new(
+                &table,
+                SpendEnforcerPolicy {
+                    subscription_accounting: SubscriptionAccountingMode::Both,
+                    unpriced_model_policy: UnpricedModelPolicy::AllowIfTokenCapped,
+                    subscription_window_max_percent: Some(90),
+                },
+                limits,
+            )
+        };
+        assert!(
+            !allow_if_token_capped(vec![org_daily.clone()])
+                .check_turn_admission(&unpriced, &spend)
+                .is_admitted()
+        );
+        assert!(
+            allow_if_token_capped(vec![
+                org_daily.clone(),
+                SpendLimit {
+                    window: SpendWindowKind::Monthly,
+                    ..tokens_only
+                },
+            ])
+            .check_turn_admission(&unpriced, &spend)
+            .is_admitted()
+        );
     }
 }

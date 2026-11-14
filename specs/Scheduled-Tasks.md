@@ -208,6 +208,14 @@ pub enum ScheduleTrigger {
 }
 ```
 
+☐ Planned (2026-11-12, for [Communication-Channels.md EML-AREQ3](Communication-Channels.md#eml-areq3-every-thread-an-agent-conducts-is-tracked-with-its-next-step-statusapproved)):
+a fourth trigger, `"kind": "at"` (`At { at: DateTime<Utc> }`), fires once at
+the given instant and then leaves the task `completed`. A follow-up timer on a
+tracked email thread is one such task; the reply that cancels it deletes the
+task through the same REST surface. `RRule` with `COUNT=1` is not used for
+this because it cannot express "this instant" in a time zone the creator did
+not choose.
+
 Worked examples:
 
 ```yaml
@@ -487,7 +495,7 @@ List query parameters:
 | ------------------ | ---- | ------- | -------------------------------------------------------------------------------- |
 | `include_disabled` | bool | `false` | Include soft-deleted (`status = Disabled`) rows.                                 |
 | `paused`           | bool | absent  | `true` returns only `status = Paused` rows; `false` returns only the other rows. |
-| `workspace_id`     | text | absent  | Accepted and ignored: scheduled tasks carry no workspace column yet.             |
+| `workspace_id`     | text | absent  | Only the tasks instantiated for this workspace (`ws_<ULID>`).                    |
 
 `NewScheduledTask` body:
 

@@ -23,6 +23,7 @@
 
 #![allow(clippy::disallowed_methods)] // Tests print diagnostics / use println.
 
+use ah_process_output::ReliableOutput;
 use std::collections::HashMap;
 use std::process::Command;
 use std::sync::Arc;
@@ -253,7 +254,7 @@ fn run_ah_env(
     for (k, v) in extra_env {
         command.env(k, v);
     }
-    let output = command.output().expect("spawn ah");
+    let output = command.reliable_output().expect("spawn ah");
     (
         output.status.success(),
         String::from_utf8_lossy(&output.stdout).to_string(),

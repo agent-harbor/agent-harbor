@@ -1,0 +1,173 @@
+{
+  "cases": {
+    "approval_bypass": {
+      "launch": {
+        "argv": [
+          "--dangerously-allow-all",
+          "threads",
+          "continue",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "AMP_API_KEY": "<redacted:agent-credential:amp>"
+        },
+        "program": "amp"
+      }
+    },
+    "approval_native": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "the CLI has no value flag for it",
+        "setting": "approval"
+      }
+    },
+    "bypass_both": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "no sandbox flag is stated for amp",
+        "setting": "sandbox"
+      }
+    },
+    "cwd_relative": {
+      "refused": {
+        "error": "cwd_not_absolute"
+      }
+    },
+    "id_latest": {
+      "launch": {
+        "argv": [
+          "threads",
+          "continue",
+          "latest"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "AMP_API_KEY": "<redacted:agent-credential:amp>"
+        },
+        "program": "amp"
+      }
+    },
+    "id_leading_dash": {
+      "refused": {
+        "error": "option_like_value",
+        "what": "native id"
+      }
+    },
+    "id_missing": {
+      "refused": {
+        "error": "missing_native_id"
+      }
+    },
+    "id_nul": {
+      "refused": {
+        "error": "nul_byte",
+        "what": "native id"
+      }
+    },
+    "id_with_spaces": {
+      "launch": {
+        "argv": [
+          "threads",
+          "continue",
+          "my session name"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "AMP_API_KEY": "<redacted:agent-credential:amp>"
+        },
+        "program": "amp"
+      }
+    },
+    "minimal": {
+      "launch": {
+        "argv": [
+          "threads",
+          "continue",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "AMP_API_KEY": "<redacted:agent-credential:amp>"
+        },
+        "program": "amp"
+      }
+    },
+    "model": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "the amp launcher passes no model flag",
+        "setting": "model"
+      }
+    },
+    "model_option_like": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "the amp launcher passes no model flag",
+        "setting": "model"
+      }
+    },
+    "no_credential_held": {
+      "launch": {
+        "argv": [
+          "threads",
+          "continue",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {},
+        "program": "amp"
+      }
+    },
+    "prompt": {
+      "refused": {
+        "error": "prompt_not_supported"
+      }
+    },
+    "prompt_option_like": {
+      "refused": {
+        "error": "prompt_not_supported"
+      }
+    },
+    "sandbox_bypass": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "no sandbox flag is stated for amp",
+        "setting": "sandbox"
+      }
+    },
+    "sandbox_native": {
+      "refused": {
+        "error": "setting_not_preservable",
+        "reason": "no sandbox flag is stated for amp",
+        "setting": "sandbox"
+      }
+    },
+    "store_path_missing": {
+      "launch": {
+        "argv": [
+          "threads",
+          "continue",
+          "0199a1b2-3c4d-7e5f-8a9b-0c1d2e3f4a5b"
+        ],
+        "cwd": "/work/project dir",
+        "env": {
+          "AMP_API_KEY": "<redacted:agent-credential:amp>"
+        },
+        "program": "amp"
+      }
+    }
+  },
+  "key": "amp/native_cli@undeclared",
+  "program": "amp",
+  "revision_id": "amp/native_cli@undeclared#r1+sha256:416e05028a571668937d16e222550404c638935eb0d285e3e679df89a063e003",
+  "version_boundaries": {
+    "any": {
+      "refused": {
+        "key": "amp/native_cli@undeclared",
+        "refusal": "no_tested_version_range"
+      },
+      "version": "1.0.0"
+    }
+  }
+}

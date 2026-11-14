@@ -20,6 +20,7 @@
 //! and its path is printed only when an assertion fails.
 
 use ah_local_db::Database;
+use ah_process_output::ReliableOutput;
 use ah_rest_api_contract::{CreateTaskRequest, SessionEvent, SessionStatus};
 use ah_rest_server::ahr_events::{
     AhrEventWriterRegistry, events_ahr_path, reconstruct_session_events,
@@ -94,7 +95,7 @@ fn git(log: &mut TestLog, repo: &Path, args: &[&str], date: Option<&str>) -> Str
     if let Some(date) = date {
         command.env("GIT_AUTHOR_DATE", date).env("GIT_COMMITTER_DATE", date);
     }
-    let output = command.output().expect("run git");
+    let output = command.reliable_output().expect("run git");
     log.line(format!(
         "$ git {}\n{}{}",
         args.join(" "),
@@ -328,6 +329,7 @@ async fn test_session_finalize_emits_attributed_git_commits_with_blinded_repo_fi
             event,
             SessionEvent::SessionGitCommitAttributed(_)
                 | SessionEvent::SessionGitCommitPatchId(_)
+                | SessionEvent::SessionGitCommitMessageDigest(_)
                 | SessionEvent::SessionRepoInventorySample(_)
         ) {
             let json = serde_json::to_string(event).expect("json");
@@ -349,8 +351,9 @@ async fn test_session_finalize_emits_attributed_git_commits_with_blinded_repo_fi
         .collect();
     assert_eq!(
         durable.len(),
-        5,
-        "two commits, their patch ids and one inventory sample; rows: {rows:?}"
+        7,
+        "two commits, their patch ids, their message digests and one inventory sample; \
+         rows: {rows:?}"
     );
     for payload in durable {
         assert_no_private_names(&log, "durable row", payload);

@@ -23,6 +23,7 @@
 //! ah starting-points list --json
 //! ```
 
+use ah_process_output::ReliableOutput;
 use std::path::Path;
 
 use ah_config_types::starting_point::TrackedRefConfig;
@@ -924,7 +925,7 @@ pub(crate) fn resolve_head(repo_path: &Path) -> Result<String> {
         .current_dir(repo_path)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .output()
+        .reliable_output()
         .context("Failed to run git rev-parse HEAD")?;
 
     if !output.status.success() {

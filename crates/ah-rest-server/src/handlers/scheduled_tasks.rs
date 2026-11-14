@@ -50,9 +50,11 @@
 //!
 //! [1]: ../../../../../specs/Scheduled-Tasks.md
 
+use ah_domain_types::practice_owner::RESERVED_NAME_PREFIX;
 use ah_domain_types::scheduled_task::{
     ConcurrencyPolicy, HistoryRetention, MisfirePolicy, RunState, ScheduleSpec, ScheduledTask,
-    ScheduledTaskRun, ScheduledTaskRunExtras, ScheduledTaskSpec, ScheduledTaskStatus,
+    ScheduledTaskOwner, ScheduledTaskRun, ScheduledTaskRunExtras, ScheduledTaskSpec,
+    ScheduledTaskStatus,
 };
 use ah_local_db::{ScheduledTasksDbError, ScheduledTasksStore, TenantContext, WakeupKind};
 use ah_scheduled_tasks_parser::{
@@ -93,6 +95,11 @@ fn computed_next_fire_at(
     now: DateTime<Utc>,
 ) -> Result<Option<DateTime<Utc>>, ScheduleError> {
     check_jitter(&task.schedule, DEFAULT_JITTER_CAP_SECS)?;
+    // A retired practice-owned task never fires: nothing re-arms it but its
+    // revival by reconciliation.
+    if task.retired_at.is_some() {
+        return Ok(None);
+    }
     scheduled_next_fire_at(task, now)
 }
 
@@ -103,6 +110,106 @@ fn db_error(err: ScheduledTasksDbError) -> axum::response::Response {
         Json(json!({
             "error": "store_error",
             "detail": err.to_string(),
+        })),
+    )
+        .into_response()
+}
+
+/// The refusal of an edit of a practice-owned task's managed `field`
+/// (`recurrence`, `target`, `concurrency_policy`, `owner`, `scope`, or
+/// `delete`): `409` naming the owning Extension and, when the field comes
+/// from an option, that option (`specs/Scheduled-Tasks.md` § "Planned
+/// Changes: Extension-Owned Schedules", item 1).
+fn owned_refusal(
+    task: &ScheduledTask,
+    owner: &ScheduledTaskOwner,
+    field: &str,
+) -> axum::response::Response {
+    tracing::info!(
+        task_id = %task.id,
+        owner = %owner.key,
+        field,
+        "refused an edit of a practice-owned scheduled task"
+    );
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "error": "scheduled_task_managed",
+            "id": task.id,
+            "field": field,
+            "extension": owner.key.extension,
+            "extension_title": owner.display_name(),
+            "option": owner.controls.get(field),
+            "detail": owner.refusal(field),
+        })),
+    )
+        .into_response()
+}
+
+/// The managed field a `PATCH` of a practice-owned task would change, if any:
+/// its recurrence, target and concurrency policy come from the Extension's
+/// manifest and options, its name from its owner key, and `Disabled` is the
+/// soft delete an owned task refuses. Everything else (pause and resume,
+/// `paused_until`, the misfire and retention policies, the timeout and
+/// notification flags, the description) stays the operator's.
+fn managed_field_in(
+    payload: &PatchScheduledTaskRequest,
+    current: &ScheduledTask,
+) -> Option<&'static str> {
+    if payload.owner.is_some() {
+        return Some("owner");
+    }
+    if payload.workspace_uid.as_ref().is_some_and(|uid| *uid != current.workspace_uid)
+        || payload.repository_id.is_some_and(|id| id != current.repository_id)
+    {
+        return Some("scope");
+    }
+    if payload.schedule.as_ref().is_some_and(|schedule| *schedule != current.schedule) {
+        return Some("recurrence");
+    }
+    if payload.target.as_ref().is_some_and(|target| *target != current.target) {
+        return Some("target");
+    }
+    if payload
+        .concurrency_policy
+        .is_some_and(|policy| policy != current.concurrency_policy)
+    {
+        return Some("concurrency_policy");
+    }
+    if payload.name.as_ref().is_some_and(|name| *name != current.name) {
+        return Some("owner");
+    }
+    if payload.status == Some(ScheduledTaskStatus::Disabled) {
+        return Some("delete");
+    }
+    None
+}
+
+/// `400` when `uid` is not a `ws_<ULID>` workspace identity.
+fn invalid_workspace_uid(uid: Option<&str>) -> Option<axum::response::Response> {
+    let uid = uid?;
+    let error = ah_core::workspace::WorkspaceUid::parse(uid).err()?;
+    Some(
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "scheduled_task_workspace_invalid",
+                "detail": format!("workspace_uid {uid:?} is not a workspace identity: {error}"),
+            })),
+        )
+            .into_response(),
+    )
+}
+
+fn reserved_name(name: &str) -> axum::response::Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": "scheduled_task_name_reserved",
+            "detail": format!(
+                "scheduled task names starting with {RESERVED_NAME_PREFIX:?} are reserved for \
+                 practice-owned schedules; {name:?} cannot be used"
+            ),
         })),
     )
         .into_response()
@@ -176,6 +283,12 @@ pub struct CreateScheduledTaskRequest {
     /// [`ScheduledTask::notify_on_failure`]).  Defaults to `false`.
     #[serde(default)]
     pub notify_on_failure: bool,
+    /// The workspace the task is for (`ws_<ULID>`); `None` names none.
+    #[serde(default)]
+    pub workspace_uid: Option<String>,
+    /// The catalog repository the task is for (`repos.id`).
+    #[serde(default)]
+    pub repository_id: Option<i64>,
 }
 
 fn default_concurrency_policy() -> ConcurrencyPolicy {
@@ -192,10 +305,8 @@ fn default_status() -> ScheduledTaskStatus {
 
 /// Query string shape for `GET /api/v1/scheduled-tasks`.
 ///
-/// `workspace_id` is mentioned in the spec but [`ScheduledTask`] does
-/// not currently carry a workspace_id column; we accept and ignore it
-/// for forward-compatibility so a client doesn't break when the field
-/// becomes meaningful in a future milestone.
+/// `workspace_id` filters on the workspace a task is instantiated for, and
+/// `include_retired` shows the practice-owned tasks reconciliation retired.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ListScheduledTasksQuery {
     #[serde(default)]
@@ -205,10 +316,15 @@ pub struct ListScheduledTasksQuery {
     /// no filter on `paused`.
     #[serde(default)]
     pub paused: Option<bool>,
-    /// Accepted for forward-compat; ignored by S.2 because
-    /// [`ScheduledTask`] has no `workspace_id` field yet.
+    /// Only the tasks instantiated for this workspace (`ws_<ULID>`): a
+    /// practice-owned task records the workspace of its scope
+    /// ([`ScheduledTask::workspace_uid`]); a manual task names none.
     #[serde(default)]
     pub workspace_id: Option<String>,
+    /// Include practice-owned tasks reconciliation retired
+    /// ([`ScheduledTask::retired_at`]). Defaults to `false`.
+    #[serde(default)]
+    pub include_retired: bool,
 }
 
 /// Body shape for `PATCH /api/v1/scheduled-tasks/{id}`.
@@ -247,6 +363,18 @@ pub struct PatchScheduledTaskRequest {
     /// Notification toggle.  Absent → unchanged.
     #[serde(default)]
     pub notify_on_failure: Option<bool>,
+    /// The workspace scope (`ws_<ULID>`). Tristate. Refused on a
+    /// practice-owned task, whose scope is its owner key's.
+    #[serde(default, deserialize_with = "deserialize_optional_optional")]
+    pub workspace_uid: Option<Option<String>>,
+    /// The repository scope (`repos.id`). Tristate. Refused on a
+    /// practice-owned task.
+    #[serde(default, deserialize_with = "deserialize_optional_optional")]
+    pub repository_id: Option<Option<i64>>,
+    /// Accepted only to be refused: a task's owner is set by reconciliation
+    /// alone.
+    #[serde(default)]
+    pub owner: Option<serde_json::Value>,
 }
 
 /// Helper for the tristate `Option<Option<T>>` PATCH semantics.
@@ -279,6 +407,9 @@ pub async fn create_scheduled_task(
     State(state): State<AppState>,
     Json(payload): Json<CreateScheduledTaskRequest>,
 ) -> impl IntoResponse {
+    if payload.name.starts_with(RESERVED_NAME_PREFIX) {
+        return reserved_name(&payload.name);
+    }
     let now = clock_now(&state);
     let mut task = ScheduledTask {
         id: uuid::Uuid::now_v7().to_string(),
@@ -300,7 +431,14 @@ pub async fn create_scheduled_task(
         notify_on_failure: payload.notify_on_failure,
         created_at: now,
         updated_at: now,
+        workspace_uid: payload.workspace_uid,
+        repository_id: payload.repository_id,
+        owner: None,
+        retired_at: None,
     };
+    if let Some(response) = invalid_workspace_uid(task.workspace_uid.as_deref()) {
+        return response;
+    }
     task.next_fire_at = match computed_next_fire_at(&task, now) {
         Ok(next) => next,
         Err(error) => return schedule_error_response(error),
@@ -341,6 +479,14 @@ pub async fn list_scheduled_tasks(
     let org_id = tenant_ctx.org_id().as_str();
     match store(&state, &tenant_ctx).list_tasks(org_id, params.include_disabled).await {
         Ok(mut items) => {
+            // Retired practice-owned tasks are hidden unless asked for, like
+            // soft-deleted ones; they stay readable by id with their history.
+            if !params.include_retired {
+                items.retain(|t| t.retired_at.is_none());
+            }
+            if let Some(workspace_id) = params.workspace_id.as_deref() {
+                items.retain(|t| t.workspace_uid.as_deref() == Some(workspace_id));
+            }
             if let Some(want_paused) = params.paused {
                 items.retain(|t| {
                     let is_paused = matches!(t.status, ScheduledTaskStatus::Paused);
@@ -397,6 +543,37 @@ pub async fn patch_scheduled_task(
         Ok(None) => return not_found(&id),
         Err(e) => return db_error(e),
     };
+    if let Some(owner) = current.owner.as_ref() {
+        if let Some(field) = managed_field_in(&payload, &current) {
+            return owned_refusal(&current, owner, field);
+        }
+    } else if payload
+        .name
+        .as_deref()
+        .is_some_and(|name| name.starts_with(RESERVED_NAME_PREFIX))
+    {
+        return reserved_name(payload.name.as_deref().unwrap_or_default());
+    } else if payload.owner.is_some() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "scheduled_task_owner_not_settable",
+                "detail": "a scheduled task's owner is set only by practice reconciliation",
+            })),
+        )
+            .into_response();
+    }
+    if let Some(Some(uid)) = payload.workspace_uid.as_ref() {
+        if let Some(response) = invalid_workspace_uid(Some(uid)) {
+            return response;
+        }
+    }
+    if let Some(workspace_uid) = payload.workspace_uid.clone() {
+        current.workspace_uid = workspace_uid;
+    }
+    if let Some(repository_id) = payload.repository_id {
+        current.repository_id = repository_id;
+    }
     if let Some(name) = payload.name {
         current.name = name;
     }
@@ -500,7 +677,11 @@ pub async fn delete_scheduled_task(
     // Look up first so a missing row returns 404 rather than the
     // store's generic "not found in tenant" 500.
     match store(&state, &tenant_ctx).get_task(org_id, &id).await {
-        Ok(Some(_)) => {}
+        Ok(Some(task)) => {
+            if let Some(owner) = task.owner.as_ref() {
+                return owned_refusal(&task, owner, "delete");
+            }
+        }
         Ok(None) => return not_found(&id),
         Err(e) => return db_error(e),
     }
@@ -933,6 +1114,53 @@ pub async fn trigger_scheduled_task(
     };
     let now = clock_now(&state);
 
+    // A practice-owned task fires, triggered or not, only while its owner is
+    // effective (the fire-time check, as the Runner makes it), and that is
+    // decided before the concurrency policy acts: a trigger of a retired
+    // task, or one whose practice was just disabled, must not cancel the
+    // in-flight run its `on_retire` may let finish. The trigger is recorded
+    // as a `Skipped` run and answered like any trigger, with that run.
+    if task.owner.is_some() {
+        let skipped_reason = if task.retired_at.is_some() {
+            Some("OwnerNotEffective")
+        } else {
+            match crate::practice_resources::owner_is_effective(&state, &task).await {
+                Ok(true) => None,
+                Ok(false) => Some("OwnerNotEffective"),
+                Err(error) => {
+                    tracing::warn!(task_id = %task.id, error = %format!("{error:#}"), "the owner fire-time check of a trigger failed; skipping it");
+                    Some("OwnerCheckFailed")
+                }
+            }
+        };
+        if let Some(reason) = skipped_reason {
+            let skipped = ScheduledTaskRun {
+                id: uuid::Uuid::now_v7().to_string(),
+                scheduled_task_id: task.id.clone(),
+                org_id: org_id.clone(),
+                fire_at: now,
+                started_at: None,
+                ended_at: Some(now),
+                state: RunState::Skipped,
+                target_session_id: None,
+                target_task_id: None,
+                error: None,
+                skipped_reason: Some(reason.to_string()),
+                failure_reason: None,
+                metadata_json: Some(json!({ "trigger_origin": "rest" })),
+                created_at: now,
+            };
+            if let Err(e) = store(&state, &tenant_ctx).create_run(&skipped).await {
+                return db_error(e);
+            }
+            return (
+                StatusCode::OK,
+                Json(json!({ "run": serde_json::to_value(&skipped).unwrap() })),
+            )
+                .into_response();
+        }
+    }
+
     // Enforce the concurrency policy BEFORE allocating a fire claim.
     let mut replaced_run_ids: Vec<String> = Vec::new();
     match task.concurrency_policy {
@@ -1150,7 +1378,7 @@ pub async fn cancel_scheduled_task_run(
 /// the run has a `target_task_id`; a failure is logged and swallowed because
 /// the run row's Cancelled state is the authoritative signal regardless of
 /// the downstream task's answer.
-async fn try_cancel_workspace_task(
+pub(crate) async fn try_cancel_workspace_task(
     state: &AppState,
     tenant_ctx: &TenantContext,
     target_task_id: &str,

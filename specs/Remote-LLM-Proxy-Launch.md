@@ -49,6 +49,20 @@ When `[llm-proxy] url` is set (or `--llm-api-proxy-url` is given), `ah <agent>`:
 4. records the proxy's capture session id in the session record, so capture
    from the remote proxy can be correlated with the local AHR recording.
 
+**Every mode, not only `ah <agent>` (approved 2026-11-12 by Zahary
+Karadjov).** Steps 1-3 run before Agent Harbor starts any third-party agent
+process, whatever started it: a launcher, the ACP client
+([§ The ACP client](#the-acp-client-decision-q96)), a REST or daemon task (its
+executor runs `ah <agent>`), and an ACP server's adapter
+([ACP.md § Credentials](ACP.md#credentials)). An ACP server's adapter is served
+as the agent it bridges to, by the same table and refusals as the ACP client's
+bridged agent; the relay wraps the adapter process itself, which inherits
+`HTTPS_PROXY`, the trust variables and the placeholder, and the device token
+stays in the relay. The proxy host's choice is recorded on the session (step
+4), or, for an access-point session that has no session record, in the
+server's log. When `[llm-proxy]` does not apply, the local policy chooses
+([Credentials-Management.md § Account Selection](Credentials-Management.md#account-selection-in-ah-agent-start)).
+
 ## Which agents remote mode applies to (decision Q31)
 
 `[llm-proxy] url` turns remote mode on for every agent launch on the device.

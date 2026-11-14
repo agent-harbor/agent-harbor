@@ -55,6 +55,7 @@
 
 #![cfg(target_os = "linux")]
 
+use ah_process_output::ReliableOutput;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -447,7 +448,7 @@ fn build_guard(dir: &Path) -> PathBuf {
         .arg(&library)
         .arg(&source)
         .arg("-ldl")
-        .output()
+        .reliable_output()
         .unwrap_or_else(|e| {
             panic!(
                 "the guard needs a C compiler ({}): {e}",

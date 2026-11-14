@@ -1,0 +1,62 @@
+#+TITLE: A launch that resumes a native agent session gets a fresh account and loses its prompt cache
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ 61e07e697 (agents); ah 0.6.17-dev (channel release); hub macbook-2012
+  :area: crates/ah-cli/src/agent/start.rs (select_launch_account); crates/ah-cli/src/agent/remote_llm_proxy.rs (open_capture_session); specs/Credentials-Management.md (Session-to-Account Affinity)
+  :END:
+
+* Observed
+
+  Each launch below is a new =ah= session that continues one Claude Code
+  session through passthrough arguments. It is the native fork mechanism of the
+  Manager evaluation, option B (specs/Manager-Agent.md, How a Manager Session Is
+  Made):
+  - =ah claude --home-isolation host --no-sandbox -- -p <seed> --session-id U= (the baseline);
+  - then =... -- -p <entry> --resume U= (a feed);
+  - then =... -- -p <question> --resume U --fork-session= (a fork).
+
+  Without =--account=, the remote proxy chose an account for each launch on its
+  own. Two consecutive launches were served by different accounts (the
+  =account= of their =llm_usage= records differs). Every launch after the
+  baseline read only the 11,391-token system prefix, which is warm on every
+  account, and wrote the rest of the conversation again (6,992 to 11,765
+  tokens). One launch in eleven happened to land on the previous launch's
+  account, and that one read 21,896.
+
+  With =--account <one account>= on every launch, the same run read the growing
+  conversation. Feeds wrote about 200 tokens and forks 41 to 731. Over four events
+  this costs 49,936 input-token equivalents instead of 217,166 (Sonnet 5.5,
+  1-hour cache writes at 2x, reads at 0.05x).
+
+  Codex shows the same pattern: three forks of one thread read 94% of their prompt
+  from cache, and the fourth read only the system prefix.
+
+* Expected
+
+  RAR-AREQ6 (specs/Credentials-Management.md) associates a session with its
+  account "when the session is forked, restored after a crash, or migrated",
+  because the provider's prompt cache is per account. A launch that continues an
+  agent session should land on the account that session last used, whether
+  =ah= started the continuation or the operator's passthrough arguments did
+  (=--resume=, =--fork-session=, =codex exec resume|fork=). Otherwise the
+  launch should say that it changes the account, as an ah-level resume does
+  with =SessionAccountSwitched(resume_account_unavailable)=.
+
+* Evidence
+
+  - Live runs of 2026-11-13 (scripts/measure_manager_fork_live.py, option B,
+    =--path fleet=, without and with =--account-file=), recorded in
+    specs/3rd-Party-Agents/Prompt-Caching.md, the live Manager rows.
+  - Diagnosis:
+    - The argv of two consecutive launches differs only in the hook commands'
+      recorder socket paths.
+    - Their session file holds no synthesized turn.
+    - The accounts on their =llm_usage= records differ.
+
+* Related
+
+  - issues/2026-11-07-the-logs-do-not-tie-a-launch-to-the-account-the-remote-proxy-chose.org
+  - issues/2026-11-13-manager-fork-mechanisms-and-anti-halting-delivery-are-specified-but-not-implemented.org
