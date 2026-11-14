@@ -85,6 +85,12 @@ sha2 = { workspace = true }
 # the canonical workspace config.
 reqwest = { workspace = true }
 
+# Browser handoffs raised through the daemon (`session_handoff`): the broker
+# key is 256 bits from the OS generator, and the remote view's URL is parsed
+# to check it is one.
+rand = "0.8"
+url = { workspace = true }
+
 # A.7 webhook sink — hex-encode the HMAC tag for the X-AH-Signature
 # header.
 hex = { workspace = true }

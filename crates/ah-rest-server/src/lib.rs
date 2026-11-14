@@ -32,6 +32,7 @@ pub mod branch_maintenance_catalog;
 pub mod branch_maintenance_command_builder;
 pub mod branch_resource_intent;
 pub mod branch_resume;
+pub mod browser_handoffs;
 pub mod budget;
 pub mod cache_warmth;
 pub(crate) mod campaign_telemetry;

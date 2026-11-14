@@ -728,8 +728,12 @@ loopback REST API still takes the tenant-zero path, so exposing the daemon's
 main port to a sandbox would expose all of it (the defect the
 `test_sandbox_reaches_only_the_host_loopback_ports_it_names` test records). The
 daemon therefore serves the same application on a second loopback port that
-accepts only `AhSessionToken` (on data endpoints) and `AhSdkToken` (on SDK
-routes) and refuses every other request with `401`. Its gate verifies each
+accepts only `AhSessionToken` (on data endpoints, the live chat tools and
+the browser handoff routes of
+[Browser-Command.md § From inside a sandbox](Browser-Automation/Browser-Command.md#handing-the-page-to-a-person))
+and `AhSdkToken` (on SDK routes) and refuses every other request with `401`.
+Behind the gate every route takes the main port's layers, the notification
+routes included, so an SDK token there is held to the SDK route allowlist. Its gate verifies each
 token's signature, expiry and scope itself rather than only its scheme, so
 what the port admits never depends on a later layer recognizing the header;
 a scheme with no token after it is no token. `AH_DAEMON_SESSION_URL` names
