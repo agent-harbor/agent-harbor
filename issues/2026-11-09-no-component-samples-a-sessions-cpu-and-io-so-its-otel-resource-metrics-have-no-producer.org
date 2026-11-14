@@ -2,11 +2,11 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: in-progress (planned as OpenTelemetry-Observability-Export M7; the operator chose the recorder on 2026-11-12, relayed by fm-mgr)
   :recorded: 2026-11-09
   :observed_in: agent-harbor otel-export bb81ed51c plus the uncommitted OpenTelemetry M3 working tree; code reading, Linux
   :area: crates/ah-analytics/src/otel.rs (SessionMetricsBridge::observe_resource_window), crates/ah-recorder/src/telemetry.rs (RecorderTelemetry::observe_resource_window), crates/ah-hang-diag/src/progress/, crates/ah-command-trace-server/src/anti_halting/
-  :related: [[file:../milestones/2026-10-22-OpenTelemetry-Observability-Export.milestones.org][OpenTelemetry-Observability-Export M3]]
+  :related: [[file:../milestones/2026-10-22-OpenTelemetry-Observability-Export.milestones.org][OpenTelemetry-Observability-Export M3]], and M7 of the same plan (the fix)
   :END:
 
 * Observed
@@ -72,3 +72,13 @@
   # The CPU/IO derivation has no production caller.
   rg -n 'ratio_between|ratio_from_delta' crates/ --glob '!crates/ah-analytics/src/cpu_io.rs'
   #+end_src
+
+* Decision
+
+  On 2026-11-12 the operator (relayed by fm-mgr) chose the first option
+  above: the recorder samples the agent's process tree, and
+  =specs/Session-Analytics.md= § "CPU-time vs. I/O-wait ratio per process"
+  is amended to allow the additional probing. The work is OpenTelemetry
+  M7, "Recorder samples session CPU and I/O"
+  (=milestones/2026-10-22-OpenTelemetry-Observability-Export.milestones.org=),
+  which closes this issue.
