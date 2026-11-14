@@ -1944,7 +1944,8 @@ runs with (`crates/ah-command-trace-server/src/anti_halting/process_timeouts.rs`
   concluded. The signal is therefore what the agent reports in its native session file when a
   tool call returns while its command keeps running (`AgentBackgroundLaunches`, fed by the
   recorder's session watcher): Claude Code's "Output is being written to: `<path>`" (on every
-  way a Bash command reaches the background, 2.1.140–2.1.300) names the command whose standard
+  way a Bash command reaches the background, 2.1.140–2.1.312; 2.1.311 added one more, a
+  background sub-agent's foreground command moved there at its cap) names the command whose standard
   output is that file; Gemini CLI's "Command is running in background. PID: `<pid>`." / "moved
   to background (PID: `<pid>`)" names its process; Codex's "Process running with session ID
   `<n>`" in a result's header (not in the command's own output after `Output:`) names its
@@ -1953,7 +1954,9 @@ runs with (`crates/ah-command-trace-server/src/anti_halting/process_timeouts.rs`
   another's tool output names nothing, and an agent whose wording was not read (every other
   agent, Gemini CLI forks included) reports nothing. Like a capability record, a wording is
   pinned to the versions it was verified for where the command reports one: Claude Code's
-  output file names only a command whose `AI_AGENT` tag reports 2.1.140–2.1.300. Gemini CLI
+  output file names only a command whose `AI_AGENT` tag reports 2.1.140–2.1.312 (the real
+  2.1.300 and 2.1.312 were observed reporting a `run_in_background` command and a timed-out one
+  this way, the file being the command's standard output). Gemini CLI
   and Codex report no version to the recorder and none is probed, so theirs are pinned to the
   agent alone — a changed wording matches nothing and the command stays foreground; before
   the in-band takeover (M11 phase 2) relies on them, they need a version to be pinned to. A
