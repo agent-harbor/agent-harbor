@@ -598,6 +598,27 @@ load-bearing in exactly three places:
   session was removed by `ah logout` is disconnected and its identity wiped.
   `operator` rows are never touched by reconciliation — the daemon has no
   authority to un-enroll something a human asserted.
+
+  The hub keys an executor by `(organization, device_id)`, not by the URL a
+  session used, so two sessions for one hub under two URLs (a renamed host, an
+  IP and a name) produce two `auto` rows that hold **one** executor. Both
+  cannot be live: each mint or renewal supersedes the other's serial
+  ([Identity-Lifetimes.md](Identity-Lifetimes.md) §2 rule 4), and both
+  connecting contend for the one gateway lease. Reconciliation therefore treats
+  `auto` rows naming the same executor id (the redeemed or staged bootstrap
+  payload's `vm_id`) at the same fleet URL as duplicates. The row holding the
+  newest issuance stays live (a capability staged and not yet redeemed counts
+  as newest; ties go to the first name). Every other duplicate is **parked**:
+  the row and its identity are kept, but it is never minted for, never
+  connected, and any capability it staged is withdrawn, so it cannot become the
+  newest later. Its `last-error` names the row it duplicates and the remedy,
+  `ah logout --server <its URL>`, and `ah login status` shows it. Parking is
+  recomputed on every pass from the rows and the files beside them, and is
+  decided before any mint; a row parked because of a mint is parked in the
+  same pass, before its connection loop could run beside the new one. When the
+  live row's session goes, the parked row is no longer a duplicate and enrolls
+  as any other row does.
+
 - **Presence semantics.** An `auto` executor going `Lost` is the expected
   outcome of closing a laptop and MUST NOT raise the operator alert an
   `operator` executor's disappearance raises (§6.7.1).

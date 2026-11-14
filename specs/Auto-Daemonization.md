@@ -1542,7 +1542,10 @@ What belongs here is the daemon-side lifecycle:
    daemon runs a **fleet-reconciliation pass** on a background task: for each
    platform session in the login store, ensure an `auto` enrollment row exists
    and its connection loop is up; for each `auto` row with no matching session
-   (the user logged out), disconnect it and wipe its identity material.
+   (the user logged out), disconnect it and wipe its identity material. Two
+   sessions that reach one hub under two URLs hold one executor; only one of
+   their rows is run, and the other is parked with a diagnostic
+   ([Executor-Enrollment.md §2.4.4](Executor-Enrollment.md#244-source--auto-rows-are-daemon-owned)).
 2. **On `ah login` / `ah logout`**, the CLI pokes the daemon's control socket
    with a `ReconcileFleet` RPC so the change takes effect immediately instead of
    at the next daemon start. If no daemon is running, `ah login` spawns one —

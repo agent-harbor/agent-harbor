@@ -1,0 +1,124 @@
+#+TITLE: Two sign-ins to one hub under two URLs make two auto enrollments of one executor; the stale one re-renews and redials an expired, superseded SVID about once a second, forever
+
+* Issue
+  :PROPERTIES:
+  :status: fixed on branch hub-health-certs (see Fix)
+  :recorded: 2026-11-14
+  :observed_in: hub macbook-2012 (pin 21, agent-harbor 0957d4d60c); executor hosts m3 (macOS) and macbook-2009 (Linux)
+  :area: crates/ah-cli/src/fleet/mod.rs (=reconcile_once=), crates/ah-cli/src/server/enrollment_pool.rs (=run_enrollment_task=, =renew_before_connect=)
+  :END:
+
+* Observed
+
+  - Hub log =acp-access-point.log= (rotates about every 7 min): about 290 lines per file of
+    #+begin_example
+    WARN ah_cli::agent::access_point: Failed to establish fleet connection error=the cryptographic
+      handshake failed: error 45: invalid peer certificate: certificate expired: ... not valid after 1794268026
+    #+end_example
+    (and =1793753622=), and about 130 of
+    #+begin_example
+    WARN ah_audit: refused an executor SVID renewal event="executor_svid_renewal_refused"
+      reason=svid has expired and a newer issuance of its identity exists
+    #+end_example
+    In the file read at 13:26Z (75 s, 13:24:59-13:26:14Z): 38 handshake refusals for
+    =not valid after 1793753622= and 11 for =1794268026=; the renewal refusals came about one a
+    second.
+  - Nothing on the hub expired: =identity/server-ca.pem= is valid 1975-4096. The refused
+    certificates are client certificates (executor SVIDs).
+  - =issued_svids=: the two notAfters are one-hour SVIDs of =byo-304700aefe91e7b7-7c004e41...=
+    (issued 2026-11-09 22:47Z) and =byo-304700aefe91e7b7-9ca6f1ce...= (issued 2026-11-03 23:53Z).
+    Both executors have newer unbounded (9999-12-31) issuances, and =executor_gateways= shows
+    both connected on their newest serial. =executor_gateways.epoch= for =7c00...= is 56: while
+    both holders' certificates were valid they took the one lease from each other.
+  - The holders are m3 (=7c00...=) and macbook-2009 (=9ca6...=). Each has two =source = "auto"=
+    rows for the same hub in =enrollments.toml=:
+    - =macbook-2012.local= (remote-server =http://macbook-2012.local:39030=, fleet-url
+      =https://100.83.29.229:4433=, =cert.pem= the expired one-hour SVID), and
+    - =macbook-2012.home.arpa= (same fleet-url, unbounded =cert.pem=, the same SPIFFE id).
+    Their session stores hold sessions for both =http://macbook-2012.local:39030= and
+    =http://macbook-2012.home.arpa:39030=: the hub was renamed and the operator signed in again
+    under the new name.
+  - macbook-2009 =~/.local/share/agent-harbor/daemon.log= (12:52-13:26Z): 1,232
+    =Hello/HelloAck handshake failed; treating as disconnect ... enrollment=macbook-2012.local=,
+    one every 1.7 s, each preceded by
+    =could not renew this enrollment's SVID before reconnecting; connecting anyway ...
+    HTTP 401 Unauthorized: {"error":"renewal_refused",...}=.
+  - m3 =~/Library/Logs/daemon.log= (07:33-13:27Z): 2,062 of the same handshake failures for
+    =macbook-2012.local=, each preceded by a renewal that fails on DNS
+    (=dns error= for =macbook-2012.local=, which m3 cannot resolve); the QUIC dial goes to the
+    fleet-url's IP and reaches the hub. The row's =last-error= is a DNS failure of its
+    self-enroll, so it can never re-mint.
+  - Hub conntrack: macbook-2009 had 14 and m3 5 distinct flows to =:4433= in its window.
+
+* Cause
+
+  1. One auto row per platform session, two rows per hub.
+     =reconcile_once= makes one auto row per session, named by =derive_name_from_server=. The
+     hub keys an executor by =(organization, device_id)= (=tenant_scoped_executor_id=,
+     §2.4.1 "the mint is keyed by the stable =device_id="), so both rows mint, redeem and
+     renew the **same** executor. Each mint or renewal makes the other row's serial a
+     superseded one; when both serials were valid, both rows connected and took the gateway
+     lease from each other (epoch 56). Nothing in the pass compares rows by the executor
+     they hold, and once the newest issuance became unbounded the old row's expired one-hour
+     serial was dead (Identity-Lifetimes.md §2 rule 4).
+  2. The stale row never stops. =renew_before_connect= renews the expired SVID before every
+     attempt; the hub refuses (=401 renewal_refused=, superseded), the pool logs "connecting
+     anyway" and dials with the expired certificate. The hub's TLS refuses it with alert 45,
+     but TLS 1.3 reports a rejected client certificate only after the client has finished
+     its half of the handshake, so =connect= succeeds and the failure appears as a dropped
+     =Hello= (=HandshakeFailed=, not persistent). That arm sets =attempt = 1=, so the next
+     try is at the first backoff step (1 s jittered), forever. Neither the refusal nor the
+     certificate's own expiry, which the daemon can read off the file it holds, is taken into
+     account. Where the renewal URL does not resolve (m3), the renewal fails transiently and
+     the same expired certificate is dialed anyway.
+  3. Re-minting the stale row (what a pass does for an expired SVID, and what the M3
+     recovery does for a refused one) would supersede the live row's serial in turn: on
+     macbook-2009, where =.local= resolves, that is exactly the earlier lease ping-pong.
+
+* Expected
+
+  - =specs/Executor-Enrollment.md= §2.4.1 / §2.4.4: an auto enrollment is "the machine
+    reappears as itself, not as a second fleet entry"; reconciliation keeps one row per
+    session, and nothing allows two rows to hold one executor. Not specified before this
+    fix, and now added to §2.4.4: auto rows naming the same executor at the same fleet URL
+    are duplicates; the one holding the newest issuance stays live and the others are
+    parked (kept, never minted for, never connected) with a =last-error= naming the row they
+    duplicate and =ah logout --server <url>=.
+  - =specs/Identity-Lifetimes.md= §2 rule 4: "the key of an expired, superseded certificate
+    renews nothing". The holder must therefore not keep asking, and rule 3's renewal before
+    reconnect must not turn into presenting a certificate the hub refuses. Both are now
+    stated in rules 3 and 4.
+  - =specs/Executor-Enrollment.md= §6.7.1 reconnect schedule (1, 2, 5, 10, 30, 60 s), not a
+    1 s loop.
+
+* Fix
+
+  - =crates/ah-cli/src/fleet/mod.rs=: =duplicate_auto_rows= groups auto rows by
+    =(fleet_url, bootstrap vm_id)= and keeps the newest issuance (a staged, unredeemed
+    capability counts as newest; ties go to the first name). =reconcile_once= removes
+    orphans first, parks duplicates before any mint, parks again after the mints (a second
+    sign-in learns the shared executor only from its mint), and =connectable_auto_rows=
+    never hands a parked row to the pool. Parking withdraws a staged token so a parked row
+    cannot outrank the live one later; it is recomputed every pass, so logging out of the
+    live URL unparks the other row. The M3 re-mint refuses a parked row.
+  - =crates/ah-cli/src/server/enrollment_pool.rs= / =svid_renewal.rs=: a =401
+    renewal_refused= is a typed =RenewalRefused=. Before a reconnect, an expired SVID whose
+    renewal was refused goes to the refused-identity recovery (re-mint under its rate limit
+    for an auto row, terminal for an operator row) without dialing; an expired SVID whose
+    renewal failed otherwise is not dialed and the attempt backs off along the schedule. A
+    still-valid SVID is dialed whatever the renewal said, as before.
+  - Tests (=crates/ah-cli/tests/fleet_reconcile.rs=):
+    =test_two_sessions_for_one_hub_converge_to_one_live_row=,
+    =test_a_second_sign_in_to_one_hub_parks_the_older_row_without_reminting_it=,
+    =test_a_refused_svid_renewal_is_final_for_that_serial=,
+    =test_an_expired_svid_that_cannot_be_renewed_is_not_presented=.
+
+* Live remedy
+
+  On m3 and on macbook-2009, as the user: =ah logout --server http://macbook-2012.local:39030=.
+  Plain =ah logout= contacts no server (remote sign-out is =--all= only), removes only that
+  session, and its in-process reconciliation pass then removes the orphaned
+  =macbook-2012.local= auto row and wipes its directory, and pokes a running daemon (never
+  spawning one) to drop the loop. The =macbook-2012.home.arpa= row keeps its unbounded SVID
+  and is not re-minted. =--json= reports =session_removed= and
+  =fleet_enrollments_removed=; both should name the =.local= session and row.

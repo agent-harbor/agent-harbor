@@ -37,12 +37,18 @@ strand an executor.
    identity has an expiry, its holder renews it over a path that works
    without the connection the identity authenticates. An executor renews its
    SVID over REST on schedule while it is connected, and again before every
-   reconnect attempt.
+   reconnect attempt. An expired identity whose renewal could not run is not
+   presented: the server's TLS refuses it, so the holder backs off along its
+   reconnect schedule and renews again on the next attempt instead of dialing.
 4. **Expired but unrevoked is renewable.** An expired identity that was not
    revoked is renewed on reconnect, and does not become terminal. Only the
    identity's newest issuance may be renewed once it has expired: the key of
    an expired, superseded certificate renews nothing. An unexpired serial
-   renews whether or not it is the newest (§3.4).
+   renews whether or not it is the newest (§3.4). The server's refusal to
+   renew an expired serial is final for that serial: the holder neither asks
+   again nor presents the certificate. A daemon that can re-mint its own
+   identity (an automatic enrollment, Executor-Enrollment.md §2.4.1) re-mints
+   under its rate limit; any other holder stops, as a revoked one does.
 5. **One-time credentials keep their expiry.** A credential that is redeemed
    once, or that proves freshness, is bounded by design. Its expiry is what
    makes a copy of it worthless once it is used.

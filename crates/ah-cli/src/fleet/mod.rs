@@ -19,7 +19,11 @@
 //!   loop;
 //! * every `auto` row with no matching session must be disconnected and have
 //!   its identity material wiped;
-//! * every `operator` row is left exactly as it is, in both directions.
+//! * every `operator` row is left exactly as it is, in both directions;
+//! * of two `auto` rows that hold one hub executor (two sessions for one hub
+//!   under two URLs), only the one with the newest issuance is live; the other
+//!   is parked — kept, never minted for, never connected — with a diagnostic
+//!   naming the sign-in to remove ([`duplicate_auto_rows`]).
 //!
 //! The pass is deliberately idempotent and mint-averse: a mint only happens
 //! when the row has no usable SVID on disk, which is first enrollment and
@@ -166,6 +170,12 @@ pub struct ReconcileSummary {
     pub minted: Vec<String>,
     /// Auto rows torn down (their session is gone, or remote tasks are off).
     pub removed: Vec<String>,
+    /// Auto rows kept but parked: another auto row holds the same hub executor
+    /// and a newer issuance of its identity, so this one neither mints nor
+    /// connects ([`duplicate_auto_rows`]). Each carries the reason as its
+    /// `last_error`.
+    #[serde(default)]
+    pub parked: Vec<String>,
     /// Rows left alone because a human owns them (§2.4.4).
     pub operator_rows_untouched: Vec<String>,
     /// Per-row failures. Recorded on the row; never fatal.
@@ -261,10 +271,22 @@ fn identity_material_is_usable(paths: &EnrollmentPaths, name: &str) -> bool {
 /// SVID first and any intermediates after it, which is also the order rustls
 /// requires of a client certificate chain (RFC 8446 §4.4.2).
 pub(crate) fn svid_not_after(cert_path: &std::path::Path) -> Option<chrono::DateTime<chrono::Utc>> {
+    svid_validity(cert_path).map(|(_, not_after)| not_after)
+}
+
+/// `(not_before, not_after)` of the leaf certificate in a PEM file, under the
+/// same rules as [`svid_not_after`].
+fn svid_validity(
+    cert_path: &std::path::Path,
+) -> Option<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)> {
     let raw = std::fs::read(cert_path).ok()?;
     let (_rest, pem) = x509_parser::pem::parse_x509_pem(&raw).ok()?;
     let cert = pem.parse_x509().ok()?;
-    chrono::DateTime::from_timestamp(cert.validity().not_after.timestamp(), 0)
+    let validity = cert.validity();
+    Some((
+        chrono::DateTime::from_timestamp(validity.not_before.timestamp(), 0)?,
+        chrono::DateTime::from_timestamp(validity.not_after.timestamp(), 0)?,
+    ))
 }
 
 /// Whether a row can be handed to the connection pool at all.
@@ -361,10 +383,10 @@ pub async fn reconcile_once(ctx: &FleetContext) -> Result<(ReconcileSummary, Enr
         Vec::new()
     };
 
-    let mut desired_names: Vec<String> = Vec::with_capacity(sessions.len());
+    let mut desired: Vec<(String, &SessionEntry)> = Vec::with_capacity(sessions.len());
     for session in sessions {
-        let name = match derive_name_from_server(&session.server) {
-            Ok(name) => name,
+        match derive_name_from_server(&session.server) {
+            Ok(name) => desired.push((name, session)),
             Err(err) => {
                 warn!(
                     component = "ah-fleet-reconcile",
@@ -372,16 +394,49 @@ pub async fn reconcile_once(ctx: &FleetContext) -> Result<(ReconcileSummary, Enr
                     error = %format!("{err:#}"),
                     "platform session names a server this host cannot turn into an enrollment name; skipping"
                 );
-                continue;
             }
-        };
-        desired_names.push(name.clone());
+        }
+    }
 
+    // --- Auto rows whose session is gone ----------------------------------
+    //
+    // Removed first, so a row the user signed out of cannot count as the live
+    // holder of an executor below and park the row that should replace it.
+    let orphaned: Vec<String> = registry
+        .enrollments
+        .iter()
+        .filter(|row| row.is_daemon_owned() && !desired.iter().any(|(name, _)| name == &row.name))
+        .map(|row| row.name.clone())
+        .collect();
+    for name in orphaned {
+        registry.remove(&name);
+        wipe_identity_material(ctx, &name);
+        info!(
+            component = "ah-fleet-reconcile",
+            enrollment = %name,
+            "auto enrollment removed and its identity material wiped"
+        );
+        summary.removed.push(name);
+    }
+
+    // --- Rows that duplicate another row's executor ------------------------
+    //
+    // Decided before any mint: minting for a duplicate is what supersedes the
+    // live row's SVID (see `duplicate_auto_rows`).
+    let parked = duplicate_auto_rows(&ctx.paths, &registry);
+
+    for (name, session) in desired {
         // §2.4.4: the daemon has no authority over a row a human asserted.
         // This is checked before anything else so no branch below can reach an
         // operator row by accident.
         if registry.get(&name).is_some_and(|row| !row.is_daemon_owned()) {
             summary.operator_rows_untouched.push(name.clone());
+            continue;
+        }
+
+        if let Some(keeper) = parked.get(&name) {
+            park_duplicate(ctx, &mut registry, &name, keeper);
+            summary.parked.push(name);
             continue;
         }
 
@@ -410,22 +465,18 @@ pub async fn reconcile_once(ctx: &FleetContext) -> Result<(ReconcileSummary, Enr
         }
     }
 
-    // --- Auto rows whose session is gone ----------------------------------
-    let orphaned: Vec<String> = registry
-        .enrollments
-        .iter()
-        .filter(|row| row.is_daemon_owned() && !desired_names.iter().any(|name| name == &row.name))
-        .map(|row| row.name.clone())
-        .collect();
-    for name in orphaned {
-        registry.remove(&name);
-        wipe_identity_material(ctx, &name);
-        info!(
-            component = "ah-fleet-reconcile",
-            enrollment = %name,
-            "auto enrollment removed and its identity material wiped"
-        );
-        summary.removed.push(name);
+    // A mint above can create a duplicate the first check could not see: a
+    // second sign-in to a hub this host is already enrolled with learns the
+    // executor it shares with the existing row only from the mint's answer.
+    // The minted row holds the newest issuance, so the older row is parked now,
+    // before the pool is handed both.
+    for (name, keeper) in duplicate_auto_rows(&ctx.paths, &registry) {
+        if parked.contains_key(&name) {
+            continue;
+        }
+        park_duplicate(ctx, &mut registry, &name, &keeper);
+        summary.enrolled.retain(|enrolled| enrolled != &name);
+        summary.parked.push(name);
     }
 
     // Record every operator row we were aware of, not just the ones that
@@ -440,6 +491,7 @@ pub async fn reconcile_once(ctx: &FleetContext) -> Result<(ReconcileSummary, Enr
     summary.enrolled.sort();
     summary.minted.sort();
     summary.removed.sort();
+    summary.parked.sort();
 
     registry
         .save_atomic(&registry_path)
@@ -612,6 +664,183 @@ fn record_failure(registry: &mut EnrollmentRegistry, name: &str, server: &str, e
     let mut row = auto_row_skeleton(name, server);
     row.last_error = Some(error);
     registry.upsert(row);
+}
+
+/// The hub-side executor an auto row stands for: the executor id the hub
+/// derived for this device (the redeemed or staged `bootstrap.json`'s
+/// `vm_id`, Executor-Enrollment.md §3.7) at the fleet gateway it dials.
+///
+/// This is what two rows must not share. The hub keys executors by
+/// `(organization, device)` (§2.4.1: "the mint is keyed by the stable
+/// `device_id`"), not by the URL a session used, so two sessions for one hub
+/// under two URLs (a renamed host, an IP and a name) mint the **same**
+/// executor. Each holder's mint or renewal then supersedes the other's serial
+/// (Identity-Lifetimes.md §2 rule 4), and both connecting fight over the one
+/// gateway lease. The executor id is tenant-scoped, so two organizations on
+/// one hub do not collide; the fleet URL keeps two hubs apart that would derive
+/// the same id (two single-user hubs share the fixed owner organization).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct HubExecutor {
+    fleet_url: String,
+    executor_id: String,
+}
+
+fn hub_executor(paths: &EnrollmentPaths, row: &EnrollmentEntry) -> Option<HubExecutor> {
+    let fleet_url = row.fleet_url.as_deref()?.trim().trim_end_matches('/');
+    if fleet_url.is_empty() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(bootstrap_source_path(paths, &row.name)).ok()?;
+    let payload: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let executor_id = payload.get("vm_id")?.as_str()?.trim();
+    if executor_id.is_empty() {
+        return None;
+    }
+    Some(HubExecutor {
+        fleet_url: fleet_url.to_ascii_lowercase(),
+        executor_id: executor_id.to_string(),
+    })
+}
+
+/// How recent the issuance a row holds is, for choosing which of two
+/// duplicates stays live. Ordered: a row with nothing loses to one with an
+/// SVID, an older SVID to a newer one, and every SVID to a capability staged
+/// and not yet redeemed, which is about to become the newest issuance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum IssuanceRank {
+    Nothing,
+    Issued(chrono::DateTime<chrono::Utc>),
+    Pending,
+}
+
+fn issuance_rank(paths: &EnrollmentPaths, name: &str) -> IssuanceRank {
+    if staged_capability_is_usable(paths, name) {
+        return IssuanceRank::Pending;
+    }
+    match svid_validity(&identity_dir(paths, name).join("cert.pem")) {
+        Some((not_before, _)) => IssuanceRank::Issued(not_before),
+        None => IssuanceRank::Nothing,
+    }
+}
+
+/// The auto rows that duplicate another auto row's [`HubExecutor`], each
+/// mapped to the row that stays live.
+///
+/// The row holding the newest issuance stays ([`IssuanceRank`]; ties go to the
+/// first name in order, so the choice is stable). Identity-Lifetimes.md §2
+/// rule 4 is why: only the newest issuance can be renewed once expired, so it
+/// is the only holder that can stay enrolled without a mint, and a mint for any
+/// other holder would supersede it in turn.
+///
+/// Stateless by design: it is recomputed from the registry and the files beside
+/// it on every pass, so nothing records the decision and nothing can drift from
+/// it. It stays stable because a parked row is never minted for, renewed or
+/// redeemed ([`park_duplicate`] also withdraws any capability it had staged), so
+/// its rank never rises, while the live row's only rises. When the live row
+/// goes (`ah logout` for its URL), the parked row is no longer a duplicate and
+/// enrolls as any other row does.
+///
+/// Operator rows are not considered: the daemon has no authority over them
+/// (§2.4.4).
+fn duplicate_auto_rows(
+    paths: &EnrollmentPaths,
+    registry: &EnrollmentRegistry,
+) -> std::collections::BTreeMap<String, String> {
+    let mut by_executor: std::collections::BTreeMap<HubExecutor, Vec<(IssuanceRank, &str)>> =
+        std::collections::BTreeMap::new();
+    for row in registry.enrollments.iter().filter(|row| row.is_daemon_owned()) {
+        if let Some(executor) = hub_executor(paths, row) {
+            by_executor
+                .entry(executor)
+                .or_default()
+                .push((issuance_rank(paths, &row.name), row.name.as_str()));
+        }
+    }
+    let mut parked = std::collections::BTreeMap::new();
+    for holders in by_executor.into_values().filter(|holders| holders.len() > 1) {
+        let Some(&(_, keeper)) = holders.iter().max_by(|(rank_a, name_a), (rank_b, name_b)| {
+            rank_a.cmp(rank_b).then_with(|| name_b.cmp(name_a))
+        }) else {
+            continue;
+        };
+        for &(_, name) in &holders {
+            if name != keeper {
+                parked.insert(name.to_string(), keeper.to_string());
+            }
+        }
+    }
+    parked
+}
+
+/// Park `name`, a duplicate of `keeper` ([`duplicate_auto_rows`]): keep the row
+/// and its identity, mint nothing, withdraw any capability it staged, and say
+/// why on the row so `ah login status` shows it.
+///
+/// The row is kept rather than removed because its platform session still
+/// exists: removing it would only have the next pass recreate and mint it.
+/// The session is the user's to end, so the diagnostic names the command.
+fn park_duplicate(ctx: &FleetContext, registry: &mut EnrollmentRegistry, name: &str, keeper: &str) {
+    if let Err(err) = withdraw_staged_capability(&ctx.paths, name) {
+        warn!(
+            component = "ah-fleet-reconcile",
+            enrollment = %name,
+            error = %format!("{err:#}"),
+            "could not withdraw the capability a parked duplicate enrollment staged"
+        );
+    }
+    let keeper_server =
+        registry.get(keeper).map(|row| row.remote_server.clone()).unwrap_or_default();
+    let Some(row) = registry.get_mut(name).filter(|row| row.is_daemon_owned()) else {
+        return;
+    };
+    let executor = hub_executor(&ctx.paths, row)
+        .map(|executor| {
+            format!(
+                "executor {} at {}",
+                executor.executor_id, executor.fleet_url
+            )
+        })
+        .unwrap_or_else(|| "the same executor".to_string());
+    let error = format!(
+        "parked: duplicate of enrollment '{keeper}' ({keeper_server}); both sign-ins reach \
+         {executor}, and only the newest issuance of an executor's identity can stay \
+         connected. This enrollment neither mints nor connects while '{keeper}' exists. \
+         Remove the stale sign-in with `ah logout --server {server}`.",
+        server = row.remote_server,
+    );
+    if row.last_error.as_deref() != Some(error.as_str()) {
+        warn!(
+            component = "ah-fleet-reconcile",
+            enrollment = %name,
+            duplicate_of = %keeper,
+            "parked an automatic enrollment that duplicates another one's executor"
+        );
+    }
+    row.last_error = Some(error);
+}
+
+/// Remove the unredeemed bootstrap token from `name`'s staged payload, keeping
+/// the executor it names.
+///
+/// A parked row must not outrank the live one later: an unredeemed capability
+/// ranks as the newest issuance ([`IssuanceRank::Pending`]). The token is
+/// single-use and expires within fifteen minutes on the server, so dropping it
+/// costs nothing; the `vm_id` stays because it is what identifies the row as a
+/// duplicate.
+fn withdraw_staged_capability(paths: &EnrollmentPaths, name: &str) -> Result<()> {
+    let path = bootstrap_source_path(paths, name);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Ok(());
+    };
+    let mut payload: serde_json::Value =
+        serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
+    let Some(object) = payload.as_object_mut() else {
+        return Ok(());
+    };
+    if object.remove("enrollment").is_none() {
+        return Ok(());
+    }
+    write_bootstrap_payload(&paths.per_enrollment_dir(name), &path, &payload)
 }
 
 /// Delete everything this host holds for a removed auto enrollment.
@@ -790,8 +1019,6 @@ fn stage_bootstrap_payload(
     executor_id: &str,
     token: &str,
 ) -> Result<PathBuf> {
-    use std::io::Write as _;
-
     let dir = ctx.paths.per_enrollment_dir(name);
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     #[cfg(unix)]
@@ -802,11 +1029,24 @@ fn stage_bootstrap_payload(
     }
 
     let path = bootstrap_source_path(&ctx.paths, name);
-    let tmp = dir.join(format!(".bootstrap.json.{}.tmp", uuid::Uuid::new_v4()));
     let payload = serde_json::json!({
         "vm_id": executor_id,
         "enrollment": { "token": token },
     });
+    write_bootstrap_payload(&dir, &path, &payload)?;
+    Ok(path)
+}
+
+/// Write `payload` to `path` (inside `dir`) as mode 0600, through a temp file
+/// and a rename, so a racing connector never sees a partial payload.
+fn write_bootstrap_payload(
+    dir: &std::path::Path,
+    path: &std::path::Path,
+    payload: &serde_json::Value,
+) -> Result<()> {
+    use std::io::Write as _;
+
+    let tmp = dir.join(format!(".bootstrap.json.{}.tmp", uuid::Uuid::new_v4()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -815,13 +1055,13 @@ fn stage_bootstrap_payload(
         options.mode(0o600);
     }
     let mut file = options.open(&tmp).with_context(|| format!("create {}", tmp.display()))?;
-    serde_json::to_writer(&mut file, &payload).context("serialize the bootstrap payload")?;
+    serde_json::to_writer(&mut file, payload).context("serialize the bootstrap payload")?;
     file.write_all(b"\n").context("finish the bootstrap payload")?;
     file.sync_all().context("sync the bootstrap payload")?;
     drop(file);
-    std::fs::rename(&tmp, &path)
+    std::fs::rename(&tmp, path)
         .with_context(|| format!("rename {} to {}", tmp.display(), path.display()))?;
-    Ok(path)
+    Ok(())
 }
 
 /// The auto rows a reconciled registry wants connection loops for.
@@ -829,8 +1069,14 @@ fn stage_bootstrap_payload(
 /// Operator rows are excluded because the per-user daemon does not own them:
 /// they belong to `ah server enrollment-agent`, the §2.3 per-host multiplexer
 /// an operator installs. Rows with no identity material are excluded because
-/// they exist only to carry a diagnostic.
+/// they exist only to carry a diagnostic, and rows parked as duplicates of
+/// another row's executor ([`duplicate_auto_rows`]) because running them is the
+/// lease ping-pong parking exists to stop.
 fn connectable_auto_rows(ctx: &FleetContext, registry: &EnrollmentRegistry) -> EnrollmentRegistry {
+    // Recomputed rather than passed in from the pass: it is a pure function of
+    // the registry and the files beside it, which the pass has just saved, and
+    // this keeps "parked rows are never run" true of every caller.
+    let parked = duplicate_auto_rows(&ctx.paths, registry);
     EnrollmentRegistry {
         version: registry.version,
         // The pool's `default` slot selects which enrollment an untagged local
@@ -842,7 +1088,11 @@ fn connectable_auto_rows(ctx: &FleetContext, registry: &EnrollmentRegistry) -> E
         enrollments: registry
             .enrollments
             .iter()
-            .filter(|row| row.is_daemon_owned() && row_is_connectable(&ctx.paths, row))
+            .filter(|row| {
+                row.is_daemon_owned()
+                    && row_is_connectable(&ctx.paths, row)
+                    && !parked.contains_key(&row.name)
+            })
             .cloned()
             .collect(),
     }
@@ -1003,6 +1253,15 @@ async fn remint_auto_enrollment(
     if !row.is_daemon_owned() {
         return Err(RemintRefusal::Transient(anyhow::anyhow!(
             "enrollment '{name}' is operator-owned; the daemon must not re-mint its identity"
+        )));
+    }
+    // A parked duplicate must not mint: its new SVID would supersede the live
+    // row's. The pool stops running a row once a pass parks it, so this only
+    // closes the window between a pass and the pool's reload.
+    if let Some(keeper) = duplicate_auto_rows(&ctx.paths, &registry).get(name) {
+        return Err(RemintRefusal::Transient(anyhow::anyhow!(
+            "enrollment '{name}' duplicates '{keeper}', which holds the same executor; \
+             it is parked and will not re-mint"
         )));
     }
 
