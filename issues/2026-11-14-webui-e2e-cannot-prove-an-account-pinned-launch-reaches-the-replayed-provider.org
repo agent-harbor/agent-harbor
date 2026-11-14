@@ -1,0 +1,56 @@
+#+TITLE: The WebUI e2e harness cannot prove that an account-pinned launch reaches the replayed provider
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ 7286ebec06e
+  :area: webui/e2e-tests/start-servers.sh, webui/e2e-tests/tests/status-row-parity-launch-account.spec.ts
+  :END:
+
+* Observed
+
+  Milestone M12d verifies the launch account picker with a Playwright test
+  "against the real hub and a remote proxy with two enrolled test accounts
+  (provider replayed)", whose assertion is "on the credentials the replay
+  server saw and on the recorded request body". The WebUI e2e harness
+  (=start-servers.sh=) starts a mock REST server (and, for one spec family, a
+  second one as an account-limits hub), the SSR WebUI and the admin API. It
+  starts no remote LLM proxy, no replay provider and no agent session: a task
+  created through the mock's =POST /api/v1/tasks= binds nothing to any
+  account, and the account-limits seed routes write limit rows, not enrolled
+  credentials a proxy could present to a provider.
+
+  =status-row-parity-launch-account.spec.ts= therefore asserts the half the
+  harness can reach: the Account row per agent, the picker over the endpoint's
+  items, a limited account that cannot be chosen, and the body of the launch
+  the page sent (=agents[0].settings.account= only), read from the mock
+  server's request log. The endpoint's answer is a contract-typed fixture
+  served through the mock-control =expectRequest= surface. Not covered: that
+  the launch binds the chosen agent's session to the pinned account (the
+  replay provider sees that account's credential) and that the other agent's
+  session takes the scored selection's account.
+
+* Expected
+
+  Specs/WebUI-Testing-Architecture.md does not say how a WebUI e2e reaches a
+  remote proxy with enrolled accounts, so nothing decides it. Proposed: a
+  harness mode (or a sibling harness, like =shf-m14= and =webui-term=) that
+  starts a hub, a remote LLM proxy with two enrolled accounts and a replay
+  provider that records the credential of each request, so the milestone's
+  assertion on "the credentials the replay server saw" is checkable from a
+  browser-driven launch.
+
+* Evidence
+
+  - milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org, M12d
+    Verification (first entry), which stays =pending= for this reason.
+  - =webui/e2e-tests/start-servers.sh=: the processes it starts.
+  - The server-side half of the same behaviour (a launch with
+    =settings.account= validated and carried to the agent) is covered by the
+    Rust tests of M13, not by a browser.
+
+* Related
+
+  - specs/WebUI-PRD.md WPAR-AREQ4
+  - specs/Credentials-Management.md ACCP-AREQ2

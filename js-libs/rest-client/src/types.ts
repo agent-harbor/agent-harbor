@@ -8487,6 +8487,84 @@ export interface DowngradeParticipantRequest {
 }
 
 // =============================================================================
+// Account picker items (specs/REST-Service/API.md § Account Picker Items;
+// specs/Credentials-Management.md § Account picker, ACCP-AREQ1)
+// Mirrors crates/ah-rest-api-contract/src/account_picker.rs (camelCase wire
+// form). A client lists what the endpoint answers, in the order it answers,
+// and states no reason or figure of its own.
+// =============================================================================
+
+/** Query of `GET /api/v1/account-picker`. */
+export interface AccountPickerQuery {
+  /** The agent type whose accounts are listed (`claude`, `codex`, ...). Required. */
+  agent: string;
+  /** The session being switched (its repository policy applies). */
+  sessionId?: string;
+  /** For a launch with no session yet: the repository whose LLM policy applies. */
+  repo?: string;
+}
+
+/** One automatic-selection strategy the serving component offers. */
+export interface AccountPickerStrategy {
+  /** The name requests carry (`balanced`, `highest-limit`, `round-robin`). */
+  name: string;
+  /** The title the picker shows (`Balanced (default)`). */
+  title: string;
+  /** One line saying what the strategy does. */
+  description: string;
+  /** Whether this is the default strategy. */
+  default: boolean;
+}
+
+/** The binding window of an account: the one with the least remaining share. */
+export interface AccountPickerHeadroom {
+  /** The window (`5h`, `weekly`, `daily`, `monthly`). */
+  window: string;
+  /** The remaining share of the window, 0 to 1. */
+  remainingFraction: number;
+}
+
+/** Why an account is listed but cannot be chosen. */
+export type AccountPickerDisabledReason = 'limited' | 'policy' | 'current' | 'unavailable';
+
+/** The reason an account is listed but cannot be chosen. */
+export interface AccountPickerDisabled {
+  reason: AccountPickerDisabledReason;
+  /** The reason in words, as a client shows it. */
+  message: string;
+  /** For `limited`: when the limit resets (Unix ms). */
+  untilMs?: number;
+}
+
+/** One account of the agent, as the picker lists it. */
+export interface AccountPickerAccount {
+  /** The registry name. */
+  account: string;
+  plan: string | null;
+  /** `subscription`, `api_key`, `issued_token`; `null` when the facts state none. */
+  authMode: string | null;
+  /** Whether it is the session's account now (`sessionId` only). */
+  current: boolean;
+  /** The binding window and its remaining share; `null` with no reading. */
+  headroom: AccountPickerHeadroom | null;
+  /** When the binding window resets (Unix ms); `null` when unknown. */
+  resetsAtMs: number | null;
+  /** `null` for an account the operator can choose. */
+  disabled: AccountPickerDisabled | null;
+}
+
+/** The answer of `GET /api/v1/account-picker`. */
+export interface AccountPickerItems {
+  agent: string;
+  /** Whether the session (`sessionId`) was launched with a named account. */
+  pinned: boolean;
+  /** The strategies on offer, the default first. */
+  strategies: AccountPickerStrategy[];
+  /** Every account of the agent the caller may see, in the account limits order. */
+  accounts: AccountPickerAccount[];
+}
+
+// =============================================================================
 // Account limits dashboard (specs/Account-Limits-Dashboard.md § REST API)
 // Mirrors crates/ah-rest-api-contract/src/account_limits.rs (snake_case wire
 // form). The enumerated values are strings in the store's spellings, so a

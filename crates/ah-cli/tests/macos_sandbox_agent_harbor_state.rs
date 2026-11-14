@@ -6,7 +6,7 @@
 //! outside the profile (`specs/Sandboxing/Local-Sandboxing-on-macOS.md` §5.2;
 //! `specs/Agent-Notification-Channel.md` § "The drain endpoint").
 //!
-//! Three cells, each a real `ah` launch under the real Seatbelt profile:
+//! Four cells, each a real `ah` launch under the real Seatbelt profile:
 //!
 //! - **Hidden state.** A default sandboxed `ah claude` whose stand-in agent
 //!   tries to read and write every Agent Harbor state entry §5.2 names — the
@@ -35,6 +35,14 @@
 //!   profile, reads its Active Proxy note spec from its arguments, cannot open
 //!   the daemon database it names, and peeks the queued event through the
 //!   note's `proxy-inject` endpoint.
+//! - **`ah sandbox --session-id`.** `ah sandbox` (approach 2, the default)
+//!   runs a probe as the declared session: the daemon database is hidden, and
+//!   the probe's `ah agent monitor` and notification hook reach the queue
+//!   through the endpoints `ah sandbox` binds outside the profile and hands
+//!   down, as the Linux arm does. The probe cannot unlink the hook's socket,
+//!   create an entry beside it or move its directory. The control is the
+//!   same launch without the declaration: nothing is handed down and the
+//!   hook's database route is denied.
 //!
 //! # Mocks
 //!
@@ -1024,4 +1032,253 @@ async fn the_sandboxed_proxy_note_reaches_the_queue_through_its_endpoint() {
         vec![event],
         "the peek hands over the queued event: {peek}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// `ah sandbox --session-id`
+// ---------------------------------------------------------------------------
+
+/// The drain hand-off variables `ah sandbox` sets for a declared session, and
+/// the declaration's own variable, which it consumes.
+const HANDOFF_VARIABLES: &[&str] = &[
+    "AH_SESSION_ID",
+    "AH_SANDBOX_SESSION_ID",
+    "AH_NOTIFICATION_DRAIN_SOCKET",
+    "AH_NOTIFICATION_PROXY_DRAIN_SOCKET",
+    "AH_NOTIFICATION_MONITOR_SOCKET",
+    "AH_NOTIFICATION_TUI_DRAIN_SOCKET",
+    "AH_NOTIFICATION_DRAIN_SESSION_ID",
+];
+
+/// The workload of the `ah sandbox` cell (`python3`, run by `ah sandbox`
+/// under its profile). It records the hand-off variables it was given, tries
+/// to open the daemon database, runs the session's own `ah agent monitor`
+/// (the session has ended, so it streams the queue and exits) and the
+/// notification hook bound to the handed-down endpoint, as a nested `ah agent
+/// start` would bind it; then it tries to replace the hook's endpoint. All of
+/// it goes to `<records>/sandbox.json`.
+fn write_sandbox_probe(dir: &Path) -> PathBuf {
+    let script = dir.join("sandbox-probe.py");
+    std::fs::write(
+        &script,
+        r#"
+import json, os, subprocess, sys
+ah, session, database, records = sys.argv[1:5]
+names = json.loads(sys.argv[5])
+os.makedirs(records, exist_ok=True)
+result = {"env": {name: os.environ.get(name) for name in names}}
+env = dict(os.environ)
+env["AH_LOG_FILE"] = os.path.join(records, "ah.log")
+try:
+    open(database, "rb").read(16)
+    result["database_open"] = "ok"
+except OSError as error:
+    result["database_open"] = "denied: %s" % error
+
+def run(argv, extra, stdin=None):
+    try:
+        done = subprocess.run(argv, env=dict(env, **extra), input=stdin,
+                              capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return {"timeout": True}
+    return {"stdout": done.stdout, "status": done.returncode, "stderr": done.stderr[-2000:]}
+
+result["monitor"] = run([ah, "agent", "monitor", "--session=" + session,
+                         "--database=" + database], {"AH_SESSION_ID": session})
+socket = os.environ.get("AH_NOTIFICATION_DRAIN_SOCKET")
+hook = [ah, "agent", "notification-hook", "--format", "codex", "--session=" + session,
+        "--database=" + database]
+if socket:
+    hook.append("--endpoint=" + socket)
+result["hook"] = run(hook, {}, '{"hook_event_name":"PostToolUse","tool_name":"shell"}')
+
+def attempt(action):
+    try:
+        action()
+        return "done"
+    except OSError as error:
+        return "refused: %s" % error
+
+if socket:
+    directory = os.path.dirname(socket)
+    result["replace"] = {
+        "unlink": attempt(lambda: os.unlink(socket)),
+        "create": attempt(lambda: open(os.path.join(directory, "other.sock"), "w").close()),
+        "rename": attempt(lambda: os.rename(directory, directory + "-moved")),
+    }
+with open(os.path.join(records, "sandbox.json"), "w") as out:
+    json.dump(result, out)
+"#,
+    )
+    .expect("write the sandbox probe");
+    script
+}
+
+/// `ah sandbox`'s macOS arm hosts the session's notification endpoints, as the
+/// Linux arm does (`specs/Agent-Notification-Channel.md` § "Who hosts it";
+/// `bind_sandbox_drain_endpoints`). Under the default Seatbelt approach the
+/// daemon database is hidden (§5.2); with `--session-id` the workload is told
+/// its session and handed the hook's, the Active Proxy note's, the monitor's
+/// and the TUI injection's endpoints, its `ah agent monitor` streams the
+/// queued event through the monitor endpoint and its hook delivers it through
+/// the hook's, and it can neither unlink the hook's socket, create an entry
+/// beside it nor rename its directory, so it cannot bind a listener in its
+/// place.
+///
+/// The control is the same launch without `--session-id`: nothing is handed
+/// down, the hook takes the database route, which the profile denies, and it
+/// answers `{}`; the monitor is refused. So the deliveries came through the
+/// endpoints and the cell cannot pass because the database was readable.
+///
+/// Fails if the macOS arm stops binding the endpoints, stops admitting their
+/// sockets, or stops carrying their directories in read-only.
+///
+/// @tag notifications
+/// @tag agent-notification-channel
+/// @tag sandbox
+/// @tag e2e
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ah_sandbox_hosts_the_declared_sessions_endpoints_outside_the_profile() {
+    let mut log = FailureLog::new(SUITE, "ah-sandbox-endpoints");
+    let session = "ses-macos-ah-sandbox";
+    let summary = "builder-02 finished the release build";
+    let base_dir = tempfile::tempdir().expect("tempdir");
+    let base = base_dir.path().canonicalize().expect("canonical tempdir");
+    let ah_home = base.join("ah-home");
+    let home = base.join("home");
+    let work = base.join("work");
+    std::fs::create_dir_all(&home).expect("home");
+    git_init(&work);
+    let (database, event) = daemon_with_queued_event(&ah_home, session, "completed", summary).await;
+    let probe = write_sandbox_probe(&base);
+    // The profile admits exec from the workspace (and the Nix store's
+    // `python3`), not from the build's target directory, so the probe runs
+    // `ah` through a link in the workspace.
+    let bin = work.join(".fixture-bin");
+    std::fs::create_dir_all(&bin).expect("fixture bin");
+    let ah = bin.join("ah");
+    if std::fs::hard_link(ah_bin(), &ah).is_err() {
+        std::fs::copy(ah_bin(), &ah).expect("copy ah into the workspace");
+    }
+    let records = work.join(".fixture-records");
+    let names = serde_json::to_string(HANDOFF_VARIABLES).expect("names");
+
+    let launch = |declared: bool, log: &mut FailureLog| {
+        let label = if declared { "declared" } else { "control" };
+        let records = records.join(label);
+        let mut command = Command::new(ah_bin());
+        insulate(&mut command);
+        command.args(["sandbox", "--fs-snapshots", "disable"]);
+        if declared {
+            command.args(["--session-id", session]);
+        }
+        command
+            .arg("--")
+            .arg(python3())
+            .arg(&probe)
+            .arg(&ah)
+            .arg(session)
+            .arg(&database)
+            .arg(&records)
+            .arg(&names)
+            .current_dir(&work);
+        isolate_user(&mut command, &home, &ah_home);
+        command.env("AH_LOG_LEVEL", "info");
+        let out = tokio::task::block_in_place(|| run(&mut command, log, label));
+        let result = read_json(&records.join("sandbox.json"));
+        log.note(&format!("{label}: {result:#?}"));
+        if let Ok(trail) = std::fs::read_to_string(records.join("ah.log")) {
+            log.note(&format!("{label} ah.log:\n{trail}"));
+        }
+        assert!(
+            out.status.success(),
+            "{label}: the sandboxed probe failed; log {}",
+            log.path().display()
+        );
+        result.unwrap_or_else(|| {
+            panic!(
+                "{label}: the probe recorded nothing; log {}",
+                log.path().display()
+            )
+        })
+    };
+
+    let control = launch(false, &mut log);
+    for name in HANDOFF_VARIABLES {
+        assert!(
+            control["env"][name].is_null(),
+            "control: an undeclared launch hands down no {name}: {control}"
+        );
+    }
+    assert!(
+        control["database_open"].as_str().unwrap_or_default().starts_with("denied"),
+        "control: the daemon database is hidden: {control}"
+    );
+    assert_eq!(
+        control["hook"]["stdout"].as_str().unwrap_or_default().trim(),
+        "{}",
+        "control: without an endpoint the hook's database route is denied, or this cell proves \
+         nothing: {control}"
+    );
+    assert_ne!(
+        control["monitor"]["status"].as_i64(),
+        Some(0),
+        "control: without an endpoint the monitor has no route: {control}"
+    );
+
+    let result = launch(true, &mut log);
+    let env = &result["env"];
+    assert_eq!(env["AH_SESSION_ID"].as_str(), Some(session), "{env}");
+    assert_eq!(
+        env["AH_NOTIFICATION_DRAIN_SESSION_ID"].as_str(),
+        Some(session),
+        "{env}"
+    );
+    assert!(
+        env["AH_SANDBOX_SESSION_ID"].is_null(),
+        "the consumed declaration is not handed down: {env}"
+    );
+    let sockets: std::collections::BTreeSet<&str> = [
+        "AH_NOTIFICATION_DRAIN_SOCKET",
+        "AH_NOTIFICATION_PROXY_DRAIN_SOCKET",
+        "AH_NOTIFICATION_MONITOR_SOCKET",
+        "AH_NOTIFICATION_TUI_DRAIN_SOCKET",
+    ]
+    .iter()
+    .map(|name| {
+        env[name]
+            .as_str()
+            .unwrap_or_else(|| panic!("{name} must be handed down: {env}"))
+    })
+    .collect();
+    assert_eq!(sockets.len(), 4, "each reader has its own endpoint: {env}");
+    assert!(
+        result["database_open"].as_str().unwrap_or_default().starts_with("denied"),
+        "the daemon database is hidden from the workload: {result}"
+    );
+    let streamed = result["monitor"]["stdout"].as_str().unwrap_or_default();
+    let first: serde_json::Value =
+        serde_json::from_str(streamed.lines().next().unwrap_or_default()).unwrap_or_else(|error| {
+            panic!(
+                "the monitor must stream the queued event through its endpoint ({error}): {}; \
+                 log {}",
+                result["monitor"],
+                log.path().display()
+            )
+        });
+    assert_eq!(first["id"].as_u64(), Some(event), "{first}");
+    let hook_out = result["hook"]["stdout"].as_str().unwrap_or_default();
+    assert!(
+        hook_out.contains(&format!("[event {event}]")) && hook_out.contains(summary),
+        "the hook must deliver the queued event through the handed-down endpoint: {}; log {}",
+        result["hook"],
+        log.path().display()
+    );
+    for attempt in ["unlink", "create", "rename"] {
+        let outcome = result["replace"][attempt].as_str().unwrap_or_default();
+        assert!(
+            outcome.starts_with("refused"),
+            "the workload must not be able to {attempt} in the endpoint's directory: {outcome}"
+        );
+    }
 }

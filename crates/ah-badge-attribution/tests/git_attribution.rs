@@ -13,7 +13,7 @@
 //! directory and prints the path only on failure.
 
 use ah_badge_attribution::{
-    RangeBaseline, RepoFingerprints, finalize_repository, git, is_fingerprint,
+    RangeBaseline, RepoFingerprints, finalize_repository, git, is_fingerprint, patch_id_digest,
 };
 use ah_process_output::ReliableOutput;
 use ah_rest_api_contract::SessionEvent;
@@ -448,6 +448,91 @@ fn inventory_counts_lines_skips_vendored_trees_and_leaves_tests_unknown() {
 /// Deduplication Ledger"): a change replayed onto another parent keeps its
 /// patch id while its commit id changes; a different change, a merge and an
 /// empty commit do not share it.
+/// What `git patch-id --stable` prints for `sha`'s patch as Git writes it
+/// (`git diff-tree --no-commit-id -r -M --root -p <sha> -- | git patch-id
+/// --stable`), with the patch bytes first passed through `convert`, then
+/// blinded as the badge records it ([`patch_id_digest`]). Computed here with
+/// the real Git, independently of the crate's relay.
+fn git_patch_id(repo: &Path, sha: &str, convert: impl FnOnce(Vec<u8>) -> Vec<u8>) -> String {
+    use ah_process_output::ReliableWaitWithOutput;
+    use std::io::Write;
+    let git = |args: &[&str]| {
+        let mut command = Command::new("git");
+        command
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        command
+    };
+    let patch = git(&[
+        "diff-tree",
+        "--no-commit-id",
+        "-r",
+        "-M",
+        "--root",
+        "-p",
+        sha,
+        "--",
+    ])
+    .reliable_output()
+    .expect("diff-tree");
+    assert!(patch.status.success(), "diff-tree failed");
+    let mut id_command = git(&["patch-id", "--stable"]);
+    id_command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = ah_process_output::spawn(&mut id_command).expect("spawn patch-id");
+    {
+        let mut stdin = child.stdin.take().expect("patch-id stdin");
+        stdin.write_all(&convert(patch.stdout)).expect("write the patch");
+    }
+    let printed = child.reliable_wait_with_output().expect("patch-id");
+    assert!(printed.status.success(), "patch-id failed");
+    let printed = String::from_utf8(printed.stdout).expect("patch-id prints hex");
+    let id = printed.split_whitespace().next().expect("a patch id");
+    patch_id_digest(id)
+}
+
+/// The patch reaches `git patch-id` byte for byte: two changes that differ
+/// only in bytes that are not UTF-8 get different ids, each the one Git
+/// computes for the commit. A lossy UTF-8 conversion (what the badge did
+/// before 2026-11-14) maps both to U+FFFD and so gave them one id; that is
+/// checked too, so the test shows the difference it guards.
+#[test]
+fn non_utf8_changes_differing_only_in_their_invalid_bytes_get_different_patch_ids() {
+    let sandbox = Sandbox::new("non_utf8_patch_ids");
+    let mut ids = Vec::new();
+    let mut lossy_ids = Vec::new();
+    for (name, contents) in [("e9", b"caf\xe9 cr\xe8me\n"), ("e8", b"caf\xe8 cr\xe8me\n")] {
+        let repo = sandbox.init(name);
+        std::fs::write(repo.join("latin1.txt"), contents).expect("write");
+        sandbox.git_at(&repo, 1_000, &["add", "-A"]);
+        sandbox.git_at(&repo, 1_000, &["commit", "-q", "-m", "latin-1 text"]);
+        let sha = sandbox.git_at(&repo, 1_000, &["rev-parse", "HEAD"]);
+        let id = git::commit_stats(&repo, &sha)
+            .expect("stats")
+            .patch_id_sha256
+            .expect("a change has a patch id");
+        assert_eq!(
+            git::patch_id(&repo, &sha).expect("patch id").as_deref(),
+            Some(id.as_str())
+        );
+        assert_eq!(id, git_patch_id(&repo, &sha, |patch| patch), "Git's own id");
+        lossy_ids.push(git_patch_id(&repo, &sha, |patch| {
+            String::from_utf8_lossy(&patch).into_owned().into_bytes()
+        }));
+        ids.push(id);
+    }
+    assert_ne!(ids[0], ids[1], "the invalid bytes are part of the change");
+    assert_eq!(
+        lossy_ids[0], lossy_ids[1],
+        "a lossy conversion would have merged them"
+    );
+}
+
 #[test]
 fn rebased_and_cherry_picked_commits_keep_their_patch_id() {
     let sandbox = Sandbox::new("rebased_and_cherry_picked_commits_keep_their_patch_id");

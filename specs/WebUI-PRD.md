@@ -626,7 +626,7 @@ Accessed via an Options button, the Advanced Options Modal provides:
 - **Max iterations**: For iterative strategies
 - **Review mode**: Enabled/disabled, parallel/sequential
 - **Timeout settings**: Session duration limits
-- **Account**: one row per agent of the draft, opening the [account picker](#webui-account-picker) (WPAR-AREQ4): an account pins the launch to it, an Auto entry picks a strategy (ACCP-AREQ2). The default is the `balanced` Auto entry.
+- **Account**: one row per agent of the draft, opening the [account picker](#webui-account-picker) (WPAR-AREQ4): an account pins the launch to it, an Auto entry picks a strategy (ACCP-AREQ2). The default is the `balanced` Auto entry. The launch request carries one `agents[]` entry per agent of the draft (with `count` when the draft has several instances of it), so each row's choice lands on its own entry.
 - **Delivery options**: Target branch, PR creation settings
 - **Context attachments**: Files to include in initial context
 - **Scheduling**: Collapsed by default. See [Scheduling sub-section](#scheduling-sub-section-s8-deferred) below.
@@ -1177,8 +1177,8 @@ shown and defines no figure: labels, the `~` mark, thresholds and colors,
 key or hit zone those name has a click, `Enter` or `Space` on the chip as its
 WebUI counterpart. The figures for a session equal the TUI's for the same
 usage records ([LRC-AREQ1](LLM-Request-Capture.md#lrc-areq1)); the WebUI does
-not carry its own price table or ledger rules (see
-[Open questions](#webui-parity-open-questions)).
+not carry its own price table or ledger rules: the server computes them
+([Where the figures come from](#webui-parity-data)).
 
 <a id="wpar-areq1"></a>
 
@@ -1253,22 +1253,42 @@ an Auto entry picks a strategy, as ACCP-AREQ2 specifies; the launch carries it
 in `agents[].settings`
 ([REST API](REST-Service/API.md#create-task--session-the-account-of-a-launch)).
 
-<a id="webui-parity-open-questions"></a>
+<a id="webui-parity-data"></a>
 
-###### Open questions (for the developer)
+###### Where the figures come from, where the choice lives, which pages
 
-1. How do the figures reach the browser? The ledger, the price table and the
-   occupancy rules live in `ah-llm-cost` (Rust). The WebUI must not copy them,
-   so the options are a server endpoint that returns the figures for a session
-   (computed with that crate from the same usage records), or that crate
-   compiled for the browser. The first is assumed by milestone M12a, which
-   starts with the spec step that settles it.
-2. Where does the per-user **Show real cost** preference live: the server's
-   per-user settings, or the browser's storage? The TUI keeps it in the user
-   configuration file.
-3. Which pages show the chips: the task details page only, or also the
-   dashboard's task cards (which WUI-AREQ1 still forbids from showing money)?
-   This section assumes the task details page only.
+Proposed; awaiting the operator's approval. It settles how WPAR-AREQ1 and
+WPAR-AREQ2 are delivered and adds no behaviour to them.
+
+1. **The figures are computed by the server, in Rust.** The ledger, the price
+   table and the occupancy rules live in `ah-llm-cost`; the WebUI holds none of
+   them and parses no usage record. The server folds the session's usage
+   records ([LRC-AREQ1](LLM-Request-Capture.md#lrc-areq1)) into a
+   `UsageLedger` and answers
+   [`GET /api/v1/sessions/{id}/usage-summary`](REST-Service/API.md#session-usage-summary),
+   the TUI's figures for the same records. The chips and the popup's usage
+   rows are drawn from that answer, and the page asks again when the session's
+   event stream delivers an `llm_usage` frame and every so often while the page
+   is visible, because the spending rate falls while a session is idle. The
+   intervals are proposed defaults, not decided figures: at most one request in
+   5 seconds after a frame, and one every 30 seconds while visible.
+2. **The Show real cost choice is a per-user server-side preference.** It is
+   the `show_real_cost` field of the existing
+   [user preferences](REST-Service/API.md#user-preferences)
+   (`GET` and `PUT /api/v1/user/preferences`, the store the WebUI's other
+   per-user settings use). The summary carries both figures, so toggling the
+   checkbox changes the chips at once and writes the field; the field is read
+   when the page loads. Unset, it is `true`, the TUI's default (SVSB-AREQ6).
+   The TUI's `tui.status-bar.cost` setting is the TUI's own and is not shared
+   with it.
+   In multi-tenant mode the preferences file is keyed by organization, so users
+   of one organization share the choice
+   ([issue](../issues/2026-11-14-multi-tenant-user-preferences-are-stored-per-organization-not-per-user.org)).
+3. **Only the task details page shows the chips**, in its info row
+   ([Header model](WebUI-Task-Details-Page.md#header-model-shared-by-tdp-areq2-5-6-8-9),
+   TDP-AREQ9). No dollar value appears on a task card, an inbox item or a list
+   ([WUI-AREQ1](#wui-areq1-no-dollar-costs-in-the-ui) holds there); the cost
+   chip, the spending-rate chip and the cost popup are its only exception.
 
 ##### Session Tabs/Pills
 

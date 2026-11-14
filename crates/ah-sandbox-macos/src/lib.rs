@@ -81,6 +81,10 @@ mod macos {
         /// Paths to explicitly deny reading (applied AFTER allows for precedence).
         /// Use this to blacklist sensitive directories like ~/.ssh when allow_read("/") is set.
         deny_read_subpaths: Vec<String>,
+        /// Subpaths carried in read-only: readable, but nothing in them can be
+        /// created, written, unlinked or renamed (applied after every write
+        /// allowance). See [`SbplBuilder::deny_write_subpath`].
+        deny_write_subpaths: Vec<String>,
         /// Allow reading sysctl values (kernel parameters). Required by GNU coreutils and many
         /// other programs to determine buffer sizes, page sizes, and system capabilities.
         /// Enabled by default since denying it causes "memory exhausted" errors in basic tools.
@@ -112,6 +116,7 @@ mod macos {
                 allow_mach_lookup_names: Vec::new(),
                 allow_process_fork: false,
                 deny_read_subpaths: Vec::new(),
+                deny_write_subpaths: Vec::new(),
                 // Enabled by default - GNU coreutils and many tools need this for basic operation
                 allow_sysctl_read: true,
             }
@@ -133,6 +138,25 @@ mod macos {
         /// ([`super::write_subpaths_reopened_after_denies`]).
         pub fn deny_read_subpath(mut self, path: impl Into<String>) -> Self {
             self.deny_read_subpaths.push(path.into());
+            self
+        }
+
+        /// Carry a subpath in **read-only**: deny every write under it, even
+        /// when a broader write allowance (`/tmp`, `/var/folders`, the
+        /// workspace) covers it, and pin each of its ancestors against being
+        /// renamed ([`super::rename_pins_for_hidden_subpaths`]), so the
+        /// directory can be neither modified nor moved aside and replaced.
+        /// Reading stays allowed.
+        ///
+        /// This is how a launcher outside the profile hands the workload a
+        /// Unix socket it serves: the workload connects to it (an
+        /// [`SbplBuilder::allow_unix_socket`] allowance, a `network-outbound`
+        /// check that a write deny does not touch), but cannot unlink it and
+        /// bind a listener of its own in its place — the macOS form of the
+        /// Linux sandbox carrying an endpoint's directory across read-only
+        /// (`specs/Agent-Notification-Channel.md` § "The drain endpoint").
+        pub fn deny_write_subpath(mut self, path: impl Into<String>) -> Self {
+            self.deny_write_subpaths.push(path.into());
             self
         }
 
@@ -330,9 +354,28 @@ mod macos {
             // A hidden path is denied for writing too: a write allowance above it (the
             // workspace, `/tmp`, `/var/folders`) must not let the workload replace, append
             // to, unlink or create it (`specs/Sandboxing/Local-Sandboxing-on-macOS.md` §5.2).
-            let pins = super::rename_pins_for_hidden_subpaths(&self.deny_read_subpaths);
+            let pinned: Vec<String> = self
+                .deny_read_subpaths
+                .iter()
+                .chain(&self.deny_write_subpaths)
+                .cloned()
+                .collect();
+            let pins = super::rename_pins_for_hidden_subpaths(&pinned);
             for p in self.deny_read_subpaths {
                 lines.push(format!("(deny file-read* (subpath \"{}\"))", p));
+                lines.push(format!("(deny file-write* (subpath \"{}\"))", p));
+            }
+            // A write allowance nested strictly inside a denied subpath is an
+            // explicit exception to the deny (the session's own artifact
+            // directory inside the hidden `recordings/`): re-allow it after the
+            // denies, since the last matching rule wins.
+            for p in reopened {
+                lines.push(format!("(allow file-read* (subpath \"{}\"))", p));
+                lines.push(format!("(allow file-write* (subpath \"{}\"))", p));
+            }
+            // Read-only carries follow every write allowance, the re-opened
+            // ones included, so nothing re-opens them.
+            for p in self.deny_write_subpaths {
                 lines.push(format!("(deny file-write* (subpath \"{}\"))", p));
             }
             // Seatbelt checks a rename against the paths it names, not against what
@@ -342,16 +385,12 @@ mod macos {
             // unlinking or re-moding that directory itself, while creating and
             // writing entries inside it (each checked against its own path) stay
             // allowed.
+            // The same holds for a read-only carry: renaming its parent would move
+            // the socket's directory out from under its deny, so it is pinned too.
+            // A pin is an ancestor of a hidden path, so it is never inside a
+            // re-opened allowance (those lie strictly inside hidden paths).
             for p in pins {
                 lines.push(format!("(deny file-write* (literal \"{}\"))", p));
-            }
-            // A write allowance nested strictly inside a denied subpath is an
-            // explicit exception to the deny (the session's own artifact
-            // directory inside the hidden `recordings/`): re-allow it after the
-            // denies, since the last matching rule wins.
-            for p in reopened {
-                lines.push(format!("(allow file-read* (subpath \"{}\"))", p));
-                lines.push(format!("(allow file-write* (subpath \"{}\"))", p));
             }
 
             // Networking: deny by default
@@ -431,6 +470,9 @@ mod macos {
             self
         }
         pub fn deny_read_subpath(self, _p: impl Into<String>) -> Self {
+            self
+        }
+        pub fn deny_write_subpath(self, _p: impl Into<String>) -> Self {
             self
         }
         pub fn allow_write_subpath(self, _p: impl Into<String>) -> Self {
@@ -883,6 +925,141 @@ mod tests {
             ),
             "the hidden path's directory stays writable around it:\n{hidden}"
         );
+    }
+
+    /// A read-only carry follows every write allowance, a re-opened one
+    /// included, and pins the carried directory's ancestors like a hidden
+    /// path's.
+    #[test]
+    fn a_read_only_carry_follows_every_write_allowance_and_pins_its_ancestors() {
+        let profile = SbplBuilder::new()
+            .allow_write_subpath("/t")
+            .allow_write_subpath("/s/recordings/s1/artifacts")
+            .deny_read_subpath("/s/recordings")
+            .deny_write_subpath("/t/ah/drn-x")
+            .build();
+        let carry = profile
+            .find("(deny file-write* (subpath \"/t/ah/drn-x\"))")
+            .expect("the carried directory is write-denied");
+        for allowance in [
+            "(allow file-write* (subpath \"/t\"))",
+            "(allow file-write* (subpath \"/s/recordings/s1/artifacts\"))",
+        ] {
+            let at = profile.rfind(allowance).expect("allowance present");
+            assert!(at < carry, "{allowance} must precede the carry:\n{profile}");
+        }
+        for pin in ["/t", "/t/ah", "/s"] {
+            assert!(
+                profile.contains(&format!("(deny file-write* (literal \"{pin}\"))")),
+                "{pin} is pinned:\n{profile}"
+            );
+        }
+        assert!(
+            !profile.contains("(deny file-read* (subpath \"/t/ah/drn-x\"))"),
+            "a read-only carry stays readable:\n{profile}"
+        );
+    }
+
+    /// The read-only carry, enforced by the kernel: under a network-denied
+    /// profile that admits a connect to exactly one socket, the workload
+    /// connects to that socket in a carried directory under a write
+    /// allowance, and can neither unlink the socket, create an entry beside
+    /// it, rename its directory nor rename that directory's parent (each a
+    /// way to bind a listener of its own at the path). Each refusal has a
+    /// control without the carry, so the refusal is the profile's. This is
+    /// what keeps a drain endpoint that `ah sandbox` or `ah agent start`
+    /// serves from outside the profile from being replaced
+    /// (`specs/Agent-Notification-Channel.md` § "The drain endpoint").
+    #[test]
+    fn a_carried_socket_directory_is_connectable_but_cannot_be_replaced() {
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonical tempdir");
+        let endpoint_dir = root.join("ah").join("drn-x");
+        std::fs::create_dir_all(&endpoint_dir).expect("mkdir");
+        let socket = endpoint_dir.join("drain.sock");
+        let listener = UnixListener::bind(&socket).expect("bind the endpoint");
+        // Accept and drop every connection, so a connecting probe completes.
+        let accepting = listener.try_clone().expect("clone listener");
+        std::thread::spawn(move || {
+            for stream in accepting.incoming() {
+                drop(stream);
+            }
+        });
+        let profile_with = |carry: bool| {
+            let mut builder = SbplBuilder::new()
+                .allow_read_subpath("/")
+                .allow_exec_subpath("/bin")
+                .allow_exec_subpath("/usr/bin")
+                .allow_write_subpath("/dev")
+                .allow_write_subpath(root.to_string_lossy())
+                .allow_unix_socket(socket.to_string_lossy())
+                .allow_process_fork();
+            if carry {
+                builder = builder.deny_write_subpath(endpoint_dir.to_string_lossy());
+            }
+            builder.build()
+        };
+        let carried = profile_with(true);
+        let open = profile_with(false);
+        let q = |p: &std::path::Path| format!("'{}'", p.display());
+        // `nc -U` connects, sends nothing (stdin is empty) and exits 0 once
+        // the listener drops the connection. (`-z` does not apply to Unix
+        // sockets: it fails even unsandboxed.)
+        let connect = format!("/usr/bin/nc -U {} </dev/null", q(&socket));
+        assert!(
+            sandboxed_sh(&carried, &connect),
+            "the carried socket stays connectable:\n{carried}"
+        );
+        // Control: the connect is a checked operation, admitted only by the
+        // socket's allowance.
+        let unadmitted = SbplBuilder::new()
+            .allow_read_subpath("/")
+            .allow_exec_subpath("/bin")
+            .allow_exec_subpath("/usr/bin")
+            .allow_write_subpath("/dev")
+            .allow_process_fork()
+            .build();
+        assert!(
+            !sandboxed_sh(&unadmitted, &connect),
+            "control: without the allowance the connect is refused"
+        );
+        let parent = root.join("ah");
+        let cases = [
+            ("unlink the socket", format!("/bin/rm {}", q(&socket))),
+            (
+                "create beside it",
+                format!("/usr/bin/touch {}", q(&endpoint_dir.join("other"))),
+            ),
+            (
+                "rename its directory",
+                format!("/bin/mv {} {}", q(&endpoint_dir), q(&root.join("ah/moved"))),
+            ),
+            (
+                "rename the parent",
+                format!("/bin/mv {} {}", q(&parent), q(&root.join("moved"))),
+            ),
+        ];
+        for (what, script) in &cases {
+            assert!(
+                !sandboxed_sh(&carried, script),
+                "{what} must be refused:\n{carried}"
+            );
+        }
+        for (what, script) in &cases {
+            assert!(
+                sandboxed_sh(&open, script),
+                "control: {what} succeeds without the carry"
+            );
+            // Restore the tree so every control starts from it.
+            if root.join("moved").exists() {
+                std::fs::rename(root.join("moved"), &parent).expect("restore parent");
+            }
+            if root.join("ah/moved").exists() {
+                std::fs::rename(root.join("ah/moved"), &endpoint_dir).expect("restore dir");
+            }
+        }
+        drop(listener);
     }
 
     /// A network-denied profile from the builder, with what `nc` and
