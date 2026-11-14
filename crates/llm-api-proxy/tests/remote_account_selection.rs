@@ -140,6 +140,31 @@ async fn call_offering(
     fetch(proxy.addr(), ca_pem, &request).await
 }
 
+/// [`call`] as one request of the agent conversation `conversation`, named
+/// the way Claude Code names it on every request (`X-Claude-Code-Session-Id`,
+/// the id `--session-id`, `--resume` and `--fork-session` speak of).
+async fn call_in_conversation(
+    proxy: &ProxyProcess,
+    ca_pem: &str,
+    auth: &str,
+    conversation: &str,
+) -> HttpResponse {
+    let request = format!(
+        "POST /p/{PROVIDER_HOST}/v1/messages HTTP/1.1\r\nHost: {PUBLIC_NAME}\r\ncontent-type: application/json\r\nProxy-Authorization: {auth}\r\nx-api-key: {PLACEHOLDER}\r\nx-claude-code-session-id: {conversation}\r\ncontent-length: {}\r\n\r\n{REQUEST_BODY}",
+        REQUEST_BODY.len()
+    );
+    fetch(proxy.addr(), ca_pem, &request).await
+}
+
+/// A capture-session request of a new AH session `id` whose agent continues
+/// the native conversation `conversation` (`--resume <id>`, with or without
+/// `--fork-session`).
+fn continuing(id: &str, conversation: &str) -> serde_json::Value {
+    serde_json::json!({
+        "ah_session_id": id, "agent": "claude", "continues_native_session": conversation
+    })
+}
+
 /// The value of the response header `name` in a response `head`.
 fn response_header(head: &str, name: &str) -> Option<String> {
     head.lines()
@@ -412,6 +437,129 @@ async fn a_session_keeps_its_account_across_requests_restart_and_continuations()
     log.check(
         events_of(&setup, &first.id()).contains("\"account_selected\""),
         "the selection is logged against the capture session",
+    );
+}
+
+/// Spec § Affinity, the native conversation record (RAR-AREQ6, issue
+/// 2026-11-13 "a launch that resumes a native agent session gets a fresh
+/// account"): a passthrough `--resume U` or `--resume U --fork-session` is a
+/// new AH session, so neither the AH-session affinity record nor a device
+/// hint names its account. The proxy saw conversation `U` on the account
+/// that served it, and a capture session that says it continues `U` lands
+/// there, even though load would choose another account. The same holds for
+/// a fork of the fork (its own conversation id) and across a proxy restart;
+/// an unknown conversation falls back to selection.
+#[tokio::test]
+async fn a_continued_native_conversation_keeps_the_account_that_served_it() {
+    let mut log = TestLog::new("a_continued_native_conversation_keeps_the_account_that_served_it");
+    let work = tempfile::tempdir().expect("tempdir");
+    let mut provider = ProviderSim::start(work.path()).await;
+    let setup = setup_with(work.path(), &provider, &["alpha", "beta", "gamma"], "").await;
+    let proxy = setup.start(&mut log, "first").await;
+    let ca_pem = setup.ca_pem();
+    const BASELINE: &str = "4f1c2d8e-0b7a-4c55-9a39-1f0e6d2b7c11";
+    const FORK: &str = "8a2b6e40-5d1f-4e93-b0c7-3c9d4a1e2f58";
+
+    // The baseline (`--session-id BASELINE`): its requests name the
+    // conversation.
+    let baseline = open(&proxy, &ca_pem, session("native-baseline")).await;
+    log.check(baseline.status == 201, "the baseline is issued");
+    let bound = baseline.account();
+    for _ in 0..2 {
+        log.check(
+            call_in_conversation(&proxy, &ca_pem, &baseline.auth(), BASELINE).await.status == 200,
+            "the baseline is served",
+        );
+    }
+    log.check(
+        served_accounts(&mut provider) == vec![bound.clone(); 2],
+        "the baseline's requests carry its account",
+    );
+
+    // Vacuity guard: a new session that continues nothing avoids the
+    // baseline's (loaded) account.
+    let other = open(&proxy, &ca_pem, session("native-unrelated")).await;
+    log.check(
+        other.status == 201 && other.account() != bound && other.reason() == "policy",
+        format!("an unrelated session is chosen by load: {}", other.json),
+    );
+
+    // A feed (`--resume BASELINE`): a new AH session on the baseline's
+    // account, reported as such.
+    let feed = open(&proxy, &ca_pem, continuing("native-feed", BASELINE)).await;
+    log.check(
+        feed.status == 201 && feed.account() == bound && feed.reason() == "native_session_affinity",
+        format!("the resumed conversation keeps {bound}: {}", feed.json),
+    );
+    log.check(
+        call_in_conversation(&proxy, &ca_pem, &feed.auth(), BASELINE).await.status == 200
+            && served_accounts(&mut provider) == vec![bound.clone()],
+        "the feed's request carries the baseline's account",
+    );
+
+    // A fork (`--resume BASELINE --fork-session`): the parent's account; its
+    // own requests name the fork's new conversation id.
+    let fork = open(&proxy, &ca_pem, continuing("native-fork", BASELINE)).await;
+    log.check(
+        fork.account() == bound && fork.reason() == "native_session_affinity",
+        format!("the fork keeps the parent's account: {}", fork.json),
+    );
+    log.check(
+        call_in_conversation(&proxy, &ca_pem, &fork.auth(), FORK).await.status == 200
+            && served_accounts(&mut provider) == vec![bound.clone()],
+        "the fork's request carries the parent's account",
+    );
+
+    // The record is durable: after a restart, a fork of the fork and a
+    // canonical-case variant of the baseline's id still land there.
+    drop(proxy);
+    let proxy = setup.start(&mut log, "second").await;
+    let grandchild = open(&proxy, &ca_pem, continuing("native-fork-of-fork", FORK)).await;
+    log.check(
+        grandchild.account() == bound && grandchild.reason() == "native_session_affinity",
+        format!(
+            "a fork of the fork keeps the account after a restart: {}",
+            grandchild.json
+        ),
+    );
+    let upper = open(
+        &proxy,
+        &ca_pem,
+        continuing("native-feed-upper", &BASELINE.to_ascii_uppercase()),
+    )
+    .await;
+    log.check(
+        upper.account() == bound && upper.reason() == "native_session_affinity",
+        format!(
+            "the id is matched in its canonical spelling: {}",
+            upper.json
+        ),
+    );
+
+    // A conversation the proxy never served is selected for as before.
+    let unknown = open(
+        &proxy,
+        &ca_pem,
+        continuing("native-unknown", "0e9d7c6b-5a49-4382-a170-ffeeddccbbaa"),
+    )
+    .await;
+    log.check(
+        unknown.status == 201 && unknown.reason() == "policy",
+        format!(
+            "an unknown conversation falls back to selection: {}",
+            unknown.json
+        ),
+    );
+    // A malformed id is refused like any invalid request field.
+    let malformed = open(
+        &proxy,
+        &ca_pem,
+        continuing("native-bad", "../not-a-session"),
+    )
+    .await;
+    log.check(
+        malformed.status == 400,
+        format!("a malformed conversation id is refused: {}", malformed.json),
     );
 }
 

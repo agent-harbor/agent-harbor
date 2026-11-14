@@ -281,6 +281,57 @@ pub fn claude_in_place_resume_id(args: &[String]) -> Option<String> {
     uuid::Uuid::parse_str(last).ok().map(|id| id.hyphenated().to_string())
 }
 
+/// The Claude Code conversation a launch continues, in place or as a fork:
+/// the session id its last `--resume <id>` / `--resume=<id>` / `-r <id>`
+/// names, in its canonical lowercase hyphenated spelling, with or without
+/// `--fork-session`. A fork continues under a new id but starts from this
+/// conversation's history, so its prompt cache is the conversation's
+/// (RAR-AREQ6). `None` for `--continue` and a bare `--resume` (Claude Code
+/// picks the session itself, so the launcher cannot name it) and for a
+/// resume whose value is a search term rather than a session id.
+///
+/// The remote proxy keeps a resumed or forked conversation on the account
+/// that served it from this id (`continues_native_session`,
+/// `specs/Remote-LLM-Proxy-Account-Selection.md` decision Q119).
+pub fn claude_continued_session_id(args: &[String]) -> Option<String> {
+    let last = option_values(args, &CLAUDE_RESUME).into_iter().next_back()?;
+    uuid::Uuid::parse_str(last).ok().map(|id| id.hyphenated().to_string())
+}
+
+/// The Codex thread a launch continues, in place or as a fork: the UUID
+/// that `codex resume <id>`, `codex fork <id>`, `codex exec resume <id>` or
+/// `codex exec fork <id>` names, canonical lowercase (`ResumeCommand` /
+/// `ForkCommand` in `third-party/codex/codex-rs/cli/src/main.rs`,
+/// `ResumeArgs` / `ForkArgs` in `.../exec/src/cli.rs`). The id is the first
+/// positional argument after the subcommand (the session id comes before the
+/// prompt), taken only when it is a UUID: a session *name*, `--last` and the
+/// picker name no thread the launcher can tell, so they give `None`, as does
+/// any other launch. An option's value that does not start with `-` would be
+/// taken for the positional; it is then not a UUID and the launch is served
+/// as before.
+///
+/// The subcommand must lead the arguments (after `exec`): Codex's own
+/// options before it may take values, and a recogniser that guessed which
+/// would misread a prompt as the subcommand. A launch spelled otherwise is
+/// served as before, on a selected account.
+pub fn codex_continued_session_id(args: &[String]) -> Option<String> {
+    let after = match (
+        args.first().map(String::as_str),
+        args.get(1).map(String::as_str),
+    ) {
+        (Some("resume" | "fork"), _) => 1,
+        (Some("exec"), Some("resume" | "fork")) => 2,
+        _ => return None,
+    };
+    let rest = &args[after..];
+    if rest.iter().take_while(|arg| *arg != "--").any(|arg| arg == "--last") {
+        return None;
+    }
+    let positional =
+        rest.iter().take_while(|arg| *arg != "--").find(|arg| !arg.starts_with('-'))?;
+    uuid::Uuid::parse_str(positional).ok().map(|id| id.hyphenated().to_string())
+}
+
 pub const DANGEROUSLY_BYPASS_APPROVALS_AND_SANDBOX: OptionSpelling = OptionSpelling {
     long: "dangerously-bypass-approvals-and-sandbox",
     short: None,
@@ -437,6 +488,75 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|arg| (*arg).to_string()).collect()
+    }
+
+    /// Decision Q119: the conversation a Claude Code launch continues, in
+    /// place or forked, in every spelling of `--resume`; none for the picker,
+    /// `--continue` or a search term.
+    #[test]
+    fn claude_continued_session_id_reads_resume_and_fork() {
+        const ID: &str = "4f1c2d8e-0b7a-4c55-9a39-1f0e6d2b7c11";
+        let upper = ID.to_ascii_uppercase();
+        for launch in [
+            args(&["-p", "q", "--resume", ID]),
+            args(&["--resume", ID, "--fork-session", "-p", "q"]),
+            args(&["-r", &upper]),
+            args(&["--resume=other", &format!("--resume={ID}")]),
+        ] {
+            assert_eq!(
+                claude_continued_session_id(&launch).as_deref(),
+                Some(ID),
+                "{launch:?}"
+            );
+        }
+        for launch in [
+            args(&["--resume"]),
+            args(&["--resume", "-p", "q"]),
+            args(&["--continue", "-p", "q"]),
+            args(&["--resume", "a search term"]),
+            args(&["--session-id", ID]),
+            args(&["--", "--resume", ID]),
+        ] {
+            assert_eq!(claude_continued_session_id(&launch), None, "{launch:?}");
+        }
+    }
+
+    /// Decision Q119: the thread a Codex launch continues (`resume`, `fork`,
+    /// under `exec` or not), as the fleet's Manager measurement spells them;
+    /// none for `--last`, a name, or an `exec` that only starts a thread.
+    #[test]
+    fn codex_continued_session_id_reads_resume_and_fork() {
+        const ID: &str = "0199a213-81c0-7800-8aa1-bbab2a035a53";
+        for launch in [
+            args(&[
+                "exec",
+                "resume",
+                ID,
+                "--json",
+                "--skip-git-repo-check",
+                "entry",
+            ]),
+            args(&["exec", "fork", ID, "--ephemeral", "--json", "question"]),
+            args(&["resume", ID]),
+            args(&["fork", "--yolo", &ID.to_ascii_uppercase()]),
+        ] {
+            assert_eq!(
+                codex_continued_session_id(&launch).as_deref(),
+                Some(ID),
+                "{launch:?}"
+            );
+        }
+        for launch in [
+            args(&["exec", "--json", "prompt"]),
+            args(&["exec", "resume", "--last", "entry"]),
+            args(&["resume", "my-named-thread"]),
+            args(&["exec", "prompt about resume", ID]),
+            args(&["exec", "resume", "--", ID]),
+            args(&["exec", "resume", "my-thread", ID]),
+            args(&[]),
+        ] {
+            assert_eq!(codex_continued_session_id(&launch), None, "{launch:?}");
+        }
     }
 
     #[test]
