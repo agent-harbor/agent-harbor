@@ -41,9 +41,12 @@
 //
 // Limits, as for the native shim: only TCP connects through net.Socket are
 // covered. UDP (`dgram`), a socket wrapped around an inherited descriptor
-// (`fd`/`handle` options) and native addons are not, and a non-Node
-// subprocess does not load this file (it is covered only if it carries the
-// native shim). IPC and Unix-domain `path` connects pass through unchanged.
+// (`fd`/`handle` options) and native addons are not. A non-Node subprocess
+// does not load this file; it carries the native command-trace shim instead
+// when the capture wrapper does (the shim propagates to every descendant;
+// see `Redirector::Node` in crates/llm-api-proxy/src/main.rs), except an
+// image that drops the preload, such as a SIP-protected macOS binary. IPC
+// and Unix-domain `path` connects pass through unchanged.
 
 const net = require('node:net');
 const fs = require('node:fs');

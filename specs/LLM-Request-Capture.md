@@ -180,7 +180,9 @@ The production-grade path is transparent capture:
    could show that it names this host. The Node shim sees only TCP connects
    made through `net.Socket` (`net`, `tls`, `http`/`https`, `http2` and the
    global `fetch`); UDP, sockets wrapped around inherited descriptors and
-   native addons do not pass through it.
+   native addons do not pass through it. A non-Node subprocess of such an
+   agent carries the native shim instead, which propagates to it from the
+   capture wrapper.
 3. The agent trusts the MITM leaf certificate through process-scoped trust
    injection when supported by the runtime.
 4. The MITM terminates TLS, observes plaintext HTTP/1.1 or HTTP/2 traffic, and
