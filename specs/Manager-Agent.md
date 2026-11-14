@@ -706,7 +706,7 @@ produce.
 ☐ Proposed: **how a mechanism gets its seed** (`crates/ah-rest-server/src/manager_session.rs`,
 `crates/ah-manager-agent/src/spawn.rs`). For every spawn the server reads the journal and builds
 the seed and the event part (part 7) itself, the same way whatever the mechanism, and
-hands both to the `ManagerSessionHost` registered for the Manager's agent. A mechanism
+hands both to the `ManagerSessionHost` of the mechanism the Manager's agent uses (below). A mechanism
 decides only how a session comes to hold that prefix: given whole, forked from a
 session that holds part of it, or fed by the proxy. The seed's journal plan (its
 baseline and its count of resets) tells a mechanism that keeps a baseline when a
@@ -714,6 +714,32 @@ rolling restart has started the prefix over. An agent with no registered mechani
 cannot run the Manager: its spawns fail with an error that names the agent, and no
 other agent's mechanism stands in for it, since that one could not produce this
 agent's prefix.
+
+☐ Proposed: **which mechanism an agent uses** (`crates/ah-manager-agent/src/mechanism.rs`).
+Each agent declares its mechanisms in order of preference, and the server uses the first
+one built for that agent. The order is the recommendation, then the fallback, of the
+latest per-agent table in [How a Manager Session Is
+Made](#how-a-manager-session-is-made-candidates-under-evaluation) (2026-11-14, part 2),
+then **A** (spawn per event) as the last resort for every agent (operator, 2026-11-14:
+A is "the fallback for everyone"), since any agent that takes a prompt can run it. An
+agent the table does not list declares A alone. Where a row offers two recommendations,
+the one it names first comes first: for Claude Code they are equal on tokens; for agy
+the `ForkConversation` fork is recommended on Claude and named first on Gemini, where
+the rewind measured about 6% cheaper, because it allows concurrent forks and a rewind
+serves one event at a time. agy's Gemini and Claude rows declare the same order, so
+agy is one agent here. A declaration names mechanisms, not their implementations: a
+native fork (B) is a process fork for one agent and an ACP `session/fork` for another,
+each built and registered for its own agent. An agent is the one its launch names; an
+ACP launch (claude-code-acp, `opencode acp`) is the agent its command bridges.
+
+| Agent           | Declared order                               |
+| --------------- | -------------------------------------------- |
+| Claude Code     | C-seed, E, B, A                              |
+| claude-code-acp | E, B, A                                      |
+| Codex           | B, A                                         |
+| agy             | D (`ForkConversation`) with G, D (rewind), A |
+| goose, opencode | B, A                                         |
+| any other agent | A                                            |
 
 ☐ Proposed, for the operator: **the order.**
 
