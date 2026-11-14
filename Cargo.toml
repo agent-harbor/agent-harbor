@@ -775,6 +775,11 @@ memmap2 = "0.9"
 mockall = "0.13"
 nix = "0.30"
 once_cell = "1.19"
+# Org-mode query, lossless edit and declarative schema validation engine
+# (github.com/agent-harbor/oq). Pinned to the FM1P-verified, published
+# revision; `ah lint` evaluates ah-lib/specs/{milestones-file,manager-journal}
+# .schema.toml with it. Move the pin only to a reviewed, published revision.
+oq-core = { git = "https://github.com/agent-harbor/oq.git", rev = "fb039741fdb769aa62fb90ef61d9a7bf5ca4a0cc" }
 pkg-config = "0.3"
 predicates = "3.1"
 quinn = { version = "0.11", default-features = false, features = [
@@ -1128,6 +1133,27 @@ opt-level = 3
 # nothing depends on it.
 [profile.dev.package.cargo-test-catalog]
 opt-level = 2
+
+# `ah lint` evaluates ah-lib/specs/milestones-file.schema.toml with oq, whose
+# jq engine (jaq) parses and compiles each rule's programs on every validation.
+# At opt-level 0 that took several seconds of CPU per milestone file, and the
+# in-process lint of every tracked plan (`milestone_lint_exclude_list`) ran
+# past nextest's 600s budget (2026-11-13). The engine crates are optimised in
+# debug builds so the debug `ah` the pre-commit hook builds stays usable.
+[profile.dev.package.oq-core]
+opt-level = 3
+
+[profile.dev.package.jaq-core]
+opt-level = 3
+
+[profile.dev.package.jaq-std]
+opt-level = 3
+
+[profile.dev.package.jaq-json]
+opt-level = 3
+
+[profile.dev.package.hifijson]
+opt-level = 3
 
 [profile.release]
 # Use "thin" LTO instead of "fat" LTO to avoid duplicate symbol errors in

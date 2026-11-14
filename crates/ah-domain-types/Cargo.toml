@@ -26,6 +26,9 @@ ah-process-output = { workspace = true }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { workspace = true, features = ["derive"] }
 once_cell = "1.19"
+# Manager Journal entries are validated by the oq engine against the
+# ah-lib/specs/manager-journal.schema.toml schema (`manager_journal`).
+oq-core = { workspace = true }
 regex = "1"
 rusqlite = { workspace = true, optional = true }
 # Capability advertisement (M8.a): canonical FeatureSetHash is a 64-bit
@@ -52,6 +55,9 @@ validator = { version = "0.18", features = ["derive"] }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+# The manager_journal tests resolve the real schema assets, including an
+# overlay directory, through the loader `ah lint` uses.
+ah-lib-loader = { workspace = true }
 jsonschema = "0.29"
 # Capability advertisement (M8.a): the integration test in
 # tests/executor_features_round_trip.rs round-trips a FeatureDescriptor

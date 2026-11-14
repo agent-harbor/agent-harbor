@@ -1,0 +1,24 @@
+#+TITLE: M3: Split Detail Page
+
+* Split Milestone Page
+  :PROPERTIES:
+  :milestone_id: M3
+  :milestone_order: 3
+  :END:
+
+* Milestone Content
+
+** M3: Split Detail Page
+   :PROPERTIES:
+   :status: in_review
+   :depends_on: M2
+   :END:
+
+*** Deliverables
+    - [ ] Something
+
+*** Scratchpad
+    Unexpected.
+
+* Overview
+  Prohibited even on a split page.

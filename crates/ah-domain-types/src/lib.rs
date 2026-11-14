@@ -37,6 +37,7 @@ pub mod extra_capability;
 pub mod fs_snapshots;
 pub mod history_key_storage;
 pub mod login_surface;
+pub mod manager_journal;
 pub mod mcp;
 pub mod model_defaults;
 pub mod monitor_bootstrap;
