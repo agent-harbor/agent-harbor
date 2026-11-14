@@ -24,10 +24,15 @@ They settle the two "needs a decision" points of
 it, so a process carrying the native shim cannot open a TCP connection
 (`connect(2)` and its macOS extended variant) to a host the redirect does not cover.
 UDP, a Linux TCP Fast Open `sendto(2)` and direct system calls are outside
-those hooks. Not yet done: the same refusal for the Node connect shim and
-for agents outside the native shim (the static grok, macOS images the shim is
-withheld from), the macOS trust path for platform-verifier agents, the
-in-test socket poller, and the per-agent runs that would extend
+those hooks. The Node connect shim honours the same variable, so a Node agent
+(qwen, gemini, cursor) cannot open a `net.Socket` TCP connection to such a host
+either; UDP and native addons are outside it. A non-Node subprocess of a Node
+agent carries the native shim, which propagates from the capture wrapper to
+every descendant. The Node shim's tests pass on macOS (m3, 2026-11-14); Linux
+not run. Not yet done: the refusal for processes outside both shims (the
+static grok, and images that drop the preload, such as SIP-protected macOS
+binaries), the macOS trust path for platform-verifier agents, the in-test
+socket poller, and the per-agent runs that would extend
 `real_agent_launch_is_hermetic`. Each `remote_agent_matrix` cell that runs a real
 third-party agent reaches the scripted model backend through the production
 transparent request capture: the capture wrapper's connect redirect and its

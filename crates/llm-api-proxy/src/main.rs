@@ -4576,23 +4576,23 @@ impl Redirector {
                 redirect_rules,
             } => {
                 // Node-redirector agents handle connect(2) redirection in JS
-                // (`ah_node_connect_redirect.cjs`). The native LD_PRELOAD /
-                // DYLD_INSERT_LIBRARIES shim is intentionally not loaded for
-                // these agents because:
-                //   - the JS shim covers what we need at the right layer
-                //     (Node's net.Socket.connect, before TLS), and
-                //   - the native shim's posix_spawn hook interferes with
-                //     Node's `child_process.fork` IPC channel setup. For
-                //     example, gemini-cli's `relaunchAppInChildProcess` path
-                //     dies with `write EPIPE` on Linux when both shims are
-                //     active.
-                // The proxy strips the preload variables from its own
-                // environment in `run_raw_tls_mitm_launch` before reaching
-                // here, so the inherited env passed to the child is already
-                // clean. AHR event fusion still receives `LlmRequest`
-                // events via the LLM proxy's TLS MITM observation path,
-                // which is the documented source for these agents in
-                // AHR-Event-Fusion.md.
+                // (`ah_node_connect_redirect.cjs`), at Node's
+                // net.Socket.connect, before TLS. This arm does not inject
+                // the native LD_PRELOAD / DYLD_INSERT_LIBRARIES shim and sets
+                // no native redirect rule, but it does not strip the shim
+                // either: when this wrapper runs under the command-trace shim
+                // (a recorded session), the shim's auto-propagation carries it
+                // into the agent and every process below it (see the
+                // comment at the `--shim`/`--node-connect-shim` check in
+                // `run_raw_tls_mitm_launch`). Inside a Node process
+                // on Linux the shim stays inert (the `child_process.fork` IPC
+                // race); a non-Node descendant runs it fully, so it is traced
+                // and, under `AH_CMDTRACE_CONNECT_REDIRECT_FAIL_CLOSED`, its
+                // non-local connects are refused, as no rule redirects them.
+                // An image that drops the preload (a SIP-protected macOS
+                // binary, a static executable) carries neither shim. AHR
+                // event fusion receives `LlmRequest` events for these agents
+                // through the TLS MITM observation path (AHR-Event-Fusion.md).
                 child
                     .env("AH_NODE_CONNECT_REDIRECTS", redirect_rules)
                     .env("NODE_OPTIONS", prepend_node_require(shim_path));

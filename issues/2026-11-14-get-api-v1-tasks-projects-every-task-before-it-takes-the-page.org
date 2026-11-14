@@ -1,0 +1,33 @@
+#+TITLE: GET /api/v1/tasks projects every task of the tenant before it takes the requested page
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ 0957d4d60c (pin 21, m1, macOS); local daemon with the m1 task history
+  :area: crates/ah-rest-server/src/handlers/tasks.rs (list_tasks, task_responses_from_records)
+  :END:
+
+* Observed
+
+  =GET /api/v1/tasks?limit=50= took 9.3 s in the WebUI on m1 while
+  =GET /api/v1/sessions?limit=50= took 69 ms. =list_tasks= lists the
+  whole candidate set (=TaskFilter { limit: None, offset: None }=),
+  projects every record (session topology, loop state read on a blocking
+  thread), applies the status and loop-type filters, and only then skips
+  =offset= and takes =limit=. The cost therefore grows with the history,
+  not with the page. It blocks the dashboard's first paint (see the
+  dashboard issue of the same date).
+
+* Expected
+
+  A request without a status or loop-type filter projects only the rows
+  of its page (the total still counts all of them). A request with a
+  filter on a projected field may keep projecting the candidate set, but
+  says so in the spec.
+
+* Notes
+
+  The first step is to measure where the 9 s goes (projection, the
+  grouped session query, or loop-state file reads) with the history
+  of m1 before changing the shape.

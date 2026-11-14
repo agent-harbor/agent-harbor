@@ -1,0 +1,84 @@
+#+TITLE: A Codex reset-after-seconds of 0 is read as a reset at the observation instant
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ 526df9aa67, by reading the code and the proxy's recorded Prometheus series; no live account was used
+  :area: crates/ah-account-limits/src/bodies.rs (chatgpt_rate_limit), crates/ah-account-limits/src/headers.rs (codex)
+  :END:
+
+* Observed
+
+  Both Codex readers turn a relative reset of 0 seconds into a reset at the
+  observation instant. =chatgpt_rate_limit= in =bodies.rs= (about line 1600)
+  treats a non-positive =reset_at= as no reset, because the generated
+  OpenAPI model defaults it to 0, but it then accepts =reset_after_seconds >= 0=
+  and sets =reset_at_ms = now_ms + 0=. The generated model
+  (=third-party/codex/codex-rs/codex-backend-openapi-models/src/models/rate_limit_window_snapshot.rs=)
+  defaults =reset_after_seconds= to 0 in the same way: both fields are plain
+  =i32= with =Default=. The header reader in =headers.rs= (about line 890) does
+  the same with =x-codex-*-reset-after-seconds: 0=. So a 0 % window whose
+  answer carries no reset becomes an instance that resets the moment it is
+  observed. It is then neither an idle reading nor a window with a reset in
+  the future. Codex's own rule, which skips a 0 % window with no length and no
+  reset, no longer skips it either, because the reset is now set.
+
+  The recorded proxy series show readings of this shape. In the fixture
+  =crates/ah-credentials/tests/fixtures/ews/proxy-account-series-2026-11-02.jsonl.gz=
+  (milestone EWS2 of
+  =milestones/2026-11-14-Expiry-Weighted-Selection.milestones.org=), all three
+  Codex accounts have =ah_llm_proxy_account_window_*= series only for
+  =window="weekly"=, and only from 2026-11-03 06:50 to about 20:00 UTC (160
+  five-minute samples). Every utilization sample is 0. Every reset sample lies
+  63 to 230 seconds before the scrape that carries it and does not move for
+  hours, so each reports a reset at the moment of the reading, which the proxy
+  then kept exporting. Two of the three accounts were =limited= for that whole
+  span while their weekly reading said 0 % used.
+
+* Expected
+
+  =specs/Account-Limits-Dashboard.md= § Multi-device synchronization (the merge
+  rule's /idle/ row, AL44) says that "a usage API states a reset whenever an
+  instance is open". A reading with nothing used and no reset therefore says
+  that no instance is open. =specs/Credentials-Management.md=, data contract
+  question 8, says that a Codex window "may legitimately report no reset
+  (Codex's own rule: a 0% window with no length and no reset carries no data)"
+  and that a relative =reset_after_seconds= is converted with the observing
+  clock. Neither spec says what a relative reset of exactly 0 means. Proposed:
+  read a =reset_after_seconds= of 0 (body or header) as no reset, as
+  =reset_at= 0 already is, unless the provider shows that 0 is a real reset
+  due now. The Codex client itself never reads =reset_after_seconds=: it maps
+  only =reset_at= (=map_rate_limit_window= in
+  =third-party/codex/codex-rs/backend-client/src/client.rs=, codex @ 7924f95421).
+
+* Evidence
+
+  - Code: =git show 526df9aa67:crates/ah-account-limits/src/bodies.rs=, the
+    =reset_at= / =reset_after_seconds= match in =chatgpt_rate_limit=;
+    =headers.rs=, the =reset-after-seconds= fallback of the Codex family.
+  - Data: decompress the fixture and read the =agent":"codex"= series. The
+    =window_reset_timestamp_seconds= runs are, for example,
+    =[[1793686230,160,1793686030.178]]=: 160 samples from 2026-11-03 06:50:30
+    UTC, all reporting a reset 200 seconds before the first of them.
+  - Inferred, not measured: which of the two readers (the usage body or the
+    response headers) produced these readings, and whether the provider sent
+    =reset_after_seconds: 0= or omitted the field. The recording carries only
+    the exported gauges.
+
+* Suggested direction
+
+  Filter =reset_after_seconds= with => 0.0= in both readers, as =reset_at= is
+  filtered, and add a reader test for a 0 % window with =reset_at: 0= and
+  =reset_after_seconds: 0=, and one with a length. The trade-off: a genuine
+  "resets now" answer would then read as no reset, and the next reading
+  corrects it. Before changing this, confirm against a live usage body of an
+  unused Codex weekly window what the backend sends.
+
+* Related
+
+  - =issues/2026-10-25-the-account-limits-parsers-never-read-codex-model-and-reset-credit-fields.org=
+    (other Codex fields the same parsers miss).
+  - Milestone EWS2 of =milestones/2026-11-14-Expiry-Weighted-Selection.milestones.org=:
+    the EWS2 baseline drops these readings because their reset is not after
+    their sample time, so no Codex weekly window counts.
