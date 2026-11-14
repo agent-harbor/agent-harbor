@@ -346,6 +346,9 @@ members = [
   "crates/ah-sudo-broker",
   # Shared resolution of built test artifacts; honors CARGO_TARGET_DIR
   "crates/ah-test-paths",
+  # Gives a test's `ah` launches their own local daemon and stops it by the pid
+  # it published, after checking it is the test's (AH_HOME)
+  "crates/ah-test-private-daemon",
   # Tears down every process an integration test started (groups, parent-link
   # trees and environment-marked escapees) on success, failure, panic and
   # termination signals
@@ -670,6 +673,7 @@ ah-static-inject = { path = "./crates/ah-static-inject" }
 ah-subscriptions = { path = "./crates/ah-subscriptions" }
 ah-sudo-broker = { path = "./crates/ah-sudo-broker" }
 ah-test-paths = { path = "./crates/ah-test-paths" }
+ah-test-private-daemon = { path = "./crates/ah-test-private-daemon" }
 ah-test-process-tree = { path = "./crates/ah-test-process-tree" }
 ah-test-scenarios = { path = "./crates/ah-test-scenarios" }
 ah-third-party-sinks = { path = "./crates/ah-third-party-sinks" }

@@ -1760,6 +1760,7 @@ dependencies = [
  "ah-rest-api-contract",
  "ah-safety-harness",
  "ah-test-paths",
+ "ah-test-private-daemon",
  "ah-test-process-tree",
  "anyhow",
  "chrono",
@@ -4626,6 +4627,18 @@ version = "0.6.17"
 dependencies = [
  "ah-process-output",
  "tempfile",
+]
+
+[[package]]
+name = "ah-test-private-daemon"
+version = "0.6.17"
+dependencies = [
+ "ah-logging",
+ "ah-process-output",
+ "libc",
+ "nix 0.29.0",
+ "serde_json",
+ "tracing",
 ]
 
 [[package]]
@@ -12490,6 +12503,7 @@ dependencies = [
  "ah-rest-api-contract",
  "ah-rest-server",
  "ah-test-paths",
+ "ah-test-private-daemon",
  "anyhow",
  "assert_cmd",
  "ci-skip-tracker",
