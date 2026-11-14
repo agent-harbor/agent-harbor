@@ -339,12 +339,18 @@ the premise of an in-flight worker session, the Manager can halt the task or rew
 the session to a clean checkpoint (`ah session rewind`) and inject the updated
 context rather than letting the worker continue on a dead branch.
 
-\1 Refined the same day: "all the proxy has to do is launch a
+### FM-AREQ32: The proxy holds a Manager session's journal feed and forwards only its forks' real turns
+
+Operator requirement (2026-11-13), verbatim: "the novelty of this task is about the
+selective forwarding to the upstream provider while the proxy takes control of the
+journal processing session", and "there should be no difference between using a local
+instance of the LLM proxy and a remote one. The difference is only about where the
+connection goes to." Refined the same day: "all the proxy has to do is launch a
 monitor following the journal changes and to react. This will result in the
 third-party agent processing the added journal entries and asking the proxy to
 act/think on them. The proxy then just has to stay put producing no action, so
 the resulting session contains only the journal and other notification events,
-ready to be forked at any time.\"
+ready to be forked at any time."
 
 Stated as an outcome: a running Manager baseline session is fed Manager Journal entries
 as turns that the LLM API proxy answers itself with fixed replies, so the baseline's
@@ -368,6 +374,24 @@ yet): per agent, a fork started from a TUI baseline appears as a multiplexer pan
 its first request's prefix is recorded in the fork matrix
 ([Persistent Agents → How a fork is made](Persistent-Agents.md#how-a-fork-is-made),
 item 3).
+
+### FM-AREQ34: Each agent's Manager session mechanism is the most efficient one buildable
+
+Operator decision (2026-11-14), as relayed by the Manager's upgrade agent:
+"ManagerSessionHost is PER-AGENT, and each agent's mechanism must be the most efficient
+one we can build, using every technique in our toolbox. Your table is a starting point,
+not the final answer for the 'problematic' agents."
+
+Stated as an outcome: the server's `ManagerSessionHost` picks its mechanism per agent,
+and for each agent it is the cheapest one in cache writes, uncached input and start-up
+that Agent Harbor can build, combining the options and techniques of
+§ How a Manager Session Is Made (forks, proxy feeding, proxy prefix normalization,
+account pinning) rather than settling for the agent's native behaviour. An agent whose
+measured mechanism still rewrites its seed per event is an open problem, not an
+accepted result. Observed (☐ not yet): the per-agent recommendation table of
+§ How a Manager Session Is Made lists, for every agent, live cache figures for each
+technique that applies to it, and no agent's recommendation is "A" while a technique
+that could keep its prefix is unmeasured.
 
 ## Manager Roles
 
@@ -2195,7 +2219,9 @@ track-concurrent-sessions = true
 
 ## How a Manager Session Is Made: Candidates Under Evaluation
 
-☐ **Under evaluation; no option is chosen.** The operator decided on
+☐ **Under evaluation; no option is chosen.** The mechanism is chosen **per
+agent**, and for each agent it is the most efficient one buildable (`FM-AREQ34`,
+operator decision 2026-11-14). The operator decided on
 2026-11-13 that the Manager has no long-lived session. Every event spawns a
 session seeded from the Manager Journal, the seed has a fixed order and is
 only ever appended to, and the rolling restart moves the seed's baseline
@@ -2405,9 +2431,55 @@ The proxy checks or normalizes the prefix of A's or B's requests. Examples:
   with the previous one and reports the first difference. That reduces a
   silent cache bust to a recorded event, and turns the matrix's checks into a
   production monitor.
-- **The proxy normalizes the prefix.** It rewrites known variable content,
-  such as the date entry, to the baseline's value. This changes what the
-  agent sent, so it needs the same care as any request rewrite.
+- **The proxy normalizes the prefix.** This is technique G below.
+
+### G. Proxy prefix normalization
+
+The operator's technique (2026-11-14). The proxy rewrites the **unstable
+details** that a forked or resumed session puts early in its requests back to
+the values its baseline sent, so the fork's prefix equals the baseline's and
+reads the baseline's cache. G is not a way of making a session: it is applied
+on top of B, D or E, for every agent whose fork or resume diverges early.
+
+- **What it rewrites.** A closed list of known details, each recognized by its
+  shape, extended only by measurement:
+  1. **agy's conversation identity.** The system instruction of an agy
+     conversation ends with `Conversation ID: <id>` and the conversation's
+     artifact directory, which names the same ID. A `ForkConversation` fork
+     carries its own ID there, and Gemini's prefix starts with the system
+     instruction, so a fork shares nothing with its parent. G puts the
+     baseline's ID back.
+  2. **Claude Code's first-request environment message.** Claude Code 2.1.322
+     ends a session's first request with a `system`-role `# Environment`
+     message that its later requests, and its resumes and forks, do not carry.
+     G inserts the baseline's message, byte for byte, at the same position in
+     every later request of that conversation, so the first fork stops
+     writing the seed again.
+  3. **Dates and other early-varying fields** that a fork or resume made on a
+     later day carries: Claude Code's environment date, Codex's environment
+     context, Gemini CLI's first message. Each one found is added to this
+     list with the measurement that found it.
+- **How the proxy finds the baseline.** By content, not identity: the proxy
+  remembers each conversation's first request and maps a later request to it
+  when the two are equal except for the listed details. An in-process fork
+  shares its parent's credentials, and a process fork has a new session ID,
+  so identity alone cannot tell them apart. The proxy instance that saw the
+  baseline must see the forks, which the account pinning already requires.
+- **Prefix.** Equal to the baseline's by construction, for the listed
+  details. A divergence G does not know is reported as in F's prefix check.
+- **Cache reach.** As for the option G is applied to.
+- **Costs.** One parse and compare per request; no extra provider call.
+- **Risks.**
+  - The model sees the baseline's value, not its own. An agy fork is told the
+    parent's conversation ID and artifact directory, so a fork that writes
+    artifacts may write them into the parent's directory. The Manager's forks
+    answer questions and write no artifacts; a fork that must is not
+    normalized.
+  - A rewrite of the request may conflict with a signature or hash the agent
+    puts in the request. Measured per agent.
+  - The list is tied to agent versions, as the fork matrix is, and is
+    re-measured with them.
+- **Agents.** Every agent whose requests pass through the proxy.
 
 ### Operator rulings for the evaluation (2026-11-13)
 
@@ -2435,6 +2507,24 @@ for the evaluation.
   evaluation records whether its TUI can make an in-process fork (a slash
   command or the agent's own control surface) and whether the TUI's fork
   reproduces the prefix as its ACP or process fork does.
+
+### Operator decisions (2026-11-14)
+
+- **Per agent, the most efficient mechanism** (`FM-AREQ34`). The 2026-11-13
+  recommendation table below is a starting point. For the agents it leaves
+  on A or with a seed rewrite, every technique that could keep the prefix is
+  measured before a recommendation stands.
+- **G is measured** as a proof of concept on the locally run proxy, in the
+  same test-only build as E's feed stage: for agy's option D, both the
+  `ForkConversation` fork and the rewind mode (`RevertToCascadeStep`), and for
+  Claude Code's first-fork seed rewrite. The prefix is proved on the scenario
+  mock, the cache only against the live provider.
+- **agy runs live with the vault's agy account**, launched through `ah` with
+  `--account`, not with a native login on the measuring host. If that account
+  cannot be used from the host, the report says exactly why.
+- **Account pinning.** Until the fleet proxy keeps a continuation on its
+  conversation's account in every case, every live launch names its account
+  with `--account`.
 
 ### What is measured
 

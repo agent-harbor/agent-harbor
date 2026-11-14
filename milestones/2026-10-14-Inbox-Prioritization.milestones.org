@@ -1410,6 +1410,9 @@
     - [x] Live runs (scripts/measure_manager_fork_live.py), 2026-11-13: Claude Code 2.1.322 A and B through the fleet proxy, A, B, E and E-warm on a locally run proxy (E through the TEST-ONLY manager-feed-poc build of llm-api-proxy, crates/llm-api-proxy/src/manager_feed_poc.rs); Codex 0.167.1 A and B through the fleet. Token figures are the agents' own per-request usage and latency is wall time per call, because the hub's usage feed lost 39 of 44 records (issue recorded); agy D waits for an agy login; the ACP agents and option C were not run live.
     - [x] The report and a recommended mechanism per agent: specs/Manager-Agent.md § Results (2026-11-13). The operator decides.
     - [ ] Live rows still open: agy D (rewind and fork), goose, opencode and claude-code-acp over ACP, option C.
+    - [ ] Operator decision 2026-11-14 recorded (FM-AREQ34: the mechanism is per agent and the most efficient buildable; technique G, proxy prefix normalization, in specs/Manager-Agent.md § How a Manager Session Is Made and specs/Active-Proxy.md § Prefix normalization).
+    - [ ] Technique G as a TEST-ONLY PoC on the locally run proxy (manager-feed-poc build): prefix proved on the scenario mock for agy's ForkConversation and Claude Code's first fork; live cache figures for agy D (ForkConversation and rewind, with and without G) on the vault's agy account launched through ah --account, and for Claude Code B/E with G.
+    - [ ] The per-agent table updated with G's rows, in specs/Manager-Agent.md § Results.
 
 *** Verification
     - test_name: e2e_manager_baseline_fork_after_proxy_feeding

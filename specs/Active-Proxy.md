@@ -1220,6 +1220,21 @@ local or remote, which differ only in where a forwarded request goes
   reply. It costs one cache write of the entry and keeps Anthropic's 20-block
   lookback within reach of the next fork.
 
+### Prefix normalization (Manager technique G)
+
+_Serves: [`FM-AREQ34`](Manager-Agent.md#fm-areq34-each-agents-manager-session-mechanism-is-the-most-efficient-one-buildable)._
+
+☐ Proposed (operator technique, 2026-11-14; under evaluation in
+[Manager Agent → How a Manager Session Is Made](Manager-Agent.md#g-proxy-prefix-normalization),
+technique G). The proxy rewrites the unstable details that a forked or resumed
+session puts early in its requests, such as agy's conversation ID in its system
+instruction or Claude Code's first-request `# Environment` message, back to the
+values the baseline sent, so that the fork reads the baseline's provider cache.
+The list of details, how a request is matched to its baseline, and the risks
+are in technique G. Like the journal-feed stage, it is part of the proxy in
+every mode, and every rewrite is recorded so that the request audit can tell
+what the agent sent from what was forwarded.
+
 ### Injected notes
 
 The Active Proxy also **adds** to provider output: the `proxy-inject` delivery
