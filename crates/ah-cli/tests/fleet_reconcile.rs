@@ -100,6 +100,7 @@ impl Host {
             paths: self.paths.clone(),
             session_path: self.session_path.clone(),
             accept_remote_tasks,
+            declared: Default::default(),
         }
     }
 

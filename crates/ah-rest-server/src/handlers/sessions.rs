@@ -393,10 +393,11 @@ async fn session_row_exists_in_org(
 }
 
 /// The launcher on record of the session `session_id` the hub holds a row
-/// for in organization `org_id` (the user who created its task; `None` when
-/// none is recorded), or `None` when it holds no row for it there
-/// (LRC-AREQ1: the remote proxy's usage records of a session with a row are
-/// its launcher's alone).
+/// for in organization `org_id` (the user who created its task, or, for a
+/// direct session, which has no task, the user its first registration was
+/// authenticated as; `None` when none is recorded), or `None` when it holds
+/// no row for it there (LRC-AREQ1: the remote proxy's usage records of a
+/// session with a row are its launcher's alone).
 pub(crate) async fn session_launcher_in_org(
     state: &AppState,
     org_id: &str,
@@ -412,9 +413,24 @@ pub(crate) async fn session_launcher_in_org(
             tracing::error!(session_id, error = %error, "failed to read the session's launcher");
             ServerError::Internal("Session launcher lookup is unavailable".to_string())
         })?;
+    let launcher = launcher.flatten();
+    // A direct session has no task (`PUT /api/v1/sessions/{id}/direct`): its
+    // registration recorded its launcher. It is read separately, through the
+    // single-user-only route's own store, never joined into the query above:
+    // a hosted deployment's serving role has no authority on that table.
+    if launcher.is_none() {
+        if let Some(direct) =
+            crate::handlers::direct_sessions::direct_session_in_org(state, org_id, session_id)
+                .await?
+        {
+            return Ok(Some(
+                direct.launcher_user_id.filter(|user| !user.trim().is_empty()),
+            ));
+        }
+    }
     // A row the session store sees but the database records no launcher for
     // is nobody's to post for (unless the deployment's users carry no id).
-    Ok(Some(launcher.flatten()))
+    Ok(Some(launcher))
 }
 
 /// Whether the caller (`extensions`' authenticated principal) is the user a
@@ -19623,6 +19639,7 @@ mod tests {
         );
         let registered = crate::handlers::direct_sessions::register_direct_session(
             Extension(tenant.clone()),
+            None,
             State(state.clone()),
             Path(SESSION.to_string()),
             headers,
@@ -19897,6 +19914,7 @@ mod tests {
                 .then(|| DateTime::from_timestamp_millis(Self::T as i64 + 30_000).unwrap());
             crate::handlers::direct_sessions::register_direct_session(
                 Extension(self.tenant.clone()),
+                None,
                 State(self.state.clone()),
                 Path(id.to_string()),
                 headers,
@@ -21545,6 +21563,7 @@ mod tests {
         );
         let answer = crate::handlers::direct_sessions::register_direct_session(
             Extension(hub.tenant.clone()),
+            None,
             State(hub.state.clone()),
             Path("direct-1".to_string()),
             headers,

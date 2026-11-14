@@ -1,7 +1,18 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The local daemon a launcher test causes, owned by that test.
+//! The local daemon an integration test's `ah` launches cause, owned by that
+//! test.
+//!
+//! Test support shared by the test crates that run real `ah` launches
+//! (`tests/e2e-tests/launcher-commands`, which re-exports it as
+//! `launcher_commands_e2e::private_daemon`, and `ah-command-trace-e2e-tests`).
+//! It is a crate of its own so that neither test crate depends on the other.
+//! `crates/ah-cli/tests/common/private_daemon.rs` is a different shape, kept
+//! there: it owns a whole daemon namespace for `ah-cli`'s workflow tests
+//! (endpoint aliases removed, provider calls confined to loopback) and adds an
+//! owner watchdog that stops the daemon when the test process is killed;
+//! here only `Drop` stops it.
 //!
 //! A recorded `ah <agent> --non-interactive` launch registers its session with
 //! the local daemon and starts one when none answers

@@ -1172,13 +1172,13 @@ synthesized turn is reported as provider output, as an LLM API call, or as model
 tool use. The ledger holds only what Agent Harbor wrote, never request content,
 so it is kept under every session trust class.
 
-### Journal-feed turns (Manager option E)
+### Journal-feed turns (Manager proxy-fed baseline)
 
 _Serves: [`FM-AREQ32`](Manager-Agent.md#fm-areq32-the-proxy-holds-a-manager-sessions-journal-feed-and-forwards-only-its-forks-real-turns)._
 
 ☐ Proposed (operator design, 2026-11-13; under evaluation in
 [Manager Agent → How a Manager Session Is Made](Manager-Agent.md#how-a-manager-session-is-made-candidates-under-evaluation),
-option E). A Manager **baseline** session is fed each Manager Journal entry as a
+as the proxy-fed baseline). A Manager **baseline** session is fed each Manager Journal entry as a
 turn, and the proxy answers that turn itself with one fixed reply, without
 calling the provider. The baseline's conversation is thereby the journal and
 fixed replies only, and its in-process forks, whose requests the proxy
@@ -1235,18 +1235,18 @@ local or remote, which differ only in where a forwarded request goes
   call would cost a full uncached prompt for an entry that the next fork
   writes anyway.
 
-### Prefix normalization (Manager technique G)
+### Prefix normalization (Manager forks)
 
 _Serves: [`FM-AREQ34`](Manager-Agent.md#fm-areq34-each-agents-manager-session-mechanism-is-the-most-efficient-one-buildable)._
 
 ☐ Proposed (operator technique, 2026-11-14; under evaluation in
-[Manager Agent → How a Manager Session Is Made](Manager-Agent.md#g-proxy-prefix-normalization),
-technique G). The proxy rewrites the unstable details that a forked or resumed
+[Manager Agent → Prefix normalization](Manager-Agent.md#prefix-normalization-g)).
+The proxy rewrites the unstable details that a forked or resumed
 session puts early in its requests, such as agy's conversation ID in its system
 instruction or Claude Code's first-request `# Environment` message, back to the
 values the baseline sent, so that the fork reads the baseline's provider cache.
 The list of details, how a request is matched to its baseline, and the risks
-are in technique G. On the Responses wire the detail is Codex's message `id`:
+are in that section. On the Responses wire the detail is Codex's message `id`:
 each `codex exec fork` process gives its first developer message a new id
 with the same text. The stage gives a message the first id it saw for the same
 `prompt_cache_key`, role and content. Like the journal-feed stage, it is part of the proxy in

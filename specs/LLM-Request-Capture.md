@@ -2451,7 +2451,9 @@ compaction delivers each record once, live.
   authenticated; its owner is the user who issued that token (or, for a token
   issued without a user, the device).
   - For a session the hub holds a row for, it takes items only from the
-    session's launcher on record (the user who created its task) and refuses
+    session's launcher on record (the user who created its task; for a direct
+    session, which has no task, the user its first registration with
+    `PUT /api/v1/sessions/{id}/direct` was authenticated as) and refuses
     every other owner's, without binding them. The launcher's item replaces a
     binding anyone else made before the row existed, and drops that binding's
     records.

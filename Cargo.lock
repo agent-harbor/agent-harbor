@@ -1760,6 +1760,7 @@ dependencies = [
  "ah-rest-api-contract",
  "ah-safety-harness",
  "ah-test-paths",
+ "ah-test-private-daemon",
  "ah-test-process-tree",
  "anyhow",
  "chrono",
@@ -3128,6 +3129,23 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "ah-mcp-connector"
+version = "0.6.17"
+dependencies = [
+ "ah-mcp-connector",
+ "async-trait",
+ "rcgen",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-rustls 0.26.4",
+ "url",
 ]
 
 [[package]]
@@ -4609,6 +4627,18 @@ version = "0.6.17"
 dependencies = [
  "ah-process-output",
  "tempfile",
+]
+
+[[package]]
+name = "ah-test-private-daemon"
+version = "0.6.17"
+dependencies = [
+ "ah-logging",
+ "ah-process-output",
+ "libc",
+ "nix 0.29.0",
+ "serde_json",
+ "tracing",
 ]
 
 [[package]]
@@ -7703,6 +7733,7 @@ dependencies = [
  "thiserror 1.0.69",
  "toml 0.8.2",
  "toml_edit 0.20.2",
+ "whoami 2.1.2",
  "windows-sys 0.60.2",
 ]
 
@@ -12472,6 +12503,7 @@ dependencies = [
  "ah-rest-api-contract",
  "ah-rest-server",
  "ah-test-paths",
+ "ah-test-private-daemon",
  "anyhow",
  "assert_cmd",
  "ci-skip-tracker",
