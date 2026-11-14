@@ -1239,8 +1239,8 @@ The daemon recomputes what a **new** launch of each running session's agent
 would resolve now when it lists or shows the session: at most every 10
 minutes per session, and at once after the activation store's current
 version changes. (A recheck that runs without a read, which the `eager`
-policy needs, comes with it.) _Amendment (LU-M6 slice 3c, proposed by the
-LU-M6 session; awaiting approval):_ the `eager` trigger looks at each running
+policy needs, comes with it.) _Amendment (LU-M6 slice 3c, approved by the operator (Zahary) on 2026-11-14, via the manager agent-upgrades):_
+the `eager` trigger looks at each running
 session every 30 s and acts on the judgement the daemon holds. A judgement
 stands for 10 minutes, whoever asked for it (a session list or `ah upgrade
 status` read judges the session too), so an agent installed after the last
