@@ -12374,6 +12374,7 @@ dependencies = [
  "ah-core",
  "ah-fs-snapshots-traits",
  "ah-local-db",
+ "ah-logging",
  "ah-process-output",
  "ah-recorder",
  "ah-rest-api-contract",
