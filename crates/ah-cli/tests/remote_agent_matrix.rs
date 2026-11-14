@@ -201,6 +201,8 @@
 use ah_process_output::ReliableOutput;
 #[path = "common/env_snapshot.rs"]
 mod env_snapshot;
+#[path = "common/socket_watcher.rs"]
+mod socket_watcher;
 
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -2669,7 +2671,14 @@ fn run_real_agent_recorded(
         ACP_CLIENT_WATCHDOG_MS.to_string(),
     );
 
-    let output_result = cmd.reliable_output();
+    // SRS-AREQ1 backstop: watch the chain this cell starts (the recorder and
+    // every process below it) for non-loopback sockets while it runs. The
+    // report is checked after the clean-up below.
+    let watched = socket_watcher::output_with_socket_watch(&mut cmd);
+    let (output_result, socket_report) = match watched {
+        Ok((output, report)) => (Ok(output), Some(report)),
+        Err(error) => (Err(error), None),
+    };
     task_manager_drain_shutdown.store(true, Ordering::Release);
     let drain_result = task_manager_drain
         .join()
@@ -2677,6 +2686,9 @@ fn run_real_agent_recorded(
     let _ = std::fs::remove_file(&session_socket);
     let _ = std::fs::remove_file(&task_manager_socket);
     let output = output_result.map_err(|e| anyhow::anyhow!("run ah agent record: {e}"))?;
+    if let Some(report) = &socket_report {
+        report.assert_clean(&format!("real agent {agent:?} (ACP launch)"));
+    }
     drain_result?;
     let runtime_log = std::fs::read_to_string(&runtime_log_path).unwrap_or_default();
     let watchdog_triggered = acp_client_watchdog_triggered(&runtime_log);
@@ -3500,8 +3512,13 @@ async fn run_real_agent_cell_inner(
         )
     })
     .await
-    .context("join recorder thread")
-    .and_then(|result| result);
+    // A panic in the recorder thread is a failed assertion there (the
+    // hermeticity backstop, the socket watcher): re-raise it here, so the
+    // cells that turn an `Err` into a tracked skip cannot turn it into one.
+    .unwrap_or_else(|join_error| match join_error.try_into_panic() {
+        Ok(panic) => std::panic::resume_unwind(panic),
+        Err(join_error) => Err(anyhow::Error::new(join_error).context("join recorder thread")),
+    });
     let (
         recording_sig,
         command_sig,
@@ -5292,8 +5309,13 @@ fn run_native_tui_recorded(
         .arg(agent_flags);
     cmd.env("AH_ACP_CLIENT_TEST_WATCHDOG_MS", "120000");
 
-    let output = cmd.reliable_output().map_err(|e| anyhow::anyhow!("run ah agent record: {e}"))?;
+    // SRS-AREQ1 backstop: the chain this cell starts opens no non-loopback
+    // socket while it runs (the mock dials only the redirected provider).
+    let watched = socket_watcher::output_with_socket_watch(&mut cmd);
     let _ = std::fs::remove_file(&session_socket);
+    let (output, socket_report) =
+        watched.map_err(|e| anyhow::anyhow!("run ah agent record: {e}"))?;
+    socket_report.assert_clean("mock native-TUI agent");
     if !output.status.success() {
         anyhow::bail!(
             "ah agent record/start (native TUI) failed\nstatus: {:?}\nstdout:\n{}\nstderr:\n{}\n\
@@ -6061,8 +6083,12 @@ fn run_native_real_agent_recorded(
     cmd.arg("--llm-api-key").arg(format!("test-session-{session_id}"));
     cmd.env("AH_ACP_CLIENT_TEST_WATCHDOG_MS", "120000");
 
-    let output = cmd.reliable_output().map_err(|e| anyhow::anyhow!("run ah agent record: {e}"))?;
+    // SRS-AREQ1 backstop, as in `run_real_agent_recorded`.
+    let watched = socket_watcher::output_with_socket_watch(&mut cmd);
     let _ = std::fs::remove_file(&session_socket);
+    let (output, socket_report) =
+        watched.map_err(|e| anyhow::anyhow!("run ah agent record: {e}"))?;
+    socket_report.assert_clean(&format!("real agent {agent:?} (native launch)"));
     if !output.status.success() {
         anyhow::bail!(
             "ah agent record/start (native {agent:?}) failed\nstatus: {:?}\nstdout:\n{}\nstderr:\n{}",
