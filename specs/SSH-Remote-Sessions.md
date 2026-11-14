@@ -32,11 +32,13 @@ every descendant. The Node shim's tests pass on macOS (m3, 2026-11-14); Linux
 not run. The in-test socket poller is in place: every real-agent cell and
 every native-TUI cell runs its `ah agent record` chain under
 `crates/ah-cli/tests/common/socket_watcher.rs`, which samples, every 200 ms,
-the internet sockets of that process and its descendants (found by walking
-the process table from the recorded root PID, never by name; `lsof` on macOS,
-`/proc/<pid>/fd` and `/proc/<pid>/net/{tcp,udp}[6]` on Linux) and fails the
-cell on any socket with an endpoint that is neither loopback nor unspecified,
-naming the process, the endpoint and the time. It polls, so a connection
+the internet sockets of that process and its descendants, and of the cell's
+remote side: the loopback sshd and the session daemon, which detaches from
+its ssh session and runs the agent's forwarded commands. Processes are found
+by walking the process table from those root PIDs, never by name (`lsof` on
+macOS, `/proc/<pid>/fd` and `/proc/<pid>/net/{tcp,udp}[6]` on Linux). The
+cell fails on any socket with an endpoint that is neither loopback nor
+unspecified, naming the process, the endpoint and the time. It polls, so a connection
 opened and closed between two samples is not seen, nor is the destination of
 an unconnected UDP `sendto(2)`: the fail-closed redirect is the primary guard
 and the poller a backstop. Its Linux path is covered by unit tests on fixture

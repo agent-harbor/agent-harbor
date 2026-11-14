@@ -19,7 +19,11 @@
 //!
 //! Only the processes the test started: the root PIDs it is given and their
 //! descendants, found by walking the process table's parent links from those
-//! roots on every sample. A process is never selected by its name. Each
+//! roots on every sample. A process is never selected by its name. A process
+//! that detached before the watch began (a daemon an ssh session started in
+//! the background, reparented to `launchd`/`init` at once) is not below the
+//! test's command, so the caller passes it as a root of its own (see
+//! [`output_with_socket_watch`]). Each
 //! process is tracked by its PID *and* its start time, so a PID the kernel
 //! reuses for an unrelated process after one of ours exits is not mistaken
 //! for ours, and a descendant whose parent has exited (reparented to
@@ -876,15 +880,22 @@ fn sample_once(
 
 /// Run `cmd` to completion, as `ReliableOutput::reliable_output` does (stdin
 /// `/dev/null`, stdout and stderr captured), while a [`SocketWatcher`]
-/// watches it and every process it starts. The caller decides what to do
-/// with the report, typically [`SocketWatchReport::assert_clean`] once its
-/// own clean-up is done.
-pub fn output_with_socket_watch(cmd: &mut Command) -> io::Result<(Output, SocketWatchReport)> {
+/// watches it and every process it starts, together with `also_watch` and
+/// their descendants: processes of the test's topology that already run and
+/// are not below `cmd`, such as a loopback sshd and a daemon its session
+/// detached. The caller decides what to do with the report, typically
+/// [`SocketWatchReport::assert_clean`] once its own clean-up is done.
+pub fn output_with_socket_watch(
+    cmd: &mut Command,
+    also_watch: &[u32],
+) -> io::Result<(Output, SocketWatchReport)> {
     use ah_process_output::ReliableWaitWithOutput;
 
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let child: Child = ah_process_output::spawn(cmd)?;
-    let watcher = match SocketWatcher::start(&[child.id()], DEFAULT_SAMPLE_INTERVAL) {
+    let mut roots = vec![child.id()];
+    roots.extend_from_slice(also_watch);
+    let watcher = match SocketWatcher::start(&roots, DEFAULT_SAMPLE_INTERVAL) {
         Ok(watcher) => watcher,
         Err(error) => {
             // Nothing can watch it, so it must not run unwatched.
@@ -1251,11 +1262,27 @@ f9\nPTCP\nn192.168.100.162:61376->192.0.2.1:443\nTST=SYN_SENT\nTQR=0\nTQS=0\n";
         parent.wait().expect("wait parent");
         let report = watcher.stop();
 
+        // A process outside the command's tree (as a detached daemon is) is
+        // watched when it is passed as an extra root: the outsider, beside a
+        // command that exits at once (this binary running no test).
+        let outsider_pid = outsider.id();
+        let mut quick = Command::new(std::env::current_exe().expect("test executable"));
+        quick.args([
+            "--exact",
+            "socket_watcher::tests::socket_watcher_helper_process",
+        ]);
+        let (quick_output, extra_report) =
+            output_with_socket_watch(&mut quick, &[outsider_pid]).expect("watched command");
+        assert!(quick_output.status.success(), "{quick_output:?}");
+        assert!(
+            extra_report.violations.iter().any(|v| v.pid == outsider_pid),
+            "an extra root's socket is reported: {extra_report:?}"
+        );
+
         std::fs::write(dir.join("release"), "").expect("release");
         outsider.wait().expect("wait outsider");
         loopback.wait().expect("wait loopback");
 
-        let outsider_pid = outsider.id();
         assert!(
             report.violations.iter().all(|v| v.pid != outsider_pid),
             "an unrelated process is never watched: {:?}",

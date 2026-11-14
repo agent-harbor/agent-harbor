@@ -2446,6 +2446,7 @@ fn run_real_agent_recorded(
     prompt_override: Option<&str>,
     force_goose_gate: bool,
     isolated_home_env: &[(String, String)],
+    remote_roots: &[u32],
 ) -> anyhow::Result<(String, String, bool, bool, bool, bool)> {
     assert_real_agent_launch_is_hermetic(agent, RealAgentLaunch::Acp);
     let ah = ah_bin();
@@ -2672,9 +2673,11 @@ fn run_real_agent_recorded(
     );
 
     // SRS-AREQ1 backstop: watch the chain this cell starts (the recorder and
-    // every process below it) for non-loopback sockets while it runs. The
-    // report is checked after the clean-up below.
-    let watched = socket_watcher::output_with_socket_watch(&mut cmd);
+    // every process below it) and the cell's "remote" side (`remote_roots`:
+    // the loopback sshd and the detached session daemon, which runs the
+    // agent's forwarded commands) for non-loopback sockets while it runs.
+    // The report is checked after the clean-up below.
+    let watched = socket_watcher::output_with_socket_watch(&mut cmd, remote_roots);
     let (output_result, socket_report) = match watched {
         Ok((output, report)) => (Ok(output), Some(report)),
         Err(error) => (Err(error), None),
@@ -3495,6 +3498,10 @@ async fn run_real_agent_cell_inner(
     let env_c = interpose_env.clone();
     let prompt_c = prompt_override.clone();
     let home_env_c = isolated_home_env.clone();
+    // The remote side of the topology is on this host (loopback sshd): the
+    // daemon detaches from its ssh session, so it is not below the recorder
+    // and is watched as a root of its own.
+    let remote_roots = [sshd.pid(), session.daemon_pid()];
     let recording_result = tokio::task::spawn_blocking(move || {
         run_real_agent_recorded(
             agent,
@@ -3509,6 +3516,7 @@ async fn run_real_agent_cell_inner(
             prompt_c.as_deref(),
             force_goose_gate,
             &home_env_c,
+            &remote_roots,
         )
     })
     .await
@@ -5210,6 +5218,7 @@ fn run_native_tui_recorded(
     session_id: &str,
     interpose_env: &[(String, String)],
     disable_shim: bool,
+    remote_roots: &[u32],
 ) -> anyhow::Result<(usize, String)> {
     let ah = ah_bin();
 
@@ -5310,8 +5319,9 @@ fn run_native_tui_recorded(
     cmd.env("AH_ACP_CLIENT_TEST_WATCHDOG_MS", "120000");
 
     // SRS-AREQ1 backstop: the chain this cell starts opens no non-loopback
-    // socket while it runs (the mock dials only the redirected provider).
-    let watched = socket_watcher::output_with_socket_watch(&mut cmd);
+    // socket while it runs (the mock dials only the redirected provider), nor
+    // does its remote side (`remote_roots`, as in `run_real_agent_recorded`).
+    let watched = socket_watcher::output_with_socket_watch(&mut cmd, remote_roots);
     let _ = std::fs::remove_file(&session_socket);
     let (output, socket_report) =
         watched.map_err(|e| anyhow::anyhow!("run ah agent record: {e}"))?;
@@ -5484,6 +5494,8 @@ async fn run_native_tui_cell_inner(expect_routing: bool) -> anyhow::Result<MockN
     let out_dir_c = out_dir.clone();
     let shim_log_c = shim_log.clone();
     let proxy_port = proxy.port();
+    // As in `run_real_agent_cell_inner`.
+    let remote_roots = [sshd.pid(), session.daemon_pid()];
     let launched = tokio::task::spawn_blocking(move || {
         run_native_tui_recorded(
             &mock_c,
@@ -5496,6 +5508,7 @@ async fn run_native_tui_cell_inner(expect_routing: bool) -> anyhow::Result<MockN
             &sid_c,
             &env_c,
             !expect_routing,
+            &remote_roots,
         )
     })
     .await
@@ -5945,6 +5958,7 @@ fn run_native_real_agent_recorded(
     disable_shim: bool,
     static_intercept: Option<&str>,
     isolated_home_env: &[(String, String)],
+    remote_roots: &[u32],
 ) -> anyhow::Result<usize> {
     assert_real_agent_launch_is_hermetic(agent, RealAgentLaunch::NativeTui);
     let ah = ah_bin();
@@ -6084,7 +6098,7 @@ fn run_native_real_agent_recorded(
     cmd.env("AH_ACP_CLIENT_TEST_WATCHDOG_MS", "120000");
 
     // SRS-AREQ1 backstop, as in `run_real_agent_recorded`.
-    let watched = socket_watcher::output_with_socket_watch(&mut cmd);
+    let watched = socket_watcher::output_with_socket_watch(&mut cmd, remote_roots);
     let _ = std::fs::remove_file(&session_socket);
     let (output, socket_report) =
         watched.map_err(|e| anyhow::anyhow!("run ah agent record: {e}"))?;
@@ -6226,6 +6240,8 @@ async fn run_native_real_agent_cell_inner_mode(
     let out_dir_c = out_dir.clone();
     let workdir_local_c = workdir_local.clone();
     let home_env_c = isolated_home_env.clone();
+    // As in `run_real_agent_cell_inner`.
+    let remote_roots = [sshd.pid(), session.daemon_pid()];
     let recorded_bytes = tokio::task::spawn_blocking(move || {
         run_native_real_agent_recorded(
             agent,
@@ -6239,6 +6255,7 @@ async fn run_native_real_agent_cell_inner_mode(
             !expect_routing,
             static_intercept,
             &home_env_c,
+            &remote_roots,
         )
     })
     .await
