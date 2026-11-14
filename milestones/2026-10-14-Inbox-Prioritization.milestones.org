@@ -224,13 +224,15 @@
       description: Unit, ah-cli, real SQLite. An operator's stopped and an operator's cancelled, written with an end time before the launch was signalled, are kept by settle_stopped_launch_session, status and end time alike.
       status: passing 2026-10-18
       falsifying_mutation: Writing stopped over an operator's status (settle_stopped_launch_session without its operator_stopped check) fails it (applied 2026-10-18: red, the end time changed and cancelled became stopped; reverted)
-    - test_name: e2e_cli_recorder_wrapped_agent_start_sigterm_to_the_launch_alone_stops_its_agent
+    - test_name: e2e_cli_recorder_wrapped_agent_start_sigterm_to_the_launch_alone_settles_interrupted
+      renamed: 2026-11-14, from ..._stops_its_agent; the row now reads interrupted (operator decision 1 of 2026-11-12, specs/Session-Activity-States.md § How an execution ends: a SIGTERM or SIGHUP nobody recorded a stop for is a lost execution)
       file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
       description: Higher layer, launcher-commands. The ACP fixture of e2e_cli_recorder_wrapped_agent_start_sigterm_stops_agent_and_settles_row, mid-turn (signalled within 4 s of the tool starting, asserted, with the row running and the tool alive), but SIGTERM goes to ah agent start alone (the parent of ah tui acp-client): nothing else delivers it to the agent, so ah tui acp-client dies by it only if the launch forwards it, and the launch's code as the recorder reports it is 128 + SIGTERM (an agent killed after the grace would give 137). The row reads ("high", "stopped") in the daemon database, the daemon that ran mid-turn still runs, and nothing of the recorded tree is left.
       status: passing 2026-10-23
       allowed_mocks: mock-agent stands in for the LLM-driven agent
       falsifying_mutation: Never forwarding fails it (applied 2026-10-18 with ah rebuilt: red, the launch reported 137; reverted)
-    - test_name: e2e_cli_recorder_wrapped_agent_start_sighup_to_the_launch_alone_stops_its_agent
+    - test_name: e2e_cli_recorder_wrapped_agent_start_sighup_to_the_launch_alone_settles_interrupted
+      renamed: 2026-11-14, from ..._stops_its_agent; the row now reads interrupted (operator decision 1 of 2026-11-12, specs/Session-Activity-States.md § How an execution ends: a SIGTERM or SIGHUP nobody recorded a stop for is a lost execution)
       file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
       description: The same with SIGHUP to the launch alone: the launch reports 128 + SIGHUP, the row reads ("high", "stopped"), nothing is left.
       status: passing 2026-10-23
@@ -320,7 +322,8 @@
       status: passing 2026-10-23
       allowed_mocks: signal-counting-agent stands in for the LLM-driven agent
       falsifying_mutation: The same mutation fails it (applied 2026-10-23 with ah rebuilt: red, the row stayed running; reverted)
-    - test_name: e2e_cli_recorder_wrapped_agent_start_sigterm_before_the_agent_spawns_settles_stopped
+    - test_name: e2e_cli_recorder_wrapped_agent_start_sigterm_before_the_agent_spawns_settles_interrupted
+      renamed: 2026-11-14, from ..._settles_stopped; the row now reads interrupted (operator decision 1 of 2026-11-12, specs/Session-Activity-States.md § How an execution ends: a SIGTERM or SIGHUP nobody recorded a stop for is a lost execution)
       file: tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs
       description: Higher layer, launcher-commands. The counting claude with --version-sleep-ms 120000 (its version probe writes version.pid and sleeps), recorder-wrapped interactive ah agent start --agent claude. Once the launch probes the version (the probe runs under ah agent start; the row reads ("normal", "running"); the agent was never spawned), SIGTERM to the launch alone: the recorder reports 128 + SIGTERM, the row reads ("normal", "stopped") straight from the daemon database, the agent was never spawned, neither the launch nor the probe is left running, and the daemon that ran before the signal still runs.
       status: passing 2026-10-23
