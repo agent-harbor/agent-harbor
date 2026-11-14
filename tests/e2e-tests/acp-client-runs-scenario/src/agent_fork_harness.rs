@@ -202,9 +202,17 @@ impl ForkRun {
     // ---- agent configurations -------------------------------------------
 
     /// Claude Code's CLI against this run.
+    ///
+    /// The binary is `$AH_TEST_CLAUDE` when set (a Claude Code version other
+    /// than the dev shell's, as `AH_TEST_AGY` names agy), else `claude` on
+    /// `PATH`.
     pub fn claude_cli(&self) -> Result<ClaudeCli> {
+        let program = match std::env::var_os("AH_TEST_CLAUDE") {
+            Some(path) => PathBuf::from(path),
+            None => require_binary("claude")?,
+        };
         Ok(ClaudeCli {
-            program: require_binary("claude")?,
+            program,
             home: self.home.clone(),
             work: self.work.clone(),
             base_url: self.base_url(),

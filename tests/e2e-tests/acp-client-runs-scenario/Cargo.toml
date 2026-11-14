@@ -552,6 +552,12 @@ ah-fs-snapshots-traits = { workspace = true }
 anti-halting-recorded-harness = { workspace = true }
 stuck-binaries = { workspace = true }
 
+[features]
+# TEST-ONLY: the Manager technique G checks (manager_fork.rs,
+# manager_seed_prefix.rs) use llm-api-proxy's test-only normalizer; run them
+# with `--features manager-feed-poc`. No shipped binary enables it.
+manager-feed-poc = ["llm-api-proxy/manager-feed-poc"]
+
 [dev-dependencies]
 # NI-M5 (`ni_m5_real_claude_lab`): the task ledger the recorder runs, replayed
 # over real Claude Code's transcript lines.
