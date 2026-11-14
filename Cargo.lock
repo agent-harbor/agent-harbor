@@ -7720,6 +7720,7 @@ dependencies = [
  "thiserror 1.0.69",
  "toml 0.8.2",
  "toml_edit 0.20.2",
+ "whoami 2.1.2",
  "windows-sys 0.60.2",
 ]
 

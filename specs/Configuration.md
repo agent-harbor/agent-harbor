@@ -27,6 +27,7 @@ Layered configuration supports system, user, repo, and repo-user scopes. Values 
 - Workspace file: `.agents/workspace.toml` of the workspace's one selected configuration source — the root checkout by default, or a dedicated repository at a pinned commit and path ([Workspace Repositories](Workspace-Repositories.md#configuration-source-and-precedence)). Members' `.agents/workspace.toml` files are never discovered.
 - Repo: `<repo>/.agents/config.toml`
 - Repo‑user: `<repo>/.agents/config.user.toml` (ignored by VCS; add to `.gitignore`)
+- Managed (per account, written by a deployment tool): `AH_MANAGED_CONFIG`, or `users/<account>.toml` beside the system file — see [The managed layer](#the-managed-layer)
 
 `<repo>` is the repository of [Repository discovery](#repository-discovery):
 `--repo` when given, otherwise the nearest version-control root above the
@@ -79,7 +80,7 @@ warning names the rejected value and its source, and `ah config --explain`
 reports it as the reason.
 
 The key is honored **only at system scope** (and through the environment
-variable). A value in any other layer — user, workspace file, repo, repo-user,
+variable). A value in any other layer — managed, user, workspace file, repo, repo-user,
 `--config`, or a database layer — cannot influence where the user layer was
 read from; it is ignored and `ah config --explain` reports it as
 "`user-config-location` is only honored at system scope". Admin enforcement
@@ -303,6 +304,42 @@ full rule and the pin-conflict resolution.
 
 Use a single key `ui` (not `ui.default`) to control the default UI.
 
+#### The managed layer
+
+A deployment tool — a NixOS module configuring one named account, a Home
+Manager module configuring its own — must not take over the user file, which
+`ah config set`, `ah servers add`, onboarding and the settings screens write.
+It writes the **managed** file instead: a read-only layer of its own, loaded
+just above the system layer and below every other one.
+
+1. The environment variable `AH_MANAGED_CONFIG`, when set and non-empty, names
+   the file. It must be an absolute path; a relative value is rejected with a
+   warning and no managed layer is loaded.
+2. Otherwise the file is `users/<account>.toml` in the system file's
+   directory, keyed by the invoking account's login name:
+   `/etc/agent-harbor/users/<account>.toml` on Linux,
+   `/Library/Application Support/agent-harbor/users/<account>.toml` on macOS,
+   `%ProgramData%/agent-harbor/users/<account>.toml` on Windows. An account
+   name that could leave the directory names no file.
+
+A file that does not exist is no layer, as for the user file. One that does
+not load is reported like any discovered layer ([A layer that does not
+load](#a-layer-that-does-not-load)). `ah` never writes it: `--scope` accepts
+no `managed` value. `ah config --explain` lists it as the `managed` layer
+with its path, and `ah config <key> --explain` names it as the layer a value
+came from.
+
+Its trust tier is the invoking user's (as for the environment and
+`--config`), because an environment variable can choose it; security-critical
+keys belong in the system or user file.
+
+Because the per-account path is derived from the account, every `ah` the
+account runs — the daemon and an interactive shell alike — reads the same
+managed file without any environment, which is what a system-wide
+installation that configures one account needs. `AH_MANAGED_CONFIG` is for a
+tool that cannot write there (Home Manager), which sets it both in the
+session environment and in the daemon's service environment.
+
 ### Configuration Layers and Precedence
 
 Configuration values are resolved from multiple sources. Every source is a
@@ -339,8 +376,11 @@ Precedence order for **ordinary preferences** (highest to lowest):
     subject to any **non-overridable pins** set by the system scope (see
     [Non-overridable pins](#non-overridable-pins-generalized)). Because pins mask
     foundation-upward, an org pin binds the higher DB team scope.
-12. **System scope** — `/etc/agent-harbor/config.toml` (or equivalent platform location)
-13. **Built-in defaults** — defaults Agent Harbor's own built-in assets declare:
+12. **Managed scope** — the account's managed file, `AH_MANAGED_CONFIG` or
+    `/etc/agent-harbor/users/<account>.toml` ([The managed layer](#the-managed-layer)).
+    Written by a deployment tool, never by `ah`.
+13. **System scope** — `/etc/agent-harbor/config.toml` (or equivalent platform location)
+14. **Built-in defaults** — defaults Agent Harbor's own built-in assets declare:
     today the default enablement of each built-in Extension
     (`extensions.<name>.enabled`, [Extensions → Built-in Extensions](Extensions.md#built-in-extensions)).
     Never a file; every configured layer overrides it and may pin over it, and
