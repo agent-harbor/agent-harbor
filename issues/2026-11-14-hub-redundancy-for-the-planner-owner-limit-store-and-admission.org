@@ -1,0 +1,44 @@
+#+TITLE: Hub redundancy is not specified for the fleet hub's planner owner, limit store and admission
+
+* Issue
+  :PROPERTIES:
+  :status: filed
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ fb6c91225
+  :area: specs/Credentials-Management.md (Placement, planner owner), specs/Durable-Execution-State-and-HA.md, the fleet hub
+  :END:
+
+* Observed
+
+  The multi-account selection design makes the hub the planner owner (OD-18, 2026-11-14), the
+  holder of the shared limit book and the single admission owner that serializes openings
+  (OD-13). The only high-availability design in the specs, Durable-Execution-State-and-HA.md,
+  covers the hosted server's team-sharded active-active topology over a shared database. Nothing
+  says how the planner owner, the limit store or admission behave when a fleet hub has two
+  replicas or fails over. Not yet investigated in code.
+
+* Expected
+
+  Not specified. Proposed: a design that states, for a fleet with more than one hub replica, who
+  plans (one owner at a time, never two: MAS-INV14 lineage), where the limit book lives, and how
+  admission stays single-writer. Operator, 2026-11-14: "I think there is always a hub, no? How
+  would the agents/sessions communicate otherwise. I think the issues we must be careful about is
+  when hub redundancy is used. We might need some active-active protocols for handling HA for hubs
+  perhaps or a leader-follower mechanism alternatively."
+
+* Evidence
+
+  OD-18 and OD-13 in Credentials-Management.md § Operator decisions; the single-hub assumption
+  is stated there ("until a hub high-availability design exists, the planner owner is the single
+  active hub").
+
+* Suggested direction
+
+  Leader-follower fits the planner owner, whose plan lineage `(owner, term, epoch)` already
+  assumes one owner per term; active-active fits the hosted server's shards. The limit store and
+  the admission owner need the same choice made once. The two options trade failover time against
+  the risk of two admission owners over-admitting an account's 5-hour window.
+
+* Related
+
+  specs/Durable-Execution-State-and-HA.md; Credentials-Management.md MAS-INV14, OD-13, OD-18.

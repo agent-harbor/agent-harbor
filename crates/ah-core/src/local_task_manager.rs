@@ -2628,6 +2628,9 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::ProxyRateLimitAbsorbed(_) => {
                             "ProxyRateLimitAbsorbed".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::SpendWarning(_) => {
+                            "SpendWarning".to_string()
+                        }
                         ah_rest_api_contract::types::SessionEvent::DispatcherRestarted(_) => {
                             "DispatcherRestarted".to_string()
                         }
@@ -3970,6 +3973,20 @@ fn convert_api_session_event(
                 ts: datetime_ts,
             })
         }
+        ApiSessionEvent::SpendWarning(event) => Some(SessionEvent::Log {
+            level: LogLevel::Warn,
+            message: format!(
+                "spend warning: {} {} at {}% of {} {} limit (spent {})",
+                String::from_utf8_lossy(&event.scope),
+                String::from_utf8_lossy(&event.window),
+                event.soft_warn_percent,
+                String::from_utf8_lossy(&event.unit),
+                event.limit,
+                event.spent
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        }),
         ApiSessionEvent::Log(event) => {
             let level = match event.level {
                 ah_rest_api_contract::SessionLogLevel::Debug => LogLevel::Debug,

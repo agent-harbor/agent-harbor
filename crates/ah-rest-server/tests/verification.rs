@@ -40,7 +40,10 @@
 //! and — the negative control — the canary's bytes appear nowhere in the raw
 //! serialized OTLP requests.
 //!
-//! Not asserted, and why:
+//! Not asserted, and why. Each of the three was dropped from the milestone's
+//! deliverable and verification by operator decision on 2026-11-12 (relayed by
+//! fm-mgr), and each is kept by an open issue that names the check its fix must
+//! add to this test:
 //!
 //! - **`ah.active_proxy.transaction`.** The plan's trace includes the Active
 //!   Proxy's tool-repair transaction spans, but `llm-api-proxy` does not run
@@ -48,20 +51,22 @@
 //!   (`milestones/Active-Proxy.milestones.org`, planned), and
 //!   `llm-api-proxy` does not depend on `ah-active-proxy`. Synthesising the
 //!   span here, or calling `ah-active-proxy` from the test, would verify the
-//!   test, not the product. Add the assertion when Active-Proxy M5 lands.
-//! - **The agent's own commands and their CoW snapshots.** On a REST launch the
-//!   passthrough recorder's "agent" is the `ah <agent>` launcher it spawned, so
-//!   the `ah.command_exec` spans it exports are the launcher's children (the
-//!   agent CLI and the capture wrapper), not the commands the agent runs, and
-//!   none carries `ah.snapshot.pre_id` / `post_id`
-//!   (`issues/2026-11-10-the-recorder-takes-the-launcher-for-the-agent-so-commands-an-ah-launched-agent-runs-trigger-no-snapshots.org`).
-//!   The test asserts what is true today — every command span sits under a
-//!   turn of a session of the campaign — and no snapshot attribute.
+//!   test, not the product. The assertion to add when Active-Proxy M5 lands is
+//!   in `issues/2026-11-14-no-production-trace-carries-an-active-proxy-transaction-span.org`.
+//! - **The commands' CoW snapshot ids.** The passthrough recorder spans the
+//!   agent's own commands (fixed in 06e0339e7; before that it spanned the
+//!   `ah <agent>` launcher's children). Every session here runs `in_place`,
+//!   though, launched with `--fs-snapshots disable`, so no command span carries
+//!   `ah.snapshot.pre_id` / `post_id`. The test asserts that every command span
+//!   sits under a turn of a session of the campaign, and checks no snapshot
+//!   attribute. The check a CoW session must add is in
+//!   `issues/2026-11-14-no-test-shows-a-rest-sessions-command-spans-carry-snapshot-ids.org`.
 //! - **`ah.proxy.credential_wait`.** Credential rotation exists only in the
 //!   base-URL proxy (`proxy.rs`), and no REST launch routes a session's
 //!   traffic through it with the session's trace context; the transparent
 //!   MITM every REST session uses never rotates credentials
-//!   (`issues/2026-11-10-credential-rotation-never-reaches-a-rest-sessions-trace.org`).
+//!   (`issues/2026-11-10-credential-rotation-never-reaches-a-rest-sessions-trace.org`,
+//!   which names the `ah.proxy.credential_wait` check its fix adds here).
 //!   The prevented halt this campaign exercises is the MITM's absorption of a
 //!   provider overload (`ProxyRateLimitAbsorbed`, an `ah.proxy.rate_limit_wait`
 //!   child span), which is the transparent path's recovery.

@@ -435,7 +435,7 @@ pub const VERIFIED_TUI_INJECTION: &[VerifiedTuiInjection] = &[
         agent: "claude_code",
         boundary: InjectionBoundary::NextTurn,
         first: "2.1.140",
-        last: "2.1.300",
+        last: "2.1.312",
         evidence: "the real claude-code 2.1.140, 2.1.200, 2.1.272 and 2.1.300 binaries enable \
                    bracketed-paste mode (ESC [ ? 2004 h) as soon as their TUI starts, observed \
                    under a PTY; the `Stop` and `UserPromptSubmit` hook events Agent Harbor's \
@@ -444,7 +444,18 @@ pub const VERIFIED_TUI_INJECTION: &[VerifiedTuiInjection] = &[
                    recorder's IPC socket as `Activity`) are named in every claude-code build \
                    2.1.140..=2.1.300 in the Nix store (124 builds scanned); Claude Code holds \
                    text typed during a turn until that turn's tool batch returns, so the turn \
-                   end the `Stop` hook reports is the boundary",
+                   end the `Stop` hook reports is the boundary. Extended to 2.1.312 (the pin \
+                   since 2d43bf72): both hook event names are in every build \
+                   2.1.300..=2.1.312 in the Nix store (2.1.313 not installed), and the real \
+                   2.1.312 and 2.1.300 binaries, each run in its TUI under a PTY offline \
+                   against the llm-api-proxy scenario server with these two hooks installed, \
+                   behave alike: ESC [ ? 2004 h within 0.5 s of start; a two-line bracketed \
+                   paste followed by CR is one prompt (one `UserPromptSubmit` carrying both \
+                   lines); text typed while a Bash call runs is queued and reaches the model \
+                   only after that call returns, in the same turn (its `UserPromptSubmit` \
+                   fires when it is queued, inside the running turn, as background-task \
+                   notifications' do); `Stop` fires once at the turn's end, and a paste typed \
+                   after it starts a new turn with `UserPromptSubmit` and ends with `Stop`",
         hooks: TuiTurnSignal::ClaudeSnapshotHooks,
     },
     VerifiedTuiInjection {
@@ -1351,7 +1362,7 @@ mod tui_tests {
         assert_eq!(hooked.delivery_tier(false), NotificationTier::NativeHook);
 
         // Outside the verified range, or with no version, nothing is typed.
-        for version in [Some("2.1.139"), Some("2.1.301"), None, Some("garbage")] {
+        for version in [Some("2.1.139"), Some("2.1.313"), None, Some("garbage")] {
             let capability = notification_capability(&AgentType::ClaudeCode, version);
             assert_eq!(
                 capability.delivery_tier(false),
