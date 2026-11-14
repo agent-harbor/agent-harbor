@@ -96,6 +96,26 @@ describe('AppErrorBoundary', () => {
     );
   });
 
+  it('says the hub refused the request, not "not signed in", when the session is live', async () => {
+    // A hub over plain HTTP can refuse one request with 401 while the session
+    // is live; the panel must not tell a signed-in operator to sign in.
+    resetLoginRedirectLatch();
+    enableSingleUserLoginRedirect('/auth/password', async () => ({
+      kind: 'signed-in',
+      session: { method: 'password', keepSignedIn: false, expiresAt: 0 },
+    }));
+    render(() => (
+      <AppErrorBoundary>
+        <Boom error={unauthorizedError()} />
+      </AppErrorBoundary>
+    ));
+
+    await vi.waitFor(() => expect(screen.getByTestId('app-error-refused')).toBeTruthy());
+    expect(screen.queryByTestId('app-error-unauthenticated')).toBeNull();
+    expect(screen.queryByText(/not signed in/i)).toBeNull();
+    expect(replaceSpy).not.toHaveBeenCalled();
+  });
+
   it('reports a 401 as a failure, without redirecting, when there is no hosted sign-in', () => {
     // Local mode and the Electron app have no sign-in page to go to.
     resetLoginRedirectLatch();
