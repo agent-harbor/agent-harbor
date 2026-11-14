@@ -422,6 +422,7 @@ pub async fn start(
             task_id: request.task_id.clone(),
             session_id,
             expires_at,
+            surface: None,
         },
     )
     .await?;

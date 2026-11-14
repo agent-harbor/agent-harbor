@@ -1,0 +1,103 @@
+#+TITLE: Badge commit attribution starts four Git processes for every commit of a range, including the fetched ones it then drops
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-11-13
+  :resolved: 2026-11-13
+  :observed_in: agent-harbor =agents= @ 6cc91e9d2 (code reading, confirmed by a process count; see Observed)
+  :area: crates/ah-badge-attribution/src/git.rs (=range_commits=, =commits_created_since=, =commit_stats=, =patch_id=); callers =crates/ah-rest-server/src/session_git.rs= (finalization) and =crates/ah-command-trace-server/src/badge_attribution.rs= (traced Git commands)
+  :END:
+
+* Observed
+
+  Reported by the operator (relayed by fm-mgr, 2026-11-12) and confirmed in
+  the code.
+
+  - =range_commits= lists the session's =start..end= range with
+    =git rev-list --max-count=10000=, then calls =commit_stats= on *every*
+    listed commit, and only afterwards drops the ones committed before the
+    session started. =commit_stats= starts up to four Git processes per
+    commit: =git show= (metadata and message), =git diff-tree -p= and
+    =git patch-id --stable= (the patch id), and =git diff-tree --numstat=
+    (the line counts). A session that fetches and merges a busy upstream
+    therefore diffs and patch-ids every upstream commit it merged in, all of
+    which are discarded: up to 10,000 x 4 process starts at finalization.
+  - =commits_created_since= (one call per traced =git commit|merge|…=)
+    lists up to 10,000 ids of =HEAD='s first-parent chain on every call,
+    whatever the command created, and reads each commit with the same four
+    processes until it reaches one committed before the command started.
+
+  Measured with the regression test this issue adds
+  (=crates/ah-badge-attribution/tests/batched_attribution.rs=, a =PATH=
+  shim counting Git process starts) on a session that merged a fetched
+  upstream of 300 pre-session commits, the per-commit algorithm started
+  1,248 Git processes to attribute 12 commits out of the 313 the range
+  listed. For one traced command on a branch fast-forwarded onto that
+  upstream it listed all 304 first-parent commits (and read every one,
+  1,218 processes, when the bound reached back to the start of history).
+
+* Expected
+
+  Not specified as a cost. =specs/Public-Telemetry-Badges.md= § "Session-Level
+  Git & PR Attribution in =.ahr= Recordings", item 5 ("Which commits and
+  requests are the session's") defines the range as the commits "committed at
+  or after the session's start", so a commit committed earlier is never the
+  session's and nothing about it beyond its date is needed; the 10,000-commit
+  bound exists so "a pathological range" cannot stall finalization
+  (=MAX_ATTRIBUTED_COMMITS=). Proposed: drop commits by committer date
+  before reading anything else about them, read the commits kept in a
+  constant number of Git processes, and bound the traced command's listing
+  by the command's start. Attribution output must not change: same commits,
+  order, line counts, patch ids, message digests and cap.
+
+* Resolution
+
+  Resolved in the change that adds this section (=git.rs=, with the
+  regression test =crates/ah-badge-attribution/tests/batched_attribution.rs=).
+
+  - =range_commits= lists the range with =git rev-list --format=%H %ct=, so
+    each commit's committer date comes with the listing, and drops the
+    commits committed before the session before reading anything else. The
+    10,000-commit bound still applies to the listing, before the date filter,
+    as before. (=--since= is not used: it stops a line of history at its first
+    older commit instead of filtering, which a skewed commit date would turn
+    into a missed session commit.)
+  - The commits kept are read in a fixed number of processes however many
+    there are: one =git log --no-walk=unsorted --stdin -z= for parents,
+    dates and the message digest; one =git diff-tree --stdin --numstat -z=
+    for the line counts; one =git diff-tree --stdin -p= streamed into one
+    =git patch-id --stable= for the patch ids. Merges are given to neither
+    =diff-tree= (it prints nothing for them anyway). Every command runs
+    through the same hardened builder as before. Stdin is now written from a
+    helper thread, since =diff-tree --stdin= prints while it reads.
+  - =commits_created_since= bounds its listing with
+    =--first-parent --max-age=<command start>=, which stops the walk at the
+    first commit committed before the command — the same cut the code
+    already made — and re-checks the dates itself.
+
+  The test keeps the per-commit algorithm as a test-only oracle and asserts
+  identical results (commits, order, line counts, patch ids, message
+  digests) on the scenario above, including empty, root, merge, binary,
+  rename, mode-only, non-UTF-8 and clock-skewed commits. Process counts on
+  that scenario, measured with the test's =PATH= shim:
+
+  | Call | Per-commit | Batched |
+  |------+------------+---------|
+  | =range_commits= (313 listed, 12 kept) | 1,248 | 5 |
+  | =commits_created_since=, 1 commit created | 10 | 6 |
+  | =commits_created_since=, nothing created | 6 | 2 |
+  | =commits_created_since=, 304 commits (bound at 0) | 1,218 | 6 |
+
+  One error behaviour narrows: a commit that could not be read used to fail
+  the whole range even when the date filter would have dropped it; now only
+  the commits kept are read.
+
+  The patch stream keeps the old UTF-8 lossy conversion of each patch, so
+  no recorded patch id changes; that conversion is itself a deviation from
+  the spec, recorded separately in
+  =2026-11-13-badge-patch-ids-of-non-utf-8-patches-are-computed-from-a-lossily-converted-patch.org=.
+
+* Related
+
+  - [[file:../specs/Public-Telemetry-Badges.md][Public-Telemetry-Badges.md]] § "Session-Level Git & PR Attribution in =.ahr= Recordings", items 4–5.

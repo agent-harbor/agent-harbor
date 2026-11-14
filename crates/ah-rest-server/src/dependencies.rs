@@ -5276,6 +5276,19 @@ impl DefaultServerDependencies {
             .watch_store(&session_store_trait);
         }
         let credentials = crate::registry_credentials_provider::provider_for(&config, &db);
+        // The payment methods Agent Harbor fills from (APR-AREQ5): the vault of
+        // the daemon's credential registry, unless the configuration names a
+        // store. Read from `AppState::config` by the surface handlers.
+        let mut config = config;
+        if config.payment_methods.is_none() {
+            config.payment_methods = config.credential_registry.as_ref().and_then(|registry| {
+                let dir = registry.storage_dir().ok()?;
+                Some(
+                    Arc::new(crate::payment_methods::VaultPaymentMethods::from_environment(dir))
+                        as crate::payment_methods::SharedPaymentMethods,
+                )
+            });
+        }
         let state = AppState {
             db,
             background_db,

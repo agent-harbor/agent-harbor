@@ -3875,6 +3875,8 @@ approval-inputs = [
   "Justfile",
   "scripts/start-ah-fs-snapshots-daemon.sh",
   "scripts/stop-ah-fs-snapshots-daemon.sh",
+  "scripts/kill-worktree-ah-fs-snapshots-daemons.sh",
+  "scripts/lib/recorded-daemon-process.sh",
   "scripts/check-ah-fs-snapshots-daemon.sh",
   "scripts/create-test-filesystems.sh",
   "scripts/cleanup-test-filesystems.sh",
