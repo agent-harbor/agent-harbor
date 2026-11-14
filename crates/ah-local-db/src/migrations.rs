@@ -97,7 +97,7 @@ const GENESIS_RAW_BYTE_CHECKSUMS_2026_09_21: [&str; 2] = [
 /// `docs/Database-Migrations.md` rule 2. Nothing else may be added here; a
 /// different back-dated migration must still be refused.
 ///
-/// Issue: `issues/2026-11-13-a-back-dated-spend-ledger-migration-landed-on-agents-and-breaks-in-place-db-upgrades.org`.
+/// Introduced by b963761df1e.
 pub const BACK_DATED_ALLOWANCE: &[i64] = &[20261107000500];
 
 /// Everything the shared runner needs to know about this crate's database.

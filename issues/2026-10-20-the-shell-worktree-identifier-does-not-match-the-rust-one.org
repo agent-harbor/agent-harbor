@@ -174,8 +174,8 @@
 * Related
 
   - =specs/Test-Filesystem.md= §"Worktree Isolation".
-  - =issues/2026-10-20-webui-e2e-start-servers-kills-every-checkouts-dev-server.org=
-    is another case of one worktree's test tooling reaching another
+  - =webui/e2e-tests/start-servers.sh= killing every checkout's dev server
+    (fixed in =08d8c70d2cc=) was another case of one worktree's test tooling reaching another
     worktree's resources.
   - The =clean-restart-ah-fs-snapshots-daemon= recipe in the =Justfile=
     (its "Sweep only THIS worktree's leftovers" comment) depends on the

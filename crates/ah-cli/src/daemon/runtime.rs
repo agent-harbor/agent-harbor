@@ -1675,6 +1675,29 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         recording_index_pool = Some(state.db.pool().clone());
         prompt_subscriber_controller = state.task_controller.clone();
         state.tray_metrics = Some(tray_metrics.clone());
+        // A session's `ah browser` runs its scripts in browser hosts this
+        // daemon starts outside the session's sandbox
+        // (`crate::browser_session`, `specs/Browser-Automation/Browser-Command.md`
+        // § "From inside a sandbox").
+        match std::env::current_exe() {
+            Ok(ah_binary) => {
+                // Its browsers never reach this daemon's own ports
+                // (`crate::browser_session::DAEMON_PORTS_ENV`).
+                let mut hosts = crate::browser_session::DaemonBrowserHosts::new(
+                    ah_binary,
+                    std::path::PathBuf::from(&lease_db_path),
+                )
+                .with_daemon_ports([bound.port(), session_bound.port()]);
+                if let Some(store) = state.notification_routes.clone() {
+                    hosts = hosts.with_store(store);
+                }
+                state.browser_hosts = Some(std::sync::Arc::new(hosts));
+            }
+            Err(error) => tracing::warn!(
+                %error,
+                "the daemon cannot find its own executable; sessions' browser runs are unavailable"
+            ),
+        }
 
         // Remote-Mode M4: the resident daemon is the desktop tray's aggregator.
         // Its loopback `GET /api/v1/metrics/tokens?scope=fleet` merges local

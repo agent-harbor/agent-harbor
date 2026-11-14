@@ -184,9 +184,10 @@ pub fn redact_person_only_extras(notification: &mut Notification) {
                 answer.remove("proof");
             }
         }
-        // The broker key's digest names nothing secret, but is nobody's
-        // business but the broker's (`crate::session_handoff`).
-        extras.remove(crate::session_handoff::BROKER_KEY_DIGEST_EXTRAS_KEY);
+        // Rows raised by an older daemon through the retired session raise
+        // route carry the digest of that route's broker key: nothing secret,
+        // but nobody's business either.
+        extras.remove("broker_key_digest");
     }
 }
 

@@ -185,8 +185,8 @@ modified`). Changing a statement, keyword, literal or identifier of a
    `MigrationConfig::back_dated_allowance` lists it
    (`ah_local_db::migrations::BACK_DATED_ALLOWANCE`). The migration is not
    renamed or rewritten (rule 6). The allowance admits nothing else: any other
-   back-dated version is still refused with `is back-dated`. Issue:
-   `issues/2026-11-13-a-back-dated-spend-ledger-migration-landed-on-agents-and-breaks-in-place-db-upgrades.org`.
+   back-dated version is still refused with `is back-dated`. Introduced by
+   b963761df1e.
    Tests: `crates/ah-local-db/tests/migration_back_dated_allowance.rs`.
 3. **No back-dating.** The version of a new migration must exceed the maximum
    existing version in its directory, and the maximum in the

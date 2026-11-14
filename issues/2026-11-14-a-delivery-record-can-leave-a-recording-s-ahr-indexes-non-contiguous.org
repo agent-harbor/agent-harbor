@@ -4,7 +4,7 @@
   :PROPERTIES:
   :status: open
   :recorded: 2026-11-14
-  :observed_in: review of the fix for [[file:2026-11-14-a-delivered-prompt-and-its-recorded-echo-share-one-ahr-event-index.org]]
+  :observed_in: review of 4dbd302e4d3 (=fix(recorder): allocate AHR event indexes per session from the recording=), which gave a delivered prompt and its recorded echo distinct indexes
   :area: =crates/ah-rest-server/src/ahr_events.rs= (=write_delivery_event_once=, =append_event=), =crates/ah-server/src/recorder.rs= (=increment_session_event_count=)
   :END:
 

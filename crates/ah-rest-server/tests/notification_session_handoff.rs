@@ -1,29 +1,30 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! A browser handoff raised by an agent session through the daemon
+//! A session's browser through the daemon, and the person's live page
 //! (`specs/Browser-Automation/Browser-Command.md` § "Handing the page to a
-//! person", "From inside a sandbox"; `ah_notification_routing::session_handoff`).
+//! person", "From inside a sandbox"; `ah_rest_server::browser_hosts`,
+//! `ah_rest_server::handoff_view_proxy`).
 //!
-//! Inside a sandbox the notification store is hidden, so `ah browser` raises
-//! and follows a handoff on the daemon's token-only session listener with the
-//! session's capability token, the way these tests call it:
-//!
-//! - the raise answers a broker key once; the request is person-answered,
-//!   names the raising session, is addressed to the `operator` role and
-//!   reaches the inbox; the view URL is never sent back to the session;
-//! - only a session token of a live session is accepted on these routes
-//!   (no credential, a UI token, an SDK token, an ended session's token are
-//!   refused), and only a remote view's URL is accepted as the secret;
-//! - every call about one handoff needs the broker key and the raising
-//!   session: the agent, holding the same session token but not the key,
-//!   cannot read the answer, withdraw the request, rewrite its measurements
-//!   or answer it; another session does not even see it;
-//! - the remote view's press needs the proof of the view URL; with it the
-//!   press is recorded as the person's answer and the broker reads it back
-//!   with a proof it verifies against its own copy of the URL;
-//! - the person's inbox answer (`/respond` with the UI token) reaches the
-//!   broker the same way; withdrawing a handoff refuses a late answer.
+//! - **No raise.** A session cannot raise a handoff, with a view URL of its
+//!   own or any other: `POST /api/v1/browser-handoffs` is not a route, so
+//!   nothing reaches the person's inbox from a session's own request
+//!   (`issues/2026-11-14-a-session-can-raise-a-handoff-whose-view-is-its-own-loopback-server.org`).
+//!   The handoffs the daemon's browser host raises for a session are listed
+//!   to that session, and only to it.
+//! - **Profiles.** A session drives a browser profile only when the
+//!   configuration offers `browser-profile:<name>` to agents and the
+//!   session's launch granted it; anything else is `403` and the host is not
+//!   asked. A run whose session goes away is cancelled.
+//! - **The person's live page.** The daemon serves a handoff's remote view
+//!   behind the person's UI credential: no credential, a session's token or
+//!   the WebUI cookie on a cross-site request is refused, a foreign `Host` or
+//!   `Origin` is refused, the view's token never reaches the person's
+//!   browser, and the view's own page policy and WebSocket go through intact.
+//!   The view here is a stand-in that applies the Electron host's own checks
+//!   (`remote-view.ts`: its `Host`, its token, no foreign `Origin`), so a
+//!   proxy that forwarded the person's `Host` or `Origin` would be refused by
+//!   it as the real one refuses.
 //!
 //! Each test writes its full output to its own log under
 //! `target/test-logs/notification-session-handoff/` and prints the path only
@@ -31,23 +32,33 @@
 
 use std::collections::HashMap;
 use std::io::Write as _;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
-use ah_notification_routing::session_handoff::{
-    BROKER_KEY_HEADER, RaisedSessionHandoff, SessionHandoffStatus, remote_view_press_proof,
+use ah_notification_routing::session_handoff::{RAISED_BY_SESSION_EXTRAS_KEY, handoff_recipient};
+use ah_notification_routing::{
+    AttentionKind, BasicNotificationRouter, ContentFormat, NotificationRouter as _,
+    RequestHumanAttentionOpts, SinkRegistry, Urgency, WebUiInboxSink, build_new_notification,
 };
-use ah_notification_routing::{NotificationState, WEBUI_INBOX_SINK_ID};
 use ah_rest_api_contract::{
     CreateTaskRequest, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
-    SessionStatus,
+};
+use ah_rest_server::browser_hosts::{
+    BrowserHostCaller, BrowserHostError, BrowserInstanceRequest, BrowserRunRequest,
+    SessionBrowserHosts,
 };
 use ah_rest_server::data_auth::UiCredentialKind;
 use ah_rest_server::{Server, ServerConfig, dependencies::DefaultServerDependencies};
+use futures::{SinkExt as _, StreamExt as _};
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
-const VIEW_URL: &str = "http://127.0.0.1:45678/handoff/aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
 const ORG: &str = ah_local_db::DEFAULT_TENANT_ID;
+/// The profile the test configuration offers to agents.
+const GRANTED: &str = "acme";
+/// A profile a session's token may list but the configuration does not offer.
+const UNOFFERED: &str = "unoffered";
 
 struct TestLog {
     path: std::path::PathBuf,
@@ -81,10 +92,84 @@ impl TestLog {
     }
 }
 
+/// What the stand-in browser host saw.
+#[derive(Default)]
+struct HostCalls {
+    runs: Vec<(String, String)>,
+    instances: Vec<(String, String)>,
+    cancelled: usize,
+}
+
+/// A stand-in for `ah daemon`'s browser hosts: answers at once, or, for a
+/// script that is `wait`, until the run is cancelled.
+#[derive(Clone, Default)]
+struct FakeHosts {
+    calls: Arc<Mutex<HostCalls>>,
+}
+
+#[async_trait::async_trait]
+impl SessionBrowserHosts for FakeHosts {
+    async fn run(
+        &self,
+        caller: &BrowserHostCaller,
+        request: BrowserRunRequest,
+        cancel: CancellationToken,
+    ) -> Result<Value, BrowserHostError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .runs
+            .push((caller.session_id.clone(), request.profile.clone()));
+        if request.script == "wait" {
+            cancel.cancelled().await;
+            self.calls.lock().unwrap().cancelled += 1;
+            return Err(BrowserHostError::Failed("cancelled".into()));
+        }
+        Ok(json!({
+            "instance_id": "b-fake",
+            "instance_created": true,
+            "warnings": [],
+            "execution": { "result": { "profile": request.profile }, "artifacts": [], "events": [], "error": null },
+        }))
+    }
+
+    async fn create_instance(
+        &self,
+        caller: &BrowserHostCaller,
+        request: BrowserInstanceRequest,
+    ) -> Result<Value, BrowserHostError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .instances
+            .push((caller.session_id.clone(), request.profile.clone()));
+        Ok(json!({ "id": "b-fake", "profile": request.profile }))
+    }
+
+    async fn list_instances(&self, _caller: &BrowserHostCaller) -> Result<Value, BrowserHostError> {
+        Ok(json!({ "instances": [] }))
+    }
+
+    async fn kill_instance(
+        &self,
+        caller: &BrowserHostCaller,
+        profile: &str,
+    ) -> Result<Value, BrowserHostError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .instances
+            .push((caller.session_id.clone(), format!("kill:{profile}")));
+        Ok(json!({ "killed": [profile] }))
+    }
+}
+
 struct Daemon {
     base: String,
+    main_authority: String,
     session_base: String,
     state: ah_rest_server::state::AppState,
+    hosts: FakeHosts,
     _serve: tokio::task::JoinHandle<()>,
     _temp: tempfile::TempDir,
 }
@@ -99,15 +184,25 @@ impl Daemon {
             ..ServerConfig::default()
         };
         let deps = DefaultServerDependencies::new_read_only(config.clone()).await.expect("deps");
-        let (state, _aborts) = deps.into_state_with_abort_handles();
+        let (mut state, _aborts) = deps.into_state_with_abort_handles();
         assert!(state.notification_routes.is_some(), "store must be wired");
+        // The user's configuration offers one profile to agents.
+        let user = json!({ "data-sources": { format!("browser-profile:{GRANTED}"): { "agent-access": "granted" } } });
+        let policy = ah_config_types::data_sources::DataAccessPolicy::from_layers([(
+            "user",
+            ah_config_types::policy_floor::ConfigScopeTier::Configured,
+            &user,
+        )])
+        .expect("policy");
+        state.data_access = Arc::new(ah_rest_server::data_access::DataAccess::with_policy(policy));
+        let hosts = FakeHosts::default();
+        state.browser_hosts = Some(Arc::new(hosts.clone()));
         let cloned = state.clone();
         let server = Server::with_state(config, state).await.expect("server");
         let bound = server.bind().await.expect("bind");
-        let base = format!("http://{}", bound.local_addr());
+        let main_authority = bound.local_addr().to_string();
+        let base = format!("http://{main_authority}");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listener");
-        // The listener's root; `call` adds `/api/v1` (`SessionCapabilities`
-        // writes `AH_DAEMON_SESSION_URL` with it).
         let session_base = format!("http://{}", listener.local_addr().expect("addr"));
         let bound = bound.with_session_listener(listener);
         let serve = tokio::spawn(async move {
@@ -129,15 +224,17 @@ impl Daemon {
         }
         Self {
             base,
+            main_authority,
             session_base,
             state: cloned,
+            hosts,
             _serve: serve,
             _temp: temp,
         }
     }
 
-    /// A live session and its capability token (listing no source).
-    async fn session(&self) -> (String, String) {
+    /// A live session and its capability token listing `sources`.
+    async fn session(&self, sources: &[&str]) -> (String, String) {
         let id = self
             .state
             .session_store
@@ -146,17 +243,109 @@ impl Daemon {
             .expect("session")
             .pop()
             .expect("id");
-        let token = self.state.sdk_tokens.mint_session_capability_token(&id, &[]).expect("token");
+        let sources: Vec<String> = sources.iter().map(|s| s.to_string()).collect();
+        let token = self
+            .state
+            .sdk_tokens
+            .mint_session_capability_token(&id, &sources)
+            .expect("token");
         (id, token)
     }
 
-    fn store(&self) -> &ah_notification_routing::NotificationStore {
-        self.state.notification_routes.as_ref().expect("store")
+    fn gui_token(&self) -> String {
+        self.state.ui_auth.mint(UiCredentialKind::GuiToken).expect("mint")
     }
 
-    async fn row(&self, id: uuid::Uuid) -> ah_notification_routing::Notification {
-        self.store().get_notification(ORG, id).await.unwrap().expect("row")
+    async fn webui_cookie(&self) -> String {
+        let code = self.state.ui_auth.mint(UiCredentialKind::LoginCode).expect("code");
+        let secret = self
+            .state
+            .ui_auth
+            .exchange_login_code(&code)
+            .await
+            .expect("exchange")
+            .expect("a WebUI session")
+            .0;
+        format!("ah_ui_session={secret}")
     }
+
+    fn store(&self) -> Arc<ah_notification_routing::NotificationStore> {
+        self.state.notification_routes.clone().expect("store")
+    }
+
+    /// Raise a handoff as the daemon's browser host does: person-answered,
+    /// for `session`, with `view_url` (the host's own remote view).
+    async fn raise_as_host(&self, session: &str, view_url: &str) -> uuid::Uuid {
+        let store = self.store();
+        let registry = SinkRegistry::new();
+        registry.register(Arc::new(WebUiInboxSink::new(store.clone())));
+        let router = BasicNotificationRouter::new(store, registry, ORG.to_string());
+        let opts = RequestHumanAttentionOpts {
+            session_id: "b-fixture".to_string(),
+            script: "ah browser run-script (profile acme)".to_string(),
+            kind: AttentionKind::Captcha,
+            title: "Bot check".to_string(),
+            body: None,
+            body_format: ContentFormat::Text,
+            urgency: Urgency::High,
+            expect_response: true,
+            response_schema: None,
+            expires_in_secs: Some(600),
+            visual_handoff_url: Some(view_url.to_string()),
+            answer_by_person: true,
+        };
+        let mut body = build_new_notification(&handoff_recipient(ORG), &opts);
+        body.expect_response = true;
+        let extras = body.payload.extras.as_object_mut().expect("extras");
+        extras.insert(RAISED_BY_SESSION_EXTRAS_KEY.to_string(), json!(session));
+        extras.insert(
+            "handoff".to_string(),
+            json!({ "schema_version": 1, "handoff_id": format!("hra-{session}"), "profile": GRANTED, "outcome": "pending" }),
+        );
+        router.publish(body).await.expect("publish").id
+    }
+
+    async fn handoff_rows(&self) -> usize {
+        self.store()
+            .list_notifications(
+                ORG,
+                &handoff_recipient(ORG),
+                &ah_notification_routing::ListNotificationsFilters::default(),
+            )
+            .await
+            .expect("list")
+            .len()
+    }
+}
+
+/// A request on the session listener (`main`: false) or the main port.
+async fn call(
+    daemon: &Daemon,
+    main: bool,
+    method: reqwest::Method,
+    path: &str,
+    authorization: Option<&str>,
+    body: Option<Value>,
+) -> (reqwest::StatusCode, String) {
+    let base = if main {
+        &daemon.base
+    } else {
+        &daemon.session_base
+    };
+    let mut request = reqwest::Client::new().request(method, format!("{base}{path}"));
+    if let Some(authorization) = authorization {
+        request = request.header("authorization", authorization);
+    }
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    let response = request.send().await.expect("request");
+    let status = response.status();
+    (status, response.text().await.unwrap_or_default())
+}
+
+fn bearer(token: &str) -> String {
+    format!("AhSessionToken {token}")
 }
 
 fn task_request() -> CreateTaskRequest {
@@ -219,10 +408,11 @@ fn task_request() -> CreateTaskRequest {
     }
 }
 
+/// The body the retired raise route took, naming a page the session serves.
 fn raise_body(view_url: &str) -> Value {
     json!({
         "instance_id": "b-fixture",
-        "profile": "fixture",
+        "profile": GRANTED,
         "kind": "captcha",
         "title": "Bot check",
         "body": null,
@@ -235,534 +425,99 @@ fn raise_body(view_url: &str) -> Value {
     })
 }
 
-/// A call to the handoff routes on the session listener.
-async fn call(
-    daemon: &Daemon,
-    method: reqwest::Method,
-    path: &str,
-    authorization: Option<&str>,
-    broker_key: Option<&str>,
-    body: Option<Value>,
-) -> (reqwest::StatusCode, String) {
-    let url = format!("{}/api/v1/browser-handoffs{path}", daemon.session_base);
-    let mut request = reqwest::Client::new().request(method, &url);
-    if let Some(authorization) = authorization {
-        request = request.header("authorization", authorization);
-    }
-    if let Some(key) = broker_key {
-        request = request.header(BROKER_KEY_HEADER, key);
-    }
-    if let Some(body) = body {
-        request = request.json(&body);
-    }
-    let response = request.send().await.expect("request");
-    let status = response.status();
-    (status, response.text().await.unwrap_or_default())
-}
-
-async fn raise(daemon: &Daemon, token: &str) -> RaisedSessionHandoff {
-    let (status, text) = call(
-        daemon,
-        reqwest::Method::POST,
-        "",
-        Some(&format!("AhSessionToken {token}")),
-        None,
-        Some(raise_body(VIEW_URL)),
-    )
-    .await;
-    assert_eq!(status, reqwest::StatusCode::CREATED, "raise: {text}");
-    serde_json::from_str(&text).expect("raised")
-}
-
+/// R1: whatever URL it names, a session's raise reaches nothing. The URL is
+/// one the session could serve itself (a loopback port and a token of the
+/// remote view's shape), and the session holds the profile's grant: before,
+/// the daemon accepted exactly this (`201`) and published it to the person.
 #[tokio::test]
-async fn a_session_raises_a_person_answered_handoff_and_only_its_broker_follows_it() {
-    let log =
-        TestLog::new("a_session_raises_a_person_answered_handoff_and_only_its_broker_follows_it");
+async fn a_session_cannot_raise_a_handoff_with_its_own_view_url() {
+    let log = TestLog::new("a_session_cannot_raise_a_handoff_with_its_own_view_url");
     let daemon = Daemon::start().await;
-    let (session_id, token) = daemon.session().await;
-    let auth = format!("AhSessionToken {token}");
-
-    // Who may raise: a live session's token, on the session listener.
-    let gui_token = daemon.state.ui_auth.mint(UiCredentialKind::GuiToken).expect("mint");
-    let sdk = daemon.state.sdk_tokens.mint_manager_token("task-not-created").expect("sdk");
-    for (what, authorization) in [
-        ("no credential", None),
-        (
-            "the person's UI token",
-            Some(format!("AhUiToken {gui_token}")),
-        ),
-        ("an SDK token", Some(format!("AhSdkToken {sdk}"))),
-        (
-            "a token of no session",
-            Some(format!(
-                "AhSessionToken {}",
-                daemon.state.sdk_tokens.mint_session_capability_token("nobody", &[]).unwrap()
-            )),
-        ),
-    ] {
-        for base in [&daemon.session_base, &daemon.base] {
-            let response = reqwest::Client::new()
-                .post(format!("{base}/api/v1/browser-handoffs"))
-                .header("authorization", authorization.clone().unwrap_or_default())
-                .json(&raise_body(VIEW_URL))
-                .send()
-                .await
-                .unwrap();
-            let status = response.status();
-            log.line(format!("raise with {what} at {base}: {status}"));
-            log.check(
-                status == reqwest::StatusCode::UNAUTHORIZED
-                    || status == reqwest::StatusCode::FORBIDDEN,
-                format!("raising with {what} must be refused, got {status}"),
-            );
-        }
-    }
-    let rows = daemon
-        .store()
-        .list_notifications(
-            ORG,
-            &ah_notification_routing::session_handoff::handoff_recipient(ORG),
-            &Default::default(),
-        )
-        .await
-        .unwrap();
-    log.check(
-        rows.is_empty(),
-        format!("a refused raise published: {rows:?}"),
+    let (_, token) = daemon.session(&[&format!("browser-profile:{GRANTED}")]).await;
+    // A page the agent itself listens on.
+    let own = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("own listener");
+    let own_url = format!(
+        "http://127.0.0.1:{}/handoff/{}",
+        own.local_addr().unwrap().port(),
+        "ab".repeat(32)
     );
-
-    // Only a remote view's URL is the secret.
-    for url in [
-        "https://phish.example/handoff/aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899",
-        "http://127.0.0.1:45678/login",
-    ] {
+    for main in [false, true] {
         let (status, text) = call(
             &daemon,
+            main,
             reqwest::Method::POST,
-            "",
-            Some(&auth),
-            None,
-            Some(raise_body(url)),
+            "/api/v1/browser-handoffs",
+            Some(&bearer(&token)),
+            Some(raise_body(&own_url)),
         )
         .await;
-        log.line(format!("raise with {url}: {status} {text}"));
+        log.line(format!("raise main={main}: {status} {text}"));
         log.check(
-            status == reqwest::StatusCode::BAD_REQUEST,
-            format!("a raise naming {url} must be refused, got {status}"),
+            status == reqwest::StatusCode::METHOD_NOT_ALLOWED,
+            format!("a raise is not a route (main port: {main}), got {status}"),
         );
-    }
-
-    let raised = raise(&daemon, &token).await;
-    let id = raised.notification_id;
-    log.check(
-        raised.broker_key.len() == 64,
-        "a 256-bit broker key, in hex",
-    );
-    let row = daemon.row(id).await;
-    log.line(format!("stored: {}", serde_json::to_string(&row).unwrap()));
-    log.check(
-        ah_notification_routing::requires_person_answer(&row),
-        "the request is person-answered",
-    );
-    log.check(
-        row.payload.extras["raised_by_session"] == session_id.as_str()
-            && row.payload.extras["visual_handoff_url"] == VIEW_URL
-            && row.payload.extras["handoff"]["handoff_id"] == "hra-fixture"
-            && !row.to_string_lossy().contains(&raised.broker_key),
-        "the request names its session, holds the URL and the measurements, not the key",
-    );
-    log.check(
-        row.recipient == ah_notification_routing::session_handoff::handoff_recipient(ORG),
-        "addressed to the operator role",
-    );
-    let deliveries = daemon.store().list_deliveries(id).await.unwrap();
-    log.check(
-        deliveries.iter().any(|d| d.sink_id == WEBUI_INBOX_SINK_ID),
-        "the request reaches the inbox",
-    );
-
-    // The agent: same token, no key (or a wrong one).
-    let wrong = "0".repeat(64);
-    for key in [None, Some(wrong.as_str())] {
-        for (method, path, body) in [
-            (reqwest::Method::GET, format!("/{id}"), None),
-            (
-                reqwest::Method::POST,
-                format!("/{id}/end"),
-                Some(json!({ "withdraw": true })),
-            ),
-            (
-                reqwest::Method::PUT,
-                format!("/{id}/measurements"),
-                Some(json!({ "outcome": "done", "completed": true })),
-            ),
-            (
-                reqwest::Method::POST,
-                format!("/{id}/remote-view-answer"),
-                Some(
-                    json!({ "choice": "done", "press_proof": remote_view_press_proof(id, VIEW_URL) }),
-                ),
-            ),
+        // Nor are the per-handoff calls of the retired protocol.
+        for path in [
+            "/api/v1/browser-handoffs/00000000-0000-0000-0000-000000000001/remote-view-answer",
+            "/api/v1/browser-handoffs/00000000-0000-0000-0000-000000000001/end",
         ] {
-            let (status, text) = call(&daemon, method.clone(), &path, Some(&auth), key, body).await;
-            log.line(format!(
-                "agent {method} {path} key={key:?}: {status} {text}"
-            ));
+            let (status, _) = call(
+                &daemon,
+                main,
+                reqwest::Method::POST,
+                path,
+                Some(&bearer(&token)),
+                Some(json!({})),
+            )
+            .await;
             log.check(
-                status == reqwest::StatusCode::FORBIDDEN,
-                format!("the agent's {method} {path} must be refused, got {status}"),
+                status == reqwest::StatusCode::NOT_FOUND,
+                format!("{path} is not a route, got {status}"),
             );
         }
     }
-    // Another session does not see it, even with the key.
-    let (_, other) = daemon.session().await;
-    let (status, _) = call(
-        &daemon,
-        reqwest::Method::GET,
-        &format!("/{id}"),
-        Some(&format!("AhSessionToken {other}")),
-        Some(&raised.broker_key),
-        None,
-    )
-    .await;
     log.check(
-        status == reqwest::StatusCode::NOT_FOUND,
-        format!("another session must not see the handoff, got {status}"),
+        daemon.handoff_rows().await == 0,
+        "nothing reached the person's inbox from the session",
     );
-    let row = daemon.row(id).await;
-    log.check(
-        row.state == NotificationState::AwaitingResponse
-            && row.payload.extras["handoff"]["handoff_id"] == "hra-fixture",
-        format!("the refused calls changed the request: {:?}", row.state),
-    );
-
-    // The broker: status is pending, then a press with a wrong proof is
-    // refused, the right one is the person's answer.
-    let key = Some(raised.broker_key.as_str());
+    // The session's browser run carries no view URL of its own either.
     let (status, text) = call(
         &daemon,
-        reqwest::Method::GET,
-        &format!("/{id}"),
-        Some(&auth),
-        key,
-        None,
-    )
-    .await;
-    log.check(
-        status.is_success()
-            && serde_json::from_str::<SessionHandoffStatus>(&text).ok()
-                == Some(SessionHandoffStatus::Pending),
-        format!("pending: {status} {text}"),
-    );
-    let (status, _) = call(
-        &daemon,
-        reqwest::Method::PUT,
-        &format!("/{id}/measurements"),
-        Some(&auth),
-        key,
-        Some(json!({ "handoff_id": "hra-fixture", "outcome": "pending", "taken_over_at": "2026-11-14T00:00:00Z" })),
-    )
-    .await;
-    log.check(
-        status == reqwest::StatusCode::NO_CONTENT,
-        format!("measurements: {status}"),
-    );
-    let (status, text) = call(
-        &daemon,
+        false,
         reqwest::Method::POST,
-        &format!("/{id}/remote-view-answer"),
-        Some(&auth),
-        key,
-        Some(json!({ "choice": "done", "press_proof": remote_view_press_proof(id, "http://127.0.0.1:1/handoff/x") })),
+        "/api/v1/browser-runs",
+        Some(&bearer(&token)),
+        Some(json!({ "profile": GRANTED, "script": "return 1", "timeout_ms": 5000, "visual_handoff_url": own_url })),
     )
     .await;
-    log.line(format!("wrong press proof: {status} {text}"));
+    log.line(format!("run with a view URL: {status} {text}"));
     log.check(
-        status == reqwest::StatusCode::FORBIDDEN && !daemon.row(id).await.state.is_terminal(),
-        format!("a press without the view's proof must be refused, got {status}"),
-    );
-    let (status, _) = call(
-        &daemon,
-        reqwest::Method::POST,
-        &format!("/{id}/remote-view-answer"),
-        Some(&auth),
-        key,
-        Some(json!({ "choice": "done", "press_proof": remote_view_press_proof(id, VIEW_URL) })),
-    )
-    .await;
-    log.check(
-        status == reqwest::StatusCode::NO_CONTENT,
-        format!("the press: {status}"),
-    );
-    let (status, text) = call(
-        &daemon,
-        reqwest::Method::GET,
-        &format!("/{id}?wait_secs=5"),
-        Some(&auth),
-        key,
-        None,
-    )
-    .await;
-    log.line(format!("answered: {status} {text}"));
-    log.check(
-        !text.contains("/handoff/"),
-        "the status never carries the view URL",
-    );
-    log.check(!text.contains("broker_key_digest"), "nor the key's digest");
-    match serde_json::from_str::<SessionHandoffStatus>(&text) {
-        Ok(SessionHandoffStatus::Answered {
-            notification,
-            response,
-            ..
-        }) => {
-            log.check(
-                ah_notification_routing::verify_person_answer(&notification, VIEW_URL).is_ok(),
-                "the broker verifies the person's proof against its own copy of the URL",
-            );
-            log.check(
-                notification.payload.extras["person_answer"]["via"] == "remote_view",
-                "recorded as the remote view's answer",
-            );
-            log.check(
-                serde_json::to_value(&response).unwrap()["choice_id"] == "done",
-                format!("the response: {response:?}"),
-            );
-        }
-        other => log.check(false, format!("expected the answer, got {other:?}")),
-    }
-
-    // The broker ends it: the view URL leaves the store; the measurements stay.
-    let (status, text) = call(
-        &daemon,
-        reqwest::Method::POST,
-        &format!("/{id}/end"),
-        Some(&auth),
-        key,
-        Some(json!({ "withdraw": true })),
-    )
-    .await;
-    log.check(
-        status.is_success() && text.contains("\"withdrawn\":false"),
-        format!("an answered handoff is not withdrawn: {status} {text}"),
-    );
-    let row = daemon.row(id).await;
-    log.check(
-        row.payload.extras.get("visual_handoff_url").is_none()
-            && row.payload.extras["handoff"]["taken_over_at"] == "2026-11-14T00:00:00Z",
-        format!(
-            "the URL is gone, the measurements kept: {}",
-            row.payload.extras
-        ),
-    );
-
-    // `ah browser handoffs list` inside the session: its own handoffs.
-    let (status, text) = call(
-        &daemon,
-        reqwest::Method::GET,
-        "?limit=10",
-        Some(&auth),
-        None,
-        None,
-    )
-    .await;
-    log.line(format!("list: {status} {text}"));
-    log.check(
-        status.is_success() && text.contains("hra-fixture") && !text.contains("/handoff/"),
-        format!("the session lists its handoff: {status} {text}"),
-    );
-    let (status, text) = call(
-        &daemon,
-        reqwest::Method::GET,
-        "?limit=10",
-        Some(&format!("AhSessionToken {other}")),
-        None,
-        None,
-    )
-    .await;
-    log.check(
-        status.is_success() && !text.contains("hra-fixture"),
-        format!("another session lists none of it: {status} {text}"),
+        status.is_client_error() && daemon.hosts.calls.lock().unwrap().runs.is_empty(),
+        format!("a run naming a view URL is refused before the host, got {status}"),
     );
 }
 
+/// The handoffs the daemon's browser host raised for a session are listed
+/// to that session only, and its listing is not crowded out by other
+/// sessions' newer handoffs (the row limit counts the session's own).
 #[tokio::test]
-async fn the_persons_inbox_answer_reaches_the_broker_and_a_withdrawal_refuses_a_late_one() {
-    let log = TestLog::new(
-        "the_persons_inbox_answer_reaches_the_broker_and_a_withdrawal_refuses_a_late_one",
-    );
+async fn a_session_lists_only_the_handoffs_raised_for_it() {
+    let log = TestLog::new("a_session_lists_only_the_handoffs_raised_for_it");
     let daemon = Daemon::start().await;
-    let (_, token) = daemon.session().await;
-    let auth = format!("AhSessionToken {token}");
-    let gui_token = daemon.state.ui_auth.mint(UiCredentialKind::GuiToken).expect("mint");
-    let http = reqwest::Client::new();
-
-    // The person answers in the inbox; the broker sees it.
-    let first = raise(&daemon, &token).await;
-    let respond = |id: uuid::Uuid| format!("{}/api/v1/notifications/{id}/respond", daemon.base);
-    let anonymous = http
-        .post(respond(first.notification_id))
-        .json(&json!({ "kind": "selection", "choice_id": "done" }))
-        .send()
-        .await
-        .unwrap();
-    log.check(
-        anonymous.status() == reqwest::StatusCode::FORBIDDEN,
-        format!(
-            "an anonymous inbox answer is refused: {}",
-            anonymous.status()
-        ),
-    );
-    let answered = http
-        .post(respond(first.notification_id))
-        .header("authorization", format!("AhUiToken {gui_token}"))
-        .json(&json!({ "kind": "selection", "choice_id": "decline" }))
-        .send()
-        .await
-        .unwrap();
-    log.check(
-        answered.status().is_success(),
-        format!("the person's answer: {}", answered.status()),
-    );
-    let (status, text) = call(
-        &daemon,
-        reqwest::Method::GET,
-        &format!("/{}?wait_secs=5", first.notification_id),
-        Some(&auth),
-        Some(&first.broker_key),
-        None,
-    )
-    .await;
-    log.line(format!("broker reads: {status} {text}"));
-    match serde_json::from_str::<SessionHandoffStatus>(&text) {
-        Ok(SessionHandoffStatus::Answered { notification, .. }) => log.check(
-            ah_notification_routing::verify_person_answer(&notification, VIEW_URL).is_ok()
-                && notification.payload.extras["person_answer"]["via"] == "inbox",
-            "the inbox answer carries the person's proof",
-        ),
-        other => log.check(false, format!("expected the answer, got {other:?}")),
-    }
-
-    // The run ends first: the broker withdraws, a late answer is refused.
-    let second = raise(&daemon, &token).await;
-    let (status, text) = call(
-        &daemon,
-        reqwest::Method::POST,
-        &format!("/{}/end", second.notification_id),
-        Some(&auth),
-        Some(&second.broker_key),
-        Some(json!({ "withdraw": true })),
-    )
-    .await;
-    log.check(
-        status.is_success() && text.contains("\"withdrawn\":true"),
-        format!("the broker withdraws it: {status} {text}"),
-    );
-    log.check(
-        daemon.row(second.notification_id).await.state == NotificationState::Retracted,
-        "the request is withdrawn",
-    );
-    let late = http
-        .post(respond(second.notification_id))
-        .header("authorization", format!("AhUiToken {gui_token}"))
-        .json(&json!({ "kind": "selection", "choice_id": "done" }))
-        .send()
-        .await
-        .unwrap();
-    log.check(
-        late.status() == reqwest::StatusCode::CONFLICT,
-        format!("a late answer is refused: {}", late.status()),
-    );
-    let (_, text) = call(
-        &daemon,
-        reqwest::Method::GET,
-        &format!("/{}", second.notification_id),
-        Some(&auth),
-        Some(&second.broker_key),
-        None,
-    )
-    .await;
-    log.check(
-        matches!(
-            serde_json::from_str::<SessionHandoffStatus>(&text),
-            Ok(SessionHandoffStatus::Cancelled { .. })
-        ),
-        format!("the broker reads it cancelled: {text}"),
-    );
-
-    // An ended session's token is refused.
-    let (session_id, ended_token) = daemon.session().await;
-    let mut internal = daemon
-        .state
-        .session_store
-        .get_session(&session_id)
-        .await
-        .unwrap()
-        .expect("session");
-    internal.session.status = SessionStatus::Completed;
-    daemon.state.session_store.update_session(&session_id, &internal).await.unwrap();
-    let (status, _) = call(
-        &daemon,
-        reqwest::Method::POST,
-        "",
-        Some(&format!("AhSessionToken {ended_token}")),
-        None,
-        Some(raise_body(VIEW_URL)),
-    )
-    .await;
-    log.check(
-        status == reqwest::StatusCode::UNAUTHORIZED,
-        format!("an ended session cannot raise: {status}"),
-    );
-}
-
-/// What the daemon serves anybody else about a session-raised handoff: the
-/// view URL and the broker key's digest are not in it.
-#[tokio::test]
-async fn the_notification_reads_hide_the_brokers_secrets() {
-    let log = TestLog::new("the_notification_reads_hide_the_brokers_secrets");
-    let daemon = Daemon::start().await;
-    let (_, token) = daemon.session().await;
-    let raised = raise(&daemon, &token).await;
-    let anonymous = reqwest::Client::new()
-        .get(format!(
-            "{}/api/v1/notifications/{}",
-            daemon.base, raised.notification_id
-        ))
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    log.line(format!("anonymous read: {anonymous}"));
-    log.check(
-        !anonymous.contains("/handoff/") && !anonymous.contains("broker_key_digest"),
-        "an anonymous read carries neither the view URL nor the key's digest",
-    );
-}
-
-/// A session's listing finds its own handoffs however many newer handoffs
-/// other sessions raised: the `limit` counts this session's handoffs, not
-/// the rows read before the session filter (regression: the store's row limit
-/// was the listing's limit, so another session's newer handoffs crowded a
-/// session's own out of `ah browser handoffs list`).
-#[tokio::test]
-async fn a_sessions_listing_is_not_crowded_out_by_other_sessions() {
-    let log = TestLog::new("a_sessions_listing_is_not_crowded_out_by_other_sessions");
-    let daemon = Daemon::start().await;
-    let (_, mine) = daemon.session().await;
-    let (_, other) = daemon.session().await;
-    let own = raise(&daemon, &mine).await;
+    let (mine_id, mine) = daemon.session(&[]).await;
+    let (other_id, other) = daemon.session(&[]).await;
+    let view = format!("http://127.0.0.1:45678/handoff/{}", "cd".repeat(32));
+    daemon.raise_as_host(&mine_id, &view).await;
     for _ in 0..3 {
-        raise(&daemon, &other).await;
+        daemon.raise_as_host(&other_id, &view).await;
     }
-    for limit in [1, 2] {
+    for (token, limit, expected) in [(&mine, 1, 1), (&mine, 2, 1), (&other, 2, 2)] {
         let (status, text) = call(
             &daemon,
+            false,
             reqwest::Method::GET,
-            &format!("?limit={limit}"),
-            Some(&format!("AhSessionToken {mine}")),
-            None,
+            &format!("/api/v1/browser-handoffs?limit={limit}"),
+            Some(&bearer(token)),
             None,
         )
         .await;
@@ -771,39 +526,552 @@ async fn a_sessions_listing_is_not_crowded_out_by_other_sessions() {
             .as_array()
             .map(Vec::len);
         log.check(
-            status.is_success() && listed == Some(1),
-            format!(
-                "the session's one handoff ({}) must be listed with limit={limit}, got {status} {text}",
-                own.notification_id
-            ),
+            status.is_success() && listed == Some(expected),
+            format!("listing with limit={limit}: expected {expected}, got {status} {text}"),
+        );
+        log.check(
+            !text.contains("/handoff/"),
+            "a listing never carries a view URL",
         );
     }
-    let (status, text) = call(
+    // Only a session's token lists: the person's credential has the inbox.
+    let (status, _) = call(
         &daemon,
+        true,
         reqwest::Method::GET,
-        "?limit=2",
-        Some(&format!("AhSessionToken {other}")),
-        None,
+        "/api/v1/browser-handoffs",
+        Some(&format!("AhUiToken {}", daemon.gui_token())),
         None,
     )
     .await;
-    let listed = serde_json::from_str::<Value>(&text).unwrap_or_default()["handoffs"]
-        .as_array()
-        .map(Vec::len);
     log.check(
-        status.is_success() && listed == Some(2),
-        format!("the limit still bounds a listing: {status} {text}"),
+        status == reqwest::StatusCode::UNAUTHORIZED,
+        format!("a UI token lists nothing: {status}"),
     );
 }
 
-/// `Notification` does not implement `Display`; a lossy JSON rendering for
-/// the "never stored" checks.
-trait Lossy {
-    fn to_string_lossy(&self) -> String;
+/// A session drives a profile only when the configuration offers it and the
+/// session's launch granted it; the host is never asked otherwise. Listing
+/// names no profile and needs only the session's token.
+#[tokio::test]
+async fn a_session_drives_only_the_browser_profiles_it_is_granted() {
+    let log = TestLog::new("a_session_drives_only_the_browser_profiles_it_is_granted");
+    let daemon = Daemon::start().await;
+    let (_, ungranted) = daemon.session(&[]).await;
+    let (granted_id, granted) = daemon
+        .session(&[
+            &format!("browser-profile:{GRANTED}"),
+            &format!("browser-profile:{UNOFFERED}"),
+        ])
+        .await;
+    let run =
+        |profile: &str| json!({ "profile": profile, "script": "return 1", "timeout_ms": 5000 });
+    let instance = |profile: &str| json!({ "profile": profile });
+    let gui = format!("AhUiToken {}", daemon.gui_token());
+    for (authorization, profile, expected) in [
+        (
+            Some(bearer(&ungranted)),
+            GRANTED,
+            reqwest::StatusCode::FORBIDDEN,
+        ),
+        (
+            Some(bearer(&granted)),
+            UNOFFERED,
+            reqwest::StatusCode::FORBIDDEN,
+        ),
+        (
+            Some(bearer(&granted)),
+            "other",
+            reqwest::StatusCode::FORBIDDEN,
+        ),
+        (
+            Some(gui.clone()),
+            GRANTED,
+            reqwest::StatusCode::UNAUTHORIZED,
+        ),
+        (None, GRANTED, reqwest::StatusCode::UNAUTHORIZED),
+    ] {
+        for (path, body, method) in [
+            ("/api/v1/browser-runs", run(profile), reqwest::Method::POST),
+            (
+                "/api/v1/browser-instances",
+                instance(profile),
+                reqwest::Method::POST,
+            ),
+        ] {
+            let (status, text) = call(
+                &daemon,
+                false,
+                method,
+                path,
+                authorization.as_deref(),
+                Some(body),
+            )
+            .await;
+            log.line(format!("{path} {profile}: {status} {text}"));
+            log.check(
+                status == expected,
+                format!("{path} for {profile}: expected {expected}, got {status}"),
+            );
+        }
+        let (status, _) = call(
+            &daemon,
+            false,
+            reqwest::Method::DELETE,
+            &format!("/api/v1/browser-instances/{profile}"),
+            authorization.as_deref(),
+            None,
+        )
+        .await;
+        log.check(
+            status == expected,
+            format!("kill {profile}: expected {expected}, got {status}"),
+        );
+    }
+    {
+        let calls = daemon.hosts.calls.lock().unwrap();
+        log.check(
+            calls.runs.is_empty() && calls.instances.is_empty(),
+            "no refused call reached the host",
+        );
+    }
+
+    // Granted and offered: the run streams the host's outcome.
+    let (status, text) = call(
+        &daemon,
+        false,
+        reqwest::Method::POST,
+        "/api/v1/browser-runs",
+        Some(&bearer(&granted)),
+        Some(run(GRANTED)),
+    )
+    .await;
+    log.line(format!("granted run: {status} {text}"));
+    let outcome = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|line| line.get("result").is_some());
+    log.check(
+        status.is_success()
+            && outcome.is_some_and(|o| o["result"]["execution"]["result"]["profile"] == GRANTED),
+        format!("the granted run answers the host's outcome: {status} {text}"),
+    );
+    let (status, _) = call(
+        &daemon,
+        false,
+        reqwest::Method::POST,
+        "/api/v1/browser-instances",
+        Some(&bearer(&granted)),
+        Some(instance(GRANTED)),
+    )
+    .await;
+    log.check(
+        status == reqwest::StatusCode::CREATED,
+        format!("granted instance: {status}"),
+    );
+    let (status, _) = call(
+        &daemon,
+        false,
+        reqwest::Method::GET,
+        "/api/v1/browser-instances",
+        Some(&bearer(&ungranted)),
+        None,
+    )
+    .await;
+    log.check(
+        status.is_success(),
+        format!("any session lists its own instances: {status}"),
+    );
+    let calls = daemon.hosts.calls.lock().unwrap();
+    log.check(
+        calls.runs == vec![(granted_id.clone(), GRANTED.to_string())]
+            && calls.instances == vec![(granted_id, GRANTED.to_string())],
+        "the host ran exactly the granted calls, for the token's session",
+    );
 }
 
-impl Lossy for ah_notification_routing::Notification {
-    fn to_string_lossy(&self) -> String {
-        serde_json::to_string(self).unwrap_or_default()
+/// The run's stream ends the run when the session goes away: the host's
+/// cancellation fires once the client drops the connection.
+#[tokio::test]
+async fn a_run_whose_session_goes_away_is_cancelled() {
+    let log = TestLog::new("a_run_whose_session_goes_away_is_cancelled");
+    let daemon = Daemon::start().await;
+    let (_, token) = daemon.session(&[&format!("browser-profile:{GRANTED}")]).await;
+    let response = reqwest::Client::new()
+        .post(format!("{}/api/v1/browser-runs", daemon.session_base))
+        .header("authorization", bearer(&token))
+        .json(&json!({ "profile": GRANTED, "script": "wait", "timeout_ms": 600000 }))
+        .send()
+        .await
+        .expect("run");
+    log.check(
+        response.status().is_success(),
+        format!("the run started: {}", response.status()),
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while daemon.hosts.calls.lock().unwrap().runs.is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the run never reached the host"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    drop(response);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while daemon.hosts.calls.lock().unwrap().cancelled == 0 {
+        log.check(
+            tokio::time::Instant::now() < deadline,
+            "the host's run was not cancelled after the session went away",
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// What the stand-in view saw.
+#[derive(Default)]
+struct ViewSeen {
+    hosts: Vec<String>,
+    origins: Vec<Option<String>>,
+    received: Vec<String>,
+}
+
+/// A stand-in for the Electron host's remote view, with its checks: the
+/// `Host` must name it, the path must carry its token, a WebSocket must not
+/// bring a foreign `Origin`. Its page names a script nonce and its loopback
+/// address in its policy, as the real one does.
+async fn start_view(token: String) -> (u16, Arc<Mutex<ViewSeen>>) {
+    use axum::extract::ws::{Message, WebSocketUpgrade};
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("view");
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(ViewSeen::default()));
+    let authority = format!("127.0.0.1:{port}");
+    let page_seen = seen.clone();
+    let page_authority = authority.clone();
+    let page_token = token.clone();
+    let ws_seen = seen.clone();
+    let ws_authority = authority.clone();
+    let ws_token = token.clone();
+    let app = axum::Router::new()
+        .route(
+            "/handoff/:token",
+            axum::routing::get(move |axum::extract::Path(given): axum::extract::Path<String>, headers: HeaderMap| {
+                let seen = page_seen.clone();
+                let authority = page_authority.clone();
+                let token = page_token.clone();
+                async move {
+                    let host = headers.get("host").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                    seen.lock().unwrap().hosts.push(host.clone());
+                    if host != authority || given != token {
+                        return (StatusCode::NOT_FOUND, "not found").into_response();
+                    }
+                    (
+                        [
+                            ("content-type", "text/html; charset=utf-8".to_string()),
+                            (
+                                "content-security-policy",
+                                format!("default-src 'none'; script-src 'nonce-Tm9uY2U='; style-src 'unsafe-inline'; img-src data:; connect-src ws://{authority} http://{authority}; frame-ancestors 'none'"),
+                            ),
+                        ],
+                        "<!doctype html><canvas id=view></canvas><script nonce=\"Tm9uY2U=\">/* view */</script>",
+                    )
+                        .into_response()
+                }
+            }),
+        )
+        .route(
+            "/handoff/:token/ws",
+            axum::routing::get(
+                move |axum::extract::Path(given): axum::extract::Path<String>, headers: HeaderMap, upgrade: WebSocketUpgrade| {
+                    let seen = ws_seen.clone();
+                    let authority = ws_authority.clone();
+                    let token = ws_token.clone();
+                    async move {
+                        let host = headers.get("host").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                        let origin = headers.get("origin").and_then(|v| v.to_str().ok()).map(str::to_string);
+                        {
+                            let mut seen = seen.lock().unwrap();
+                            seen.hosts.push(host.clone());
+                            seen.origins.push(origin.clone());
+                        }
+                        let foreign = origin.as_deref().is_some_and(|o| o != format!("http://{authority}"));
+                        if host != authority || given != token || foreign {
+                            return (StatusCode::FORBIDDEN, "forbidden").into_response();
+                        }
+                        upgrade.on_upgrade(move |mut socket| async move {
+                            let _ = socket
+                                .send(Message::Text(json!({ "type": "frame", "data": "x" }).to_string()))
+                                .await;
+                            while let Some(Ok(Message::Text(text))) = socket.recv().await {
+                                seen.lock().unwrap().received.push(text.clone());
+                                let _ = socket
+                                    .send(Message::Text(json!({ "type": "echo", "got": text }).to_string()))
+                                    .await;
+                            }
+                        })
+                    }
+                },
+            ),
+        );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (port, seen)
+}
+
+/// R5: the person opens a handoff's live page through the daemon, signed in
+/// (the desktop app's token, or the WebUI's cookie on the WebUI's own
+/// request), from wherever they reach it; everyone else is refused.
+#[tokio::test]
+async fn the_person_opens_the_live_page_only_through_the_authenticated_proxy() {
+    let log = TestLog::new("the_person_opens_the_live_page_only_through_the_authenticated_proxy");
+    let daemon = Daemon::start().await;
+    let (session_id, token) = daemon.session(&[&format!("browser-profile:{GRANTED}")]).await;
+    let view_token = "ef".repeat(32);
+    let (view_port, seen) = start_view(view_token.clone()).await;
+    let view_url = format!("http://127.0.0.1:{view_port}/handoff/{view_token}");
+    let id = daemon.raise_as_host(&session_id, &view_url).await;
+    let page = format!("{}/api/v1/notifications/{id}/remote-view", daemon.base);
+    let gui = format!("AhUiToken {}", daemon.gui_token());
+    let http = reqwest::Client::new();
+
+    // The person's inbox lists the request by role; the URL is the person's.
+    let listed: Value = http
+        .get(format!(
+            "{}/api/v1/notifications?recipient_role=operator",
+            daemon.base
+        ))
+        .header("authorization", &gui)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    log.line(format!("listed: {listed}"));
+    log.check(
+        listed
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row["id"] == id.to_string())),
+        "the operator role's inbox lists the handoff",
+    );
+    let anonymous: Value = http
+        .get(format!(
+            "{}/api/v1/notifications?recipient_role=operator",
+            daemon.base
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    log.check(
+        !anonymous.to_string().contains(&view_token),
+        "a listing without the person's credential never carries the view's token",
+    );
+
+    // Refused: no credential, a session's token (main port and session
+    // listener), the WebUI cookie on a cross-site request.
+    let cookie = daemon.webui_cookie().await;
+    for (label, request) in [
+        ("none", http.get(&page)),
+        (
+            "session token",
+            http.get(&page).header("authorization", bearer(&token)),
+        ),
+        (
+            "session token on the session listener",
+            http.get(format!(
+                "{}/api/v1/notifications/{id}/remote-view",
+                daemon.session_base
+            ))
+            .header("authorization", bearer(&token)),
+        ),
+        (
+            "cross-site cookie",
+            http.get(&page).header("cookie", &cookie).header("sec-fetch-site", "cross-site"),
+        ),
+    ] {
+        let response = request.send().await.expect("request");
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        log.line(format!("{label}: {status} {body}"));
+        log.check(
+            matches!(status.as_u16(), 401 | 403)
+                && !body.contains("canvas")
+                && !body.contains(&view_token),
+            format!("{label} is refused, got {status}"),
+        );
+    }
+    // A foreign Host (a page that rebinds its name to this daemon) and a
+    // foreign Origin are refused even with the person's credential.
+    let response = http
+        .get(&page)
+        .header("authorization", &gui)
+        .header("host", "evil.example")
+        .send()
+        .await
+        .unwrap();
+    log.check(
+        response.status() == reqwest::StatusCode::MISDIRECTED_REQUEST,
+        format!("foreign Host: {}", response.status()),
+    );
+    let response = http
+        .get(&page)
+        .header("authorization", &gui)
+        .header("origin", "http://evil.example")
+        .send()
+        .await
+        .unwrap();
+    log.check(
+        response.status() == reqwest::StatusCode::FORBIDDEN,
+        format!("foreign Origin: {}", response.status()),
+    );
+    log.check(
+        seen.lock().unwrap().hosts.is_empty(),
+        "no refused request reached the view",
+    );
+
+    // The person: the page, with the daemon's policy and nothing of the view's address.
+    for (label, request) in [
+        ("gui token", http.get(&page).header("authorization", &gui)),
+        (
+            "webui cookie",
+            http.get(&page)
+                .header("cookie", &cookie)
+                .header("sec-fetch-site", "same-origin"),
+        ),
+    ] {
+        let response = request.send().await.expect("page");
+        let status = response.status();
+        let csp = response
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let headers = format!("{:?}", response.headers());
+        let body = response.text().await.unwrap_or_default();
+        log.line(format!("{label}: {status} csp={csp} body={body}"));
+        log.check(
+            status.is_success() && body.contains("<canvas"),
+            format!("{label}: the control page, got {status}"),
+        );
+        log.check(
+            csp.contains("script-src 'nonce-Tm9uY2U='")
+                && csp.contains(&format!(
+                    "connect-src 'self' ws://{0} wss://{0};",
+                    daemon.main_authority
+                ))
+                && csp.contains("frame-ancestors 'none'")
+                && !csp.contains(&view_port.to_string()),
+            format!("{label}: the daemon's policy for its own origin: {csp}"),
+        );
+        log.check(
+            !body.contains(&view_token)
+                && !headers.contains(&view_token)
+                && !csp.contains(&view_token),
+            format!("{label}: the view's token never reaches the person's browser"),
+        );
+    }
+    log.check(
+        seen.lock()
+            .unwrap()
+            .hosts
+            .iter()
+            .all(|host| *host == format!("127.0.0.1:{view_port}")),
+        "the daemon addressed the view by its own address",
+    );
+
+    // The WebSocket: refused without an Origin or with a foreign one, or
+    // without the person's credential; relayed both ways otherwise.
+    let ws_url = format!(
+        "ws://{}/api/v1/notifications/{id}/remote-view/ws",
+        daemon.main_authority
+    );
+    let own_origin = format!("http://{}", daemon.main_authority);
+    let open = |authorization: Option<String>, origin: Option<String>| {
+        let ws_url = ws_url.clone();
+        async move {
+            use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+            let mut request = ws_url.into_client_request().unwrap();
+            if let Some(authorization) = authorization {
+                request.headers_mut().insert("authorization", authorization.parse().unwrap());
+            }
+            if let Some(origin) = origin {
+                request.headers_mut().insert("origin", origin.parse().unwrap());
+            }
+            tokio_tungstenite::connect_async(request).await
+        }
+    };
+    for (label, authorization, origin) in [
+        ("no origin", Some(gui.clone()), None),
+        (
+            "foreign origin",
+            Some(gui.clone()),
+            Some("http://evil.example".to_string()),
+        ),
+        ("no credential", None, Some(own_origin.clone())),
+        (
+            "session token",
+            Some(bearer(&token)),
+            Some(own_origin.clone()),
+        ),
+    ] {
+        let refused = open(authorization, origin).await;
+        log.line(format!("ws {label}: {:?}", refused.as_ref().err()));
+        log.check(refused.is_err(), format!("ws {label} is refused"));
+    }
+    let (mut socket, _) =
+        open(Some(gui.clone()), Some(own_origin)).await.expect("the person's socket");
+    let first = tokio::time::timeout(Duration::from_secs(10), socket.next())
+        .await
+        .expect("frame")
+        .expect("frame")
+        .expect("frame");
+    log.check(
+        first.to_text().unwrap_or_default().contains("\"frame\""),
+        format!("the view's frame is relayed: {first:?}"),
+    );
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({ "type": "done" }).to_string(),
+        ))
+        .await
+        .expect("send");
+    let echo = tokio::time::timeout(Duration::from_secs(10), socket.next())
+        .await
+        .expect("echo")
+        .expect("echo")
+        .expect("echo");
+    log.check(
+        echo.to_text().unwrap_or_default().contains("echo"),
+        format!("the person's press is relayed: {echo:?}"),
+    );
+    let (pressed, no_origin) = {
+        let saw = seen.lock().unwrap();
+        (
+            saw.received.iter().any(|text| text.contains("done")),
+            saw.origins.iter().all(Option::is_none),
+        )
+    };
+    log.check(
+        pressed && no_origin,
+        "the view received the press, and never the browser's Origin",
+    );
+
+    // A handoff that ended has no live page.
+    let store = daemon.store();
+    let registry = SinkRegistry::new();
+    registry.register(Arc::new(WebUiInboxSink::new(store.clone())));
+    ah_notification_routing::retract_open_notification(&store, &registry, ORG, id)
+        .await
+        .expect("withdraw");
+    let response = http.get(&page).header("authorization", &gui).send().await.unwrap();
+    log.check(
+        response.status() == reqwest::StatusCode::NOT_FOUND,
+        format!("an ended handoff has no live page: {}", response.status()),
+    );
 }
