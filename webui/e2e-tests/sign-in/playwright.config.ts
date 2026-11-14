@@ -24,7 +24,10 @@
 
 import { defineConfig, devices } from '@playwright/test';
 
+import { UNTRUSTWORTHY_HUB_NAME } from './untrustworthy-origin';
+
 const chromiumArgs = [
+  `--host-resolver-rules=MAP ${UNTRUSTWORTHY_HUB_NAME} 127.0.0.1`,
   '--no-sandbox',
   '--disable-setuid-sandbox',
   '--disable-gpu',
