@@ -42,8 +42,8 @@ use tracing::{debug, info, warn};
 
 use crate::recorded_native_sessions::RecordedNativeSessionsLedger;
 use crate::session_watchers::session_attribution::{
-    OtherRecordings, SessionAttribution, SessionAttributor, descends_from,
-    native_session_process_map,
+    AttributionLog, AttributionReason, AttributionRecord, OtherRecordings, SessionAttribution,
+    SessionAttributor, descends_from, native_session_process_map,
 };
 use crate::session_watchers::{
     AntiGravitySessionWatcher, ClaudeCodeSessionWatcher, CodexSessionWatcher,
@@ -264,6 +264,8 @@ pub struct NativeSessionWatchPlan {
     /// Set once the watcher follows the agent's main transcript and has read
     /// it to its end ([`Self::main_transcript_followed`]).
     main_followed: Arc<AtomicBool>,
+    /// The attribution decisions discovery takes ([`Self::attribution_log`]).
+    attribution: AttributionLog,
 }
 
 impl NativeSessionWatchPlan {
@@ -280,6 +282,16 @@ impl NativeSessionWatchPlan {
     #[must_use]
     pub fn main_transcript_followed(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.main_followed)
+    }
+
+    /// Where the watcher this plan starts logs each attribution decision it
+    /// takes on a main session, for the recorder to write into its AHR
+    /// (`specs/AHR-Event-Fusion.md` rule 3, "Each attribution decision is
+    /// recorded in the AHR"): a session followed is logged when its watcher
+    /// starts, one left out when it is first left out.
+    #[must_use]
+    pub fn attribution_log(&self) -> AttributionLog {
+        self.attribution.clone()
     }
 
     /// The process the recorder started the agent as (the PTY child). The
@@ -352,6 +364,37 @@ impl NativeSessionWatchPlan {
             .find(|tuple| session_file.starts_with(&tuple.root))
             .and_then(|tuple| tuple.first.as_mut())
             .is_some_and(|companions| !companions.joined())
+    }
+
+    /// The reason rule 3 gives for `attribution` on `session_file`, whose
+    /// [`AttributionReason::followed`] says whether it is followed: the
+    /// child's session is this recording's own as its tuple's first and
+    /// joined as a companion; an unmapped one is followed only as
+    /// [`Self::may_follow_unmapped`] allows.
+    fn attribution_reason(
+        &mut self,
+        attribution: SessionAttribution,
+        session_file: &Path,
+    ) -> AttributionReason {
+        match attribution {
+            SessionAttribution::Child => {
+                let companion = self
+                    .tuples
+                    .iter()
+                    .find(|tuple| session_file.starts_with(&tuple.root))
+                    .is_some_and(|tuple| tuple.first.is_none());
+                if companion {
+                    AttributionReason::Joined
+                } else {
+                    AttributionReason::Own
+                }
+            }
+            SessionAttribution::Another => AttributionReason::Another,
+            SessionAttribution::Unmapped if self.may_follow_unmapped(session_file) => {
+                AttributionReason::UnmappedAlone
+            }
+            SessionAttribution::Unmapped => AttributionReason::Unknown,
+        }
     }
 
     /// List every native session file the watcher pins in `ledger`
@@ -2046,6 +2089,7 @@ pub fn prepare_recorder_session_watcher_resuming(
         continued_session_id: None,
         agent_pid: None,
         main_followed: Arc::new(AtomicBool::new(false)),
+        attribution: AttributionLog::default(),
     })
 }
 
@@ -4721,6 +4765,13 @@ async fn run_watch_loop(
     // declares (rule 3), and the sessions already reported as not followed.
     let mut attributor = SessionAttributor::new(native_session_process_map(&agent), plan.agent_pid);
     let mut not_followed: HashSet<PathBuf> = HashSet::new();
+    // The reason each main session rule 3 lets this recording follow was
+    // given, until its watcher starts and the decision is logged.
+    let mut followed_reasons: HashMap<PathBuf, AttributionReason> = HashMap::new();
+    // The last reason logged for each main session left out: a session is
+    // logged again only when its verdict changes ("one per session and
+    // verdict").
+    let mut refused_reasons: HashMap<PathBuf, AttributionReason> = HashMap::new();
     // Roots absent at launch are pinned here when they first appear.
     let mut root_identities = plan.root_identities.clone();
     let mut leases_refreshed_at = tokio::time::Instant::now();
@@ -4785,6 +4836,11 @@ async fn run_watch_loop(
                 &resumed.path,
             );
         }
+        plan.attribution.push(AttributionRecord::new(
+            &resumed.session_id,
+            &resumed.path,
+            AttributionReason::Resumed,
+        ));
         pinned_session_id = Some(resumed.session_id);
         watched_sources.insert(resumed.path.clone(), source_proof.clone());
         forwarders.push(tokio::spawn(forward_events(
@@ -4929,11 +4985,15 @@ async fn run_watch_loop(
                             let (path, session_id) = session.path_and_id();
                             let attribution = attributor
                                 .attribute(path, session_id, &mut || plan.other_recordings());
-                            let follow = match attribution {
-                                SessionAttribution::Child => true,
-                                SessionAttribution::Another => false,
-                                SessionAttribution::Unmapped => plan.may_follow_unmapped(path),
-                            };
+                            let reason = plan.attribution_reason(attribution, path);
+                            let follow = reason.followed();
+                            if !follow
+                                && refused_reasons.insert(path.to_path_buf(), reason)
+                                    != Some(reason)
+                            {
+                                plan.attribution
+                                    .push(AttributionRecord::new(session_id, path, reason));
+                            }
                             if !follow && not_followed.insert(path.to_path_buf()) {
                                 info!(
                                     ?agent,
@@ -4964,6 +5024,11 @@ async fn run_watch_loop(
                                 source_proof.session_id(),
                                 &session_file,
                             );
+                            plan.attribution.push(AttributionRecord::new(
+                                source_proof.session_id(),
+                                &session_file,
+                                AttributionReason::Resumed,
+                            ));
                             pinned_session_id = Some(source_proof.session_id.clone());
                             watched_sources.insert(session_file.clone(), source_proof.clone());
                             forwarders.push(tokio::spawn(forward_events(
@@ -5074,14 +5139,19 @@ async fn run_watch_loop(
             }
             let attribution =
                 attributor.attribute(session_file, session_id, &mut || plan.other_recordings());
-            let follow = match attribution {
-                SessionAttribution::Child => true,
-                SessionAttribution::Another => false,
-                SessionAttribution::Unmapped => plan.may_follow_unmapped(session_file),
-            };
-            if follow {
+            let reason = plan.attribution_reason(attribution, session_file);
+            if reason.followed() {
+                // Logged when its watcher starts: an ambiguity can still
+                // keep it waiting.
+                followed_reasons.insert(session_file.clone(), reason);
                 attributed.push(candidate);
-            } else if not_followed.insert(session_file.clone()) {
+            } else {
+                if refused_reasons.insert(session_file.clone(), reason) != Some(reason) {
+                    plan.attribution.push(AttributionRecord::new(session_id, session_file, reason));
+                }
+                if !not_followed.insert(session_file.clone()) {
+                    continue;
+                }
                 info!(
                     ?agent,
                     session_file = %session_file.display(),
@@ -5272,6 +5342,16 @@ async fn run_watch_loop(
             };
             pending_sources.remove(&session_file);
             list_pinned_session(plan.ledger.as_ref(), &agent, &session_id, &session_file);
+            if source_proof.parent_session_id.is_none() {
+                // A sub-agent's transcript joins its session by lineage and
+                // is not logged. A main one reached here only through rule
+                // 3's verdict; the session the agent goes on in after
+                // `/clear` is the recording's own if it ever lacks one.
+                let reason =
+                    followed_reasons.remove(&session_file).unwrap_or(AttributionReason::Own);
+                plan.attribution
+                    .push(AttributionRecord::new(&session_id, &session_file, reason));
+            }
             pinned_session_id.get_or_insert_with(|| session_id.clone());
             let session_file_for_forwarder = session_file.clone();
             watched_sources.insert(session_file, source_proof.clone());
@@ -9270,6 +9350,45 @@ mod tests {
         Ok(())
     }
 
+    /// Decision 3 (operator, 2026-11-13; `specs/AHR-Event-Fusion.md` rule 3,
+    /// "Each attribution decision is recorded in the AHR"): the transcript
+    /// the launcher names as the session the launch resumes is logged as
+    /// followed for that reason, once.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_ni_m8_a_resumed_transcript_is_attributed_as_resumed() -> Result<()> {
+        let log = RecorderIngestTestLog::new("ni-m8-resumed-attribution")?;
+        let fixture = ResumedRolloutFixture::new()?;
+        let plan = fixture.prepare(&fixture.resumed)?;
+        let attribution = plan.attribution_log();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events = spawn_recorder_session_watcher(AgentType::Codex, plan, stop.clone())
+            .context("Codex recorder watcher unavailable")?;
+        append(&fixture.resumed, &codex_user_message("RESUMED-NEW-TURN"))?;
+        let _ = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
+        stop.store(true, Ordering::Relaxed);
+        while let Ok(Some(_)) = tokio::time::timeout(Duration::from_secs(15), events.recv()).await {
+        }
+        let decisions: Vec<(Option<String>, AttributionReason, bool)> = attribution
+            .drain()
+            .into_iter()
+            .map(|record| (record.transcript, record.reason, record.followed))
+            .collect();
+        log.append(format!("decisions={decisions:?}"))?;
+        anyhow::ensure!(
+            decisions
+                == [(
+                    Some(fixture.resumed.to_string_lossy().into_owned()),
+                    AttributionReason::Resumed,
+                    true
+                )],
+            "the resumed transcript is logged once, followed as resumed: {decisions:?}; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
     /// Naming a transcript reaches that one file and no other: a file outside
     /// the launch's native homes, a symlink, a sub-agent's transcript, one
     /// declaring another workspace, one that does not end at a record
@@ -9975,6 +10094,7 @@ mod tests {
             prepare_recorder_session_watcher(&AgentType::ClaudeCode, &watcher_env, &workspace)
                 .context("a second recording of the same home and workspace joins the first")?
                 .with_agent_pid(Some(second_agent.pid()));
+        let (first_log, second_log) = (first.attribution_log(), second.attribution_log());
         let stop = Arc::new(AtomicBool::new(false));
         let mut first_events =
             spawn_recorder_session_watcher(AgentType::ClaudeCode, first, stop.clone())
@@ -9984,11 +10104,13 @@ mod tests {
                 .context("Claude recorder watcher unavailable")?;
         // Each agent registers as Claude Code does when it starts, then
         // writes its transcript.
+        let mut session_ids = Vec::new();
         for (agent, content) in [
             (&first_agent, "FIRST-AGENT"),
             (&second_agent, "SECOND-AGENT"),
         ] {
             let session_id = uuid::Uuid::new_v4().to_string();
+            session_ids.push(session_id.clone());
             std::fs::write(
                 registry.join(format!("{}.json", agent.pid())),
                 serde_json::json!({ "pid": agent.pid(), "sessionId": session_id }).to_string(),
@@ -10019,6 +10141,44 @@ mod tests {
         anyhow::ensure!(
             !first_closed && !second_closed,
             "another recording's session must not end native ingestion; {}",
+            log.failure_hint()
+        );
+        // Decision 3 (operator, 2026-11-13): each recording logs its own
+        // session (the first's own, the companion's joined) and the other's
+        // as another's, once each.
+        let decisions = |log: &AttributionLog| {
+            let mut decisions: Vec<(String, AttributionReason, bool)> = log
+                .drain()
+                .into_iter()
+                .map(|record| {
+                    (
+                        record.native_session_id.unwrap_or_default(),
+                        record.reason,
+                        record.followed,
+                    )
+                })
+                .collect();
+            decisions.sort_by_key(|(id, _, _)| session_ids.iter().position(|s| s == id));
+            decisions
+        };
+        let (first_decisions, second_decisions) = (decisions(&first_log), decisions(&second_log));
+        log.append(format!(
+            "first={first_decisions:?} second={second_decisions:?}"
+        ))?;
+        let (ours, theirs) = (session_ids[0].clone(), session_ids[1].clone());
+        anyhow::ensure!(
+            first_decisions
+                == [
+                    (ours.clone(), AttributionReason::Own, true),
+                    (theirs.clone(), AttributionReason::Another, false)
+                ]
+                && second_decisions
+                    == [
+                        (ours, AttributionReason::Another, false),
+                        (theirs, AttributionReason::Joined, true)
+                    ],
+            "each attribution decision is logged once: first {first_decisions:?}, second \
+             {second_decisions:?}; {}",
             log.failure_hint()
         );
         log.append("result=ok")?;
@@ -10241,6 +10401,7 @@ mod tests {
         let alone =
             prepare_recorder_session_watcher(&AgentType::ClaudeCode, &watcher_env, &workspace)?
                 .with_agent_pid(Some(agent.pid()));
+        let alone_log = alone.attribution_log();
         anyhow::ensure!(
             alone.tuples.iter().all(|tuple| tuple.first.is_some()),
             "the recording is its tuple's first; {}",
@@ -10271,6 +10432,7 @@ mod tests {
             "the first plan is its tuple's first recording and the second its companion; {}",
             log.failure_hint()
         );
+        let (first_log, second_log) = (first.attribution_log(), second.attribution_log());
         let stop = Arc::new(AtomicBool::new(false));
         let mut first_events =
             spawn_recorder_session_watcher(AgentType::ClaudeCode, first, stop.clone())
@@ -10311,6 +10473,26 @@ mod tests {
         anyhow::ensure!(
             gemini_first.is_ok() && gemini_refused == Some(io::ErrorKind::WouldBlock),
             "an agent without a session map keeps one recording per tuple; {}",
+            log.failure_hint()
+        );
+        // Decision 3: the decisions logged, one per session and recording.
+        let reasons = |log: &AttributionLog| -> Vec<(AttributionReason, bool)> {
+            log.drain().into_iter().map(|record| (record.reason, record.followed)).collect()
+        };
+        let (alone_reasons, first_reasons, second_reasons) = (
+            reasons(&alone_log),
+            reasons(&first_log),
+            reasons(&second_log),
+        );
+        log.append(format!(
+            "alone={alone_reasons:?} first={first_reasons:?} second={second_reasons:?}"
+        ))?;
+        anyhow::ensure!(
+            alone_reasons == [(AttributionReason::UnmappedAlone, true)]
+                && first_reasons == [(AttributionReason::Unknown, false)]
+                && second_reasons == [(AttributionReason::Unknown, false)],
+            "alone, an unmapped session is followed as unmapped-alone; joined, it is unknown \
+             to both; {}",
             log.failure_hint()
         );
         log.append("result=ok")?;

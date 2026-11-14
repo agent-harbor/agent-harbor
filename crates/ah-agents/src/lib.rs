@@ -445,6 +445,9 @@ pub use session_watchers::recorder_ingest::{
     prepare_recorder_session_watcher, prepare_recorder_session_watcher_resuming,
     prepare_recorder_session_watcher_resuming_id, spawn_recorder_session_watcher,
 };
+pub use session_watchers::session_attribution::{
+    AttributionLog, AttributionReason, AttributionRecord, NATIVE_ATTRIBUTION_EVENT,
+};
 
 // Convenience constructors for each agent
 #[cfg(feature = "claude")]
