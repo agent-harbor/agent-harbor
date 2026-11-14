@@ -478,3 +478,125 @@ fn check_restart(workspace: &Workspace, seed: &Seed, sent: &Sent, n: usize) -> R
     );
     Ok(())
 }
+
+/// Technique G (`specs/Manager-Agent.md` § G. Proxy prefix normalization),
+/// against the scenario mock: Claude Code's first request of a session ends
+/// with a `system`-role environment message, which its process fork carries
+/// in another form (2.1.322: a plain string instead of a list of text blocks),
+/// so the fork's prefix leaves the baseline's first request at that point.
+/// The TEST-ONLY normalizer of the proxy
+/// (`llm_api_proxy::manager_prefix_norm_poc`) puts the first request's form
+/// back, after which the baseline's first request is, part for part, a prefix
+/// of the fork's.
+///
+/// The normalizer is applied to the requests the agent really sent, as the
+/// proxy would apply it before forwarding. The mock's answers do not depend on
+/// those bytes, so the result is the request the provider would see. Whether
+/// the provider then reads its cache is measured live only
+/// (`scripts/measure_manager_fork_live.py --normalize`).
+///
+/// Runs with the crate's TEST-ONLY `manager-feed-poc` feature. The dev
+/// shell's Claude Code (2.1.300) has no first-request system message, and the
+/// test then checks that G leaves its fork alone; `AH_TEST_CLAUDE` names
+/// 2.1.322, the version whose re-encoding G restores.
+///
+/// @tag e2e
+#[cfg(feature = "manager-feed-poc")]
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_g_restores_the_first_requests_environment_in_a_claude_fork() -> Result<()> {
+    use ah_agents::agent_fork::matrix::compare_fork_prefix;
+    use llm_api_proxy::manager_prefix_norm_poc::{CLAUDE_FIRST_REQUEST_SYSTEM, Normalizer};
+    let (run, claude) = start("mgr-g-claude").await?;
+    let result = async {
+        let session = uuid::Uuid::new_v4().to_string();
+        let seed = "# Manager seed\n\nJournal entry 1: the build host is healthy.\n\n\
+                    MANAGER-EVENT-1: acknowledge the journal.";
+        let answer = claude.turn(&session, true, seed).await?;
+        ensure!(
+            answer.contains("MANAGER-DECISION-1"),
+            "baseline answered {answer:?}"
+        );
+        let question = "MANAGER-EVENT-2: what does the journal say?";
+        let fork = claude
+            .fork_spec(
+                &session,
+                acp_client_runs_scenario::agent_fork_harness::PARENT_KEY,
+                question,
+                None,
+            )
+            .run()
+            .await?;
+        ensure!(
+            fork.answer.contains("MANAGER-DECISION-2"),
+            "fork answered {:?}",
+            fork.answer
+        );
+
+        let captured = run.captured()?;
+        let first = captured
+            .iter()
+            .find(|request| is_turn(request) && request.text().contains("MANAGER-EVENT-1:"))
+            .context("no captured baseline request")?;
+        let forked = captured
+            .iter()
+            .find(|request| is_turn(request) && request.text().contains("MANAGER-EVENT-2:"))
+            .context("no captured fork request")?;
+        let format = first.format();
+        let trailing_system =
+            first.body.get("messages").and_then(Value::as_array).map_or(0, |messages| {
+                messages
+                    .iter()
+                    .rev()
+                    .take_while(|m| m.get("role").and_then(Value::as_str) == Some("system"))
+                    .count()
+            });
+        let raw = compare_fork_prefix(format, &first.body, &answer, question, &forked.body);
+        if trailing_system == 0 {
+            // Claude Code before 2.1.322 (the dev shell's 2.1.300) puts its
+            // environment in the first user message, which a fork replays
+            // unchanged: the prefix already holds and G must change nothing.
+            let mut normalizer = Normalizer::default();
+            let mut first_body = first.body.clone();
+            let mut fork_body = forked.body.clone();
+            let recorded = normalizer.normalize(&mut first_body);
+            let rewritten = normalizer.normalize(&mut fork_body);
+            ensure!(
+                raw.parent_prefix_reproduced && !recorded.changed() && !rewritten.changed(),
+                "without a first-request system message the fork keeps the prefix and G changes \
+                 nothing: {raw:#?} {recorded:?} {rewritten:?}"
+            );
+            return Ok(());
+        }
+        ensure!(
+            !raw.parent_prefix_reproduced,
+            "without G the fork leaves the first request's prefix: {raw:#?}"
+        );
+
+        let mut normalizer = Normalizer::default();
+        let mut first_body = first.body.clone();
+        let mut fork_body = forked.body.clone();
+        let recorded = normalizer.normalize(&mut first_body);
+        ensure!(recorded.recorded == [CLAUDE_FIRST_REQUEST_SYSTEM] && !recorded.changed());
+        let rewritten = normalizer.normalize(&mut fork_body);
+        ensure!(
+            rewritten.rewrote == [CLAUDE_FIRST_REQUEST_SYSTEM],
+            "{rewritten:?}"
+        );
+        let normalized = compare_fork_prefix(format, &first_body, &answer, question, &fork_body);
+        ensure!(
+            normalized.parent_prefix_reproduced
+                && normalized.carries_parent_response
+                && normalized.ends_with_question,
+            "with G the baseline's first request is a prefix of the fork's: {normalized:#?}"
+        );
+        Ok(())
+    }
+    .await;
+    match result {
+        Ok(()) => run.finish().await,
+        Err(error) => {
+            let kept = run.keep().await;
+            Err(error.context(format!("run directory kept at {}", kept.display())))
+        }
+    }
+}

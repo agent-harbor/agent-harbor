@@ -10025,6 +10025,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             handover_signal.clone(),
             event_forwarder,
             runner_files.as_mut(),
+            terminal_status_sink.as_ref(),
         )
         .await;
     }
@@ -15868,6 +15869,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             if let Some(client) = held_daemon_client {
                 let _ = client.close().await;
             }
+            // The session goes back to the old runner: nothing to settle.
+            if let Some(terminal) = terminal_status_sink.as_ref() {
+                terminal.mark_handed_over();
+            }
             context
                 .finish_stand_down(last_emitted)
                 .context("writing the final manifest of a runner that stands down")?;
@@ -15878,8 +15883,15 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             return Ok(());
         };
         let outcome = run_successor(context, plan, last_emitted, &leftovers).await;
-        return conclude_native_handover(context, plan, &leftovers, held_daemon_client, outcome)
-            .await;
+        return conclude_native_handover(
+            context,
+            plan,
+            &leftovers,
+            held_daemon_client,
+            outcome,
+            terminal_status_sink.as_ref(),
+        )
+        .await;
     }
 
     // The agent was stopped at its login prompt, or after a long silence in a
@@ -20162,9 +20174,25 @@ mod daemon_session_client_migration_tests {
             native_session_id: "native-1".into(),
             previous_agent: None,
         };
-        let error = super::conclude_native_handover(&context, &plan, &[], Some(forwarder), outcome)
-            .await
-            .expect_err("a failed hand-over is an error");
+        let slot = super::RecorderTerminalStatus::default();
+        let error = super::conclude_native_handover(
+            &context,
+            &plan,
+            &[],
+            Some(forwarder),
+            outcome,
+            Some(&slot),
+        )
+        .await
+        .expect_err("a failed hand-over is an error");
+        // The rollback failed too, so the session ended: the launch hosting
+        // this runner keeps the terminal status `interrupted` and is not told
+        // the session went on under another runner.
+        assert_eq!(slot.get(), Some(SessionStatus::Interrupted));
+        assert!(
+            !slot.handed_over(),
+            "a failed rollback leaves no hand-over mark"
+        );
         let exit = error
             .downcast_ref::<crate::runner_handover::RunnerExit>()
             .expect("it ends the runner with EX_TEMPFAIL");

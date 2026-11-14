@@ -31,6 +31,8 @@ pub mod expected_events;
 /// TEST-ONLY: the Manager option E journal-feed measurement stage (M12).
 #[cfg(feature = "manager-feed-poc")]
 pub mod manager_feed_poc;
+#[cfg(feature = "manager-feed-poc")]
+pub mod manager_prefix_norm_poc;
 pub mod metrics;
 pub mod mitm;
 /// Agent Notification Channel M9: the first-response `ah agent monitor`

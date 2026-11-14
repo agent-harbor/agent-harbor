@@ -1409,7 +1409,10 @@
     - [x] Prefix PoCs against the scenario mock (tests/manager_fork.rs): the agy row (the session-ID claim verified: a fork's system prompt names its own conversation) and option E's fork after proxy feeding for goose, claude-code-acp, opencode and the Codex app-server; rows in Prompt-Caching.md § Manager fork rows.
     - [x] Live runs (scripts/measure_manager_fork_live.py), 2026-11-13: Claude Code 2.1.322 A and B through the fleet proxy, A, B, E and E-warm on a locally run proxy (E through the TEST-ONLY manager-feed-poc build of llm-api-proxy, crates/llm-api-proxy/src/manager_feed_poc.rs); Codex 0.167.1 A and B through the fleet. Token figures are the agents' own per-request usage and latency is wall time per call, because the hub's usage feed lost 39 of 44 records (issue recorded); agy D waits for an agy login; the ACP agents and option C were not run live.
     - [x] The report and a recommended mechanism per agent: specs/Manager-Agent.md § Results (2026-11-13). The operator decides.
-    - [ ] Live rows still open: agy D (rewind and fork), goose, opencode and claude-code-acp over ACP, option C.
+    - [ ] Live rows still open: goose, opencode and claude-code-acp over ACP; option C; Codex with E; agy with A or a Claude model (agy D was measured 2026-11-14, below).
+    - [x] Operator decision 2026-11-14 recorded (FM-AREQ34: the mechanism is per agent and the most efficient buildable; technique G, proxy prefix normalization, in specs/Manager-Agent.md § How a Manager Session Is Made and specs/Active-Proxy.md § Prefix normalization).
+    - [x] Technique G as a TEST-ONLY PoC on the locally run proxy (crates/llm-api-proxy/src/manager_prefix_norm_poc.rs, feature manager-feed-poc): prefix proved on the scenario mock for agy's ForkConversation and Claude Code 2.1.322's process fork (2.1.300 needs nothing); live, 2026-11-14: agy D ForkConversation 0% read, with G 78%, rewind 80% (vault account through ah --account, scripts/measure_manager_fork_agy.py); Claude Code B 72,543 against B with G 62,097 equivalents (first fork's seed write 7,370 to 1,966). E with G and A for agy were not run.
+    - [x] The per-agent table updated with G's rows: specs/Manager-Agent.md § Results (2026-11-14). The operator decides.
 
 *** Verification
     - test_name: e2e_manager_baseline_fork_after_proxy_feeding
@@ -1418,12 +1421,20 @@
       status: passing 2026-11-13
     - test_name: e2e_agy_fork_conversation_prefix
       file: tests/e2e-tests/acp-client-runs-scenario/tests/manager_fork.rs
-      description: Option D, the agy row. agy 1.5.5 forked through its language server's ForkConversation diverges only in the system prompt, at its own Conversation ID. Needs AH_TEST_AGY (the dev shell's agy 1.2.3 has no acp).
-      status: passing 2026-11-13
+      description: Option D, the agy row. agy 1.5.5 forked through its language server's ForkConversation diverges only in the system prompt, at its own Conversation ID; with the crate's manager-feed-poc feature, technique G restores the parent's ID and the parent's prefix is reproduced. Needs AH_TEST_AGY (the dev shell's agy 1.2.3 has no acp).
+      status: passing 2026-11-14 (with and without --features manager-feed-poc)
     - test_name: manager_feed_poc (unit tests)
       file: crates/llm-api-proxy/src/manager_feed_poc.rs
       description: The test-only E stage reads the feed marker from the last user message only (a fork's history never matches; Claude Code's trailing system-role message is skipped), and its streamed reply assembles to the fixed text. Run with --features manager-feed-poc.
       status: passing 2026-11-13
+    - test_name: e2e_g_restores_the_first_requests_environment_in_a_claude_fork
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/manager_seed_prefix.rs
+      description: Technique G on Claude Code's process fork against the mock. With AH_TEST_CLAUDE naming 2.1.322, the fork re-encodes the first request's environment message and G restores it, after which the baseline's first request is a prefix of the fork's; with the dev shell's 2.1.300 the prefix already holds and G changes nothing. Run with --features manager-feed-poc.
+      status: passing 2026-11-14 (2.1.322 and 2.1.300)
+    - test_name: manager_prefix_norm_poc (unit tests)
+      file: crates/llm-api-proxy/src/manager_prefix_norm_poc.rs
+      description: The test-only G stage rewrites a fork's agy Conversation ID (Cloud Code and chat shapes) and restores Claude Code's first-request environment message (string to blocks, or inserted), matching by content; a resume's own trailing system message is not taken for a baseline. Run with --features manager-feed-poc.
+      status: passing 2026-11-14
 
 * References
   - docs/research/Prompt-Cache-Lifetimes/README.md - evidence index
