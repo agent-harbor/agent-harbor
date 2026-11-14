@@ -2280,6 +2280,20 @@ Executor-side reconnect (the `ah-enrollment-daemon.service` unit):
 - Loss longer than the QUIC idle timeout (default 30 s) tears down
   the connection; the daemon enters an exponential-backoff
   reconnect loop: 1 s, 2 s, 5 s, 10 s, 30 s, 60 s (capped).
+  The schedule starts over at 1 s only after a connection has stayed
+  up for a **stability window** (60 s, the schedule's cap). A
+  connection that ends sooner, such as a hub that accepts every
+  handshake and then drops the connection, is the same outage
+  continuing, so the schedule keeps climbing to its cap. (A `Hello`
+  the hub refuses is handled by its own rule above: a persistent refusal
+  climbs the schedule, one about the attempt retries at the first step.)
+- **One UDP socket for all reconnects.** The daemon binds a single QUIC
+  client endpoint per process and dials every enrollment, on every
+  reconnect, through it. A reconnect never costs the process a
+  socket, a file descriptor or a task that outlives the attempt: a
+  host's ephemeral UDP ports are shared by every program on it, and a
+  daemon that exhausts them takes DNS down with it (2026-11-13,
+  `issues/2026-11-14-the-enrollment-pool-leaks-a-quic-udp-socket-per-reconnect.org`).
 - Each reconnect attempt uses the **current** SVID — the SPIRE
   agent / file-IDP watcher rotates SVIDs in the background, and the
   daemon renews the SVID it redeemed itself (§3.1.1, §3.7 "Renewal"),
