@@ -229,8 +229,25 @@ pub enum AhrImportRefusal {
 /// native-CLI registry entry declares no import, or the production
 /// registration has no writer for it in this build.
 pub fn ahr_import_capability(agent: &AgentType) -> Option<AhrImportCapability> {
+    ahr_import_capability_for_version(agent, None)
+}
+
+/// [`ahr_import_capability`] for the target version the session is written
+/// for (`--target-version`, or the installed binary's): the registry entry
+/// whose tested range holds that version, so the import runs under the
+/// revision a probe of that binary selects. Without a version, or for one no
+/// range holds, it is the classification's, as [`ahr_import_capability`].
+pub fn ahr_import_capability_for_version(
+    agent: &AgentType,
+    target_version: Option<&str>,
+) -> Option<AhrImportCapability> {
     let software = agent.software()?;
-    let entry = registry().classification(software, Backend::NativeCli).ok()?;
+    let registry = registry();
+    let classification = registry.classification(software, Backend::NativeCli).ok()?;
+    let entry = target_version
+        .and_then(ah_domain_types::agent_version::parse_agent_version)
+        .and_then(|version| registry.entry_for_version(software, Backend::NativeCli, &version).ok())
+        .unwrap_or(classification);
     let declaration = entry.ahr_import.as_ref()?;
     if !has_production_session_writer(agent) {
         return None;
