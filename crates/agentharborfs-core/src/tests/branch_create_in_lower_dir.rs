@@ -454,3 +454,49 @@ fn xattr_set_copies_up_a_lower_only_file() {
         "LOWER",
     );
 }
+
+// Root-cause regression: the remaining branch-explicit mutating ops
+// (truncate_in_branch, xattr_set_in_branch, xattr_remove_in_branch — the
+// FSKit/WinFSP paths) must also copy a lower-only file up before mutating it.
+// Each resolved the node and required it in the branch table (NotFound for a
+// not-yet-copied-up lower file), so they failed ENOENT on a pristine file,
+// exactly as set_mode_in_branch / link_in_branch did before their fixes.
+#[test]
+fn truncate_in_branch_copies_up_a_lower_only_file() {
+    let (temp, core, pid, branch) = overlay();
+    let p = Path::new;
+    assert_ne!(branch, BranchId::DEFAULT);
+    core.truncate_in_branch(branch, &pid, p("/src/lib.rs"), 2)
+        .expect("truncate a lower-only file through /branches/<id>/ must copy it up, not ENOENT");
+    let attrs = core
+        .getattr_in_branch(branch, &pid, p("/src/lib.rs"))
+        .expect("stat the truncated file");
+    assert_eq!(attrs.len, 2, "the file was truncated to 2 bytes");
+    // Copy-up, not in-place: the lower file is untouched.
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("lower/src/lib.rs")).unwrap(),
+        "LOWER",
+    );
+}
+
+#[test]
+fn xattr_in_branch_set_then_remove_on_a_lower_only_file() {
+    let (_temp, core, pid, branch) = overlay();
+    let p = Path::new;
+    assert_ne!(branch, BranchId::DEFAULT);
+    // set must copy up the lower-only file, not ENOENT.
+    core.xattr_set_in_branch(branch, &pid, p("/src/lib.rs"), "user.b", b"v")
+        .expect("setxattr_in_branch on a lower-only file must copy it up, not ENOENT");
+    assert_eq!(
+        core.xattr_list_in_branch(branch, &pid, p("/src/lib.rs")).expect("listxattr"),
+        vec!["user.b".to_string()],
+    );
+    // remove the attribute we just set (the file is now upper).
+    core.xattr_remove_in_branch(branch, &pid, p("/src/lib.rs"), "user.b")
+        .expect("removexattr_in_branch of an existing attr succeeds");
+    assert!(
+        core.xattr_list_in_branch(branch, &pid, p("/src/lib.rs"))
+            .expect("listxattr")
+            .is_empty()
+    );
+}

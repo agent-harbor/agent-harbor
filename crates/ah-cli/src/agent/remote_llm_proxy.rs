@@ -94,6 +94,12 @@ pub struct RemoteLlmProxyLaunch {
     /// hint (decision Q34): a fork's inherited account, a resumed or migrated
     /// session's.
     associated_account: Option<String>,
+    /// The agent conversation the operator's passthrough arguments continue
+    /// (`--resume <id>`, with or without `--fork-session`; `codex exec
+    /// resume|fork <id>`), sent as `continues_native_session` so the proxy
+    /// keeps the conversation on the account that holds its prompt cache
+    /// (RAR-AREQ6, decision Q119).
+    continues_native_session: Option<String>,
     /// The account the proxy bound the capture session this launch opened
     /// to, with why (`selection_reason`).
     selected: Option<(String, Option<String>)>,
@@ -121,6 +127,14 @@ impl RemoteLlmProxyLaunch {
     ) -> Self {
         self.llm_policy = llm_policy;
         self.associated_account = associated_account;
+        self
+    }
+
+    /// Name the agent conversation the launch continues (decision Q119),
+    /// read from its passthrough arguments
+    /// ([`continued_native_session`]).
+    pub fn with_continued_native_session(mut self, conversation: Option<String>) -> Self {
+        self.continues_native_session = conversation;
         self
     }
 
@@ -697,6 +711,7 @@ pub fn resolve_for_launch(
         opened: None,
         llm_policy: None,
         associated_account: None,
+        continues_native_session: None,
         selected: None,
         #[cfg(target_os = "linux")]
         linux_sandbox_route: std::sync::OnceLock::new(),
@@ -766,10 +781,58 @@ pub async fn open_capture_session(
     let client = RemoteProxyClient::for_config(launch.proxy.clone(), &launch.config)
         .context("prepare the remote LLM proxy client")?
         .with_connect_retry(launch.connect_retry.clone());
-    match client.prepare(&params).await {
+    let mut params = params;
+    let mut prepared = client.prepare(&params).await;
+    // Decision Q119: a proxy host that predates `continues_native_session`
+    // refuses it as an unknown field, and opened nothing. The continuation
+    // is then opened without it, on whatever account that proxy selects:
+    // the launch loses the conversation's prompt cache, not its start.
+    if params.continues_native_session.is_some()
+        && prepared.as_ref().is_err_and(refused_as_invalid_request)
+    {
+        tracing::warn!(
+            component = "ah-cli",
+            operation = "remote_llm_proxy_capture_session",
+            proxy = %launch.proxy.url.origin(),
+            "the remote LLM proxy refused the capture-session request as invalid; it may \
+             predate decision Q119 and not take the conversation this launch continues, so the \
+             request is sent once more without it, and the launch may get another account \
+             than the one that holds the conversation's prompt cache"
+        );
+        params.continues_native_session = None;
+        // The relay's capture-session request (`prepare_relay`, its
+        // re-registration) is built from the launch again: it must be the
+        // request this proxy accepted.
+        launch.continues_native_session = None;
+        prepared = client.prepare(&params).await;
+    }
+    match prepared {
         Ok(prepared) => {
             let issued = prepared.capture_session;
             log_capture_session_opened(launch.proxy.url.origin(), &issued);
+            // The issue's "say that it changes the account": a continuation
+            // the proxy did not bind by its conversation (no record yet, or
+            // the record's account is limited or no longer permitted) may
+            // start without the conversation's prompt cache.
+            if let Some(conversation) = params.continues_native_session.as_deref() {
+                let kept = matches!(
+                    issued.selection_reason.as_deref(),
+                    Some("native_session_affinity" | "session_affinity" | "named" | "only_account")
+                );
+                if !kept {
+                    tracing::warn!(
+                        component = "ah-cli",
+                        operation = "remote_llm_proxy_capture_session",
+                        native_session_id = %conversation,
+                        account = issued.account.as_deref().unwrap_or(""),
+                        selection_reason = issued.selection_reason.as_deref().unwrap_or(""),
+                        "the launch continues an agent conversation, but the remote LLM proxy \
+                         did not bind it to the account that served the conversation (none is \
+                         recorded, or that account cannot be used now): its prompt cache may \
+                         not be reused"
+                    );
+                }
+            }
             launch.selected =
                 issued.account.clone().map(|account| (account, issued.selection_reason.clone()));
             launch.opened = Some(RecordedLlmProxy {
@@ -1398,14 +1461,45 @@ fn capture_params(
     session_id: &str,
     account: Option<&str>,
 ) -> CaptureSessionParams {
-    session_params(
-        agent,
-        session_id,
-        account,
-        launch.associated_account.as_deref(),
-        launch.llm_policy.as_ref(),
+    CaptureSessionParams {
+        continues_native_session: launch.continues_native_session.clone(),
+        ..session_params(
+            agent,
+            session_id,
+            account,
+            launch.associated_account.as_deref(),
+            launch.llm_policy.as_ref(),
+        )
+    }
+}
+
+/// The agent conversation a launch of `agent` with the operator's
+/// passthrough arguments `args` continues, for `continues_native_session`
+/// (decision Q119): Claude Code's `--resume <id>` (in place or with
+/// `--fork-session`), Codex's `resume|fork <id>` (also under `exec`). `None`
+/// for every other launch and agent.
+pub fn continued_native_session(agent: AgentSoftware, args: &[String]) -> Option<String> {
+    match agent {
+        AgentSoftware::Claude => ah_agents::passthrough_args::claude_continued_session_id(args),
+        AgentSoftware::Codex => ah_agents::passthrough_args::codex_continued_session_id(args),
+        _ => None,
+    }
+}
+
+/// Whether `error` is the proxy refusing a capture-session request as
+/// invalid: what a proxy host older than decision Q119 answers a request
+/// that carries `continues_native_session`, a field it does not know.
+fn refused_as_invalid_request(error: &crate::llm_proxy_client::RemoteProxyClientError) -> bool {
+    matches!(
+        error,
+        crate::llm_proxy_client::RemoteProxyClientError::ProxyRefused { status: 400, code }
+            if code == INVALID_CAPTURE_SESSION_REQUEST_CODE
     )
 }
+
+/// The proxy's refusal code for a capture-session request it cannot read
+/// (`llm_api_proxy::remote::CaptureSessionError::InvalidRequest`).
+const INVALID_CAPTURE_SESSION_REQUEST_CODE: &str = "remote_proxy_invalid_capture_session_request";
 
 /// The JSON body of the capture-session request `params`, as the proxy
 /// receives it.
@@ -1431,6 +1525,8 @@ fn session_params(
         account: trimmed(account),
         associated_account: trimmed(associated_account),
         llm_policy: llm_policy.filter(|policy| policy.restricts()).cloned(),
+        // Set by [`capture_params`] from the launch's arguments.
+        continues_native_session: None,
     }
 }
 
@@ -1456,6 +1552,7 @@ pub async fn prepare_recorded_launch(
     guest: Option<&guest::GuestNetwork>,
     session_id: &str,
     account: Option<&str>,
+    continues_native_session: Option<String>,
 ) -> anyhow::Result<Option<RecordedRemoteLaunch>> {
     // The launch the recorder runs makes the same decisions and prints the
     // Q31 lines, so they are not printed here. The recorded launchers are
@@ -1476,7 +1573,12 @@ pub async fn prepare_recorded_launch(
         &crate::agent::repo_llm_policy::process_credentials_config()?,
     )
     .await?;
-    let launch = launch.with_session_context(llm_policy, None);
+    // RAR-AREQ6, decision Q119: the conversation the operator's passthrough
+    // arguments continue goes with the capture session the inner launch
+    // joins, so the joined session is bound to that conversation's account.
+    let launch = launch
+        .with_session_context(llm_policy, None)
+        .with_continued_native_session(continues_native_session);
     let Some(launch) = open_capture_session(launch, Some(session_id), account, false).await? else {
         return Ok(None);
     };
@@ -3758,6 +3860,66 @@ mod tests {
             serde_json::json!({"ah_session_id": "s", "agent": "claude"}),
             "nothing restricting or named is sent"
         );
+    }
+
+    /// Decision Q119: a launch whose passthrough arguments continue an agent
+    /// conversation names it; any other launch, and an agent the proxy has
+    /// no conversation header for, sends no field (the request an older
+    /// proxy accepts). Only the proxy's invalid-request refusal is taken for
+    /// an older proxy.
+    #[test]
+    fn a_continuation_names_its_native_conversation() {
+        use crate::llm_proxy_client::RemoteProxyClientError;
+        const ID: &str = "4f1c2d8e-0b7a-4c55-9a39-1f0e6d2b7c11";
+        let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            continued_native_session(
+                AgentSoftware::Claude,
+                &args(&["--resume", ID, "--fork-session"])
+            )
+            .as_deref(),
+            Some(ID)
+        );
+        assert_eq!(
+            continued_native_session(AgentSoftware::Codex, &args(&["exec", "fork", ID, "q"]))
+                .as_deref(),
+            Some(ID)
+        );
+        assert_eq!(
+            continued_native_session(
+                AgentSoftware::Claude,
+                &args(&["-p", "q", "--session-id", ID])
+            ),
+            None
+        );
+        assert_eq!(
+            continued_native_session(AgentSoftware::Opencode, &args(&["--resume", ID])),
+            None
+        );
+
+        let body = |conversation: Option<&str>| {
+            let params = CaptureSessionParams {
+                continues_native_session: conversation.map(str::to_string),
+                ..session_params(AgentSoftware::Claude, "s", None, None, None)
+            };
+            serde_json::to_value(&params).expect("json")
+        };
+        assert_eq!(body(Some(ID))["continues_native_session"], ID);
+        assert!(body(None).get("continues_native_session").is_none());
+
+        let refused = |status: u16, code: &str| RemoteProxyClientError::ProxyRefused {
+            status,
+            code: code.to_string(),
+        };
+        assert!(refused_as_invalid_request(&refused(
+            400,
+            "remote_proxy_invalid_capture_session_request"
+        )));
+        assert!(!refused_as_invalid_request(&refused(400, "Bad Request")));
+        assert!(!refused_as_invalid_request(&refused(
+            502,
+            "remote_proxy_no_account"
+        )));
     }
 
     /// ACS-AREQ1 phase 2: which remote-mode launches run a credential shim

@@ -1295,6 +1295,9 @@ pub struct SelectionRequest {
     pub named: Option<String>,
     /// The proxy's affinity record for the session's AH session id.
     pub session_affinity: Option<String>,
+    /// The proxy's record of the agent conversation the session continues
+    /// (`continues_native_session`, decision Q119).
+    pub native_session_affinity: Option<String>,
     /// The device's `associated_account` hint.
     pub associated_account: Option<String>,
     /// The session's portable repository LLM policy.
@@ -1316,6 +1319,7 @@ impl SelectionRequest {
             agent,
             named: None,
             session_affinity: None,
+            native_session_affinity: None,
             associated_account: None,
             policy: None,
             live: super::selection::LiveBindings::new(),
@@ -1766,6 +1770,7 @@ impl RegistryCredentialSource {
             policy: policy.as_ref(),
             default_account: config.default_account_for_agent(agent.cli_arg()),
             session_affinity: request.session_affinity.as_deref(),
+            native_session_affinity: request.native_session_affinity.as_deref(),
             associated_account: request.associated_account.as_deref(),
             exclude: &exclude,
             alternates_only: request.alternates_only,
@@ -2647,8 +2652,9 @@ pub(crate) struct RemoteAccounts {
 
 impl RemoteAccounts {
     /// Choose the account of a new capture session for `request` (decision
-    /// Q34's order: named, the proxy's affinity record, the device's hint,
-    /// selection).
+    /// Q34's order, amended by Q119: named, the proxy's affinity record for
+    /// the AH session, its record of the agent conversation the launch
+    /// continues, the device's hint, selection).
     pub(crate) async fn select_for(
         &self,
         request: &CaptureSessionRequest,
@@ -2658,6 +2664,10 @@ impl RemoteAccounts {
             agent,
             named: request.account.clone(),
             session_affinity: self.sessions.affinity(agent, &request.ah_session_id),
+            native_session_affinity: request
+                .continues_native_session
+                .as_deref()
+                .and_then(|conversation| self.sessions.native_affinity(agent, conversation)),
             associated_account: request.associated_account.clone(),
             policy: request.llm_policy.clone(),
             live: self.sessions.live_bindings(chrono::Utc::now()),
@@ -2917,6 +2927,35 @@ impl RemoteAccounts {
             earliest = Some(earliest.map_or(until, |earliest| earliest.min(until)));
         }
         earliest
+    }
+}
+
+/// The agent's own conversation id a request of `agent` names in its headers
+/// (decision Q119), uncanonicalized; `None` for an agent that names none or
+/// a request without it:
+///
+/// - Claude Code: `X-Claude-Code-Session-Id`, its session id, the one
+///   `--session-id`, `--resume` and `--fork-session` speak of (a fork's
+///   requests name the fork's new id; its sub-agents share the session's);
+/// - Codex: `thread-id`, the thread id `codex resume|fork <id>` names, else
+///   `session-id` (`build_session_headers` in
+///   `third-party/codex/codex-rs/codex-api/src/requests/headers.rs`, sent on
+///   HTTP requests and on the Responses WebSocket handshake alike).
+pub(crate) fn agent_conversation_id(
+    agent: AgentSoftware,
+    headers: &[(String, String)],
+) -> Option<&str> {
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(header, _)| header.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim())
+            .filter(|value| !value.is_empty())
+    };
+    match agent {
+        AgentSoftware::Claude => header("x-claude-code-session-id"),
+        AgentSoftware::Codex => header("thread-id").or_else(|| header("session-id")),
+        _ => None,
     }
 }
 
@@ -3296,6 +3335,20 @@ impl ConnectionInjection {
                 ));
                 None
             }
+        }
+    }
+
+    /// Decision Q119: record the agent conversation this request names
+    /// ([`agent_conversation_id`]) against the account the session is bound
+    /// to, so a later launch that continues the conversation
+    /// (`continues_native_session`) lands on the account that holds its
+    /// prompt cache. A request that names no conversation records nothing.
+    fn observe_conversation(&self, headers: &[(String, String)]) {
+        let Some(conversation) = agent_conversation_id(self.session.agent(), headers) else {
+            return;
+        };
+        if let Some(account) = self.session.binding().account {
+            self.accounts.sessions.note_conversation(&self.session, conversation, &account);
         }
     }
 
@@ -3796,6 +3849,7 @@ impl UpstreamRequestHooks for ConnectionInjection {
     /// its new login.
     fn observe_agent_request(&self, _origin_host: &str, headers: &[(String, String)], body: &[u8]) {
         self.observe_switch_adoption(headers, body);
+        self.observe_conversation(headers);
     }
 
     /// Decision Q42: a request outside its host's allowlist
@@ -4139,6 +4193,42 @@ fn usage_limit_body_with_reset(body: &[u8], reset_secs: u64, delay_secs: u64) ->
 mod tests {
     use super::*;
     use ah_credentials::provider_headers::CredentialInfo;
+
+    /// Decision Q119: each agent's conversation header, matched without
+    /// regard to case; Codex's thread id before its session id; nothing for
+    /// a blank header or an agent that names no conversation.
+    #[test]
+    fn a_request_names_its_agent_conversation() {
+        let headers = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect()
+        };
+        let claude = headers(&[("X-Claude-Code-Session-Id", " conv-a "), ("thread-id", "t")]);
+        assert_eq!(
+            agent_conversation_id(AgentSoftware::Claude, &claude),
+            Some("conv-a")
+        );
+        let codex = headers(&[("session-id", "s"), ("thread-id", "t")]);
+        assert_eq!(
+            agent_conversation_id(AgentSoftware::Codex, &codex),
+            Some("t")
+        );
+        let codex = headers(&[("Session-Id", "s")]);
+        assert_eq!(
+            agent_conversation_id(AgentSoftware::Codex, &codex),
+            Some("s")
+        );
+        let blank = headers(&[("x-claude-code-session-id", "  ")]);
+        assert_eq!(agent_conversation_id(AgentSoftware::Claude, &blank), None);
+        assert_eq!(agent_conversation_id(AgentSoftware::Claude, &codex), None);
+        assert_eq!(
+            agent_conversation_id(AgentSoftware::Opencode, &claude),
+            None,
+            "an agent without a known conversation header names none"
+        );
+    }
 
     /// Decision Q114 against the real decision rule and Claude Code's real
     /// hold limit (328 s) with the default 15-minute threshold: what
