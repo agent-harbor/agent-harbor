@@ -609,7 +609,11 @@ that publishes no state at all.
    the newest resumable one, newest by start time and not by the order the
    server lists the sessions in. Such a task shows that session's status, so
    `resumable` never stands beside a failure: a task holding a failed and a
-   stopped session shows `Stopped`. Emacs and Neovim write the status word as they
+   stopped session shows `Stopped`. The resume request does not block the
+   editor, and a client that stops waiting for it (after 90 s) says the
+   server may not have finished it rather than that it will happen: the
+   daemon runs the resume inside the request, so a closed connection can
+   stop it partway. Emacs and Neovim write the status word as they
    write every other status, in lower case (`stopped`, `interrupted`), in its
    own face or highlight, followed by `(resumable)` when the action applies;
    `cancelled` keeps VS Code's `Failed` status, since the decision names only

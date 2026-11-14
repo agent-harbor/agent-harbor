@@ -46,6 +46,8 @@ local state = {
   -- Newest-last ring of sweep-leaf failures; see `record_rest_failure`.
   rest_errors = {},
   line_map = {},
+  -- Task id -> id of the session whose resume request is in flight.
+  resuming = {},
   render = {
     timeline_cards = {},
     modified_files = {},
@@ -641,6 +643,10 @@ end
 
 -- A task's status word as the panel shows it, marked when resumable.
 local function task_status_text(task)
+  local resuming = state.resuming[task_id(task)]
+  if resuming then
+    return task_status(task) .. " (resuming " .. resuming .. "…)"
+  end
   return task_status(task) .. (task_resume_session(task) and " (resumable)" or "")
 end
 
@@ -1961,6 +1967,13 @@ function M.resume_session(id)
       task = candidate
     end
   end
+  if state.resuming[target_task_id] then
+    vim.notify(
+      ("Agent Harbor is already resuming session %s of task %s"):format(state.resuming[target_task_id], target_task_id),
+      vim.log.levels.WARN
+    )
+    return nil
+  end
   local session = task and task_resume_session(task) or nil
   if not session then
     vim.notify(
@@ -1970,25 +1983,38 @@ function M.resume_session(id)
     return nil
   end
   local sid = session_id(session)
-  -- The daemon answers only once the session is forked and launched, so a
-  -- timeout means "not confirmed yet", not "failed": say so and refresh
-  -- anyway, so the panel shows the resume once it lands. Any other failure is
-  -- a message, never a Lua error out of a keymap.
-  local ok, err = pcall(rest.resume_session, daemon.endpoint, sid)
-  if ok then
-    vim.notify("Agent Harbor is resuming session " .. sid, vim.log.levels.INFO)
-  elseif rest.is_timeout_error(err) then
+  -- The request runs asynchronously: the daemon answers only once the session
+  -- is forked and launched, which can take a long time. Until it answers the
+  -- task shows as resuming and a second resume of it is refused. Every
+  -- outcome is a message, never a Lua error, and is followed by a refresh.
+  state.resuming[target_task_id] = sid
+  vim.notify("Agent Harbor: resuming " .. sid .. "…", vim.log.levels.INFO)
+  M.render()
+  rest.resume_session_async(daemon.endpoint, sid, function(outcome)
+    state.resuming[target_task_id] = nil
+    M.report_resume(sid, outcome)
+    M.refresh()
+  end)
+  return sid
+end
+
+--- Report the outcome of the resume of session `sid`. A timeout does not say
+--- the resume will happen: the daemon runs it inside the request, and a
+--- client that stops waiting may stop it partway.
+function M.report_resume(sid, outcome)
+  if outcome.ok then
+    vim.notify("Agent Harbor resumed session " .. sid, vim.log.levels.INFO)
+  elseif outcome.timed_out then
     vim.notify(
-      ("Agent Harbor: resume of session %s requested; the server has not confirmed yet"):format(sid),
+      ("Agent Harbor stopped waiting for the resume of session %s after %ds; the server may not have finished it; refresh to see its state"):format(
+        sid,
+        math.floor(rest.resume_timeout_ms / 1000)
+      ),
       vim.log.levels.WARN
     )
   else
-    vim.notify(("Agent Harbor could not resume session %s: %s"):format(sid, tostring(err)), vim.log.levels.ERROR)
-    M.refresh()
-    return nil
+    vim.notify(("Agent Harbor could not resume session %s: %s"):format(sid, tostring(outcome.error)), vim.log.levels.ERROR)
   end
-  M.refresh()
-  return sid
 end
 
 --- Resume the task on the cursor's row, else the focused task.
@@ -2126,6 +2152,7 @@ function M.side_panel_state()
     focusedTitle = task and task_title(task) or nil,
     focusedStatus = task and task_status(task) or nil,
     focusedResumable = task ~= nil and task_resume_session(task) ~= nil,
+    focusedResuming = task and state.resuming[task_id(task)] or nil,
     pendingFeedbackTaskIds = pending_feedback_task_ids(),
     feedbackBanner = feedback and {
       feedbackId = feedback_id(feedback),

@@ -60,8 +60,6 @@ takes far longer than an ordinary request."
   :group 'agent-harbor-rest)
 
 (define-error 'agent-harbor-rest-error "Agent Harbor REST error")
-(define-error 'agent-harbor-rest-timed-out "Agent Harbor REST request timed out"
-  'agent-harbor-rest-error)
 
 (defun agent-harbor-rest-normalize-url (url)
   "Normalize daemon URL string URL."
@@ -343,7 +341,7 @@ Uses METHOD, BODY, CONTENT-TYPE, and EXTRA-HEADERS."
         (url-proxy-services nil))
     (let ((buffer (url-retrieve-synchronously url t nil agent-harbor-rest-timeout)))
       (unless buffer
-        (signal 'agent-harbor-rest-timed-out (list (format "request timed out for %s" url))))
+        (signal 'agent-harbor-rest-error (list (format "request timed out for %s" url))))
       (unwind-protect
           (with-current-buffer buffer
             (let ((status (bound-and-true-p url-http-response-status)))
@@ -623,20 +621,67 @@ Optional PREFIX, CURSOR, LIMIT, TOKEN, and BASE-URL are passed to the daemon."
                      "/sessions/" (url-hexify-string session-id) "/checkpoint")))
     (agent-harbor-rest-json-request "POST" url `((message . ,message)))))
 
-(defun agent-harbor-rest-resume-session (session-id &optional base-url)
-  "Resume the dormant session SESSION-ID through BASE-URL.
-Sends `POST /api/v1/sessions/{id}/resume' once.  It goes through the raw
-request rather than `agent-harbor-rest-json-request', because the daemon
-answers with an empty body, which is not JSON, and because a resume must
-not be retried: a retry after a slow success would ask for a second one.
-It waits `agent-harbor-rest-resume-timeout' seconds, and signals
-`agent-harbor-rest-timed-out' when the daemon has not answered by then."
-  (let ((url (concat (agent-harbor-rest-api-base-url
-                      (agent-harbor-rest--base-url base-url))
-                     "/sessions/" (url-hexify-string session-id) "/resume"))
-        (agent-harbor-rest-timeout agent-harbor-rest-resume-timeout))
-    (agent-harbor-rest-bytes-request "POST" url)
-    t))
+(defun agent-harbor-rest--resume-outcome (status)
+  "Return the outcome of a finished resume request from url.el STATUS.
+`ok', or (error MESSAGE) when STATUS carries an `:error' (url.el's HTTP
+and connection failures)."
+  (let ((err (plist-get status :error)))
+    (if err
+        (list 'error (format "%s" (if (and (consp err) (eq (car err) 'error))
+                                      (mapconcat (lambda (part) (format "%s" part))
+                                                 (cdr err) " ")
+                                    err)))
+      'ok)))
+
+(defun agent-harbor-rest-resume-session-async (session-id callback &optional base-url)
+  "Resume the dormant session SESSION-ID through BASE-URL without blocking.
+Sends `POST /api/v1/sessions/{id}/resume' once with `url-retrieve' and
+returns at once.  CALLBACK is called exactly once, with `ok', `timeout' or
+\(error MESSAGE).  The daemon answers only after the session is forked and
+launched; when it has not answered within `agent-harbor-rest-resume-timeout'
+seconds the request is abandoned and CALLBACK gets `timeout'.  The timeout
+is this timer, never a substring of an error message.
+
+It is not `agent-harbor-rest-json-request': the daemon answers with an
+empty body, which is not JSON, and a resume must not be retried, since a
+retry after a slow success would ask for a second one."
+  (let* ((url (concat (agent-harbor-rest-api-base-url
+                       (agent-harbor-rest--base-url base-url))
+                      "/sessions/" (url-hexify-string session-id) "/resume"))
+         (url-request-method "POST")
+         (url-request-extra-headers '(("Accept" . "application/json")))
+         (url-request-data nil)
+         (url-proxy-services nil)
+         (done nil)
+         (timer nil)
+         (buffer nil)
+         (finish (lambda (outcome)
+                   (unless done
+                     (setq done t)
+                     (when timer
+                       (cancel-timer timer))
+                     (funcall callback outcome)))))
+    (condition-case err
+        (setq buffer
+              (url-retrieve url
+                            (lambda (status)
+                              (let ((response (current-buffer)))
+                                (funcall finish (agent-harbor-rest--resume-outcome status))
+                                (when (buffer-live-p response)
+                                  (kill-buffer response))))
+                            nil t t))
+      (error (funcall finish (list 'error (error-message-string err)))))
+    (unless done
+      (setq timer
+            (run-at-time
+             agent-harbor-rest-resume-timeout nil
+             (lambda ()
+               (when (buffer-live-p buffer)
+                 (when-let ((process (get-buffer-process buffer)))
+                   (delete-process process))
+                 (kill-buffer buffer))
+               (funcall finish 'timeout)))))
+    buffer))
 
 (defun agent-harbor-rest-sandbox-diff (task-id from-branch-id to-branch-id &optional base-url)
   "Return daemon change manifest for TASK-ID from FROM-BRANCH-ID to TO-BRANCH-ID."

@@ -293,12 +293,21 @@ execution would start a second one."
                          (mapcar #'agent-harbor-sidebar--session-status sessions)))
       (cl-find-if #'agent-harbor-sidebar--session-resumable-p sessions))))
 
+(defvar agent-harbor-sidebar--resuming (make-hash-table :test #'equal)
+  "Task id -> id of the session whose resume request is in flight.")
+
 (defun agent-harbor-sidebar--task-status-text (task)
-  "Return TASK's status word, in its status face, marked when resumable."
+  "Return TASK's status word, in its status face, marked when resumable.
+While a resume of TASK is in flight it is marked as resuming instead."
   (let* ((status (agent-harbor-sidebar--task-status task))
-         (face (agent-harbor-sidebar--status-face status)))
+         (face (agent-harbor-sidebar--status-face status))
+         (resuming (gethash (agent-harbor-sidebar--task-id task)
+                            agent-harbor-sidebar--resuming)))
     (concat (if face (propertize status 'face face) status)
-            (if (agent-harbor-sidebar--task-resume-session task) " (resumable)" ""))))
+            (cond
+             (resuming (format " (resuming %s…)" resuming))
+             ((agent-harbor-sidebar--task-resume-session task) " (resumable)")
+             (t "")))))
 
 (defun agent-harbor-sidebar--event-status (event)
   "Return status payload from EVENT when it is a status event.
@@ -1714,27 +1723,40 @@ specs/Session-Activity-States.md § How an execution ends, decision 5)."
       (user-error "No Agent Harbor task is selected"))
     (unless task
       (user-error "Agent Harbor task %s is not known" task-id))
+    (when-let ((in-flight (gethash task-id agent-harbor-sidebar--resuming)))
+      (user-error "Agent Harbor is already resuming session %s of task %s"
+                  in-flight task-id))
     (let ((session (agent-harbor-sidebar--task-resume-session task)))
       (unless session
         (user-error "Agent Harbor task %s (%s) is not resumable"
                     task-id (agent-harbor-sidebar--task-status task)))
       (let ((session-id (agent-harbor-sidebar--session-id session)))
-        ;; The daemon answers only once the session is forked and launched,
-        ;; so a timeout means "not confirmed yet", not "failed": say so and
-        ;; refresh anyway, so the sidebar shows the resume once it lands.
-        (condition-case err
-            (progn
-              (agent-harbor-rest-resume-session session-id)
-              (message "Agent Harbor is resuming session %s" session-id))
-          (agent-harbor-rest-timed-out
-           (message "Agent Harbor: resume of session %s requested; the server has not confirmed yet"
-                    session-id))
-          (agent-harbor-rest-error
-           (agent-harbor-sidebar-refresh)
-           (user-error "Agent Harbor could not resume session %s: %s"
-                       session-id (error-message-string err))))
-        (agent-harbor-sidebar-refresh)
+        ;; The request runs asynchronously: the daemon answers only once the
+        ;; session is forked and launched, which can take a long time.  Until
+        ;; it answers the task shows as resuming and a second resume of it is
+        ;; refused.  On every outcome the sidebar refreshes.
+        (puthash task-id session-id agent-harbor-sidebar--resuming)
+        (message "Agent Harbor: resuming %s…" session-id)
+        (agent-harbor-sidebar-render)
+        (agent-harbor-rest-resume-session-async
+         session-id
+         (lambda (outcome)
+           (remhash task-id agent-harbor-sidebar--resuming)
+           (agent-harbor-sidebar--report-resume session-id outcome)
+           (agent-harbor-sidebar-refresh)))
         session-id))))
+
+(defun agent-harbor-sidebar--report-resume (session-id outcome)
+  "Report OUTCOME of the resume of SESSION-ID: `ok', `timeout' or (error MESSAGE).
+A timeout does not say the resume will happen: the daemon runs it inside
+the request, and a client that stops waiting may stop it partway."
+  (pcase outcome
+    ('ok (message "Agent Harbor resumed session %s" session-id))
+    ('timeout
+     (message "Agent Harbor stopped waiting for the resume of session %s after %ss; the server may not have finished it; refresh to see its state"
+              session-id agent-harbor-rest-resume-timeout))
+    (`(error ,detail)
+     (message "Agent Harbor could not resume session %s: %s" session-id detail))))
 
 (defun agent-harbor-sidebar-test-select-task (task-id)
   "Select TASK-ID by exercising the same completion function as RET."

@@ -36,7 +36,8 @@ endfunction
 
 " A stub curl that logs its arguments, one request per line. It answers 200
 " with an empty body, as the daemon's resume route does, unless the mode file
-" says `timeout` (curl's --max-time firing: exit 28) or `fail` (HTTP 500).
+" says `timeout` (curl's --max-time firing: exit 28), `fail` (HTTP 500 whose
+" body says "timed out") or `slow` (answers after a second).
 let s:stub_dir = tempname()
 call mkdir(s:stub_dir, 'p')
 let s:requests = s:stub_dir . '/requests.log'
@@ -46,7 +47,8 @@ call writefile(['#!/bin/sh',
       \ 'mode=$(cat ' . shellescape(s:mode_file) . ' 2>/dev/null)',
       \ 'case "$mode" in',
       \ '  timeout) echo "curl: (28) Operation timed out after 90000 milliseconds" >&2; exit 28 ;;',
-      \ '  fail) echo "curl: (22) The requested URL returned error: 500" >&2; exit 22 ;;',
+      \ '  fail) echo "upstream timed out"; echo "curl: (22) The requested URL returned error: 500" >&2; exit 22 ;;',
+      \ '  slow) sleep 1 ;;',
       \ 'esac'], s:stub_dir . '/curl')
 call setfperm(s:stub_dir . '/curl', 'rwxr-xr-x')
 let $PATH = s:stub_dir . ':' . $PATH
@@ -64,15 +66,34 @@ function! s:CurlMode(mode) abort
   call writefile([a:mode], s:mode_file)
 endfunction
 
-" Resume through the plugin, recording an error it raises as a failed check:
-" an uncaught exception would abort this script before its later checks.
+" Whether the focused task's resume is still in flight.
+function! s:Resuming() abort
+  return agent_harbor#side_panel_state().focusedResuming isnot v:null
+endfunction
+
+" Let the resume request in flight finish (the job's exit callback runs while
+" Vim sleeps), for at most five seconds.
+function! s:WaitResumed() abort
+  let l:deadline = reltimefloat(reltime()) + 5.0
+  while s:Resuming() && reltimefloat(reltime()) < l:deadline
+    sleep 20m
+  endwhile
+  " Let the exit callback's own refresh settle.
+  sleep 20m
+endfunction
+
+" Resume through the plugin and wait for the request to finish, recording an
+" error it raises as a failed check: an uncaught exception would abort this
+" script before its later checks.
 function! s:Resume(task_id) abort
   try
-    return agent_harbor#resume_session(a:task_id)
+    let l:result = agent_harbor#resume_session(a:task_id)
   catch
     call s:Check('resume raised no error (' . v:exception . ')', 0)
     return v:null
   endtry
+  call s:WaitResumed()
+  return l:result
 endfunction
 
 let s:state = agent_harbor#_test_state()
@@ -170,20 +191,43 @@ call s:WithTask([{'id': 's-failed', 'status': 'failed', 'started_at': '2026-11-1
 call s:Check('failed+stopped: focused status', agent_harbor#side_panel_state().focusedStatus ==# 'stopped')
 call s:Check('failed+stopped: row', index(agent_harbor#_test_render_lines(), '* stopped (resumable)  task-1') >= 0)
 
-" 4d. A resume waits long; a timeout is requested, not failed; a failure is a
-" message, not an error.
+" 4d. A resume does not block: it returns with the request in flight, shows
+" resuming, refuses a second resume of the task, and its completion drives the
+" message and the refresh.
+call delete(s:requests)
+call s:CurlMode('slow')
+call s:WithTask([{'id': 's-1', 'status': 'stopped'}])
+let s:refreshes_before = agent_harbor#_test_refresh_count()
+let s:started = reltime()
+let s:resumed = agent_harbor#resume_session('task-1')
+call s:Check('async: returns at once', reltimefloat(reltime(s:started)) < 0.8)
+call s:Check('async: returns the session', s:resumed ==# 's-1')
+call s:Check('async: shows resuming', agent_harbor#side_panel_state().focusedResuming ==# 's-1')
+call s:Check('async: row shows resuming', index(agent_harbor#_test_render_lines(), '* stopped (resuming s-1…)  task-1') >= 0)
+call s:Check('async: a second resume is refused', agent_harbor#resume_session('task-1') is v:null)
+call s:Check('async: refusal message', execute('messages') =~# 'already resuming session s-1')
+call s:Check('async: no refresh yet', agent_harbor#_test_refresh_count() == s:refreshes_before)
+call s:WaitResumed()
+call s:Check('async: finished', !s:Resuming())
+call s:Check('async: one request', len(s:ResumeRequests()) == 1)
+call s:Check('async: completion message', execute('messages') =~# 'resumed session s-1')
+call s:Check('async: refreshed', agent_harbor#_test_refresh_count() > s:refreshes_before)
+
+" 4e. A timeout (curl exit 28) says it stopped waiting, not that the resume
+" will happen; a failure whose body says "timed out" is a failure.
 call delete(s:requests)
 call s:CurlMode('timeout')
 call s:WithTask([{'id': 's-1', 'status': 'stopped'}])
-let s:resumed = s:Resume('task-1')
-call s:Check('timeout: reported as requested', s:resumed ==# 's-1')
-call s:Check('timeout: message', execute('messages') =~# 'requested; the server has not confirmed yet')
+call s:Check('timeout: request sent', s:Resume('task-1') ==# 's-1')
+call s:Check('timeout: message', execute('messages') =~# 'stopped waiting for the resume of session s-1 after 90s; the server may not have finished it; refresh to see its state')
 call s:Check('timeout: long --max-time', !empty(s:ResumeRequests())
       \ && str2float(matchstr(s:ResumeRequests()[0], '--max-time \zs[0-9.]\+')) >= 60.0)
+messages clear
 call s:CurlMode('fail')
 call s:WithTask([{'id': 's-1', 'status': 'stopped'}])
-call s:Check('failure: nothing resumed', s:Resume('task-1') is v:null)
+call s:Resume('task-1')
 call s:Check('failure: message', execute('messages') =~# 'could not resume session s-1')
+call s:Check('failure: not read as a timeout', execute('messages') !~# 'stopped waiting')
 call s:CurlMode('ok')
 
 " 5. The rendered split panel highlights the status words in their groups.
@@ -208,6 +252,13 @@ let s:after = getmatches(s:panel_win)
 call s:Check('a foreign match survives a render', !empty(filter(copy(s:after), 'v:val.id == s:foreign')))
 call s:Check('our matches are not stacked',
       \ len(filter(copy(s:after), 'v:val.group ==# "AgentHarborStatusStopped"')) == 1)
+" A window that stops showing the panel keeps none of our matches.
+call win_execute(s:panel_win, 'enew')
+sleep 50m
+let s:left = getmatches(s:panel_win)
+call s:Check('a window reused for another buffer drops our matches',
+      \ empty(filter(copy(s:left), 'v:val.group =~# "^AgentHarborStatus"')))
+call s:Check('and keeps the foreign one', !empty(filter(copy(s:left), 'v:val.id == s:foreign')))
 call s:Check('no errors (' . v:errmsg . ')', v:errmsg ==# '')
 
 if g:ah_vim9_failed

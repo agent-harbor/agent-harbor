@@ -94,19 +94,45 @@ end
 
 --- Run `fn` with the REST call and the follow-up refresh stubbed; return the
 --- requests made and the notifications shown.
-local stub = { timeouts = {}, refreshes = 0, respond = nil }
+local stub = { calls = {}, refreshes = 0 }
 
-local function with_stubbed_rest(fn, respond)
+-- Let callbacks `vim.schedule`d by the code under test run.
+local function drain()
+  vim.wait(50, function()
+    return false
+  end)
+end
+
+--- Run `fn` with the async primitive (`vim.system`), the follow-up refresh and
+--- `vim.notify` stubbed; return the requests made and the notifications shown.
+--- Each `vim.system` call completes at once with `result` (default: curl's
+--- exit 0) unless `result` is false, which leaves it in flight; its `on_exit`
+--- is kept in `stub.calls`. Calling `:wait()` on it fails the check: the
+--- resume must not block the editor.
+local function with_stubbed_rest(fn, result)
+  if result == nil then
+    result = { code = 0, stdout = "", stderr = "" }
+  end
   local requests, notices = {}, {}
-  stub.timeouts, stub.refreshes = {}, 0
-  local saved_request, saved_refresh, saved_notify = rest.bytes_request, panel.refresh, vim.notify
-  rest.bytes_request = function(method, url, _, opts)
-    table.insert(requests, { method, url })
-    table.insert(stub.timeouts, opts and opts.timeout_ms or false)
-    if respond then
-      return respond()
+  stub.calls, stub.refreshes = {}, 0
+  local saved_system, saved_refresh, saved_notify = vim.system, panel.refresh, vim.notify
+  vim.system = function(args, _, on_exit)
+    local method
+    for index, arg in ipairs(args) do
+      if arg == "--request" then
+        method = args[index + 1]
+      end
     end
-    return ""
+    table.insert(requests, { method, args[#args] })
+    table.insert(stub.calls, { args = args, on_exit = on_exit })
+    if result then
+      on_exit(result)
+    end
+    return {
+      wait = function()
+        error("the resume request must not block on :wait()")
+      end,
+    }
   end
   panel.refresh = function()
     stub.refreshes = stub.refreshes + 1
@@ -114,12 +140,25 @@ local function with_stubbed_rest(fn, respond)
   vim.notify = function(message, level)
     table.insert(notices, { message, level })
   end
-  local ok, result = pcall(fn)
-  rest.bytes_request, panel.refresh, vim.notify = saved_request, saved_refresh, saved_notify
+  local ok, value = pcall(function()
+    local returned = fn()
+    drain()
+    return returned
+  end)
+  vim.system, panel.refresh, vim.notify = saved_system, saved_refresh, saved_notify
   if not ok then
-    error(result, 0)
+    error(value, 0)
   end
-  return requests, notices, result
+  return requests, notices, value
+end
+
+local function notified(notices, text)
+  for _, notice in ipairs(notices) do
+    if notice[1]:find(text, 1, true) then
+      return true
+    end
+  end
+  return false
 end
 
 check("stopped is its own state, not failed", function(log)
@@ -253,34 +292,59 @@ check("failed plus stopped shows stopped (resumable)", function(log)
   assert_true(not vim.tbl_contains(groups, "AgentHarborStatusFailed"), "no failure highlight")
 end)
 
-check("resume waits long, and a timeout is requested, not failed", function(log)
+check("resume does not block, shows resuming and refuses a second", function(log)
   with_task({ { id = "s-1", status = "stopped" } })
-  local requests, notices, result = with_stubbed_rest(function()
-    return panel.resume_session("task-1")
-  end, function()
-    error("curl byte request failed for http://x/resume: curl: (28) Operation timed out after 90000 milliseconds")
-  end)
-  log({ requests = requests, notices = notices, result = result, timeouts = stub.timeouts })
-  assert_true(type(stub.timeouts[1]) == "number" and stub.timeouts[1] >= 60000, "long timeout")
-  assert_eq(result, "s-1", "resume reported as requested")
-  assert_true(
-    #notices == 1 and notices[1][1]:find("requested; the server has not confirmed yet", 1, true),
-    "timeout message"
-  )
-  assert_eq(stub.refreshes, 1, "refreshed anyway")
+  local requests, notices = with_stubbed_rest(function()
+    -- Returns with the request still in flight.
+    assert_eq(panel.resume_session("task-1"), "s-1", "returns the session at once")
+    assert_eq(panel.side_panel_state().focusedResuming, "s-1", "shows resuming")
+    assert_eq(panel.resume_session("task-1"), nil, "a second resume is refused")
+    assert_eq(stub.refreshes, 0, "no refresh before the answer")
+    -- Its completion drives the message and the refresh.
+    stub.calls[1].on_exit({ code = 0, stdout = "", stderr = "" })
+  end, false)
+  log({ requests = requests, notices = notices, refreshes = stub.refreshes })
+  assert_eq(#requests, 1, "one request")
+  assert_true(notified(notices, "resuming s-1…"), "resuming message")
+  assert_true(notified(notices, "already resuming"), "refusal message")
+  assert_true(notified(notices, "resumed session s-1"), "completion message")
+  assert_eq(stub.refreshes, 1, "refreshed on completion")
+  assert_eq(panel.side_panel_state().focusedResuming, nil, "no longer resuming")
 end)
 
-check("a failed resume is a message, not a Lua error", function(log)
+check("a resume timeout says it stopped waiting, not that it will happen", function(log)
   with_task({ { id = "s-1", status = "stopped" } })
   local _, notices, result = with_stubbed_rest(function()
     return panel.resume_session("task-1")
-  end, function()
-    error("curl byte request failed for http://x/resume: HTTP 500")
-  end)
-  log({ notices = notices, result = result })
-  assert_eq(result, nil, "nothing resumed")
-  assert_true(#notices == 1 and notices[1][1]:find("could not resume", 1, true), "failure message")
-  assert_eq(notices[1][2], vim.log.levels.ERROR, "error level")
+  end, { code = 28, stdout = "", stderr = "curl: (28) Operation timed out after 90000 milliseconds" })
+  local max_time
+  for index, arg in ipairs(stub.calls[1].args) do
+    if arg == "--max-time" then
+      max_time = tonumber(stub.calls[1].args[index + 1])
+    end
+  end
+  log({ notices = notices, result = result, max_time = max_time })
+  assert_true(max_time and max_time >= 60, "long --max-time")
+  assert_eq(result, "s-1", "the request was sent")
+  assert_true(
+    notified(notices, "stopped waiting for the resume of session s-1 after 90s; the server may not have finished it; refresh to see its state"),
+    "timeout message"
+  )
+  assert_true(not notified(notices, "requested"), "no claim that it was requested")
+  assert_eq(stub.refreshes, 1, "refreshed anyway")
+end)
+
+check("a failed resume is a message, even when its body says timed out", function(log)
+  with_task({ { id = "s-1", status = "stopped" } })
+  local _, notices = with_stubbed_rest(function()
+    return panel.resume_session("task-1")
+  end, { code = 22, stdout = "upstream timed out", stderr = "curl: (22) The requested URL returned error: 500" })
+  log({ notices = notices })
+  assert_true(notified(notices, "could not resume session s-1"), "failure message")
+  assert_true(not notified(notices, "stopped waiting"), "not read as a timeout")
+  assert_eq(stub.refreshes, 1, "refreshed")
+  assert_eq(rest.resume_outcome({ code = 28 }).timed_out, true, "exit 28 is a timeout")
+  assert_eq(rest.resume_outcome({ code = 22, stdout = "timed out", stderr = "" }).timed_out, nil, "exit 22 is not")
 end)
 
 check("<CR> on [Resume] resumes, not shares", function(log)

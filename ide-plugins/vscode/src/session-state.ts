@@ -96,14 +96,26 @@ export const CHAT_SESSION_SCHEME = 'agent-harbor-chat';
 /**
  * How long the resume action waits for the daemon. `POST .../resume` answers
  * only once the session is forked and launched, which takes far longer than
- * an ordinary request; past this the action reports the resume as requested
- * and unconfirmed rather than failed.
+ * an ordinary request. Past this the action stops waiting and says the
+ * server may not have finished it: the daemon runs the resume inside the
+ * request, so a client that stops waiting may stop it partway.
  */
 export const RESUME_TIMEOUT_MS = 90_000;
 
 const DORMANT_LABELS: Readonly<Record<string, string>> = {
   stopped: 'Stopped',
   interrupted: 'Interrupted',
+};
+
+/**
+ * A paused or pausing session is dormant on the server
+ * (`SessionStatus::liveness`), so it is no `ChatSessionStatus` either; the
+ * description names it instead. It still blocks a sibling's resume
+ * (`LIVE_STATUSES`), and the resume action does not apply to it.
+ */
+const PAUSE_LABELS: Readonly<Record<string, string>> = {
+  paused: 'Paused',
+  pausing: 'Pausing',
 };
 
 /**
@@ -197,8 +209,6 @@ export function chatStatusKind(status: string): ChatStatusKind | undefined {
     case 'pending':
     case 'provisioning':
     case 'resuming':
-    case 'pausing':
-    case 'paused':
     case 'stopping':
       return 'in_progress';
     case 'needs_input':
@@ -275,7 +285,10 @@ export function presentTaskGroup(group: TaskGroupLike): TaskGroupPresentation {
     ...(kind !== undefined ? { kind } : {}),
     resumable: target !== undefined,
     ...(target !== undefined ? { resumeSessionId: target.id } : {}),
-    description: stateLabel !== undefined ? `${stateLabel} · ${base}` : base,
+    description:
+      (stateLabel ?? PAUSE_LABELS[status]) !== undefined
+        ? `${stateLabel ?? PAUSE_LABELS[status]} · ${base}`
+        : base,
   };
   if (stateLabel !== undefined) {
     presentation.stateLabel = stateLabel;
@@ -341,7 +354,7 @@ export function taskIdFromCommandTarget(target: unknown): string | undefined {
  * Resume a task's resumable session through `POST
  * /api/v1/sessions/{id}/resume`. A task with no resume target is refused
  * without a request. A request the daemon has not answered within
- * `timeoutMs` is reported as requested and unconfirmed.
+ * `timeoutMs` is reported as unconfirmed: the server may not have finished it.
  */
 export async function resumeTaskGroup(
   client: ResumeClient,
@@ -374,7 +387,9 @@ export function resumeOutcomeMessage(outcome: ResumeOutcome): string {
   if (!outcome.resumed) {
     return outcome.reason;
   }
+  // An unconfirmed resume promises nothing: the daemon runs the resume inside
+  // the request, so it may stop partway once the client stops waiting.
   return outcome.confirmed
     ? `Agent Harbor is resuming session ${outcome.sessionId}.`
-    : `Agent Harbor: resume of session ${outcome.sessionId} requested; the server has not confirmed yet.`;
+    : `Agent Harbor stopped waiting for the resume of session ${outcome.sessionId} after ${Math.round(RESUME_TIMEOUT_MS / 1000)}s; the server may not have finished it; refresh to see its state.`;
 }

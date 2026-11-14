@@ -628,28 +628,57 @@ end
 -- is forked and launched, far longer than an ordinary request.
 M.resume_timeout_ms = 90000
 
--- Resume the dormant session `session_id` with `POST
--- /api/v1/sessions/{id}/resume`, once. It goes through the single-shot
--- `bytes_request` rather than `json_request`, because the daemon answers with
--- an empty body, which `json_request` reads as a failed plenary call and sends
--- again through curl: a second resume. It waits `M.resume_timeout_ms`;
--- `M.is_timeout_error` tells a timeout from another failure.
-function M.resume_session(base_url, session_id, opts)
-  opts = vim.tbl_extend("keep", opts or {}, { timeout_ms = M.resume_timeout_ms })
-  local body = M.bytes_request(
-    "POST",
-    M.api_base_url(base_url) .. "/sessions/" .. path_escape(session_id) .. "/resume",
-    nil,
-    opts
-  )
-  return decode_json(body)
+-- The outcome of a finished resume request from curl's `vim.system` result:
+-- `{ ok = true }`, `{ timed_out = true }` for curl's own timeout (exit 28,
+-- its `--max-time` firing), else `{ error = <message> }`. The timeout is the
+-- exit code, never a substring: an HTTP 500 whose body says "timed out" is a
+-- failure.
+function M.resume_outcome(result)
+  if result.code == 0 then
+    return { ok = true }
+  end
+  if result.code == 28 then
+    return { timed_out = true }
+  end
+  local detail = vim.trim(table.concat({ result.stderr or "", result.stdout or "" }, " "))
+  return { error = detail ~= "" and detail or ("curl exited with " .. tostring(result.code)) }
 end
 
--- Whether a request error is a timeout: curl's own (`curl: (28) Operation
--- timed out ...`, its `--max-time` firing first) or the wait around it.
-function M.is_timeout_error(err)
-  local text = tostring(err or "")
-  return text:find("(28)", 1, true) ~= nil or text:find("timed out", 1, true) ~= nil
+-- Resume the dormant session `session_id` with `POST
+-- /api/v1/sessions/{id}/resume`, once, without blocking: `curl` runs under
+-- `vim.system` and `callback(outcome)` (see `M.resume_outcome`) is called on
+-- the main loop when it exits. Not `json_request`: the daemon answers with an
+-- empty body, which `json_request` reads as a failed plenary call and sends
+-- again through curl, a second resume.
+function M.resume_session_async(base_url, session_id, callback, opts)
+  opts = opts or {}
+  local timeout_ms = opts.timeout_ms or M.resume_timeout_ms
+  local args = {
+    "curl",
+    "--noproxy",
+    "*",
+    "--fail-with-body",
+    "--silent",
+    "--show-error",
+    "--location",
+    "--max-time",
+    string.format("%.3f", timeout_ms / 1000),
+    "--request",
+    "POST",
+    "--header",
+    "Accept: application/json",
+    M.api_base_url(base_url) .. "/sessions/" .. path_escape(session_id) .. "/resume",
+  }
+  local ok, err = pcall(vim.system, args, { text = true }, function(result)
+    vim.schedule(function()
+      callback(M.resume_outcome(result))
+    end)
+  end)
+  if not ok then
+    vim.schedule(function()
+      callback({ error = tostring(err) })
+    end)
+  end
 end
 
 function M.create_task(base_url, payload, opts)

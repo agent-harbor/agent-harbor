@@ -861,6 +861,10 @@ endfunction
 
 " A task's status word as the panel shows it, marked when resumable.
 function! s:TaskStatusText(task) abort
+  let l:resuming = get(s:resuming, s:TaskId(a:task), v:null)
+  if l:resuming isnot v:null
+    return s:TaskStatus(a:task) .. ' (resuming ' .. l:resuming .. '…)'
+  endif
   return s:TaskStatus(a:task) .. (s:TaskResumeSession(a:task) is v:null ? '' : ' (resumable)')
 endfunction
 
@@ -973,17 +977,38 @@ highlight default link AgentHarborStatusFailed ErrorMsg
 highlight default link AgentHarborStatusStopped Comment
 highlight default link AgentHarborStatusInterrupted WarningMsg
 
-" Highlight the status words of the panel shown in window WINID, each in its
-" own group, so a stopped or interrupted task does not read as a failure.
-" The ids of the status matches this plugin added, per window, so a render
-" replaces its own matches and leaves other plugins' alone.
+" The ids of the status matches this plugin added, per window, with the
+" buffer the window showed, so a render replaces its own matches and leaves
+" other plugins' alone.
 let s:status_match_ids = {}
 
+" Delete the status matches of every window that no longer shows the buffer
+" they were added for (or is gone), so a window reused for another buffer
+" keeps none of them. EXCEPT_WINID, when given, is left to the caller.
+function! s:PruneStatusMatches(...) abort
+  let l:except = a:0 ? a:1 : -1
+  for [l:winid, l:entry] in items(copy(s:status_match_ids))
+    let l:winid = str2nr(l:winid)
+    if l:winid == l:except
+      continue
+    endif
+    if winbufnr(l:winid) != l:entry.bufnr
+      for l:id in l:entry.ids
+        silent! call matchdelete(l:id, l:winid)
+      endfor
+      call remove(s:status_match_ids, l:winid)
+    endif
+  endfor
+endfunction
+
+" Highlight the status words of the panel shown in window WINID, each in its
+" own group, so a stopped or interrupted task does not read as a failure.
 function! s:ApplyStatusMatches(winid) abort
   if a:winid <= 0
     return
   endif
-  for l:id in get(s:status_match_ids, a:winid, [])
+  call s:PruneStatusMatches(a:winid)
+  for l:id in get(get(s:status_match_ids, a:winid, {}), 'ids', [])
     silent! call matchdelete(l:id, a:winid)
   endfor
   let l:ids = []
@@ -991,7 +1016,7 @@ function! s:ApplyStatusMatches(winid) abort
     call add(l:ids, matchadd(agent_harbor#status_highlight(l:status),
           \ '\v^(\* |  |Status: )\zs' .. l:status .. '\ze( |$)', 10, -1, {'window': a:winid}))
   endfor
-  let s:status_match_ids[a:winid] = l:ids
+  let s:status_match_ids[a:winid] = {'bufnr': winbufnr(a:winid), 'ids': l:ids}
 endfunction
 
 function! s:Render() abort
@@ -1004,6 +1029,11 @@ function! s:Render() abort
       let s:state.panel_bufnr = bufnr('%')
       file Agent\ Harbor
       setlocal buftype=nofile bufhidden=hide noswapfile nowrap
+      " A window that stops showing the panel drops its status matches.
+      augroup AgentHarborPanelMatches
+        autocmd! * <buffer>
+        autocmd BufWinLeave <buffer> call timer_start(0, {-> s:PruneStatusMatches()})
+      augroup END
     endif
     let l:current = bufnr('%')
     execute 'buffer' s:state.panel_bufnr
@@ -1261,7 +1291,10 @@ function! agent_harbor#open() abort
   return s:state.panel_popup > 0 ? s:state.panel_popup : s:state.panel_bufnr
 endfunction
 
+let s:refresh_count = 0
+
 function! agent_harbor#refresh() abort
+  let s:refresh_count += 1
   call s:DaemonRefresh()
   if s:state.daemon.state ==# 'connected'
     try
@@ -1336,6 +1369,9 @@ endfunction
 " once the session is forked and launched.
 let s:resume_timeout_ms = 90000
 
+" Task id -> id of the session whose resume request is in flight.
+let s:resuming = {}
+
 function! agent_harbor#resume_session(...) abort
   let l:task_id = a:0 && a:1 isnot v:null && a:1 !=# '' ? a:1 : s:SelectedTaskId()
   if l:task_id is v:null || l:task_id ==# ''
@@ -1348,6 +1384,12 @@ function! agent_harbor#resume_session(...) abort
       let l:task = l:candidate
     endif
   endfor
+  if has_key(s:resuming, l:task_id)
+    echohl WarningMsg
+    echom printf('Agent Harbor is already resuming session %s of task %s', s:resuming[l:task_id], l:task_id)
+    echohl None
+    return v:null
+  endif
   let l:session = l:task is v:null ? v:null : s:TaskResumeSession(l:task)
   if l:session is v:null
     echohl WarningMsg
@@ -1357,28 +1399,59 @@ function! agent_harbor#resume_session(...) abort
     return v:null
   endif
   let l:session_id = s:SessionId(l:session)
-  " The daemon answers only once the session is forked and launched, so a
-  " timeout means 'not confirmed yet', not 'failed': say so and refresh
-  " anyway, so the panel shows the resume once it lands.
-  try
-    call s:Request('POST', '/sessions/' .. s:PathEscape(l:session_id) .. '/resume', v:null,
-          \ {'timeout_ms': s:resume_timeout_ms})
-    echom 'Agent Harbor is resuming session ' .. l:session_id
-  catch
-    if v:exception =~# '(28)\|timed out'
-      echohl WarningMsg
-      echom printf('Agent Harbor: resume of session %s requested; the server has not confirmed yet', l:session_id)
-      echohl None
-    else
-      echohl ErrorMsg
-      echom printf('Agent Harbor could not resume session %s: %s', l:session_id, v:exception)
-      echohl None
-      call agent_harbor#refresh()
-      return v:null
-    endif
-  endtry
-  call agent_harbor#refresh()
+  if s:state.daemon.endpoint is v:null
+    echohl ErrorMsg | echom 'Agent Harbor daemon is not connected' | echohl None
+    return v:null
+  endif
+  " The request runs asynchronously: the daemon answers only once the session
+  " is forked and launched, which can take a long time. Until it answers the
+  " task shows as resuming and a second resume of it is refused. Every outcome
+  " is followed by a refresh.
+  let l:context = {'task_id': l:task_id, 'session_id': l:session_id, 'output': []}
+  let l:job = job_start([
+        \ 'curl', '--noproxy', '*', '--fail-with-body', '--silent', '--show-error',
+        \ '--location', '--max-time', printf('%.3f', s:resume_timeout_ms / 1000.0),
+        \ '--request', 'POST', '--header', 'Accept: application/json',
+        \ s:ApiBase() .. '/sessions/' .. s:PathEscape(l:session_id) .. '/resume',
+        \ ], {
+        \ 'in_io': 'null',
+        \ 'out_cb': {_, line -> add(l:context.output, line)},
+        \ 'err_cb': {_, line -> add(l:context.output, line)},
+        \ 'exit_cb': function('s:ResumeExited', [l:context]),
+        \ })
+  if job_status(l:job) ==# 'fail'
+    echohl ErrorMsg
+    echom printf('Agent Harbor could not resume session %s: curl did not start', l:session_id)
+    echohl None
+    return v:null
+  endif
+  let s:resuming[l:task_id] = l:session_id
+  echom 'Agent Harbor: resuming ' .. l:session_id .. '…'
+  call s:Render()
   return l:session_id
+endfunction
+
+" The resume request of CONTEXT exited with STATUS (curl's exit code). Exit 28
+" is curl's own timeout (`--max-time`), read from the code, never from the
+" output: a 500 whose body says "timed out" is a failure. A timeout does not
+" say the resume will happen: the daemon runs it inside the request, and a
+" client that stops waiting may stop it partway.
+function! s:ResumeExited(context, job, status) abort
+  call remove(s:resuming, a:context.task_id)
+  if a:status == 0
+    echom 'Agent Harbor resumed session ' .. a:context.session_id
+  elseif a:status == 28
+    echohl WarningMsg
+    echom printf('Agent Harbor stopped waiting for the resume of session %s after %ds; the server may not have finished it; refresh to see its state',
+          \ a:context.session_id, s:resume_timeout_ms / 1000)
+    echohl None
+  else
+    echohl ErrorMsg
+    echom printf('Agent Harbor could not resume session %s: %s', a:context.session_id,
+          \ join(a:context.output, ' '))
+    echohl None
+  endif
+  call agent_harbor#refresh()
 endfunction
 
 function! agent_harbor#toggle_accordion() abort
@@ -1514,6 +1587,7 @@ function! agent_harbor#side_panel_state() abort
         \ 'focusedTitle': l:task is v:null ? v:null : s:TaskTitle(l:task),
         \ 'focusedStatus': l:task is v:null ? v:null : s:TaskStatus(l:task),
         \ 'focusedResumable': l:task isnot v:null && s:TaskResumeSession(l:task) isnot v:null ? v:true : v:false,
+        \ 'focusedResuming': l:task is v:null ? v:null : get(s:resuming, s:TaskId(l:task), v:null),
         \ 'replyRows': 0,
         \ 'quickActionIds': [],
         \ 'replyOverlay': {'visible': v:false, 'popupVisible': v:false},
@@ -1538,6 +1612,10 @@ endfunction
 
 function! agent_harbor#_test_render_lines() abort
   return s:RenderLines()
+endfunction
+
+function! agent_harbor#_test_refresh_count() abort
+  return s:refresh_count
 endfunction
 
 function! agent_harbor#workspace_state() abort

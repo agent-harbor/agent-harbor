@@ -77,6 +77,7 @@ describe('stopped and interrupted sessions in VS Code', () => {
         'resuming',
         'stopping',
         'pausing',
+        'paused',
         'needs_input',
         'stopped',
         'interrupted',
@@ -95,11 +96,26 @@ describe('stopped and interrupted sessions in VS Code', () => {
         provisioning: CHAT_STATUS.InProgress,
         resuming: CHAT_STATUS.InProgress,
         stopping: CHAT_STATUS.InProgress,
-        pausing: CHAT_STATUS.InProgress,
+        pausing: null,
+        paused: null,
         needs_input: CHAT_STATUS.NeedsInput,
         stopped: null,
         interrupted: null,
       });
+    }));
+
+  it('unit_vscode_paused_task_has_no_chat_status_and_says_paused', () =>
+    withTestLog('unit_vscode_paused_task_has_no_chat_status_and_says_paused', async log => {
+      const paused = presentTaskGroup({ taskId: 'task-p', sessions: [session('s-p', 'paused')] });
+      const pausing = presentTaskGroup({ taskId: 'task-q', sessions: [session('s-q', 'pausing')] });
+      await log.append(JSON.stringify({ paused, pausing }));
+
+      expect(paused.kind).toBeUndefined();
+      expect(paused.description).toBe('Paused · task-p · 1 session');
+      expect(paused.resumable).toBe(false);
+      expect(paused.stateLabel).toBeUndefined();
+      expect(pausing.kind).toBeUndefined();
+      expect(pausing.description).toBe('Pausing · task-q · 1 session');
     }));
 
   it('unit_vscode_resumable_is_exactly_stopped_and_interrupted', () =>
@@ -194,7 +210,7 @@ describe('stopped and interrupted sessions in VS Code', () => {
     withTestLog('unit_vscode_resume_refuses_beside_a_live_sibling', async log => {
       const client = stubClient();
       const outcomes = [];
-      for (const live of ['resuming', 'provisioning', 'stopping', 'pausing']) {
+      for (const live of ['resuming', 'provisioning', 'stopping', 'pausing', 'paused']) {
         const group = {
           taskId: `task-${live}`,
           sessions: [session('s-stopped', 'stopped'), session(`s-${live}`, live)],
@@ -250,7 +266,10 @@ describe('stopped and interrupted sessions in VS Code', () => {
 
       expect(RESUME_TIMEOUT_MS).toBeGreaterThanOrEqual(60_000);
       expect(outcome).toEqual({ resumed: true, sessionId: 's-slow', confirmed: false });
-      expect(resumeOutcomeMessage(outcome)).toMatch(/requested; the server has not confirmed yet/);
+      expect(resumeOutcomeMessage(outcome)).toMatch(
+        /stopped waiting for the resume of session s-slow after 90s; the server may not have finished it; refresh to see its state/,
+      );
+      expect(resumeOutcomeMessage(outcome)).not.toMatch(/requested/);
     }));
 
   it('unit_vscode_resume_command_target_parsing', () =>
