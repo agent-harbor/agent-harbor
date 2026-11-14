@@ -960,6 +960,9 @@ struct LaunchOptions<'a> {
     /// pseudo-terminal this test owns ([`LiveView`]), instead of
     /// `--non-interactive --no-viewer`.
     live_view: Option<LiveView>,
+    /// Arguments passed to the agent after `--` (the recorded launch only),
+    /// such as Claude Code's `--resume <id>`.
+    passthrough: Vec<String>,
 }
 
 /// A recorded launch run with its live viewer (`specs/LLM-Request-Capture.md`
@@ -1353,6 +1356,9 @@ async fn launch(
                 .arg("Say hello.")
                 .env("AH_RECORD_OUT_FILE", recording)
                 .env("IN_AGENT_SHELL", "review");
+            if !options.passthrough.is_empty() {
+                command.arg("--").args(&options.passthrough);
+            }
         }
     }
     command
@@ -1964,6 +1970,101 @@ async fn e2e_remote_proxy_recorded_launch_records_and_joins_capture_session() {
     log.check(
         served.lines().filter(|line| !line.trim().is_empty()).count() == 1,
         "the proxy logged the agent's one request under the recorded capture session",
+    );
+}
+
+/// RAR-AREQ6, decision Q119 (issue 2026-11-13 "a launch that resumes a
+/// native agent session gets a fresh account"): the default recorded launch
+/// (`ah claude ... -- --resume U`, as the Manager's fork measurement runs
+/// it) names the conversation it continues to the proxy, and the proxy binds
+/// the launch to the account that served the conversation, not to the one
+/// its selection prefers (the proxy host's configured default).
+///
+/// The proxy's conversation record is seeded on disk, in the format and at
+/// the path the proxy writes it (`llm_api_proxy::remote::capture`), because
+/// the stand-in agent does not send Claude Code's conversation header; the
+/// proxy-side test `a_continued_native_conversation_keeps_the_account_that_served_it`
+/// covers how the record is written from real requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_recorded_resume_keeps_the_conversations_account() {
+    use sha2::Digest as _;
+    const CONVERSATION: &str = "4f1c2d8e-0b7a-4c55-9a39-1f0e6d2b7c11";
+
+    let mut log = TestLog::new("e2e_remote_proxy_recorded_resume_keeps_the_conversations_account");
+    let (_work, _server, mut provider, proxy, mut device) = topology(&mut log).await;
+    let records = proxy.state_dir.join("native-session-affinity");
+    std::fs::create_dir_all(&records).expect("record dir");
+    let record = records.join(format!(
+        "{}.json",
+        hex::encode(sha2::Sha256::digest(format!("claude:{CONVERSATION}")))
+    ));
+    std::fs::write(
+        &record,
+        serde_json::json!({
+            "native_session_id": CONVERSATION,
+            "agent": "claude",
+            "account": HOST_TEAM_ACCOUNT,
+            "updated_at": chrono::Utc::now(),
+        })
+        .to_string(),
+    )
+    .expect("seed the conversation record");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o600))
+            .expect("record mode");
+    }
+
+    let recording = device.dir.path().join("session.ahr");
+    let run = launch(
+        &mut device,
+        &provider,
+        LaunchOptions {
+            recording: Some(recording),
+            passthrough: vec!["--resume".to_string(), CONVERSATION.to_ascii_uppercase()],
+            ..LaunchOptions::default()
+        },
+        &mut log,
+    )
+    .await;
+    log.check(
+        run.status.success() && run.report()["request"]["status"] == 200,
+        format!(
+            "the resumed launch's agent reached the provider: {}",
+            run.describe()
+        ),
+    );
+    log.check(
+        provider.seen().len() == 1
+            && provider.seen()[0].header_values("x-api-key") == vec![HOST_TEAM_KEY.to_string()],
+        "the provider saw the request with the conversation's account's key, not the default's",
+    );
+    let issued: Vec<Value> = files_under(&[&proxy.state_dir.join("capture-sessions")])
+        .into_iter()
+        .filter(|path| path.file_name().is_some_and(|name| name == "session.json"))
+        .filter_map(|path| serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok())
+        .collect();
+    log.check(
+        issued.len() == 1
+            && issued[0]["account"] == HOST_TEAM_ACCOUNT
+            && issued[0]["account_source"] == "native_session_affinity",
+        format!("the one capture session is bound by the conversation record: {issued:?}"),
+    );
+    let replay: Vec<Value> = files_under(&[&device.relay_out])
+        .into_iter()
+        .filter(|path| {
+            path.file_name().is_some_and(|name| {
+                name == llm_api_proxy::remote::relay::CAPTURE_SESSION_REQUEST_FILE_NAME
+            })
+        })
+        .filter_map(|path| serde_json::from_slice(&std::fs::read(path).ok()?).ok())
+        .collect();
+    log.line(format!("relay capture-session requests: {replay:?}"));
+    log.check(
+        !replay.is_empty()
+            && replay.iter().all(|request| request.to_string().contains(CONVERSATION)),
+        "the relay's re-registration request names the conversation too",
     );
 }
 

@@ -2514,9 +2514,14 @@ What the rows show:
   an account per launch. Anthropic's cache is per account, so each launch read
   only the system prompt, and B cost more than A, its feeds included. With one
   account, a fork writes about 40 tokens.
-  The Manager host must pin the baseline and all its forks to one account,
-  which RAR-AREQ6 intends but does not do for a passthrough `--resume`
-  (issues/2026-11-13-a-launch-that-resumes-a-native-agent-session-gets-a-fresh-account-and-loses-its-prompt-cache.org).
+  The Manager host must keep the baseline and all its forks on one account.
+  Since decision Q119 of
+  [Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md#decisions)
+  (2026-11-13) the fleet proxy does that for a passthrough `--resume` and
+  `--fork-session`: each continuation lands on the account that served the
+  conversation it continues, whichever account the baseline got. A Manager
+  that must use one particular account names it with `--account` on every
+  launch. These rows were measured before Q119.
 - **The first fork of a baseline writes the seed again**: 3,600 tokens in
   the fleet run and 7,400 locally. Claude Code 2.1.322 ends a session's first
   request with a `system`-role `# Environment` message, which later requests
