@@ -24,8 +24,9 @@
 # outputs alike, so Cargo's freshness checks see the same order as before.
 #
 # The fixture target dir lives in a temporary `cargo-target` root; no real
-# target directory is read or written. Linux only, but for case 0, which checks
-# that the pruner refuses every other host: "held" reads /proc.
+# target directory is read or written. Linux only, but for cases 0 and 0b,
+# which check that the pruner refuses a host where no holder can be seen and
+# works on a macOS one through lsof: the fixtures read /proc.
 
 set -uo pipefail
 
@@ -52,39 +53,58 @@ check() {
   fi
 }
 
-# ── Case 0 (every host): off Linux the pruner refuses, and says so ─────────
-# The pruner is Linux only by design (specs/Cargo-Target-Lifetime.md, "Out of
-# scope": without /proc nothing can be proved unheld). What this pins is that
-# it refuses LOUDLY and touches nothing: exit 78 with the reason and the macOS
-# alternatives on stderr, and no target, state dir, use-stamp or detached
-# worker, in each of its three modes. A `uname` on PATH that answers Darwin
-# runs the same case on Linux; on macOS the real one already does. No Cargo is
-# needed, so this runs before the Linux-only skip below.
-off_linux_case() {
-  local scratch bin target checkout mode out status ok=yes detail=""
-  scratch="$(mktemp -d "${TMPDIR:-/tmp}/prune-cargo-target-units-test-host.XXXXXX")" || {
-    check "off_linux_the_pruner_refuses_and_writes_nothing" no "could not create a work directory"
-    return
-  }
-  bin="$scratch/bin"
-  target="$scratch/cargo-target/0000000000000000"
-  checkout="$scratch/checkout"
-  mkdir -p "$bin" "$scratch/cargo-target" "$checkout"
+# A directory of links to every command on PATH but lsof, plus a `uname` that
+# answers Darwin: on Linux, a stand-in for a macOS host that has no lsof.
+# Prints the new PATH.
+darwin_path_without_lsof() {
+  local bin="$1" dir cmd name
+  mkdir -p "$bin"
   printf '#!/bin/sh\necho Darwin\n' >"$bin/uname"
   chmod +x "$bin/uname"
+  IFS=: read -r -a dirs <<<"$PATH"
+  for dir in "${dirs[@]}"; do
+    [[ -d "$dir" ]] || continue
+    for cmd in "$dir"/*; do
+      name="${cmd##*/}"
+      [[ "$name" == lsof || -e "$bin/$name" || ! -x "$cmd" ]] && continue
+      ln -s "$cmd" "$bin/$name"
+    done
+  done
+  printf '%s\n' "$bin"
+}
+
+# ── Case 0 (every host): where no holder can be seen, the pruner refuses ──
+# "Held" is read from /proc on Linux and from lsof(8) and ps(1) on macOS
+# (scripts/lib/cargo-target-holders.sh). A host with neither cannot prove any
+# unit unheld (specs/Cargo-Target-Lifetime.md, "Out of scope"). What this pins
+# is that the pruner then refuses LOUDLY and touches nothing: exit 78 with the
+# reason and the alternatives on stderr, and no target, state dir, use-stamp
+# or detached worker, in each of its three modes. A `uname` that answers
+# Darwin and a PATH without lsof stand in for such a host. No Cargo is needed,
+# so this runs before the Linux-only skip below.
+no_holder_host_case() {
+  local scratch bin target checkout mode out status ok=yes detail=""
+  scratch="$(mktemp -d "${TMPDIR:-/tmp}/prune-cargo-target-units-test-host.XXXXXX")" || {
+    check "a_host_without_proc_or_lsof_refuses_and_writes_nothing" no "could not create a work directory"
+    return
+  }
+  bin="$(darwin_path_without_lsof "$scratch/bin")"
+  target="$scratch/cargo-target/0000000000000000"
+  checkout="$scratch/checkout"
+  mkdir -p "$scratch/cargo-target" "$checkout"
   for mode in prune suite-start background; do
     local args=("--target=$target")
     case "$mode" in
     suite-start) args+=(--suite-start --run-id=off-linux "--checkout=$checkout" "--owner-pid=$$") ;;
     background) args+=(--background) ;;
     esac
-    out="$(PATH="$bin:$PATH" "$pruner" "${args[@]}" 2>&1 >/dev/null)"
+    out="$(PATH="$bin" "$BASH" "$pruner" "${args[@]}" 2>&1 >/dev/null)"
     status=$?
     if ((status != 78)); then
       ok=no
       detail+="; $mode: exit $status, not 78"
     fi
-    if [[ "$out" != *"Linux only"* || "$out" != *"just sweep-cargo-target"* ]]; then
+    if [[ "$out" != *"neither /proc nor lsof"* || "$out" != *"just sweep-cargo-target"* ]]; then
       ok=no
       detail+="; $mode: stderr does not give the reason and the alternatives: $out"
     fi
@@ -97,7 +117,7 @@ off_linux_case() {
   # The refusal is not reached through bad arguments: the same suite-start on
   # a target that exists is refused as well, and gains nothing under it.
   mkdir -p "$target"
-  PATH="$bin:$PATH" "$pruner" "--target=$target" --suite-start --run-id=off-linux \
+  PATH="$bin" "$BASH" "$pruner" "--target=$target" --suite-start --run-id=off-linux \
     "--checkout=$checkout" "--owner-pid=$$" >/dev/null 2>&1
   status=$?
   if ((status != 78)) || [[ -n "$(find "$target" -mindepth 1 -maxdepth 1)" ]]; then
@@ -105,13 +125,86 @@ off_linux_case() {
     detail+="; suite-start on an existing target: exit $status, contents: $(find "$target" -mindepth 1 -maxdepth 1 | tr '\n' ' ')"
   fi
   rm -rf "$scratch"
-  check "off_linux_the_pruner_refuses_and_writes_nothing" "$ok" "${detail#; }"
+  check "a_host_without_proc_or_lsof_refuses_and_writes_nothing" "$ok" "${detail#; }"
 }
-off_linux_case
+no_holder_host_case
+
+# ── Case 0b (every host): on macOS the pruner stamps and prunes ───────────
+# With lsof on PATH a Darwin host is supported. A suite's use-stamp is written
+# with its owner's start time in the form macOS gives it (`lstart`, forced here
+# with AH_PROCESS_START_IDENTITY=lstart, since this host has a /proc), and a
+# later run reads that stamp back as a live suite: the identity must compare
+# equal to itself. That run, reading holders through lsof, prunes a unit
+# unused for 5 days and keeps a fresh one. On Linux a `uname` that answers
+# Darwin selects the same backend.
+darwin_case() {
+  local scratch bin target checkout out status ok=yes detail="" old new t
+  if ! command -v lsof >/dev/null 2>&1; then
+    check "on_macos_the_pruner_stamps_and_prunes_through_lsof" no "lsof is not on PATH; run this from the dev shell (just test-sweep-cargo-target)"
+    return
+  fi
+  scratch="$(mktemp -d "${TMPDIR:-/tmp}/prune-cargo-target-units-test-darwin.XXXXXX")" || {
+    check "on_macos_the_pruner_stamps_and_prunes_through_lsof" no "could not create a work directory"
+    return
+  }
+  bin="$scratch/bin"
+  mkdir -p "$bin"
+  printf '#!/bin/sh\necho Darwin\n' >"$bin/uname"
+  chmod +x "$bin/uname"
+  target="$scratch/cargo-target/0000000000000000"
+  checkout="$scratch/checkout"
+  old=old-0123456789abcdef
+  new=new-fedcba9876543210
+  mkdir -p "$target/debug/.fingerprint/$old" "$target/debug/.fingerprint/$new" "$target/debug/deps" "$checkout"
+  : >"$target/debug/.cargo-lock"
+  printf 'x\n' >"$target/debug/.fingerprint/$old/lib-old"
+  head -c 65536 /dev/urandom >"$target/debug/deps/libold-${old##*-}.rlib"
+  t="$(($(date +%s) - 5 * 24 * 3600))"
+  find "$target" -exec touch -h -d "@$t" {} +
+  printf 'x\n' >"$target/debug/.fingerprint/$new/lib-new"
+  head -c 65536 /dev/urandom >"$target/debug/deps/libnew-${new##*-}.rlib"
+  out="$(PATH="$bin:$PATH" AH_PROCESS_START_IDENTITY=lstart "$pruner" "--target=$target" --suite-start --run-id=darwin \
+    "--checkout=$checkout" "--owner-pid=$$" --no-prune 2>&1)"
+  status=$?
+  if ((status != 0)); then
+    ok=no
+    detail+="; suite-start: exit $status, not 0: $out"
+  fi
+  if [[ ! -s "$target/.unit-prune/suites/darwin" ]] ||
+    ! grep -Eq '^[0-9]+ [A-Z][a-z][a-z]_[A-Z][a-z][a-z]_+[0-9]+_[0-9:]+_[0-9]{4}_UTC ' "$target/.unit-prune/suites/darwin"; then
+    ok=no
+    detail+="; no use-stamp with an lstart identity: $(cat "$target/.unit-prune/suites/darwin" 2>/dev/null)"
+  fi
+  out="$(PATH="$bin:$PATH" AH_PROCESS_START_IDENTITY=lstart "$pruner" "--target=$target" --max-unused-days=3 --apparent-size 2>&1)"
+  status=$?
+  if ((status != 0)); then
+    ok=no
+    detail+="; prune: exit $status, not 0: $out"
+  fi
+  if [[ "$out" != *"holders via lsof"* ]]; then
+    ok=no
+    detail+="; the run does not say it read holders through lsof: $out"
+  fi
+  if [[ "$out" != *"live suite darwin"* ]]; then
+    ok=no
+    detail+="; the lstart stamp was not read back as a live suite: $out"
+  fi
+  if [[ -e "$target/debug/.fingerprint/$old" || -e "$target/debug/deps/libold-${old##*-}.rlib" ]]; then
+    ok=no
+    detail+="; the unit unused for 5 days survived: $out"
+  fi
+  if [[ ! -e "$target/debug/.fingerprint/$new" || ! -e "$target/debug/deps/libnew-${new##*-}.rlib" ]]; then
+    ok=no
+    detail+="; the fresh unit was pruned"
+  fi
+  rm -rf "$scratch"
+  check "on_macos_the_pruner_stamps_and_prunes_through_lsof" "$ok" "${detail#; }"
+}
+darwin_case
 
 if [[ "$(uname -s)" != Linux ]]; then
   if ((failures == 0)); then
-    echo "prune-cargo-target-units-test: ${case_count} case(s) passed; the rest skipped (Linux only: the held test reads /proc)"
+    echo "prune-cargo-target-units-test: ${case_count} case(s) passed; the rest skipped (Linux only: the fixtures read /proc)"
     exit 0
   fi
   echo "prune-cargo-target-units-test: ${failures} of ${case_count} case(s) FAILED" >&2
@@ -826,6 +919,134 @@ done
   detail="$detail; no unit of the old revision was pruned, so the case proves nothing"
 }
 check "pruning_stays_inside_the_target_root" "$ok" "${detail#; }"
+
+# ── Case 6: units unused for M days are pruned, under the cap ─────────────
+# #692: the live dirs of the fleet held `debug/deps` and `debug/build` entries
+# nothing had used for days, under a cap they never reached. With
+# --max-unused-days a unit whose last use (rule 3) is older than that is
+# pruned even when the profile is within its cap, cargo-sweep style. Revision
+# "old" builds, five days pass, revision "new" builds and finds the shared
+# crate fresh: the shared crate's files are five days old by mtime, but the new
+# revision links it, and that dependency edge keeps it in use. Only the old
+# revision's own units may go.
+tgt="$root/aaaaaaaaaaaaaaaa"
+co_old="$(make_checkout age-old 61)"
+cargo_in "$co_old" "$tgt" build -q >>"$log_file" 2>&1 || log "cargo build failed in $co_old"
+units_old="$(units_of "$tgt")"
+shift_time $((5 * 24))
+co_new="$(make_checkout age-new 62)"
+cargo_in "$co_new" "$tgt" build -q >>"$log_file" 2>&1 || log "cargo build failed in $co_new"
+units_all="$(units_of "$tgt")"
+units_new="$(new_units "$units_old" "$units_all")"
+units_shared="$(grep '^fixture-shared-' <<<"$units_old")"
+units_old_only="$(grep -v '^fixture-shared-' <<<"$units_old")"
+remember_units "$tgt"
+log "--- case 6: old $(wc -l <<<"$units_old") unit(s), new $(wc -l <<<"$units_new"), shared: $(tr '\n' ' ' <<<"$units_shared")"
+ok="yes"
+detail=""
+if [[ -z "$units_shared" || -z "$units_old_only" || -z "$units_new" ]]; then
+  ok="no"
+  detail="the fixture has no shared, old-only or new units, so this case proves nothing"
+fi
+# The premise: the shared crate was not rebuilt, so only the edge keeps it.
+for u in $units_shared; do
+  grep -qx "$u" <<<"$units_new" && {
+    ok="no"
+    detail="$detail; the new revision rebuilt the shared unit $u"
+  }
+done
+status="$(run_pruner --target="$tgt" "${HUGE_CAP[@]}" --max-unused-days=3)"
+[[ "$status" == "0" ]] || {
+  ok="no"
+  detail="$detail; expected exit 0, got $status"
+}
+for u in $units_old_only; do
+  unit_gone "$tgt" "$u" || {
+    ok="no"
+    detail="$detail; the old revision's unit $u, unused for 5 days, survived"
+  }
+done
+for u in $units_shared $units_new; do
+  missing="$(unit_missing "$tgt" "$u")"
+  [[ -z "$missing" ]] || {
+    ok="no"
+    detail="$detail; pruned the used unit $u: $missing"
+  }
+done
+check "units_unused_past_max_unused_days_are_pruned_under_the_cap" "$ok" "${detail#; }"
+
+# ── Case 7: under the age rule, a live cargo defers its target ───────────
+# Running a test binary writes nothing, so a test run that rebuilt nothing --
+# `cargo nextest run` outside scripts/run-test-suite.sh, which records no
+# use -- leaves its binaries looking days unused, and between two binaries
+# none of them is held. So while a live cargo (`cargo`, `cargo-nextest`, ...)
+# builds into the target -- its CARGO_TARGET_DIR names it, or its cwd is in the
+# checkout whose workspace id the target carries -- --max-unused-days prunes
+# nothing there. An idle shell that merely carries CARGO_TARGET_DIR does not
+# defer it. The "cargo" here is a script named cargo that sleeps: a script's
+# process takes the script's name, which is what the process name is read
+# from. (A copy of `sleep` would not do: coreutils' multi-call binary picks
+# its program by name and exits at once as "cargo".)
+age_checkout="$work/checkouts/age-defer"
+mkdir -p "$age_checkout/crates/app"
+age_tgt="$root/$(printf '%s' "$(cd "$age_checkout" && pwd -P)" | sha256sum | cut -c1-16)"
+fakebin="$work/fakebin"
+mkdir -p "$fakebin"
+# `.cargo-wrapped` is nixpkgs' cargo behind its wrapProgram wrapper; its
+# arguments are ignored, so the `--target-dir` variant can pass cargo's own.
+for name in cargo cargo-nextest zsh .cargo-wrapped; do
+  printf '#!/bin/sh\nsleep 300\n' >"$fakebin/$name"
+  chmod +x "$fakebin/$name"
+done
+make_aged_target() {
+  local t
+  rm -rf "$age_tgt"
+  mkdir -p "$age_tgt/debug/.fingerprint/old-0123456789abcdef" "$age_tgt/debug/deps"
+  : >"$age_tgt/debug/.cargo-lock"
+  printf 'x\n' >"$age_tgt/debug/.fingerprint/old-0123456789abcdef/test-integration-test-old"
+  head -c 65536 /dev/urandom >"$age_tgt/debug/deps/old-0123456789abcdef"
+  t="$(($(date +%s) - 5 * 24 * 3600))"
+  find "$age_tgt" -exec touch -h -d "@$t" {} +
+}
+old_unit_left() { [[ -e "$age_tgt/debug/deps/old-0123456789abcdef" ]]; }
+ok="yes"
+detail=""
+for variant in env-cargo-nextest cwd-cargo env-cargo-lsof env-cargo-wrapped target-dir-argv idle-shell; do
+  make_aged_target
+  backend=""
+  case "$variant" in
+  env-cargo-nextest) (cd / && CARGO_TARGET_DIR="$age_tgt" exec "$fakebin/cargo-nextest" 300) & ;;
+  cwd-cargo) (cd "$age_checkout/crates/app" && exec env -u CARGO_TARGET_DIR -u CARGO_BUILD_TARGET_DIR "$fakebin/cargo" 300) & ;;
+  env-cargo-lsof)
+    (cd / && CARGO_BUILD_TARGET_DIR="$age_tgt" exec "$fakebin/cargo" 300) &
+    backend=lsof
+    ;;
+  env-cargo-wrapped) (cd / && CARGO_TARGET_DIR="$age_tgt" exec "$fakebin/.cargo-wrapped" 300) & ;;
+  target-dir-argv) (cd / && exec env -u CARGO_TARGET_DIR -u CARGO_BUILD_TARGET_DIR "$fakebin/cargo" nextest run --target-dir "$age_tgt") & ;;
+  idle-shell) (cd / && CARGO_TARGET_DIR="$age_tgt" exec "$fakebin/zsh" 300) & ;;
+  esac
+  holders+=("$!")
+  sleep 0.3
+  status="$(AH_CARGO_TARGET_HOLDERS="$backend" run_pruner --target="$age_tgt" "${HUGE_CAP[@]}" --max-unused-days=3)"
+  log "--- case 7 ($variant) exit=$status"
+  if [[ "$variant" == idle-shell ]]; then
+    ! old_unit_left || {
+      ok="no"
+      detail="$detail; an idle shell carrying CARGO_TARGET_DIR kept the age rule from pruning"
+    }
+  else
+    old_unit_left || {
+      ok="no"
+      detail="$detail; $variant: pruned a unit by age while a live cargo used the target"
+    }
+    grep -q "live cargo" "$work/out" || {
+      ok="no"
+      detail="$detail; $variant: the deferral was not reported"
+    }
+  fi
+  kill_holders
+done
+check "a_live_cargo_defers_age_pruning_of_its_target" "$ok" "${detail#; }"
 
 # ── Result ────────────────────────────────────────────────────────────────
 if ((failures == 0)); then

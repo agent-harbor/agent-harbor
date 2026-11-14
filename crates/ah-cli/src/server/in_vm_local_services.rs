@@ -527,15 +527,21 @@ impl InVmLocalServices {
 }
 
 /// The Node.js interpreter that runs the manager harness on this executor.
-fn manager_harness_node(
+///
+/// Looked up on Tokio's blocking pool: the lookup probes each runtime it
+/// finds, and waits up to 20 s for one that hangs, which must not hold the
+/// executor's async worker.
+async fn manager_harness_node(
     interpreter: &ah_domain_types::NodejsInterpreter,
 ) -> Result<ah_core::nodejs_interpreter::NodejsCommand, PullRpcError> {
-    ah_core::nodejs_interpreter::find_nodejs_interpreter(interpreter).map_err(|err| {
-        PullRpcError::internal(format!(
-            "execute_agent: the manager-harness agent needs a Node.js interpreter on this \
-             executor: {err}"
-        ))
-    })
+    ah_core::nodejs_interpreter::find_nodejs_interpreter_async(interpreter)
+        .await
+        .map_err(|err| {
+            PullRpcError::internal(format!(
+                "execute_agent: the manager-harness agent needs a Node.js interpreter on this \
+                 executor: {err}"
+            ))
+        })
 }
 
 /// The command that runs the manager harness for a hosted
@@ -4303,15 +4309,22 @@ fn native_session_file_matches_launch_filters(
     expected_cwd: Option<&Path>,
     session_start_cutoff: Option<std::time::SystemTime>,
 ) -> bool {
-    let agent_type = match agent {
-        AgentSoftware::Claude => ah_core::observed_events::AgentType::ClaudeCode,
-        AgentSoftware::Codex => ah_core::observed_events::AgentType::Codex,
-        AgentSoftware::Goose => ah_core::observed_events::AgentType::Goose,
-        AgentSoftware::Opencode => ah_core::observed_events::AgentType::OpenCode,
-        AgentSoftware::Grok => ah_core::observed_events::AgentType::Grok,
-        AgentSoftware::Copilot => ah_core::observed_events::AgentType::Copilot,
-        AgentSoftware::AntiGravity => ah_core::observed_events::AgentType::AntiGravity,
-        _ => return expected_cwd.is_none() && session_start_cutoff.is_none(),
+    // The canonical conversion, for the agents whose native session files
+    // this upload discovers (`native_session_file_belongs_to_agent`).
+    use ah_core::observed_events::AgentType;
+    let Some(agent_type) = AgentType::from_software(agent).filter(|agent_type| {
+        matches!(
+            agent_type,
+            AgentType::ClaudeCode
+                | AgentType::Codex
+                | AgentType::Goose
+                | AgentType::OpenCode
+                | AgentType::Grok
+                | AgentType::Copilot
+                | AgentType::AntiGravity
+        )
+    }) else {
+        return expected_cwd.is_none() && session_start_cutoff.is_none();
     };
     match (expected_cwd, session_start_cutoff) {
         (Some(expected_cwd), Some(cutoff)) => {
@@ -4841,6 +4854,7 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::Participant(_)
         | RestSessionEvent::ContextInjection(_)
         | RestSessionEvent::LoginRequired(_)
+        | RestSessionEvent::ApprovalRequired(_)
         | RestSessionEvent::SessionWaitingForRateLimitReset(_)
         | RestSessionEvent::SessionRateLimitWaitCompleted(_)
         | RestSessionEvent::SessionAccountSwitched(_)
@@ -4854,6 +4868,7 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::SessionPullRequestAttributed(_)
         | RestSessionEvent::SessionRepoInventorySample(_)
         | RestSessionEvent::SessionGitCommitPatchId(_)
+        | RestSessionEvent::SessionGitCommitMessageDigest(_)
         | RestSessionEvent::SessionDeepResearchCompleted(_)
         | RestSessionEvent::AgentSessionReport(_)
         | RestSessionEvent::LlmUsageTiming(_)
@@ -5512,9 +5527,11 @@ impl LocalServices for InVmLocalServices {
         // A hosted deployment places `taskExecutor.engine: "manager-harness"`
         // work here as the `manager-harness` agent: this executor runs the
         // harness, never the hosted server.
-        let manager_harness = (request.agent == ah_executor_control_proto::MANAGER_HARNESS_AGENT)
-            .then(|| manager_harness_node(&ah_domain_types::NodejsInterpreter::Auto))
-            .transpose()?;
+        let manager_harness = if request.agent == ah_executor_control_proto::MANAGER_HARNESS_AGENT {
+            Some(manager_harness_node(&ah_domain_types::NodejsInterpreter::Auto).await?)
+        } else {
+            None
+        };
         let binary = if acp_agent_cmd.is_some() {
             locate_ah_binary().display().to_string()
         } else if let Some(nodejs) = manager_harness.as_ref() {
@@ -11505,8 +11522,12 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial_test::parallel(env)]
+    #[serial_test::serial(env)]
     async fn execute_agent_nonzero_exit_returns_captured_pty_tail() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        // A session given no working directory gets a scratch workspace under
+        // the user's Agent Harbor data directory: this test's own.
+        let _profile = crate::test_env::TestUserProfile::enter();
         let log_path = create_test_log("execute-agent-nonzero-pty-tail");
         let script_dir = tempfile::tempdir().expect("temp dir should be created");
         let script = script_dir.path().join("failing-agent.sh");
@@ -14361,8 +14382,12 @@ diff --git a/y b/y
     /// isn't running, but the no-daemon contract is what `execute_agent`
     /// relies on.
     #[test]
-    #[serial_test::parallel(env)]
+    #[serial_test::serial(env)]
     fn sc31_prepare_agentharborfs_session_falls_back_when_daemon_absent() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        // The provider takes the AgentHarborFS spawn lock beside the per-user
+        // mount point (`%LOCALAPPDATA%\AgentHarbor`): this test's own.
+        let _profile = crate::test_env::TestUserProfile::enter();
         let tmp = tempfile::tempdir().expect("tempdir");
         // Force a clean env: nothing in env should make the provider
         // accidentally see a daemon. On a host where the developer

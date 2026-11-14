@@ -775,6 +775,7 @@ mod tests {
 
     /// A connect that fails with `failure` while `fault` is set, and is the
     /// system's connect otherwise.
+    #[cfg(unix)]
     fn faulty_connect(fault: Arc<std::sync::atomic::AtomicBool>, failure: i32) -> Connect {
         Arc::new(move |addr| {
             let failing = fault.load(Ordering::SeqCst);

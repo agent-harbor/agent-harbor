@@ -1145,6 +1145,39 @@ pub trait TenantTransactionContext: std::fmt::Debug + Send + Sync {
     ) -> std::result::Result<(), sqlx::Error>;
 }
 
+/// Connections in [`Database::read_pool`] of a SQLite file database. A few
+/// suffice: its reads are point lookups that take milliseconds.
+const SQLITE_READ_POOL_CONNECTIONS: u32 = 4;
+
+/// How long a read through [`Database::read_pool`] waits for a connection.
+const SQLITE_READ_POOL_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The read pool of a SQLite file database ([`Database::read_pool`]): lazily
+/// connected, each connection under the runtime pragmas and `query_only`.
+fn sqlite_read_only_pool(connect_options: AnyConnectOptions) -> AnyPool {
+    use sqlx::Executor;
+    AnyPoolOptions::new()
+        .min_connections(0)
+        .max_connections(SQLITE_READ_POOL_CONNECTIONS)
+        .acquire_timeout(SQLITE_READ_POOL_ACQUIRE_TIMEOUT)
+        .idle_timeout(Duration::from_secs(600))
+        .after_connect(|conn, _meta| {
+            Box::pin(async move {
+                for (name, statement) in SQLITE_RUNTIME_CONNECTION_PRAGMAS {
+                    conn.execute(statement).await.map_err(|error| {
+                        sqlx::Error::Protocol(format!(
+                            "failed to configure SQLite read connection {name}: {error}"
+                        ))
+                    })?;
+                }
+                // <https://www.sqlite.org/pragma.html#pragma_query_only>
+                conn.execute("PRAGMA query_only = ON").await?;
+                Ok(())
+            })
+        })
+        .connect_lazy_with(connect_options)
+}
+
 #[derive(Debug, Clone)]
 pub struct Database {
     pool: AnyPool,
@@ -1155,6 +1188,10 @@ pub struct Database {
     /// configured" and every read falls back to the primary — the safe
     /// default that can never serve a stale strong read.
     reader_pool: Option<AnyPool>,
+    /// Read-only connections of a SQLite file database that no writer ever
+    /// holds ([`Database::read_pool`]); `None` on PostgreSQL and in-memory
+    /// SQLite, whose reads use `pool`.
+    sqlite_read_pool: Option<AnyPool>,
     /// Explicit hosted request-context establisher. PostgreSQL tenant stores
     /// fail closed when this is absent; it is never inferred from environment,
     /// process globals, connection role, or owner credentials.
@@ -1563,6 +1600,15 @@ impl Database {
                 });
             }
 
+            // The read pool of a SQLite file database (see `Database::read_pool`),
+            // on the same URL; opened lazily, so a process that never reads
+            // through it opens no extra connection.
+            let sqlite_read_pool = if backend == DatabaseBackend::Sqlite && !is_in_memory {
+                Some(sqlite_read_only_pool(connect_options.clone()))
+            } else {
+                None
+            };
+
             // Create pool
             let pool = pool_options.connect_with(connect_options).await.map_err(|e| {
                 crate::Error::generic(format!("Failed to connect to database: {}", e))
@@ -1572,6 +1618,7 @@ impl Database {
                 pool,
                 backend,
                 reader_pool: None,
+                sqlite_read_pool,
                 tenant_transaction_context: None,
                 _sqlite_pool_keeper: sqlite_pool_keeper,
                 account_limit_changes: Default::default(),
@@ -1648,6 +1695,7 @@ impl Database {
             pool,
             backend,
             reader_pool: None,
+            sqlite_read_pool: None,
             tenant_transaction_context: None,
             _sqlite_pool_keeper: None,
             account_limit_changes: Default::default(),
@@ -1686,6 +1734,29 @@ impl Database {
     /// configured.
     pub fn pool(&self) -> &AnyPool {
         &self.pool
+    }
+
+    /// The pool for short reads that must answer while the database is busy
+    /// writing: authentication and token introspection
+    /// (`specs/REST-Service/API.md` § "Remote LLM Proxy"; Fleet-Session-Archive
+    /// FSA13).
+    ///
+    /// On a SQLite file database these are connections of their own, under
+    /// `PRAGMA query_only`, that no writer ever holds. SQLite allows one
+    /// writer at a time; a writer that waits for another (up to
+    /// `busy_timeout`) keeps its pooled connection meanwhile, so a long write
+    /// transaction can leave [`Database::pool`] with no idle connection, and
+    /// every read through it then waits as well. Under WAL a reader on its
+    /// own connection never waits for a writer
+    /// (<https://www.sqlite.org/wal.html#concurrency>), and a read transaction
+    /// sees every transaction committed before it began, so a read here is as
+    /// fresh as one through the writer pool: it is a strong read.
+    ///
+    /// Nothing written through this pool succeeds (`query_only`). On
+    /// PostgreSQL, whose readers never wait for writers' row locks, and on an
+    /// in-memory SQLite database, it is [`Database::pool`].
+    pub fn read_pool(&self) -> &AnyPool {
+        self.sqlite_read_pool.as_ref().unwrap_or(&self.pool)
     }
 
     /// The account limits tables' change notification of this database
@@ -1805,6 +1876,9 @@ impl Database {
 
     /// Close the database connection pool.
     pub async fn close(self) {
+        if let Some(read_pool) = &self.sqlite_read_pool {
+            read_pool.close().await;
+        }
         self.pool.close().await;
     }
 
@@ -1970,6 +2044,7 @@ impl Database {
             pool,
             backend,
             reader_pool: None,
+            sqlite_read_pool: None,
             tenant_transaction_context: None,
             _sqlite_pool_keeper: None,
             account_limit_changes: Default::default(),
@@ -3518,5 +3593,64 @@ mod tests {
         };
 
         assert!(!unhealthy_result.is_healthy());
+    }
+
+    /// FSA13 (`Database::read_pool`): on a SQLite file, a read through the
+    /// read pool answers while a write transaction holds SQLite's writer and
+    /// every connection of the shared pool is taken, sees exactly what was
+    /// committed, and cannot write.
+    #[tokio::test]
+    async fn the_read_pool_answers_while_writers_hold_the_shared_pool() {
+        let dir = tempfile::tempdir().expect("dir");
+        let url = sqlite_url_from_path(&dir.path().join("read-pool.sqlite")).expect("url");
+        let db = Database::open(&url, &PoolConfig::default()).await.expect("db");
+        sqlx::query("CREATE TABLE fsa13_rows (value INTEGER NOT NULL)")
+            .execute(db.pool())
+            .await
+            .expect("table");
+        sqlx::query("INSERT INTO fsa13_rows (value) VALUES (1)")
+            .execute(db.pool())
+            .await
+            .expect("committed row");
+        // A writer mid-transaction, and every other connection of the shared
+        // pool taken, as by writers waiting for it.
+        let mut writer = db.pool().begin().await.expect("writer");
+        sqlx::query("INSERT INTO fsa13_rows (value) VALUES (2)")
+            .execute(writer.as_mut())
+            .await
+            .expect("uncommitted row");
+        let mut held = Vec::new();
+        while let Ok(connection) =
+            tokio::time::timeout(Duration::from_millis(200), db.pool().acquire()).await
+        {
+            held.push(connection.expect("connection"));
+        }
+        assert_eq!(
+            held.len() + 1,
+            PoolConfig::default().max_connections as usize,
+            "the shared pool is exhausted"
+        );
+        let started = Instant::now();
+        let sum: i64 = tokio::time::timeout(
+            Duration::from_secs(5),
+            sqlx::query_scalar("SELECT sum(value) FROM fsa13_rows").fetch_one(db.read_pool()),
+        )
+        .await
+        .expect("the read pool never waits for the shared pool")
+        .expect("read");
+        assert_eq!(sum, 1, "the committed row, not the uncommitted one");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let refused = sqlx::query("INSERT INTO fsa13_rows (value) VALUES (3)")
+            .execute(db.read_pool())
+            .await;
+        assert!(refused.is_err(), "the read pool cannot write");
+        writer.commit().await.expect("commit");
+        let sum: i64 = sqlx::query_scalar("SELECT sum(value) FROM fsa13_rows")
+            .fetch_one(db.read_pool())
+            .await
+            .expect("read after commit");
+        assert_eq!(sum, 3, "a read after the commit sees it");
+        drop(held);
+        db.close().await;
     }
 }

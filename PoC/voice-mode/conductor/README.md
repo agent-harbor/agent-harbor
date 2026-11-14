@@ -385,7 +385,7 @@ while the talker plays).
 ./run.sh --talker ws://127.0.0.1:8770            # ../talker on this Mac
 ./run.sh --talker ws://gpu-server-002.home.arpa:8770 # ../talker on gpu-server-002 (MiniCPM-o 4.5)
 ./run.sh --talker openai                         # OpenAI Realtime, OPENAI_API_KEY (--talker-model, --voice)
-./run.sh --talker gemini                         # Gemini Live, GEMINI_API_KEY or the Keychain key (../keys/README.md)
+./run.sh --talker gemini                         # Gemini Live, the dev-credentials key file (../keys/README.md)
 ./run.sh --fake-talker                           # fake_talker.py on a free port
 ./run.sh --fake-ga                               # the fake in OpenAI's GA dialect, via --talker openai --openai-url
 
@@ -545,16 +545,18 @@ File mode, `say` (Samantha) WAVs, real brain (Claude Code, `--responder none`).
 - OpenAI Realtime and Gemini Live are untested live (no keys): the OpenAI
   client is tested against the fake in the GA dialect (session shape, event
   names, truncate), Gemini against a mock exchange. `tests/test_live_cloud.py`
-  runs when `OPENAI_API_KEY` / `GEMINI_API_KEY` are set. Model names
+  runs when `OPENAI_API_KEY` / `GEMINI_API_KEY` are set (for Gemini, run it
+  as `../keys/with-gemini-key ./run.sh pytest tests/test_live_cloud.py`,
+  which sets `GEMINI_API_KEY` from the key file). Model names
   (`gpt-realtime`, `gemini-2.5-flash-native-audio-preview-09-2025`) may need
   `--talker-model`. The Gemini key is read from the environment only and
   sent in the `x-goog-api-key` header, never in the WebSocket URL, so no
   handshake error or log that repeats the URL carries it. Keep the key in
-  the process environment for one run; do not write it to a file here.
-  `just voice-gemini-key-setup` seals one in the macOS login Keychain, and
-  `./run.sh --talker gemini` loads it from there when the environment has
-  none; `../keys/with-gemini-key -- <cmd>` does the same for any command
-  (`../keys/README.md`; VMP-M8 in
+  the process environment for one run; never write it into this repository.
+  `./run.sh --talker gemini` loads it from the dev-credentials key file,
+  `~/.config/metacraft/dev-credentials/agent-harbor-voice/gemini-api-key`,
+  its only source; `../keys/with-gemini-key -- <cmd>` does the same for any
+  command (`../keys/README.md`, which says how the file gets there; VMP-M8 in
   `milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org`).
 - gpu-server-002 talker: streams slower than real time (1 s audio chunks
   with gaps, up to 7 stalls and 4.9 s of silence in one reply), takes 1–10 s

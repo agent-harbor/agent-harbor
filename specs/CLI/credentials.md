@@ -1014,8 +1014,32 @@ OUTPUT
         401s             3 from 2026-10-27 12:01 UTC to 2026-10-27 12:04 UTC (window 3m, at least 2)
         second channel   unavailable via none at 2026-10-27 12:01 UTC: no account-page check is available on this proxy host
 
-  "since" is when it was marked (unhealthy), when its first 401 came
-  (suspect) or when it recovered (healthy). "why" names the rule that
+  An account its organization refuses (RLP-AREQ7) reads "refused by its
+  organization since <time>" in AVAILABLE (the table's cell and this view),
+  and its block adds the re-checks, the operator's note follows, and an
+  episode that ended within 30 days keeps its block with how it ended.
+  Invented example, refused, then resolved:
+
+      Available          refused by its organization since 2026-11-07 15:40 UTC
+      Health             unhealthy since 2026-11-07 15:40 UTC
+        why              refused by its organization (oauth_org_not_allowed): its subscription access is disabled; someone outside the fleet has to restore it, and the proxy re-checks until it does (or run `ah credentials verify` once it is)
+        refusals         2 from 2026-11-07 15:40 UTC to 2026-11-07 15:41 UTC
+        re-checks        3, last 2026-11-08 09:40 UTC refused (permission_error), next 2026-11-08 10:40 UTC
+        second channel   not checked yet
+      Note               unpaid invoice; owner pays by Nov 10 (noted 2026-11-08 08:12 UTC)
+
+      Health             healthy since 2026-11-08 10:41 UTC
+        why              recovered by a successful re-check after 2 × failure (last oauth_org_not_allowed)
+        refusals         2 from 2026-11-07 15:40 UTC to 2026-11-07 15:41 UTC
+        re-checks        4, last 2026-11-08 10:41 UTC restored (200)
+        resolution       refusal resolved 2026-11-08 10:41 UTC by recheck after 19h
+        second channel   not checked yet
+
+  "since" is when it was marked (unhealthy; for the organization's refusal,
+  when it first refused the account), when its first 401 came
+  (suspect) or when it recovered (healthy). "next" is the proxy's own
+  schedule (`next_recheck_at_ms`). "resolution" reads "by recheck" or "by
+  verification". "why" names the rule that
   decided: the 401s persisting past the window, "confirmed by the second
   channel (account_page)", "marked unhealthy if 401s persist for 3m (at
   least 2 of them)" while suspect, "recovered by a successful response" or
@@ -1046,12 +1070,14 @@ OUTPUT
   cause? (persisted | second_channel_confirmed | organization_refused),
   second_channel? {outcome,
   at_ms, method, detail?}, recovered? {cause (success | verified | recheck),
-  at_ms}, rechecks?, last_recheck_at_ms?, last_recheck_outcome? (refused |
-  restored | inconclusive), last_recheck_detail?}) with state as of now
-  and why, the human view's explanation, plus note and note_at_ms when the
-  operator noted the account (ah credentials note; RLP-AREQ7). It is added by the command from
-  this host's store, not served by the daemon; --watch --json does not
-  carry it yet.
+  at_ms}, refused_since_ms?, next_recheck_at_ms?, rechecks?,
+  last_recheck_at_ms?, last_recheck_outcome? (refused | restored |
+  inconclusive), last_recheck_detail?}) with state as of now and why, the
+  human view's explanation. An account the operator noted (ah credentials
+  note; RLP-AREQ7) also carries note and note_at_ms, on the account itself, with
+  or without a health record. Both are added by the command from this host's
+  store (the proxy's health file and the registry), not served by the daemon;
+  --watch --json does not carry them yet.
 
   --history prints one line per stored reading of the window, oldest first.
   Invented example:
@@ -1088,10 +1114,15 @@ ah credentials note <ACCOUNT> --clear
 Store a short free-text note on an account of this host's registry, with
 the time it was written: typically why the provider refuses the account and
 who resolves it ("unpaid invoice; owner pays by Nov 10"). One note per
-account; a new one replaces the old. At most 500 characters; it must not
-hold a secret (it is shown on every surface that shows the account).
-ah credentials status shows it under the account's health block, --json as
-note and note_at_ms. Never a metric label. Design:
+account; a new one replaces the old. At most 500 characters, on one line
+(surrounding whitespace is dropped, control characters are refused), and
+not empty (--clear removes it; clearing no note is not an error); it must
+not hold a secret (it is shown on every surface that shows the account). A
+refused note changes nothing. ACCOUNT is <agent>:<name>, a name or an alias
+of this host's registry; a name several agents share asks for the agent, and
+a credential selector is refused. ah credentials status shows it in the
+account's single-account view (a "Note" line after the health block), --json
+as note and note_at_ms. Never a metric label. Design:
 Remote-LLM-Proxy-Account-Selection.md § Tracking a refusal to its
 resolution (RLP-AREQ7).
 

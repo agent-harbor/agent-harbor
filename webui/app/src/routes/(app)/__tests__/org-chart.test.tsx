@@ -28,7 +28,11 @@
  *   routes tests do not mount (the same replacement `Navbar.test.tsx` makes).
  * - The picker's `loadTemplates` / `onSubmit` props are the host's seams
  *   (`(app).tsx` wires them to the REST client); the test supplies spies so it
- *   can assert exactly what the dialog submits.
+ *   can assert exactly what the dialog submits. Two M7 tests plug the real
+ *   `createWorkspaceAndApplyTemplate` in as `onSubmit` over a fake REST client
+ *   (`createWorkspace` / `applyWorkspaceTemplate`), because the server side of
+ *   that call is tested over a real server in
+ *   `crates/ah-rest-server/tests/workspace_template_apply.rs`.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -61,6 +65,7 @@ vi.mock('@solidjs/router', () => ({
 
 import OrgChartPage from '../org-chart';
 import { WorkspaceSwitcher } from '~/components/layout/WorkspaceSwitcher';
+import { createWorkspaceAndApplyTemplate } from '~/viewmodel/workspace-template-submit';
 
 // -----------------------------------------------------------------------------
 // Helpers
@@ -518,6 +523,69 @@ describe('Workspace template picker', () => {
     // The host's outcome and the CLI invocation to apply the template are shown.
     const result = await screen.findByTestId('template-picker-result');
     expect(result.textContent).toContain('Created ws_new');
+    expect(result.textContent).toContain('ah workspace init --template solo-full-company');
+  });
+
+  it('applies the template through the server and drops the CLI fallback when it did', async () => {
+    // The host's real submit function over a fake REST client (the transport
+    // seam this file already replaces: no server runs here).
+    const client = {
+      createWorkspace: vi.fn().mockResolvedValue({ id: 'ws_new', name: 'Acme Corp' }),
+      applyWorkspaceTemplate: vi.fn().mockResolvedValue({
+        dryRun: false,
+        plan: {
+          root: '.',
+          configuration: {
+            path: '.agents/workspace.toml',
+            exists: true,
+            changes: [{ key: 'extensions.solo-full-company.enabled', change: 'add', new: true }],
+          },
+          hints: [],
+        },
+        applied: {
+          marker_written: false,
+          configuration_changed: true,
+          directories_created: ['specs'],
+          readmes_created: ['specs/README.md'],
+        },
+      }),
+    };
+    onSubmit.mockImplementation(request => createWorkspaceAndApplyTemplate(client, request));
+    renderSwitcher();
+    await openPicker();
+    fireEvent.click(await screen.findByTestId('template-card-solo-full-company'));
+    fireEvent.input(screen.getByTestId('workspace-name'), { target: { value: 'Acme Corp' } });
+    fireEvent.click(screen.getByTestId('template-submit'));
+
+    const result = await screen.findByTestId('template-picker-result');
+    expect(client.applyWorkspaceTemplate).toHaveBeenCalledWith('ws_new', {
+      template: 'solo-full-company',
+      overrides: {},
+      connectors: [],
+    });
+    expect(result.textContent).toContain('template was applied');
+    expect(result.textContent).toContain('1 configuration key changed');
+    expect(result.textContent).not.toContain('Apply the template in a checkout');
+    expect(result.textContent).not.toContain('ah workspace init --template');
+  });
+
+  it('keeps the CLI command when the server refuses to apply (not hosted)', async () => {
+    const client = {
+      createWorkspace: vi.fn().mockResolvedValue({ id: 'ws_new', name: 'Acme Corp' }),
+      applyWorkspaceTemplate: vi
+        .fn()
+        .mockRejectedValue(new Error('workspace ws_new is not hosted by this server')),
+    };
+    onSubmit.mockImplementation(request => createWorkspaceAndApplyTemplate(client, request));
+    renderSwitcher();
+    await openPicker();
+    fireEvent.click(await screen.findByTestId('template-card-solo-full-company'));
+    fireEvent.input(screen.getByTestId('workspace-name'), { target: { value: 'Acme Corp' } });
+    fireEvent.click(screen.getByTestId('template-submit'));
+
+    const result = await screen.findByTestId('template-picker-result');
+    expect(result.textContent).toContain('was created, but the server did not apply');
+    expect(result.textContent).toContain('is not hosted by this server');
     expect(result.textContent).toContain('ah workspace init --template solo-full-company');
   });
 

@@ -28,10 +28,16 @@
 //! any public output.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 /// Seconds in a day, the unit of the badge's rolling windows.
 pub const SECONDS_PER_DAY: u64 = 86_400;
+
+/// How far apart, in first observations, two ledger rows of one repository
+/// with the same commit message may be for a row without a patch id to be
+/// counted as the other's duplicate (§ "Commit & PR Deduplication Ledger",
+/// "Commits without a patch id"): 14 days, inclusive.
+pub const BADGE_MESSAGE_MATCH_WINDOW_SECS: u64 = 14 * SECONDS_PER_DAY;
 
 /// One of the badge's rolling windows (§ "Rolling Windows").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -233,6 +239,10 @@ pub struct BadgeCommitObservation {
     /// The commit's blinded patch id (64 lowercase hex characters), `None`
     /// for a commit without one (a merge, an empty commit).
     pub patch_id_sha256: Option<String>,
+    /// The private digest of the commit's message (64 lowercase hex
+    /// characters), `None` for an empty message or a producer that predates
+    /// it. Private (module documentation).
+    pub message_digest_sha256: Option<String>,
     /// Added lines.
     pub lines_added: u64,
     /// Removed lines.
@@ -281,6 +291,10 @@ pub struct BadgeLedgerCommit {
     pub commit_sha: String,
     /// The blinded patch id, when the commit has one.
     pub patch_id_sha256: Option<String>,
+    /// The private digest of the commit's message, once any observation
+    /// carried one: what [`fold_message_duplicates`] matches a
+    /// row without a patch id by. Private (module documentation).
+    pub message_digest_sha256: Option<String>,
     /// The session that first attributed the commit.
     pub first_session_id: String,
     /// When any session first observed the commit (any of its forms), Unix
@@ -294,6 +308,110 @@ pub struct BadgeLedgerCommit {
     pub lines_removed: u64,
     /// Net documentation line delta, as first observed.
     pub doc_lines_delta: i64,
+}
+
+/// Fold the rows of one user's ledger that the message rule counts as one
+/// commit (§ "Commit & PR Deduplication Ledger", "Commits without a patch
+/// id"), returning one row per commit counted, in the input's order.
+///
+/// A row with no patch id (one recorded before patch ids existed, a merge,
+/// an empty commit, a commit whose patch id could not be read) cannot be
+/// matched by change, so it is matched by message: it is a duplicate of
+/// another row of the same repository with the same
+/// [`BadgeLedgerCommit::message_digest_sha256`] whose first observation is
+/// at most [`BADGE_MESSAGE_MATCH_WINDOW_SECS`] away from its own, and that
+/// ranks before it. Rows rank by having a patch id (those first: their
+/// change is already deduplicated by it), then by first observation, then by
+/// commit id. Of the candidates, the first in rank absorbs the row; a row
+/// absorbed by a row that is itself absorbed belongs to that row's absorber,
+/// so a chain of duplicates counts once. A row with a patch id is never
+/// absorbed, and a row without a digest neither absorbs nor is absorbed: it
+/// counts once on its own.
+///
+/// The folded row is the absorbing row, read as if it had seen every
+/// observation of what it absorbed, like a patch-id merge: the earliest
+/// first and latest last observation times, and the line counts, first
+/// session and organization of the member observed first (ties go to the
+/// higher-ranked member). The ledger itself keeps every row, so the rule is
+/// applied anew at every evaluation and a row a later observation gives a
+/// digest or patch id is matched from then on.
+pub fn fold_message_duplicates(commits: &[BadgeLedgerCommit]) -> Vec<BadgeLedgerCommit> {
+    fn rank(commit: &BadgeLedgerCommit) -> (bool, u64, &str) {
+        (
+            commit.patch_id_sha256.is_none(),
+            commit.first_observed_at,
+            commit.commit_sha.as_str(),
+        )
+    }
+
+    // Rows that can match by message, by repository and digest, best rank
+    // first.
+    let mut groups: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+    for (index, commit) in commits.iter().enumerate() {
+        if let Some(digest) = commit.message_digest_sha256.as_deref() {
+            groups
+                .entry((commit.repo_fingerprint.as_str(), digest))
+                .or_default()
+                .push(index);
+        }
+    }
+    // The row that absorbs each row, if any. It always ranks strictly
+    // before the row it absorbs, so following absorbers terminates.
+    let mut absorber: Vec<Option<usize>> = vec![None; commits.len()];
+    for members in groups.values_mut() {
+        members.sort_by(|a, b| rank(&commits[*a]).cmp(&rank(&commits[*b])));
+        for (position, &index) in members.iter().enumerate() {
+            let commit = &commits[index];
+            if commit.patch_id_sha256.is_some() {
+                continue;
+            }
+            absorber[index] = members[..position].iter().copied().find(|&candidate| {
+                commits[candidate].first_observed_at.abs_diff(commit.first_observed_at)
+                    <= BADGE_MESSAGE_MATCH_WINDOW_SECS
+            });
+        }
+    }
+    let root = |mut index: usize| {
+        while let Some(next) = absorber[index] {
+            index = next;
+        }
+        index
+    };
+
+    let mut members_of: HashMap<usize, Vec<usize>> = HashMap::new();
+    for index in 0..commits.len() {
+        members_of.entry(root(index)).or_default().push(index);
+    }
+    commits
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| absorber[*index].is_none())
+        .map(|(index, commit)| {
+            let members = members_of.get(&index).map(Vec::as_slice).unwrap_or_default();
+            let mut folded = commit.clone();
+            let earliest = members
+                .iter()
+                .map(|&member| &commits[member])
+                .min_by(|a, b| {
+                    a.first_observed_at
+                        .cmp(&b.first_observed_at)
+                        .then_with(|| rank(a).cmp(&rank(b)))
+                })
+                .unwrap_or(commit);
+            folded.first_observed_at = earliest.first_observed_at;
+            folded.last_observed_at = members
+                .iter()
+                .map(|&member| commits[member].last_observed_at)
+                .max()
+                .unwrap_or(commit.last_observed_at);
+            folded.lines_added = earliest.lines_added;
+            folded.lines_removed = earliest.lines_removed;
+            folded.doc_lines_delta = earliest.doc_lines_delta;
+            folded.first_session_id = earliest.first_session_id.clone();
+            folded.org_id = earliest.org_id.clone();
+            folded
+        })
+        .collect()
 }
 
 /// The ledger state of a request (`opened` | `merged`).

@@ -269,6 +269,18 @@ pub struct AdoptedSessionRow {
 }
 
 impl AdoptedSessionRow {
+    /// The row of `session_id` that `sessions` registered, with no stop-signal
+    /// handling: what a test that settles a real row through
+    /// [`Self::settle`] needs.
+    #[cfg(test)]
+    pub(crate) fn for_tests(sessions: crate::run_sessions::RunSessions, session_id: &str) -> Self {
+        Self {
+            sessions,
+            session_id: session_id.to_string(),
+            stop_signals: None,
+        }
+    }
+
     /// Where the row lives, which the launch hands to
     /// `AgentStartArgs::adopted_session_row` so that a launch ending in
     /// `process::exit` settles it first ([`settle_adopted_session_row`]).
@@ -421,19 +433,25 @@ impl LaunchAdoption {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdoptedRunEnd {
     /// The agent exited successfully: the row reads `completed`.
+    ///
+    /// No end of an agent reads `failed`: an unsuccessful exit nobody
+    /// stopped is [`Self::Interrupted`] (`specs/Session-Activity-States.md`
+    /// § How an execution ends, decision 2), and a failure the launch
+    /// observes itself is settled from its result
+    /// ([`AdoptedSessionRow::settle`]).
     Succeeded,
-    /// The agent failed on its own: the row reads `failed`.
-    Failed,
     /// The launch was told to stop (the sandbox's `SIGQUIT`, or a `SIGINT`
     /// its agent then exited on) and stopped its agent: the row reads
     /// `stopped`, the status `ah session stop` writes for the same fact.
     Stopped,
     /// The launch lost its terminal (`SIGHUP`) or received a `SIGTERM` (a
-    /// reboot or a logout), and its agent ended with it: nobody decided the
-    /// run stops, so the row reads `interrupted`, a lost execution that stays
-    /// resumable (`specs/Session-Activity-States.md` § A stop or a lost
-    /// execution does not end a session, NI-OD5, and § How an execution
-    /// ends, decision 1).
+    /// reboot or a logout), and its agent ended with it, or the agent, which
+    /// nobody stopped, died by a signal or exited with a non-zero code (a
+    /// crash): nobody decided the run stops, so the row reads `interrupted`,
+    /// a lost execution that stays resumable
+    /// (`specs/Session-Activity-States.md` § A stop or a lost execution does
+    /// not end a session, NI-OD5, and § How an execution ends, decisions 1
+    /// and 2).
     Interrupted,
 }
 
@@ -480,11 +498,11 @@ pub async fn settle_adopted_session_row(location: &AdoptedRowLocation, end: Adop
     )
     .await;
     match end {
-        AdoptedRunEnd::Succeeded | AdoptedRunEnd::Failed => {
+        AdoptedRunEnd::Succeeded => {
             crate::detach::settle_launch_session(
                 sessions.as_ref(),
                 &location.session_id,
-                terminal_outcome(end == AdoptedRunEnd::Succeeded),
+                terminal_outcome(true),
             )
             .await;
         }

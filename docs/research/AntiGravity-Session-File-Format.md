@@ -920,10 +920,10 @@ confined to one module and gated on a tested-version allowlist.
   transcript mirror flattens them into `INVOKE_SUBAGENT` entries, so AH sees the
   dispatch but not the sub-agent's own steps; a store's dispatch names the
   child conversation.
-- `AgentLaunchConfig::to_cli_args` passes an AntiGravity fork as
-  `--resume <transcript path>`. The 1.3.6 binary documents only
-  `--conversation <ID>` and `--continue` for resuming, so that spelling is not
-  known to work with a real `agy`.
+- `AgentLaunchConfig::to_cli_args` refuses to resume an AntiGravity fork:
+  the recovery capability registry's `agy` recipe is `--conversation=<id>`,
+  which reads the `conversations/<id>.db` store no fork writes, so a fork is
+  restored by prompt replay.
 - `truncated_fields` marks content elided in `transcript.jsonl`, but the
   older release observed on m4 cut content without writing it. The reader
   lists such fields itself where it fills a store from that file (the cut

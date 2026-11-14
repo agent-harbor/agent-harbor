@@ -13,6 +13,7 @@
 //!
 //! See `specs/TUI-PRD.md` §"Scheduled Tasks" for the spec.
 
+use ah_domain_types::scheduled_task::ScheduledTask;
 use async_trait::async_trait;
 use ratatui::{
     buffer::Buffer,
@@ -43,7 +44,7 @@ pub trait ScheduledTasksApi: Send + Sync + 'static {
 /// Display-shaped projection of a single scheduled task row.  Holds
 /// only the columns the view renders so production wiring can map a
 /// richer payload without touching the view code.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScheduledTaskRow {
     pub id: String,
     pub name: String,
@@ -51,6 +52,30 @@ pub struct ScheduledTaskRow {
     pub next_fire_at: Option<String>,
     pub last_fire_at: Option<String>,
     pub last_run_state: Option<String>,
+    /// For a practice-owned task, the practice that manages it (its
+    /// Extension's title, else its name): the view shows the row as
+    /// "managed by practice <name>" (`specs/Enabled-Practices.md`
+    /// § "Practice-owned server resources"). `None` for a manual task.
+    pub managed_by: Option<String>,
+}
+
+impl ScheduledTaskRow {
+    /// The row of `task`, as the REST surface returns it.
+    pub fn from_task(task: &ScheduledTask) -> Self {
+        Self {
+            id: task.id.clone(),
+            name: task.name.clone(),
+            status: if task.retired_at.is_some() {
+                "Retired".to_string()
+            } else {
+                task.status.as_db_str().to_string()
+            },
+            next_fire_at: task.next_fire_at.map(|at| at.to_rfc3339()),
+            last_fire_at: task.last_fire_at.map(|at| at.to_rfc3339()),
+            last_run_state: task.last_run_state.map(|state| state.as_db_str().to_string()),
+            managed_by: task.owner.as_ref().map(|owner| owner.display_name().to_string()),
+        }
+    }
 }
 
 /// Display-shaped projection of a single run row.
@@ -174,9 +199,13 @@ pub fn render_list(rows: &[ScheduledTaskRow], selected: usize, area: Rect, buffe
             let next = row.next_fire_at.as_deref().unwrap_or("—");
             let last = row.last_fire_at.as_deref().unwrap_or("—");
             let last_state = row.last_run_state.as_deref().unwrap_or("—");
-            let line = Line::from(vec![
+            // A practice-owned task's reserved name is long
+            // (`practice:<extension>/schedule/<part>@<scope>`); the practice
+            // that manages it is the part an operator needs, so it comes
+            // right after the (truncated) name, before the timestamps.
+            let mut spans = vec![
                 Span::styled(
-                    format!("{:<24}", row.name),
+                    format!("{:<24}", truncated(&row.name, 40)),
                     Style::default().fg(Color::White),
                 ),
                 Span::raw(" "),
@@ -184,6 +213,14 @@ pub fn render_list(rows: &[ScheduledTaskRow], selected: usize, area: Rect, buffe
                     format!("{:<8}", row.status),
                     Style::default().fg(status_color).add_modifier(Modifier::BOLD),
                 ),
+            ];
+            if let Some(practice) = &row.managed_by {
+                spans.push(Span::styled(
+                    format!(" managed by practice {practice}"),
+                    Style::default().fg(Color::LightBlue),
+                ));
+            }
+            spans.extend([
                 Span::raw(" next: "),
                 Span::styled(next.to_string(), Style::default().fg(Color::Cyan)),
                 Span::raw(" last: "),
@@ -191,6 +228,7 @@ pub fn render_list(rows: &[ScheduledTaskRow], selected: usize, area: Rect, buffe
                 Span::raw(" "),
                 Span::styled(last_state.to_string(), Style::default().fg(Color::Gray)),
             ]);
+            let line = Line::from(spans);
             ListItem::new(line)
         })
         .collect();
@@ -207,11 +245,133 @@ pub fn render_list(rows: &[ScheduledTaskRow], selected: usize, area: Rect, buffe
     ratatui::widgets::StatefulWidget::render(list, area, buffer, &mut state);
 }
 
+/// `text` cut to at most `max` characters, ending in `…` when cut.
+fn truncated(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut cut: String = text.chars().take(max.saturating_sub(1)).collect();
+    cut.push('…');
+    cut
+}
+
 /// Render the keyboard-shortcut help footer.
 pub fn render_help(area: Rect, buffer: &mut Buffer) {
-    let text = "p: pause   r: resume   t: trigger   d: delete   Enter: runs   R: refresh   q: back";
-    let p = Paragraph::new(text).block(Block::default().borders(Borders::ALL).title("keys"));
+    render_footer(None, area, buffer);
+}
+
+/// Render the footer: the outcome of the last action when it was refused
+/// (`notice`, such as the server's refusal to delete a practice-owned task,
+/// which names the Extension and the option to change instead), else the
+/// keyboard-shortcut help.
+pub fn render_footer(notice: Option<&str>, area: Rect, buffer: &mut Buffer) {
+    let p = match notice {
+        Some(notice) => Paragraph::new(notice.to_string())
+            .style(Style::default().fg(Color::Yellow))
+            .wrap(ratatui::widgets::Wrap { trim: true })
+            .block(Block::default().borders(Borders::ALL).title("refused")),
+        None => Paragraph::new(
+            "p: pause   r: resume   t: trigger   d: delete   Enter: runs   R: refresh   q: back",
+        )
+        .block(Block::default().borders(Borders::ALL).title("keys")),
+    };
     Widget::render(p, area, buffer);
+}
+
+// ---------------------------------------------------------------------
+// The REST-backed API
+// ---------------------------------------------------------------------
+
+/// [`ScheduledTasksApi`] over a server's `/api/v1/scheduled-tasks` REST
+/// surface. A refused request answers the server's own explanation (its
+/// `detail`), so the view relays, for example, why a practice-owned task
+/// cannot be deleted.
+pub struct RestScheduledTasksApi {
+    http: reqwest::Client,
+    base_url: String,
+    bearer_token: Option<String>,
+}
+
+impl RestScheduledTasksApi {
+    /// An API on the server at `base_url` (`http://host:port`), sending
+    /// `bearer_token` when given.
+    pub fn new(base_url: impl Into<String>, bearer_token: Option<String>) -> Self {
+        Self {
+            http: reqwest::Client::new(),
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            bearer_token,
+        }
+    }
+
+    async fn send(&self, method: reqwest::Method, path: &str) -> Result<serde_json::Value, String> {
+        let url = format!("{}/api/v1/scheduled-tasks{path}", self.base_url);
+        let mut request = self.http.request(method.clone(), &url);
+        if method == reqwest::Method::POST {
+            request = request.json(&serde_json::json!({}));
+        }
+        if let Some(token) = &self.bearer_token {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await.map_err(|error| format!("{method} {url}: {error}"))?;
+        let status = response.status();
+        let text = response.text().await.map_err(|error| format!("{method} {url}: {error}"))?;
+        if !status.is_success() {
+            return Err(refusal_text(status, &text));
+        }
+        if text.trim().is_empty() {
+            return Ok(serde_json::Value::Null);
+        }
+        serde_json::from_str(&text).map_err(|error| format!("{method} {url}: {error}"))
+    }
+}
+
+/// The sentence a refused request shows: the server's `detail` when its body
+/// carries one, else the status and the body.
+fn refusal_text(status: reqwest::StatusCode, body: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| value.get("detail").and_then(|d| d.as_str()).map(str::to_string))
+        .unwrap_or_else(|| format!("HTTP {status}: {body}"))
+}
+
+#[async_trait]
+impl ScheduledTasksApi for RestScheduledTasksApi {
+    async fn list(&self) -> Result<Vec<ScheduledTaskRow>, String> {
+        let body = self.send(reqwest::Method::GET, "").await?;
+        let tasks: Vec<ScheduledTask> =
+            serde_json::from_value(body.get("items").cloned().unwrap_or_default())
+                .map_err(|error| format!("the scheduled-task list: {error}"))?;
+        Ok(tasks.iter().map(ScheduledTaskRow::from_task).collect())
+    }
+    async fn pause(&self, id: &str) -> Result<(), String> {
+        self.send(reqwest::Method::POST, &format!("/{id}/pause")).await.map(drop)
+    }
+    async fn resume(&self, id: &str) -> Result<(), String> {
+        self.send(reqwest::Method::POST, &format!("/{id}/resume")).await.map(drop)
+    }
+    async fn trigger(&self, id: &str) -> Result<(), String> {
+        self.send(reqwest::Method::POST, &format!("/{id}/trigger")).await.map(drop)
+    }
+    async fn delete(&self, id: &str) -> Result<(), String> {
+        self.send(reqwest::Method::DELETE, &format!("/{id}")).await.map(drop)
+    }
+    async fn list_runs(&self, id: &str) -> Result<Vec<ScheduledTaskRunRow>, String> {
+        let body = self.send(reqwest::Method::GET, &format!("/{id}/runs")).await?;
+        let runs = body
+            .get("items")
+            .and_then(|items| items.as_array())
+            .cloned()
+            .unwrap_or_default();
+        Ok(runs
+            .iter()
+            .map(|run| ScheduledTaskRunRow {
+                id: run["id"].as_str().unwrap_or_default().to_string(),
+                fire_at: run["fire_at"].as_str().unwrap_or_default().to_string(),
+                state: run["state"].as_str().unwrap_or_default().to_string(),
+                failure_reason: run["failure_reason"].as_str().map(str::to_string),
+            })
+            .collect())
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -312,6 +472,7 @@ mod tests {
             next_fire_at: Some("2026-06-11T01:00:00Z".to_string()),
             last_fire_at: Some("2026-06-11T00:00:00Z".to_string()),
             last_run_state: Some("Succeeded".to_string()),
+            managed_by: None,
         }
     }
 

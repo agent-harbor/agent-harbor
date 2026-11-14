@@ -457,18 +457,18 @@ terminal application's grant does **not** reach `ah`, because TCC attributes the
 access to the tmux server, which is reparented to `launchd`. Granting iTerm or
 the tmux binary is therefore not the remedy. The remedy is that the `ah` process
 never performs desktop input at all:
-[Daemon-mediated desktop input](#daemon-mediated-desktop-input-dmi-areq1-statusproposed).
+[Daemon-mediated desktop input](#daemon-mediated-desktop-input-dmi-areq1-statusapproved).
 
-### Daemon-mediated desktop input (DMI-AREQ1) `[status:proposed]`
+### Daemon-mediated desktop input (DMI-AREQ1) `[status:approved]`
 
-Stated by the operator on 2026-11-02 and captured here as proposed; it becomes
-authoritative only when the developer confirms it
-([Spec-Driven-Development](../../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)).
-Nothing below is implemented.
+Stated by the operator on 2026-11-02 and confirmed on 2026-11-12, together with
+decision D6 below (the daemon is always started through launchd, so the user
+never meets a daemon that cannot serve desktop requests). Implementation:
+GuiAssert GA7 (`milestones/2026-10-20-GuiAssert-Desktop-Substrate.milestones.org`).
 
 #### DMI-AREQ1: One grant to Agent Harbor makes `ah desktop` work from anywhere
 
-☐ Proposed. On macOS the desktop input and accessibility verbs (`click`, `type`,
+On macOS the desktop input and accessibility verbs (`click`, `type`,
 `key`, `scroll`, `drag`, `action`, `focus`, `tree`, `find`, `element`, `windows`)
 and the capture verbs (`screenshot`, `record`, `ocr`) are performed by the
 auto-daemonized Agent Harbor daemon, not by the `ah` process that was typed.
@@ -522,23 +522,26 @@ and returns scripted results. The wire is new `ControlRequest::Desktop(..)` and
 `ControlRequest::DesktopGrants(..)` variants in `control_plane_wire.rs` carrying
 the existing verb arguments (`sessionId`, element path, coordinates, text, key),
 answered by `DesktopResult`/`DesktopError` with stable codes
-(`grant-missing{grant}`, `daemon-not-eligible`, `not-authorized`,
+(`grant-missing{grant}`, `not-authorized`,
 `rate-limited`, `kill-switch`, `backend-unavailable`).
 
-**Which process holds the grant (decision D6).** The process that calls AX,
-`CGEvent` and the capture APIs must be one with a stable identity that the OS
-does not attribute to the caller's terminal. Recommended: the daemon, started by
-**launchd** from the signed Agent Harbor bundle (the identity the managed image
-already pre-grants, `dev.agentharbor.ah`, `macos_isolated.rs:95-110`), not
-cold-started as a detached child of the CLI. On macOS the `ensure_daemon_running`
-path for a daemon that will serve desktop requests therefore starts it through
-launchd (the autostart registration, M8) so that it is its own responsible
-process; a daemon that was started as a child of a CLI in tmux reports
-`daemon-not-eligible` for desktop requests and `ah health` names the one-step
-remedy (restart through launchd, `fix-daemon`). 🚧 M7 is the unverified point
-the first NEEDS-LIVE run settles; the alternatives if it fails are a separate
-launchd-registered desktop helper process of the same bundle that the daemon
-talks to, or disclaiming responsibility at spawn.
+**Which process holds the grant (decision D6, operator 2026-11-12).** The
+process that calls AX, `CGEvent` and the capture APIs must be one with a stable
+identity that the OS does not attribute to the caller's terminal: the daemon,
+started by **launchd** from the signed Agent Harbor bundle (the identity the
+managed image already pre-grants, `dev.agentharbor.ah`,
+`macos_isolated.rs:95-110`). On macOS the CLI **never** cold-starts the daemon
+as its own child: `ensure_daemon_running` asks launchd to start the registered
+LaunchAgent of the bundle (the autostart registration, M8), registering it first
+if needed. A daemon already running as a child of a CLI (an older build) is
+handed over to a launchd-started successor (the hand-over of
+[Daemon-Hot-Upgrades](../Daemon-Hot-Upgrades.md)) before it serves a desktop
+request, so the request succeeds and the user never sees a daemon that cannot
+serve it. Why: the operator asked that this state be avoided, not reported
+(2026-11-12). 🚧 M7 is the unverified point the first NEEDS-LIVE run settles;
+if launchd does not make the daemon its own responsible process, the fallback is
+a separate launchd-registered desktop helper process of the same bundle that the
+daemon talks to.
 
 **Authorization of a desktop request** (the daemon holds a standing OS grant, so
 this is the security boundary):
@@ -600,7 +603,8 @@ exist there and exit `0`.
 the CLI prints with the one-step instruction ("Grant Agent Harbor in System
 Settings → Privacy & Security → Accessibility; run `ah health fix-accessibility`")
 and exits non-zero with the verb's usual code; it is the same code `ah health`
-reports. The daemon is not eligible (M7): `daemon-not-eligible`. The daemon is
+reports. A daemon started outside launchd is handed over first (D6); if the
+hand-over fails, the CLI reports that failure. The daemon is
 unreachable or the wrong build: the CLI says so and does **not** fall back to
 performing input in its own process on macOS (that would attribute the action to
 the wrong identity and hide the cause); an explicit `--substrate native-local`
@@ -641,8 +645,9 @@ identity, and is kept only as the fallback of M7.
   signature reader, not a real signature); a store-path or ad-hoc identity is
   classified `identity-unstable` and surfaced as a health finding.
 - _Health:_ `ah health` against a fake daemon reporting each grant snapshot
-  (`granted`, `denied`, `not-determined`), `daemon-not-eligible`, an unreachable
-  daemon and a wrong-build daemon.
+  (`granted`, `denied`, `not-determined`), an unreachable daemon and a
+  wrong-build daemon; a desktop request to a daemon running as a CLI child is
+  served after a hand-over to a launchd-started successor (fake launchd).
 - _NEEDS-LIVE:_ the real grant to the signed bundle; a tmux-hosted
   `ah desktop click` and `ah desktop tree` succeeding with no terminal grant; the
   M7 question (responsible process of a launchd-started daemon versus a

@@ -16,11 +16,13 @@
 import {
   app,
   BrowserWindow,
+  type BrowserWindowConstructorOptions,
   screen as electronScreen,
   session as electronSession,
   type NativeImage,
   type Rectangle,
   type Session,
+  type WebContents,
 } from 'electron';
 import { createInterface, Interface } from 'readline';
 import { createDecipheriv, createHmac, randomUUID } from 'crypto';
@@ -110,6 +112,19 @@ import {
   type FetchItem,
   type FetchResult,
 } from './browser-automation/chat-history/backfill';
+import {
+  describeSiteModeRefusal,
+  isUnrestrictedSitePolicy,
+  loadProfileSitePolicy,
+  parseSitePolicy,
+  profileRootOfManagedChromiumDir,
+  siteModeRefusal,
+  SitePolicyError,
+  sitePoliciesEqual,
+  SITE_MODES_KEY,
+  type SiteModeRefusal,
+  type SitePolicy,
+} from './browser-automation/site-modes';
 
 // ============================================================================
 // JSON-RPC 2.0 Types
@@ -178,6 +193,14 @@ export enum JsonRpcErrorCode {
    * `ACCOUNT_ID_UNAVAILABLE_CODE`, which the error carries.
    */
   AccountIdUnavailable = -32007,
+  /**
+   * The profile's per-site modes (BRW-AREQ3) refuse what the request would
+   * do: open a site an agent may not load (`data.refusal` names the request
+   * and the rule), or drive the profile through an engine that cannot
+   * enforce the modes (`data.reason: 'engine-cannot-enforce'`). `data.code`
+   * is always `SITE_MODE_REFUSED`, the code `ah browser` scripts see.
+   */
+  SiteModeRefused = -32008,
 }
 
 /**
@@ -352,6 +375,12 @@ export interface SessionOpenRequest {
     width?: number;
     /** Window height. Default: 900 */
     height?: number;
+    /**
+     * The profile's normalized per-site modes (BRW-AREQ3), as `ah browser`
+     * sends them: `{ default, sites: [{ site, mode }] }`. Absent: no site is
+     * restricted. See `browser-automation/site-modes.ts`.
+     */
+    siteModes?: unknown;
   };
 }
 
@@ -403,6 +432,8 @@ interface SessionEvalScriptResponse {
   error?: {
     code: BrowserErrorCode;
     message: string;
+    /** For `SITE_MODE_REFUSED`: the refused request and the mode that refused it. */
+    refusal?: SiteModeRefusal;
   };
 }
 
@@ -412,6 +443,7 @@ type BrowserErrorCode =
   | 'SELECTOR_NOT_FOUND'
   | 'EVAL_ERROR'
   | 'PROFILE_NOT_READY'
+  | 'SITE_MODE_REFUSED'
   | 'INTERNAL';
 
 /**
@@ -621,6 +653,14 @@ interface BrowserAutomationInstance {
   networkStartedAt: number;
   pendingRequests: Map<string, { url: string; method: string; startedAt: number }>;
   runEventSink?: (event: Omit<BrowserRunEvent, 'ts_ms'>) => void;
+  /** The profile's per-site modes (BRW-AREQ3); `undefined` restricts nothing. */
+  sitePolicy?: SitePolicy;
+  /**
+   * Refused top-level navigations (link clicks, form submissions, redirects,
+   * script-driven location changes) not yet reported to the script. The next
+   * `browser.*` call rejects with the first of them, or the run ends with it.
+   */
+  unreportedSiteModeRefusals: SiteModeRefusal[];
 }
 
 interface ChromiumCookieRow {
@@ -794,7 +834,11 @@ export class AutomationRpcServer {
     this.stdio.attach();
 
     // Signal that the server is ready
-    this.sendNotification('ready', { pid: process.pid });
+    // `siteModes: 'profile-metadata'`: this host reads every profile's site
+    // modes from its metadata.json and enforces them on every agent-driven
+    // session (openBrowserAutomationInstance); the CLI refuses to drive a
+    // restricted profile through a host that does not say so.
+    this.sendNotification('ready', { pid: process.pid, siteModes: 'profile-metadata' });
   }
 
   /**
@@ -962,8 +1006,13 @@ export class AutomationRpcServer {
             ? JsonRpcErrorCode.InvalidParams
             : error.kind === 'session-not-found'
               ? JsonRpcErrorCode.SessionNotFound
-              : JsonRpcErrorCode.SessionError;
-        throw new RpcError(code, error.message, { browserError: error.kind });
+              : error.kind === 'site-mode-refused'
+                ? JsonRpcErrorCode.SiteModeRefused
+                : JsonRpcErrorCode.SessionError;
+        throw new RpcError(code, error.message, {
+          browserError: error.kind,
+          ...(error.kind === 'site-mode-refused' ? { code: 'SITE_MODE_REFUSED' } : {}),
+        });
       }
       throw new RpcError(JsonRpcErrorCode.SessionError, 'the setup window failed', {
         browserError: 'navigation',
@@ -1063,8 +1112,15 @@ export class AutomationRpcServer {
    * the managed Chromium profile directory. When a real browser has only
    * written cookies into `Default/`, we reuse that subprofile directly so
    * Electron sees the same login state without an extra copy step.
+   *
+   * Returns the bare instance id, or, when the caller sent
+   * `options.siteModes`, `{ instance_id, site_modes_enforced: true }` so
+   * `ah browser` can refuse to drive a restricted profile through a host that
+   * would silently ignore the modes.
    */
-  private async handleSessionOpen(params: unknown): Promise<string> {
+  private async handleSessionOpen(
+    params: unknown,
+  ): Promise<string | { instance_id: string; site_modes_enforced: true }> {
     const request = this.validateSessionOpenRequest(params);
 
     try {
@@ -1074,7 +1130,11 @@ export class AutomationRpcServer {
         timeout: request.options?.timeout,
         width: request.options?.width,
         height: request.options?.height,
+        sitePolicy: request.sitePolicy,
       });
+      if (request.sitePolicy !== undefined || instance.sitePolicy !== undefined) {
+        return { instance_id: instance.id, site_modes_enforced: true };
+      }
       return instance.id;
     } catch (error) {
       if (error instanceof RpcError) {
@@ -1127,7 +1187,13 @@ export class AutomationRpcServer {
     const loginProfilePath = req.loginProfilePath ?? req.profilePath;
 
     // Visible window (not offscreen) so the compositor/remote-display shows it.
+    // The person drives this window (they sign in, possibly through sites an
+    // agent may not use), so the profile's site modes do not bind it
+    // (specs/Browser-Automation/Browser-Command.md § Site modes, "Which paths
+    // are bound"). The headless re-verify against the automation profile
+    // (carryAndVerifyAutomationProfile) is agent-driven and is bound.
     const instance = await this.openBrowserAutomationInstance(loginProfilePath, {
+      driver: 'person',
       closeOnTimeout: false,
       headless: false,
       startUrl,
@@ -1349,7 +1415,12 @@ export class AutomationRpcServer {
     // chromium profile is logged in. Launch the real Chromium (native cookies,
     // normal fingerprint), verify, and tear the context down afterwards.
     if (options.engine?.engine === 'chromium') {
-      const launched = await this.launchRealChromium(options.engine, startUrl, timeoutMs);
+      const launched = await this.launchRealChromium(
+        options.engine,
+        startUrl,
+        timeoutMs,
+        resolveAgentBrowserProfilePath(req.profilePath),
+      );
       try {
         const frame = launched.page.mainFrame();
         let loginStatus = await adapter
@@ -1970,11 +2041,32 @@ export class AutomationRpcServer {
       timeout?: number;
       width?: number;
       height?: number;
+      /**
+       * The normalized per-site modes the caller sent (`sessionOpen`'s
+       * `options.siteModes`). The host enforces the modes it reads from the
+       * profile itself; a sent policy must match them.
+       */
+      sitePolicy?: SitePolicy;
+      /**
+       * Who drives the window. `agent` (the default) binds the instance to
+       * the profile's site modes; `person` is for a window the person
+       * drives themselves (the `awaitLogin` sign-in window), which the modes
+       * do not restrict. A new caller that says nothing is bound.
+       */
+      driver?: 'agent' | 'person';
     },
   ): Promise<BrowserAutomationInstance> {
     const instanceId = randomUUID();
     const timeout = options?.timeout ?? 60000;
     const profileRoot = resolveAgentBrowserProfilePath(profile);
+    // The choke point for site modes (BRW-AREQ3): every Electron window the
+    // host opens on an Agent Browser Profile is opened here, so the policy is
+    // read from the profile's own metadata.json here, before anything is
+    // primed or loaded, and no caller can open a profile's pages without it.
+    const sitePolicy =
+      options?.driver === 'person'
+        ? undefined
+        : agentSitePolicyForProfile(profileRoot, options?.sitePolicy);
     const chromiumProfilePath = ensureManagedChromiumProfilePath(profileRoot);
     const electronSessionProfilePath = resolveElectronSessionProfilePath(chromiumProfilePath);
     const usesManagedDefaultSession =
@@ -2007,6 +2099,12 @@ export class AutomationRpcServer {
       DEFAULT_BROWSER_VIEWPORT_HEIGHT,
     );
     const startUrl = validateAutomationNavigationUrl(options?.startUrl ?? 'about:blank');
+    // Refuse a start URL the site modes forbid before any window exists, so
+    // no request is made to the site.
+    const startRefusal = siteModeRefusal(sitePolicy, startUrl, 'GET');
+    if (startRefusal !== null) {
+      throw siteModeRpcError(startRefusal);
+    }
 
     const window = new BrowserWindow({
       show: !headless,
@@ -2023,24 +2121,6 @@ export class AutomationRpcServer {
       },
     });
     window.setContentSize(width, height);
-    window.webContents.setWindowOpenHandler(() => ({
-      action: 'allow',
-      overrideBrowserWindowOptions: {
-        show: !headless,
-        width: Math.min(width, 640),
-        height: Math.min(height, 560),
-        useContentSize: true,
-        paintWhenInitiallyHidden: true,
-        webPreferences: {
-          session: profileSession,
-          contextIsolation: true,
-          nodeIntegration: false,
-          sandbox: true,
-          offscreen: headless,
-        },
-      },
-    }));
-
     const instance: BrowserAutomationInstance = {
       id: instanceId,
       profile: profileRoot,
@@ -2053,11 +2133,64 @@ export class AutomationRpcServer {
       network: [],
       networkStartedAt: Date.now(),
       pendingRequests: new Map(),
+      sitePolicy,
+      unreportedSiteModeRefusals: [],
     };
 
-    window.webContents.on('did-create-window', childWindow => {
-      childWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-      instance.childWindows.push(childWindow);
+    // The gate is on the window before anything loads in it.
+    installSiteModeNavigationGate(instance, window.webContents);
+    window.webContents.setWindowOpenHandler(details => {
+      // A popup to a site the modes refuse is never created (its own
+      // service worker could otherwise answer it; see
+      // installSiteModeNavigationGate).
+      if (refuseSiteModeNavigation(instance, details.url, true)) {
+        return { action: 'deny' };
+      }
+      const popupOptions: BrowserWindowConstructorOptions = {
+        show: !headless,
+        width: Math.min(width, 640),
+        height: Math.min(height, 560),
+        useContentSize: true,
+        paintWhenInitiallyHidden: true,
+        webPreferences: {
+          session: profileSession,
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true,
+          offscreen: headless,
+        },
+      };
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: popupOptions,
+        // The popup's window is built here, synchronously, so its navigation
+        // gate is on its webContents before control returns to Chromium and
+        // before the opener's script can navigate it (`window.open('about:blank')`
+        // followed by `popup.location = …` in the same task), without
+        // depending on when Electron emits `did-create-window` relative to
+        // the popup's first navigation. `options` carries the popup's own
+        // `webContents` (the "guest"), which the window must adopt; Electron
+        // refuses any other. Without a guest (a link opened in a new window
+        // by the browser process, OpenURLFromTab) nothing has loaded yet and
+        // the window loads `details.url`, which the check above allowed.
+        // https://www.electronjs.org/docs/latest/api/structures/window-open-handler-response
+        // https://github.com/electron/electron/blob/v33.4.11/lib/browser/guest-window-manager.ts
+        createWindow: (options: BrowserWindowConstructorOptions) => {
+          const guest = (options as { webContents?: WebContents }).webContents;
+          const childWindow = new BrowserWindow({
+            ...options,
+            ...popupOptions,
+            webContents: guest,
+          } as BrowserWindowConstructorOptions);
+          installSiteModeNavigationGate(instance, childWindow.webContents);
+          childWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+          instance.childWindows.push(childWindow);
+          if (guest === undefined) {
+            void childWindow.loadURL(details.url).catch(() => undefined);
+          }
+          return childWindow.webContents;
+        },
+      };
     });
 
     this.browserInstances.set(instanceId, instance);
@@ -2088,7 +2221,9 @@ export class AutomationRpcServer {
   /**
    * Validate SessionOpenRequest parameters.
    */
-  private validateSessionOpenRequest(params: unknown): SessionOpenRequest {
+  private validateSessionOpenRequest(
+    params: unknown,
+  ): SessionOpenRequest & { sitePolicy?: SitePolicy } {
     if (typeof params !== 'object' || params === null) {
       throw new RpcError(JsonRpcErrorCode.InvalidParams, 'params must be an object');
     }
@@ -2130,7 +2265,19 @@ export class AutomationRpcServer {
       validateBrowserViewportDimension(options.height, 'options.height');
     }
 
-    return params as SessionOpenRequest;
+    const request = params as SessionOpenRequest & { sitePolicy?: SitePolicy };
+    const rawSiteModes = (obj.options as Record<string, unknown> | undefined)?.siteModes;
+    if (rawSiteModes !== undefined) {
+      try {
+        request.sitePolicy = parseSitePolicy(rawSiteModes);
+      } catch (error) {
+        throw new RpcError(
+          JsonRpcErrorCode.InvalidParams,
+          `options.siteModes: ${error instanceof SitePolicyError ? error.message : String(error)}`,
+        );
+      }
+    }
+    return request;
   }
 
   private async handleSessionEvalScript(params: unknown): Promise<SessionEvalScriptResponse> {
@@ -2222,6 +2369,9 @@ export class AutomationRpcServer {
         }),
       ]);
       enforceMemoryGrowthCap(memoryBaselineBytes, request.options?.memoryCapBytes);
+      // A refused navigation the script never observed (it returned before
+      // its next browser call) still ends the run with the refusal.
+      throwUnreportedSiteModeRefusal(instance);
       return { result: result ?? null, artifacts, events };
     } catch (error) {
       const mapped = mapBrowserError(error);
@@ -2232,6 +2382,8 @@ export class AutomationRpcServer {
         error: mapped,
       };
     } finally {
+      // Refusals belong to the run that caused them.
+      instance.unreportedSiteModeRefusals = [];
       if (scriptWatchdog !== undefined) {
         clearTimeout(scriptWatchdog);
       }
@@ -2316,7 +2468,35 @@ export class AutomationRpcServer {
     });
 
     const filter = { urls: ['http://*/*', 'https://*/*'] };
-    instance.electronSession.webRequest.onBeforeRequest(filter, (details, callback) => {
+    // Site modes (BRW-AREQ3) are enforced here, at the session's network
+    // layer, so they hold for every way a request can start: browser.goto,
+    // link clicks, form submissions, redirects (each hop is a new
+    // onBeforeRequest), window.open popups (they share this session),
+    // subresources, fetch/XHR, beacons and WebSockets. A cancelled request
+    // never leaves the browser. Navigations a service worker would answer
+    // never reach this layer; installSiteModeNavigationGate refuses those. Electron keeps one onBeforeRequest listener
+    // per session, so this one also feeds the network log.
+    // https://www.electronjs.org/docs/latest/api/web-request#webrequestonbeforerequestfilter-listener
+    const enforcedFilter = { urls: [...filter.urls, 'ws://*/*', 'wss://*/*'] };
+    instance.electronSession.webRequest.onBeforeRequest(enforcedFilter, (details, callback) => {
+      // Decided for the session, not for this instance: the listener is the
+      // session's only one, and other instances (agent- or person-driven)
+      // may share the session (sessionRequestSiteModeRefusal).
+      const refused = this.sessionRequestSiteModeRefusal(instance.electronSession, details);
+      if (refused !== null) {
+        recordSiteModeRefusal(
+          refused.owner,
+          refused.refusal,
+          details.resourceType === 'mainFrame' && refused.ownsWebContents,
+        );
+        callback({ cancel: true });
+        return;
+      }
+      if (details.url.startsWith('ws:') || details.url.startsWith('wss:')) {
+        // WebSockets are only policed; the network log keeps to HTTP(S).
+        callback({});
+        return;
+      }
       instance.pendingRequests.set(details.id.toString(), {
         url: details.url,
         method: details.method,
@@ -2354,6 +2534,43 @@ export class AutomationRpcServer {
     });
   }
 
+  /**
+   * The site-mode decision for one request of an Electron session.
+   *
+   * Electron keeps a single `onBeforeRequest` listener per session, and
+   * every instance opened on the same profile shares that session, so the
+   * decision cannot be the installing instance's alone. A request is decided
+   * by the instance whose window (or popup) sent it: an agent-driven one's
+   * policy applies, a person-driven one's window is not restricted. A request
+   * no live window owns (a service worker's, or one Electron reports without
+   * its webContents) is decided by the policy of the session's most recent
+   * live agent-driven instance, so a worker cannot carry an agent's request
+   * past the modes while a person's window is also open.
+   * https://www.electronjs.org/docs/latest/api/web-request#webrequestonbeforerequestfilter-listener
+   */
+  private sessionRequestSiteModeRefusal(
+    session: Session,
+    details: { url: string; method: string; webContentsId?: number },
+  ): {
+    owner: BrowserAutomationInstance;
+    refusal: SiteModeRefusal;
+    ownsWebContents: boolean;
+  } | null {
+    const live = [...this.browserInstances.values()].filter(
+      candidate => candidate.electronSession === session,
+    );
+    const owner =
+      details.webContentsId === undefined
+        ? undefined
+        : live.find(candidate => instanceOwnsWebContents(candidate, details.webContentsId!));
+    const decider = owner ?? live.filter(candidate => candidate.sitePolicy !== undefined).at(-1);
+    if (decider === undefined) return null;
+    const refusal = siteModeRefusal(decider.sitePolicy, details.url, details.method);
+    return refusal === null
+      ? null
+      : { owner: decider, refusal, ownsWebContents: owner !== undefined };
+  }
+
   private async installBrowserPageEventBridge(instance: BrowserAutomationInstance): Promise<void> {
     if (instance.window.isDestroyed()) {
       throw browserError('PROFILE_NOT_READY', 'browser window is closed');
@@ -2388,20 +2605,28 @@ export class AutomationRpcServer {
     const operationTimeout = (timeoutMs: number | undefined): number =>
       Math.max(1, operationDeadline(timeoutMs) - Date.now());
     const runInPage = async <T>(script: string): Promise<T> => {
+      let value: T;
       try {
-        return (await webContents.executeJavaScript(script, true)) as T;
+        value = (await webContents.executeJavaScript(script, true)) as T;
       } catch (error) {
+        throwUnreportedSiteModeRefusal(instance);
         throw browserError(
           errorCodeFromMessage(error, 'EVAL_ERROR'),
           error instanceof Error ? error.message : String(error),
         );
       }
+      // Polling helpers (waitFor, waitForText) run through here, so a
+      // navigation refused while they wait is reported within one poll.
+      throwUnreportedSiteModeRefusal(instance);
+      return value;
     };
 
-    return Object.freeze({
+    return reportSiteModeRefusals(instance, {
       goto: async (url: string, opts?: { waitUntil?: string; timeout?: number }) => {
         try {
           const approvedUrl = validateAutomationNavigationUrl(url);
+          // Checked before loadURL so a refused site receives no request at all.
+          assertSiteModePermits(instance.sitePolicy, approvedUrl, 'GET');
           await this.loadBrowserWindowUrl(
             instance,
             approvedUrl,
@@ -2412,6 +2637,10 @@ export class AutomationRpcServer {
           await this.installBrowserPageEventBridge(instance);
           return { url: webContents.getURL(), status: 200 };
         } catch (error) {
+          if (isSiteModeRefusedError(error)) throw error;
+          // A redirect into a refused site cancels the load; report the
+          // refusal rather than a generic navigation failure.
+          throwUnreportedSiteModeRefusal(instance);
           throw browserError(
             errorCodeFromMessage(error, 'NAVIGATION_FAILED'),
             error instanceof Error ? error.message : String(error),
@@ -2530,6 +2759,7 @@ export class AutomationRpcServer {
       },
       fetch: async (url: string, init?: RequestInit) => {
         const approvedUrl = validateAutomationFetchUrl(url);
+        assertSiteModePermits(instance.sitePolicy, approvedUrl, init?.method ?? 'GET');
         const payload = JSON.stringify({ url: approvedUrl, init: init ?? {}, includeBody });
         const responseBodySnippet = includeBody ? 'result.body = await response.text();' : '';
         return runInPage<unknown>(
@@ -2845,7 +3075,13 @@ export class AutomationRpcServer {
     directive: BrowserEngineDirective,
     startUrl: string,
     timeoutMs: number,
+    /** The Agent Browser Profile the request names, whose site modes bind this launch. */
+    profilePath: string,
   ): Promise<{ context: BrowserContext; page: Page }> {
+    // Every real-Chromium launch of a profile is agent-driven and passes
+    // here; that browser cannot enforce site modes (BRW-AREQ3), so a
+    // restricted profile is refused before it starts.
+    refuseRealChromiumForRestrictedProfile(directive.userDataDir, profilePath);
     const validatedStartUrl = validateAutomationNavigationUrl(startUrl ?? 'about:blank');
     // Headed clears the strongest Cloudflare (Turnstile) challenges best because
     // headless Chromium is fingerprinted regardless of profile; opt into headed
@@ -3247,7 +3483,12 @@ export class AutomationRpcServer {
         // Real system Chromium engine (`ah ask --browser`). Launch it directly
         // and attach Playwright; auth is native (reads the managed profile's
         // cookies), so there is no Electron BrowserWindow and no cookie priming.
-        const launched = await this.launchRealChromium(engineDirective, startUrl, timeoutMs);
+        const launched = await this.launchRealChromium(
+          engineDirective,
+          startUrl,
+          timeoutMs,
+          profilePath,
+        );
         session.launchedContext = launched.context;
         page = launched.page;
         session.page = page;
@@ -4110,7 +4351,285 @@ function browserError(code: BrowserErrorCode, message: string): Error & { code: 
   return error;
 }
 
-function mapBrowserError(error: unknown): { code: BrowserErrorCode; message: string } {
+/** The `SITE_MODE_REFUSED` error the script sees for a refused request. */
+function siteModeRefusedError(
+  refusal: SiteModeRefusal,
+): Error & { code: BrowserErrorCode; refusal: SiteModeRefusal } {
+  const error = browserError('SITE_MODE_REFUSED', describeSiteModeRefusal(refusal)) as Error & {
+    code: BrowserErrorCode;
+    refusal: SiteModeRefusal;
+  };
+  error.refusal = refusal;
+  return error;
+}
+
+function isSiteModeRefusedError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as { code?: unknown }).code === 'SITE_MODE_REFUSED'
+  );
+}
+
+/**
+ * Log a refusal, add it to the run's `events[]` and, for a top-level
+ * navigation, queue it for the script (see throwUnreportedSiteModeRefusal).
+ */
+function recordSiteModeRefusal(
+  instance: BrowserAutomationInstance,
+  refusal: SiteModeRefusal,
+  topLevel: boolean,
+): void {
+  const text = describeSiteModeRefusal(refusal);
+  writeProtocolSafeDiagnostic(`[ah browser site-mode] ${text}`);
+  instance.runEventSink?.({ type: 'site_mode_refused', url: refusal.url, text });
+  if (topLevel) {
+    instance.unreportedSiteModeRefusals.push(refusal);
+  }
+}
+
+/**
+ * Whether the site modes refuse a navigation to `url`, recording the refusal
+ * when they do. A navigation's method is not known at this layer, so this
+ * checks a `GET`: it refuses operator-only sites; a non-safe request to a
+ * read-only site is refused by the network-layer check.
+ */
+function refuseSiteModeNavigation(
+  instance: BrowserAutomationInstance,
+  url: string,
+  topLevel: boolean,
+): boolean {
+  const refusal = siteModeRefusal(instance.sitePolicy, url, 'GET');
+  if (refusal === null) return false;
+  recordSiteModeRefusal(instance, refusal, topLevel);
+  return true;
+}
+
+/**
+ * Refuse navigations into sites the modes forbid before Chromium starts them.
+ *
+ * `webRequest.onBeforeRequest` alone is not enough: a navigation into an
+ * origin whose service worker is registered in this (persistent) profile is
+ * answered by that worker before the request reaches the network layer, so
+ * an operator-only site the operator browsed with this profile would load
+ * from its worker without the network check ever running. Electron's
+ * navigation events are emitted from a navigation throttle, which runs for
+ * every renderer-initiated navigation of any frame (links, form submissions,
+ * script-driven location changes, iframes) and for every redirect, whatever
+ * then answers the request.
+ * https://www.electronjs.org/docs/latest/api/web-contents#event-will-frame-navigate
+ * https://www.electronjs.org/docs/latest/api/web-contents#event-will-redirect
+ * Browser-initiated loads (`goto`, the start URL) are checked before
+ * `loadURL`; popups are checked in the window-open handler, and their gate is
+ * installed in its `createWindow`, before the popup can navigate.
+ *
+ * The throttle only reports navigations of a webContents that already has
+ * its JavaScript object. As a second line, a navigation that commits on a
+ * refused site anyway (`did-frame-navigate`, emitted at commit for every
+ * frame, whatever answered it) is recorded as a refusal and its frame is sent
+ * back to `about:blank` before an agent call can read it.
+ * https://www.electronjs.org/docs/latest/api/web-contents#event-did-frame-navigate
+ */
+function installSiteModeNavigationGate(
+  instance: BrowserAutomationInstance,
+  contents: WebContents,
+): void {
+  if (instance.sitePolicy === undefined) return;
+  contents.on('will-frame-navigate', details => {
+    if (refuseSiteModeNavigation(instance, details.url, details.isMainFrame)) {
+      details.preventDefault();
+    }
+  });
+  contents.on('will-redirect', details => {
+    if (refuseSiteModeNavigation(instance, details.url, details.isMainFrame)) {
+      details.preventDefault();
+    }
+  });
+  // Electron emits it for committed documents only, not error pages (a
+  // request the network layer cancelled commits an error page and reports
+  // `did-fail-load`), so a refusal already recorded is not recorded twice.
+  contents.on(
+    'did-frame-navigate',
+    (_event, url, _code, _status, isMainFrame, frameProcessId, frameRoutingId) => {
+      if (!refuseSiteModeNavigation(instance, url, isMainFrame)) return;
+      if (isMainFrame) {
+        contents.stop();
+        void contents.loadURL('about:blank').catch(() => undefined);
+        return;
+      }
+      // `Location.replace` is unforgeable, so page script cannot keep the
+      // frame on the site (https://html.spec.whatwg.org/multipage/nav-history-apis.html#the-location-interface).
+      const frame = contents.mainFrame.framesInSubtree.find(
+        candidate =>
+          candidate.processId === frameProcessId && candidate.routingId === frameRoutingId,
+      );
+      void frame?.executeJavaScript("location.replace('about:blank')").catch(() => undefined);
+    },
+  );
+  // The webContents may have navigated before this ran.
+  const current = contents.getURL();
+  if (current !== '' && refuseSiteModeNavigation(instance, current, true)) {
+    contents.stop();
+    void contents.loadURL('about:blank').catch(() => undefined);
+  }
+}
+
+/**
+ * The per-site modes an agent-driven instance on the profile at
+ * `profileRoot` is bound to: the policy read from the profile's
+ * `metadata.json` (`undefined` when it restricts nothing). A malformed block
+ * refuses the profile (fail closed); a policy the caller sent
+ * (`sessionOpen`'s `options.siteModes`) must be the same as the profile's,
+ * so a caller and the host never disagree about what is enforced.
+ */
+function agentSitePolicyForProfile(
+  profileRoot: string,
+  sent: SitePolicy | undefined,
+): SitePolicy | undefined {
+  let policy: SitePolicy | undefined;
+  try {
+    policy = loadProfileSitePolicy(profileRoot);
+  } catch (error) {
+    throw new RpcError(
+      JsonRpcErrorCode.InvalidParams,
+      `${error instanceof Error ? error.message : String(error)}; agent-driven sessions will not open this profile until it is fixed`,
+    );
+  }
+  if (sent !== undefined && !isUnrestrictedSitePolicy(sent)) {
+    if (policy === undefined || !sitePoliciesEqual(policy, sent)) {
+      throw new RpcError(
+        JsonRpcErrorCode.InvalidParams,
+        `options.${SITE_MODES_KEY} does not match the ${SITE_MODES_KEY} of the profile's metadata.json`,
+      );
+    }
+  }
+  return policy;
+}
+
+/**
+ * The site modes of the profile whose managed Chromium directory is
+ * `userDataDir` (`<profile>/browsers/chromium`) or whose root is
+ * `profilePath`, for a real-Chromium (Playwright) launch, which cannot
+ * enforce them: such a launch is refused when either profile restricts any
+ * site (`SITE_MODE_REFUSED`, `reason: 'engine-cannot-enforce'`), as the
+ * `local` and `playwright` backends of `ah browser` refuse it.
+ */
+function refuseRealChromiumForRestrictedProfile(
+  userDataDir: string,
+  profilePath: string | undefined,
+): void {
+  const roots = [profileRootOfManagedChromiumDir(userDataDir), profilePath].filter(
+    (root): root is string => root !== undefined && root !== null,
+  );
+  for (const root of roots) {
+    if (agentSitePolicyForProfile(root, undefined) !== undefined) {
+      throw new RpcError(
+        JsonRpcErrorCode.SiteModeRefused,
+        `SITE_MODE_REFUSED: the browser profile at ${root} restricts sites (${SITE_MODES_KEY}), which only the Electron automation browser enforces; the real-Chromium engine cannot drive it`,
+        { code: 'SITE_MODE_REFUSED', reason: 'engine-cannot-enforce' },
+      );
+    }
+  }
+}
+
+/** Whether `webContentsId` is the instance's window or one of its popups. */
+function instanceOwnsWebContents(
+  instance: BrowserAutomationInstance,
+  webContentsId: number,
+): boolean {
+  const ids = [instance.window, ...instance.childWindows]
+    .filter(window => !window.isDestroyed())
+    .map(window => window.webContents.id);
+  return ids.includes(webContentsId);
+}
+
+/** The JSON-RPC error for a request the site modes refuse before any page exists. */
+function siteModeRpcError(refusal: SiteModeRefusal): RpcError {
+  return new RpcError(
+    JsonRpcErrorCode.SiteModeRefused,
+    `SITE_MODE_REFUSED: ${describeSiteModeRefusal(refusal)}`,
+    { code: 'SITE_MODE_REFUSED', refusal },
+  );
+}
+
+/** Throw `SITE_MODE_REFUSED` when the site modes forbid `method` on `url`. */
+function assertSiteModePermits(policy: SitePolicy | undefined, url: string, method: string): void {
+  const refusal = siteModeRefusal(policy, url, method);
+  if (refusal !== null) {
+    throw siteModeRefusedError(refusal);
+  }
+}
+
+/**
+ * Report a refused top-level navigation the script has not seen yet. The
+ * first one becomes the error; later ones are already in `events[]`.
+ */
+function throwUnreportedSiteModeRefusal(instance: BrowserAutomationInstance): void {
+  const [refusal] = instance.unreportedSiteModeRefusals;
+  if (refusal !== undefined) {
+    instance.unreportedSiteModeRefusals = [];
+    throw siteModeRefusedError(refusal);
+  }
+}
+
+/**
+ * Wrap every method of the `browser` global so a navigation refused by the
+ * site modes outside a `goto` (a clicked link or submit button, a redirect,
+ * page script) rejects the call during or after which it happened, instead
+ * of passing unnoticed. A refusal that predates the call rejects it before it
+ * runs; one that happens while it runs replaces its result or error.
+ */
+function reportSiteModeRefusals<T extends Record<string, unknown>>(
+  instance: BrowserAutomationInstance,
+  api: T,
+): Readonly<T> {
+  const wrapped: Record<string, unknown> = {};
+  for (const [name, member] of Object.entries(api)) {
+    if (typeof member !== 'function') {
+      wrapped[name] = member;
+      continue;
+    }
+    const method = member as (...args: unknown[]) => unknown;
+    wrapped[name] = SYNC_BROWSER_METHODS.has(name)
+      ? (...args: unknown[]): unknown => {
+          throwUnreportedSiteModeRefusal(instance);
+          const out = method(...args);
+          throwUnreportedSiteModeRefusal(instance);
+          return out;
+        }
+      : // Asynchronous, so a refusal is always a rejection the script can
+        // `.catch()`, never a synchronous throw.
+        async (...args: unknown[]): Promise<unknown> => {
+          throwUnreportedSiteModeRefusal(instance);
+          let value: unknown;
+          try {
+            value = await method(...args);
+          } catch (error) {
+            if (!isSiteModeRefusedError(error)) throwUnreportedSiteModeRefusal(instance);
+            throw error;
+          }
+          throwUnreportedSiteModeRefusal(instance);
+          return value;
+        };
+  }
+  return Object.freeze(wrapped) as Readonly<T>;
+}
+
+/** The `browser` global's synchronous methods; every other one returns a promise. */
+const SYNC_BROWSER_METHODS = new Set(['clearNetwork']);
+
+function mapBrowserError(error: unknown): {
+  code: BrowserErrorCode;
+  message: string;
+  refusal?: SiteModeRefusal;
+} {
+  if (isSiteModeRefusedError(error)) {
+    return {
+      code: 'SITE_MODE_REFUSED',
+      message: error instanceof Error ? error.message : String(error),
+      refusal: (error as { refusal?: SiteModeRefusal }).refusal,
+    };
+  }
   if (typeof error === 'object' && error !== null && 'code' in error) {
     const code = (error as { code?: unknown }).code;
     if (
@@ -5324,7 +5843,14 @@ function browserUnavailableError(
   provider: string,
   timeoutMs: number,
 ): unknown {
-  if (e instanceof RpcError && e.code === JsonRpcErrorCode.InvalidParams) return e;
+  // A request the host refused itself (an invalid profile path, a malformed
+  // or refusing siteModes block) is kept as it is: retrying cannot help.
+  if (
+    e instanceof RpcError &&
+    (e.code === JsonRpcErrorCode.InvalidParams || e.code === JsonRpcErrorCode.SiteModeRefused)
+  ) {
+    return e;
+  }
   const cause = e instanceof Error ? e.message : String(e);
   return new RpcError(
     JsonRpcErrorCode.BrowserUnavailable,

@@ -761,9 +761,8 @@ Rules:
   two compose: a security-critical key is both floor-clamped and, when a trusted
   layer pins it, non-overridable.
 
-The earlier [Admin-enforced values](#admin-enforced-values) section is the
-System-scope special case of this general rule; enforcement is no longer unique
-to the System scope.
+The [Admin-enforced values](#admin-enforced-values) section above is the
+System-scope special case of this general rule.
 
 ### Database Configuration Source
 
@@ -929,10 +928,9 @@ existing fail-open/closed behavior when the referenced file is absent.
 
 Organization structure — **roles**, **people**, **grants**, escalation chains,
 and spend envelopes — is expressed as ordinary configuration, resolved through
-the layered system above, rather than as a separate standalone file. This
-replaces the earlier standalone `.ah/org/org.toml` document (schema
-`ah.org-context.v1`); see [Organizational-Context.md](Organizational-Context.md)
-for the authority model that consumes it.
+the layered system above, rather than as a separate standalone file. See
+[Organizational-Context.md](Organizational-Context.md) for the authority model
+that consumes it.
 
 #### Sections
 
@@ -1263,17 +1261,28 @@ does not load, refuses the capture. Typed as
 
 ### `[milestones]` Section
 
-Milestone-driven execution policy (M19). Today it carries one table: the
-mapping from a milestone's `:complexity:` annotation to the **tier** its
-sessions run at.
+Milestone-driven execution policy (M19). It carries the mapping from a
+milestone's `:complexity:` annotation to the **tier** its sessions run at, and
+the per-entry specification approval policy of the completion gate.
 
 ```toml
+[milestones]
+spec-approval = "required"
+
 [milestones.complexity-tiers]
 small = "cheap"
 medium = "standard"
 large = "heavy"
 ```
 
+- `milestones.spec-approval`: `"required"` (the default, also when the key or
+  the section is absent) or `"advisory"`. Under `"required"`,
+  `ah milestone complete`, `ah review milestone` and `ah milestone check`
+  refuse a milestone whose `*** Spec Changes` entry is still `pending`;
+  `"advisory"` reports the pending entries and lets the gate pass. Malformed
+  entries fail in both modes. Any other value is a configuration error. The
+  record grammar is
+  [Milestones-Files.md → Review Record](../ah-lib/specs/Milestones-Files.md#review-record).
 - `milestones.complexity-tiers`: `:complexity:` value ⇒ tier name. Keys are
   matched case-insensitively; values are passed through verbatim, because the
   tier vocabulary belongs to whoever wrote the task's `agents[]`.
@@ -1427,8 +1436,8 @@ an Extension by pinning `extensions.<name>.enabled = true` (or **forbids** it wi
 pinned `false`) via the `extensions` fragment's `enforced` array
 ([Non-overridable pins](#non-overridable-pins-generalized)); the pin cannot be
 overridden by a higher-precedence layer. A developer pin can constrain their own
-agents. This replaces the former bespoke monotonic-floor reconciliation for
-Extensions — the general merge engine plus pins subsume it. Per-task
+agents. The general merge engine and pins are the whole mechanism; Extensions
+have no reconciliation of their own. Per-task
 `--with`/`--without` (and their REST/per-role equivalents) apply **after** the
 config layers merge, exactly as `manager.auto-answer` resolves after merge.
 
@@ -1602,6 +1611,10 @@ claim-lifetime = "10m"
 
 - **Flag**: `--manager-claim-lifetime`. **ENV**: `AH_MANAGER_CLAIM_LIFETIME`.
 - **Precedence**: the standard chain; the server and the daemon read it from the host's layers.
+- ☐ Proposed, for the operator. **Validation**: a duration above zero. A zero lifetime would lapse every claim as it is taken
+  and cancel every evaluation before the Manager could reply. A zero or malformed value is
+  logged, naming its layer, and the 10-minute default applies; like an `[inbox]` preference, it
+  never keeps the server from starting.
 
 `manager.self-answer` is an experiment, off by default (operator decision, 2026-11-12;
 [Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler), "The
@@ -1609,17 +1622,37 @@ Manager's own waits"):
 
 ```toml
 [manager]
-self-answer = false   # true: the baseline Manager may answer its forks' questions
+self-answer = false   # true: a Manager spawned from the latest journal may answer another Manager session's questions
 ```
 
 - **Flag**: `--manager-self-answer`. **ENV**: `AH_MANAGER_SELF_ANSWER`.
 - **Precedence**: the standard chain; the server and the daemon read it from the host's layers.
 
-The Manager's own questions, from the canonical session and from its forks, go to the
-operator's inbox and are not auto-answered. With `self-answer = true` the canonical session
-(the baseline) may answer a question raised by one of its forks when the fork has diverged
-from it no further than the threshold. Every such answer is recorded with the fork's
-divergence.
+The Manager's own questions, from any spawned Manager session, go to the operator's inbox
+and are not auto-answered. With `self-answer = true` a Manager session spawned from the
+latest journal (the baseline) may answer a question raised by another Manager session
+(☐ Proposed: any Manager session, as rebased on the spawn model of 2026-11-13) when
+the count of journal entries written since the asking session was spawned meets the
+threshold below (☐ Open: as a minimum or a maximum). Every such answer is recorded with
+that count. (Until the operator decision of 2026-11-13 the baseline was the long-lived
+canonical session, and the asking session one of its forks.)
+
+`manager.self-answer-journal-entries` is that threshold (operator decision, 2026-11-12): a
+count of the Manager Journal entries written since the asking session was spawned. `0`
+answers every such question, even when no entry has been written since, and is the value of the
+operator's own experiment. ☐ Open: whether a value above `0` is a minimum or a maximum
+([Manager-Agent.md → The evaluation scheduler](Manager-Agent.md#the-evaluation-scheduler),
+"The Manager's own waits"); the gate is not built until the operator rules.
+☐ Proposed: the key's name, its flag and environment variable, and the default `0`.
+
+```toml
+[manager]
+self-answer-journal-entries = 0   # a count of journal entries; 0 always answers
+```
+
+- **Flag**: `--manager-self-answer-journal-entries`. **ENV**:
+  `AH_MANAGER_SELF_ANSWER_JOURNAL_ENTRIES`.
+- **Precedence**: the standard chain; the server and the daemon read it from the host's layers.
 
 ☐ Proposed: the answering timeline adds four keys beside `auto-answer`, specified in
 [Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline):
@@ -1993,6 +2026,11 @@ wait-out-session-limit-up-to = "15m"
 # sessions move off it. A single 401 never marks an account.
 auth-failure-persists-for = "3m"
 auth-failure-min-count = 2
+# Remote LLM proxy host only (RLP-AREQ7): how often an account its provider refuses
+# because its organization does not allow the subscription login is re-checked
+# with one minimal request (at most one output token), until its access returns.
+# The re-check that finds it served spends that request of the account's quota.
+organization-refusal-recheck-interval = "1h"
 
 [credentials.selection]
 # Hard cap on the live sessions one account serves under SelectionStrategy::Auto.
@@ -2065,6 +2103,14 @@ RoutingRuleMatch, DefaultUnmatchedPolicy}` (`[credentials.routing]`, carried by
   The window takes the `wait-out-session-limit-up-to` syntax, default **3 minutes**,
   clamped to 30 s - 1 h; the count defaults to **2**, and a smaller value counts as 2,
   so one `401` alone never marks an account.
+- **`organization-refusal-recheck-interval`** (`[credentials.switching]`) is read by
+  the remote LLM proxy host only, from the same file, and re-read like the keys above
+  (RLP-AREQ7,
+  [Remote-LLM-Proxy-Account-Selection.md § Tracking a refusal to its resolution](Remote-LLM-Proxy-Account-Selection.md#tracking-a-refusal-to-its-resolution)).
+  It takes the `wait-out-session-limit-up-to` syntax, defaults to **1 hour** and is
+  clamped to 10 minutes - 24 hours: the first re-check of an account its organization
+  refuses comes this long after the refusal, then one per interval. The interval of a
+  check already scheduled applies from the next check on.
 - **Enforcement.** The policy above is enforced at session admission
   (`resolve_contract`), launch credential selection, `ah review`, ask-expert and the
   proxy session a launch prepares (provider check, static alternates, dynamic reload
@@ -3087,8 +3133,12 @@ Session-viewer and built-in-multiplexer behavior (`SessionViewer`,
 The session viewer's status row (`TuiSection`, `crates/ah-config-types/src/ui.rs`),
 specified in [Session-Viewer-Status-Bar.md § Configuration](Session-Viewer-Status-Bar.md#configuration):
 `tui.status-bar.cost` (`"real"` | `"api-equivalent"`, default `"real"`; the cost
-popup's **Show real cost** checkbox writes it) and `tui.status-bar.cost-rate-window`
-(`"1m"` to `"5m"`, default `"5m"`). The viewer reads them from the user file only.
+popup's **Show real cost** checkbox writes it), `tui.status-bar.cost-rate-window`
+(`"1m"` to `"5m"`, default `"5m"`) and `tui.status-bar.gutter` (`"auto"` |
+`<n>` | `[<left>, <right>]`, each count 0 to 4, default `"auto"`: the native
+views' gutter measured from the third-party agent's own screen,
+[SVSB-AREQ5](Session-Viewer-Status-Bar.md#svsb-areq5)). The viewer reads them
+from the user file only.
 
 ### Behavior
 
@@ -4327,8 +4377,7 @@ system and org scopes, where it is pinned. See
 Agent Harbor selects a model for an agent only when the user asked for one; with
 no request, the agent chooses its own default. The rule, what counts as a
 request, and the few places that still use built-in model names are specified in
-[Model-Selection.md](Model-Selection.md). This replaces the former "Quality-first
-model defaults" policy, under which Agent Harbor injected a built-in model.
+[Model-Selection.md](Model-Selection.md).
 
 ### Built-in model names
 
@@ -4374,7 +4423,7 @@ for demanding reasoning and long-horizon work,
 as Google's most advanced model for complex tasks. The
 [API ID](https://ai.google.dev/gemini-api/docs/models/gemini-3.1-pro-preview)
 is a preview: capability takes precedence over release stability; no requirement
-for a stable-only model has been established. This replaces the Flash default.
+for a stable-only model has been established.
 xAI identifies [Grok 4.7](https://docs.x.ai/developers/models) as its flagship.
 [Copilot's model catalog](https://docs.github.com/en/copilot/reference/ai-models/supported-models)
 lists GPT-6 Astra; availability still depends on account policy.

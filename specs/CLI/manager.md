@@ -16,7 +16,7 @@ ah manager channels [--remote-server <URL>] delete <CHANNEL_ID>
 ah manager channels [--remote-server <URL>] test <CHANNEL_ID>
 ```
 
-☐ `ah manager status` also prints whether the evaluation scheduler runs, and when it does
+`ah manager status` also prints whether the evaluation scheduler runs, and when it does
 not, the reason `GET /api/v1/manager/status` reports in `evaluation.reason` (its `message`,
 then its `code` in parentheses), so the operator sees why no item is answered (operator
 decision, 2026-11-12; [REST-Service/API.md → Manager Status](../REST-Service/API.md#manager-status)).

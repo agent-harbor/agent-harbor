@@ -1265,23 +1265,15 @@ fn agent_reported_model_event(
 // any tool/thought/message RecAgentEvents.
 
 /// Map the recorder's `--agent-software` value onto the [`AgentType`] used by the
-/// native session-file watchers. Returns `None` for agents without a watcher.
+/// native session-file watchers: the canonical conversion
+/// (`AgentType::from_software`), for the agents that have a watcher. Muse and
+/// the Cursor store have none yet, so they get no watcher.
 fn agent_software_to_watcher_agent_type(
     software: AgentSoftware,
 ) -> Option<ah_core::observed_events::AgentType> {
     use ah_core::observed_events::AgentType;
-    Some(match software {
-        AgentSoftware::Claude => AgentType::ClaudeCode,
-        AgentSoftware::Codex => AgentType::Codex,
-        AgentSoftware::Goose => AgentType::Goose,
-        AgentSoftware::Opencode => AgentType::OpenCode,
-        AgentSoftware::Grok => AgentType::Grok,
-        AgentSoftware::Gemini => AgentType::Gemini,
-        AgentSoftware::Qwen => AgentType::Qwen,
-        AgentSoftware::Copilot => AgentType::Copilot,
-        AgentSoftware::AntiGravity => AgentType::AntiGravity,
-        _ => return None,
-    })
+    AgentType::from_software(software)
+        .filter(|agent_type| !matches!(agent_type, AgentType::Muse | AgentType::Cursor))
 }
 
 fn remote_command_exec_socket() -> Option<std::ffi::OsString> {
@@ -5008,6 +5000,10 @@ pub struct RecordArgs {
     /// Optional bytes to inject directly into the recorded child PTY after
     /// startup. This is a general test harness escape hatch for interactive
     /// TUIs that prefill an initial prompt but wait for explicit submission.
+    /// They are typed once the child's prompt takes keys as typed (it reads
+    /// its terminal key by key and has turned bracketed paste on), or after
+    /// 10 s for a child that never does. The headless passthrough recorder
+    /// (`--passthrough --headless`) does not type them.
     #[arg(
         long = "initial-input",
         value_name = "TEXT",
@@ -5016,7 +5012,8 @@ pub struct RecordArgs {
     )]
     pub initial_input: Option<String>,
 
-    /// Delay before injecting --initial-input.
+    /// Delay before injecting --initial-input, counted from when the child's
+    /// prompt takes keys as typed (see --initial-input).
     #[arg(
         long = "initial-input-delay-ms",
         value_name = "MS",
@@ -6853,6 +6850,58 @@ fn decode_initial_input(text: &str) -> Vec<u8> {
     }
 
     out
+}
+
+/// How long `--initial-input` waits for the recorded program to be ready for
+/// typed input (see [`wait_until_ready_for_typed_input`]). A program that
+/// reads lines (a shell's `read`) never is, and reads the input correctly as
+/// the line it is, so after this the input is typed anyway.
+const INITIAL_INPUT_READY_LIMIT: Duration = Duration::from_secs(10);
+
+/// Wait, at most `limit`, until the recorded program's prompt takes typed
+/// input as typed: it reads its terminal key by key, and it has turned
+/// bracketed paste on (`paste_mode`, which the main loop publishes).
+///
+/// Typed while the terminal is still in line mode, the input is echoed by the
+/// terminal and its submit key turned into a line feed, which a TUI's
+/// composer takes as a newline, not as Enter. And an interactive TUI takes
+/// its terminal out of line mode before its composer is up: Cursor's text
+/// input turns bracketed paste on when it mounts, Claude Code's and Codex's
+/// TUIs when they start, and keys read before that are handled by whatever
+/// was listening, or not at all. Where the terminal mode cannot be told
+/// (Windows), bracketed paste alone is waited for.
+async fn wait_until_ready_for_typed_input(
+    probe: &ah_recorder::PtyInputModeProbe,
+    mut paste_mode: tokio::sync::watch::Receiver<bool>,
+    limit: Duration,
+) {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let reads_keys = probe.reads_by_line() != Some(true);
+        let pastes = *paste_mode.borrow_and_update();
+        if reads_keys && pastes {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            // Right for a program that reads lines; for an interactive agent
+            // that is merely slow to start, the input may not be submitted.
+            warn!(
+                ?limit,
+                reads_by_line = !reads_keys,
+                bracketed_paste = pastes,
+                "--initial-input: the program is still not ready for typed input; typing anyway"
+            );
+            return;
+        }
+        // Either fact can change first; the paste mode wakes this at once,
+        // the terminal mode is polled. Once the main loop has stopped
+        // publishing, `changed` fails at once, so then only sleep.
+        if let Ok(Err(_)) =
+            tokio::time::timeout(Duration::from_millis(50), paste_mode.changed()).await
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
 }
 
 fn split_initial_input_submit(mut bytes: Vec<u8>) -> (Vec<u8>, Option<u8>) {
@@ -9334,7 +9383,6 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         args.agent_software.as_deref(),
         &crate::activity_tree::TreeFeed::None,
         state_feed.is_some(),
-        true,
     );
     // The session's activity record, shared by the hook task and the codex settle task (LU-M5).
     let activity = std::sync::Arc::new(std::sync::Mutex::new(
@@ -9421,20 +9469,15 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                     Some(ah_recorder::ipc::IpcCommand::Snapshot { response_tx, .. }) => {
                         let _ = response_tx.send(ah_recorder::ipc::Response::error("Snapshot requests use the passthrough snapshot channel".into()));
                     }
-                    Some(ah_recorder::ipc::IpcCommand::SubAgent { started, tool_use_id, response_tx }) => {
-                        // A sub-agent of the launch started or stopped (LU-M5): the tracker
-                        // holds it open until its stop, so a checkpoint waits for it.
-                        // With the state feed the transcript ledger keeps the
-                        // sub-agents, by agent id (T1); the hooks' copy, by
-                        // call id, would count each one twice.
-                        if hook_state_feed.is_none() {
-                            let signal = if started {
-                                ah_agent_activity::Signal::SubAgentStarted { id: tool_use_id }
-                            } else {
-                                ah_agent_activity::Signal::SubAgentFinished { id: tool_use_id }
-                            };
-                            apply_activity_and_forward(&activity, signal, true, &hook_feed, hook_events.as_ref()).await;
-                        }
+                    Some(ah_recorder::ipc::IpcCommand::SubAgent { response_tx, .. }) => {
+                        // A sub-agent of the launch started or stopped. The
+                        // transcript ledger keeps the sub-agents, by agent id
+                        // (T1); the hooks' copy, by call id, would count each
+                        // one twice, and without the ledger it does not stand
+                        // in for it: the class is then unobservable, and a
+                        // signal would make it known (operator decision,
+                        // 2026-11-12; Session-Activity-States.md § Where the
+                        // state is computed and how it travels).
                         let _ = response_tx.send(ah_recorder::ipc::Response::success(0, 0, ah_recorder::now_ns()));
                     }
                     Some(ah_recorder::ipc::IpcCommand::TuiInjection { response_tx, .. }) => {
@@ -11934,9 +11977,18 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
 
     info!("Command spawned, starting capture");
 
+    // Whether the recorded program has turned bracketed paste on, published by
+    // the main loop while `--initial-input` waits for it (see
+    // `wait_until_ready_for_typed_input`).
+    let mut initial_input_paste_mode: Option<tokio::sync::watch::Sender<bool>> = None;
     if let Some(bytes) = initial_input {
         let inject_tx = tm_inject_tx.clone();
+        let input_mode = recorder.input_mode_probe();
+        let (paste_mode_tx, paste_mode_rx) = tokio::sync::watch::channel(false);
+        initial_input_paste_mode = Some(paste_mode_tx);
         tokio::spawn(async move {
+            wait_until_ready_for_typed_input(&input_mode, paste_mode_rx, INITIAL_INPUT_READY_LIMIT)
+                .await;
             tokio::time::sleep(Duration::from_millis(initial_input_delay_ms)).await;
             let (text_bytes, submit_byte) = split_initial_input_submit(bytes);
             if !text_bytes.is_empty() {
@@ -12443,8 +12495,6 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         args.agent_software.as_deref(),
         &tree_feed,
         state_feed.is_some(),
-        // The native recorder refuses the sub-agent hooks (`IpcCommand::SubAgent`).
-        false,
     );
     let (tree_tx, mut tree_rx) = mpsc::unbounded_channel::<Vec<ah_agent_activity::Signal>>();
     #[cfg(target_os = "linux")]
@@ -12944,6 +12994,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     let mut tui_injection = crate::notification_inject::TuiInjectionHost::default();
     let mut tui_offer_tick = tokio::time::interval(crate::notification_inject::OFFER_INTERVAL);
     tui_offer_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut initial_input_tick = tokio::time::interval(Duration::from_millis(50));
+    initial_input_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     // HL11: a one-shot launch's output watch (`args.one_shot_agent`). A login
     // prompt stops the agent and fails the recording with a message saying how
@@ -13656,6 +13708,18 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             // None immediately forever. If we keep input_rx=Some(rx), the select! loop
                             // will spin on this branch and starve PTY processing + rendering.
                             input_rx = None;
+                        }
+                    }
+                    // `--initial-input` waits for the program to turn bracketed
+                    // paste on; tell it, from the screen this loop maintains.
+                    _ = initial_input_tick.tick(), if initial_input_paste_mode.is_some() => {
+                        if let Some(paste_mode) = &initial_input_paste_mode {
+                            if paste_mode.is_closed() {
+                                initial_input_paste_mode = None;
+                            } else if session.term_features().bracketed_paste_2004 {
+                                let _ = paste_mode.send(true);
+                                initial_input_paste_mode = None;
+                            }
                         }
                     }
                     // TUI injection (Agent Notification Channel M6): while the gate is
@@ -20669,14 +20733,22 @@ mod native_session_lease_tests {
         )]
     }
 
-    /// Two concurrent recorders on one agent home and one workspace: the first
-    /// takes the lease, the second runs WITHOUT native ingestion.
+    /// Two concurrent recorders on one agent home and one workspace never fail
+    /// the second launch.
     ///
     /// `ah implement --loop rigid` fans its reviewers out concurrently into the
     /// same in-place workspace with the same agent, so this is its normal shape,
     /// not an edge case. Failing the second launch failed the whole campaign.
+    ///
+    /// What the second gets depends on the agent's session map
+    /// (`specs/AHR-Event-Fusion.md` § "Native Session Ownership Invariant",
+    /// rule 3; NI-M8, operator decision 2026-11-12): Claude Code declares one,
+    /// so its second recorder joins the first and ingests its own sessions,
+    /// and every recording runs its own ledger; an agent without one (Gemini
+    /// CLI) cannot tell the two recordings' sessions apart, so its second
+    /// recorder declines to ingest rather than mis-attribute.
     #[test]
-    fn a_contended_lease_runs_without_ingestion_rather_than_failing_the_launch() {
+    fn a_contended_lease_never_fails_the_launch() {
         let temp = tempfile::TempDir::new().expect("create lease fixture");
         let workspace = temp.path().join("workspace");
         let home = temp.path().join("claude-home");
@@ -20688,22 +20760,42 @@ mod native_session_lease_tests {
             prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace, None, None)
                 .expect("the first recorder takes the lease");
         assert!(first.is_some(), "the first recorder must ingest natively");
-
         let second =
             prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace, None, None)
                 .expect("a contended lease must not fail the launch");
         assert!(
-            second.is_none(),
-            "the second recorder must decline to ingest rather than mis-attribute"
+            second.is_some(),
+            "Claude Code's second recorder joins the first and ingests its own sessions"
+        );
+
+        let gemini_home = temp.path().join("gemini-home");
+        std::fs::create_dir_all(&gemini_home).expect("create the Gemini home");
+        let gemini_env = vec![(
+            "HOME".to_string(),
+            gemini_home.to_string_lossy().into_owned(),
+        )];
+        let gemini_first =
+            prepare_native_session_lease(&AgentType::Gemini, &gemini_env, &workspace, None, None)
+                .expect("the first recorder takes the lease");
+        assert!(
+            gemini_first.is_some(),
+            "the first recorder must ingest natively"
+        );
+        let gemini_second =
+            prepare_native_session_lease(&AgentType::Gemini, &gemini_env, &workspace, None, None)
+                .expect("a contended lease must not fail the launch");
+        assert!(
+            gemini_second.is_none(),
+            "an agent without a session map declines to ingest rather than mis-attribute"
         );
 
         // Releasing the first lease lets the next recorder ingest again, so the
         // degradation is per-launch and not sticky.
-        drop(first);
-        let third =
-            prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace, None, None)
+        drop(gemini_first);
+        let gemini_third =
+            prepare_native_session_lease(&AgentType::Gemini, &gemini_env, &workspace, None, None)
                 .expect("an uncontended lease is still taken");
-        assert!(third.is_some());
+        assert!(gemini_third.is_some());
     }
 
     /// A different workspace is a different lease, so the common case — two

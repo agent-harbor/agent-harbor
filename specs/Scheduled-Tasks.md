@@ -495,7 +495,7 @@ List query parameters:
 | ------------------ | ---- | ------- | -------------------------------------------------------------------------------- |
 | `include_disabled` | bool | `false` | Include soft-deleted (`status = Disabled`) rows.                                 |
 | `paused`           | bool | absent  | `true` returns only `status = Paused` rows; `false` returns only the other rows. |
-| `workspace_id`     | text | absent  | Accepted and ignored: scheduled tasks carry no workspace column yet.             |
+| `workspace_id`     | text | absent  | Only the tasks instantiated for this workspace (`ws_<ULID>`).                    |
 
 `NewScheduledTask` body:
 

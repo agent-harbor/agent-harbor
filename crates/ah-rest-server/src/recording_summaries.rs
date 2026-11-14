@@ -61,7 +61,7 @@ use crate::state::AppState;
 /// The version of the fold's rules. Raise it when the fold
 /// ([`LegacySessionEventSummary::observe`]) or what a row holds changes: the
 /// backfill then folds every recording again from its start.
-pub const FOLD_VERSION: i64 = 1;
+pub const FOLD_VERSION: i64 = 2;
 
 /// How many recordings are folded at once, on the blocking pool, where the
 /// session event streams and the history loads decode too.
@@ -472,6 +472,13 @@ struct FoldState {
     selected_model: Option<String>,
     activity: SessionActivity,
     wait: crate::inbox::WaitFold,
+    /// [`LegacySessionEventSummary::agent_exit_recorded`] (fold version 2).
+    #[serde(default)]
+    agent_exit_recorded: bool,
+    /// [`LegacySessionEventSummary::failed_in_latest_execution`] (fold
+    /// version 2).
+    #[serde(default)]
+    failed_in_latest_execution: bool,
 }
 
 /// Fold what was appended to `session_id`'s recording since `stored`.
@@ -572,6 +579,8 @@ fn row_of(
         selected_model: summary.selected_model.clone(),
         activity: summary.activity.clone(),
         wait: summary.wait.clone(),
+        agent_exit_recorded: summary.agent_exit_recorded,
+        failed_in_latest_execution: summary.failed_in_latest_execution,
     };
     RecordingSummaryRecord {
         session_id: session_id.to_string(),
@@ -617,6 +626,8 @@ fn fold_of(row: &RecordingSummaryRecord) -> Option<Fold> {
         first_prompt_title: row.first_prompt_title.clone(),
         selected_model: state.selected_model,
         wait: state.wait,
+        agent_exit_recorded: state.agent_exit_recorded,
+        failed_in_latest_execution: state.failed_in_latest_execution,
     };
     Some(Fold {
         summary,
@@ -861,7 +872,7 @@ mod tests {
     /// them: change this literal and `FOLD_VERSION` together.
     #[test]
     fn the_stored_fold_state_shape_is_pinned_to_the_fold_version() {
-        assert_eq!(FOLD_VERSION, 1, "bump together with the literal below");
+        assert_eq!(FOLD_VERSION, 2, "bump together with the literal below");
         let row = row_of("sess", &Fold::default(), &position(), 0);
         let state: serde_json::Value = serde_json::from_str(&row.fold_state).unwrap();
         let mut keys: Vec<_> = state.as_object().unwrap().keys().map(String::as_str).collect();
@@ -871,7 +882,9 @@ mod tests {
             [
                 "activity",
                 "agent",
+                "agent_exit_recorded",
                 "event_count",
+                "failed_in_latest_execution",
                 "selected_model",
                 "wait",
                 "workspace_path",

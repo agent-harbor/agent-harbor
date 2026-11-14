@@ -125,6 +125,7 @@ ah-llm-cost = { workspace = true }
 ah-project-materializer = { workspace = true }
 # Session prompt assembly shared with the CLI launchers (Enabled-Practices EP2).
 ah-prompt-assembly = { workspace = true }
+ah-recovery-capability = { workspace = true }
 ah-subscriptions = { workspace = true }
 # Configurable Sudo Broker (Sudo-Broker M6 — REST integration). Provides the
 # in-broker PendingRegistry seam (list_pending/resolve) and the Decision /
@@ -134,6 +135,7 @@ ah-user-presence = { workspace = true }
 # SDS10: endpoint credentials are vault service credentials (`vault:<name>`).
 ah-vault = { workspace = true }
 ah-workflows = { workspace = true }
+ah-workspace-template = { workspace = true }
 config-core = { workspace = true }
 
 # Database
@@ -188,6 +190,9 @@ ah-scheduled-tasks-runtime = { workspace = true }
 # delivery surface searches, and its trust modes.
 ah-screen-archive = { workspace = true }
 ah-semantic-index = { path = "../ah-semantic-index", default-features = false }
+# Agent Session Supervision M1: the REST executor commits a launch's capsule and
+# start fence through the coordinator before it spawns an agent.
+ah-session-supervision = { workspace = true }
 ah-snapshot-service = { workspace = true }
 ah-starting-point = { workspace = true }
 # TPWI M29 unit D2: `ahr_events::session_event_to_record` builds every AHR
@@ -408,6 +413,9 @@ sqlx = { version = "0.8", default-features = false, features = [
 agent-browser-profiles = { workspace = true }
 agent-client-protocol-schema = { workspace = true }
 ah-access-pointd = { workspace = true }
+# Agent Session Supervision M1: the REST launch tests read the live references
+# an open obligation holds on its runtime payload.
+ah-activation-store = { workspace = true }
 # Phase E.2 integration test for the placement-info REST endpoint
 # constructs a fake adapter manifest via ah-ampa-manifest.
 ah-ampa-manifest = { workspace = true }

@@ -743,7 +743,13 @@ fn test_session_supervision_verification_status_vocabulary() {
 #[test]
 fn test_session_supervision_verification_registry_org_scope() {
     let log = unique_log("test_session_supervision_verification_registry_org_scope");
-    let mapping = REQUIREMENT_TEST_MANIFEST[0];
+    // The fixture registers its owner as `pending`, and validation requires the
+    // manifest status to equal the registry status, so the fixture needs an
+    // owner that the manifest still lists as planned.
+    let mapping = *REQUIREMENT_TEST_MANIFEST
+        .iter()
+        .find(|mapping| mapping.owner.status == RequirementOwnerStatus::Planned)
+        .expect("the manifest keeps at least one planned owner");
     let expected = HashSet::from([mapping.requirement_id.to_string()]);
     let entry = format!(
         "    - test_name: {}\n      status: pending\n",
@@ -1064,7 +1070,7 @@ fn test_session_supervision_current_behavior_characterizations() {
 fn test_session_supervision_capability_output_is_generated() {
     let log = unique_log("test_session_supervision_capability_output_is_generated");
     let output = render_capability_report_markdown();
-    assert!(output.contains("Generated from `ah_session_supervision::AGENT_RECOVERY_INVENTORY`"));
+    assert!(output.contains("Generated from `ah_recovery_capability::registry()`"));
     assert_eq!(
         output.lines().filter(|line| line.starts_with("| ")).count(),
         AgentSoftware::all().len() + 1

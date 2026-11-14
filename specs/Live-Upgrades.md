@@ -1067,7 +1067,7 @@ authoritative:
 
 | Agent       | `turn_end_report`                                                               | `resume`                           | `background_store` (watchers, schedules)                                                                                                                                                                                                                                        | Resume in code today                                                                  |
 | ----------- | ------------------------------------------------------------------------------- | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| Claude Code | `Stop` hook; `SubagentStop` for sub-agents                                      | `claude --resume <id>`             | background shells are relay keepers (reparented to the supervisor) and Monitors are non-relayed shell children of `claude` (verified); neither survives a restart; scheduled wakeups and crons are agent state AH cannot see (assumption: readable only through the transcript) | ✓ `ah-core/src/session_forker.rs`, `ah-cli/src/session_resume_archived.rs`            |
+| Claude Code | `Stop` hook; sub-agents from the task ledger                                    | `claude --resume <id>`             | background shells are relay keepers (reparented to the supervisor) and Monitors are non-relayed shell children of `claude` (verified); neither survives a restart; scheduled wakeups and crons are agent state AH cannot see (assumption: readable only through the transcript) | ✓ `ah-core/src/session_forker.rs`, `ah-cli/src/session_resume_archived.rs`            |
 | Codex       | `notify` `agent-turn-complete`, rollout `task_complete` (pending tools tracked) | `codex resume <id>`                | assumption: background terminals in the rollout                                                                                                                                                                                                                                 | ✓ same places                                                                         |
 | Grok        | `Stop` / `StopFailure` / `StopCancelled` hooks                                  | `grok --resume <id>`               | assumption: none beyond the process tree                                                                                                                                                                                                                                        | ✓ `session_forker.rs`                                                                 |
 | OpenCode    | root `session.status` idle (AH plugin)                                          | `opencode --session <id>`          | assumption: none beyond the process tree                                                                                                                                                                                                                                        | ✓ `session_forker.rs`                                                                 |
@@ -1128,8 +1128,8 @@ first ([OD-20](#od-20-upgrading-to-an-agent-version-no-declaration-covers)).
     manager).** A host with a driver can still be unable to exercise one
     check for one agent: agy's hooks run none against the mock, so it has no
     `turn_end_report` reading, and a declared signal that the scenario does
-    not exercise (`sub_agent_report`, `background_command`, `watcher_class`
-    for Claude Code) has no reading either. Such a check is
+    not exercise (`background_command` and `watcher_class` for Claude Code)
+    has no reading either. Such a check is
     `ProbeUnavailable` **for that check**, and the driver gives the reason. It is
     never `false` (the executable did not fail it) and never skipped (a
     declared signal that nothing observed would otherwise pass). A version
@@ -1141,6 +1141,24 @@ first ([OD-20](#od-20-upgrading-to-an-agent-version-no-declaration-covers)).
     a failure of a later one. A `turn_end_report` reading counts only when
     the turn reached the idle prompt; a hook that fires on a turn that
     never ended is not a reading.
+  - **The sub-agent check (NI-M5, 2026-11-13).** Claude Code's
+    `sub_agent_report` is the task ledger (Session-Activity-States.md
+    § The task ledger, T1 and T4), measured against real Claude Code 2.1.312
+    in the NI-M5 lab. The driver exercises it with a scenario of its own, in
+    a scratch home and against a mock of its own: the agent's main turn
+    starts a background sub-agent through its `Agent` tool, and the
+    transcripts it writes, replayed through the ledger as the recorder reads
+    them, must hold that one sub-agent after its launch, and the line that
+    first notifies its end must be the one that ends it. The check gives a
+    verdict only on a turn that ran through: the agent answered the launch
+    at its idle prompt and a task notified, so the transcripts hold what the
+    ledger is judged on. Then a sub-agent the ledger does not count, or does
+    not end at its notification, fails the check. A turn that did not get
+    that far (an agent that never drew its prompt, a dialog the lab did not
+    expect, a mock that answered otherwise) and a lab that cannot run the
+    scenario leave the check unavailable, with the reason: neither says
+    anything certain about the ledger. An agent the lab drives no sub-agent
+    for has no reading.
 - **Recoveries**, which must start some executable, use the current one only
   if it passed the probe, else the recorded one. If the current one failed
   and the recorded one was removed (§ When an old version may be
@@ -1568,8 +1586,12 @@ from, to }`. From this frame on, viewers draw the placeholder
    - **What is removed from the argv.** The launch is parsed with the `ah
 <agent>` command's own definition: its positional prompt and
      `--prompt-file <path>` are removed; every argument after `--` stays; the
-     resume option and the native session id are appended after the `--`
-     (`-- --resume <id>`), after any `--` arguments the launch already had,
+     agent's own resume of the native session id, rendered from its entry in
+     the recovery capability registry
+     ([Agent-Session-Supervision.md §6](Agent-Session-Supervision.md#6-versioned-recovery-capability-contract);
+     the `resume` of its declaration, § Per-agent declarations), is appended after the `--`
+     (`-- --resume <id>` for Claude Code, `-- resume <id>` for Codex), after
+     any `--` arguments the launch already had,
      except an earlier selection of a conversation among them: the launch of
      a runner that a hand-over started carries a `--resume`, and it is replaced,
      not repeated. _Amendment (review fixes, approved by the manager agent-upgrades on 2026-11-11, under the operator's delegation):_

@@ -2,9 +2,9 @@
 
 * Document
 :PROPERTIES:
-:next_steps: AQ1 (nixos-ci-bare-004) and AQ2 (home-pc) are running. AQ6 (m3) is on hold: m3's tmux server is denied macOS Local Network access, so Agent Harbor launches there cannot reach the hub or the LLM proxy ("No route to host" from inside tmux, fine over ssh); it starts once the operator grants it or restarts that tmux server. AQ7 waits on two operator decisions (confirm DMI-AREQ1; decision D6 in specs/Computer-Use/Computer-Use.md). AQ8 waits on the Fleet Balance spec pull request (branch specs/fleet-capacity-balance) reaching agents. BRW-AREQ3 is proposed and waits on the operator.
+:next_steps: AQ1 (nixos-ci-bare-004) and AQ2 (home-pc) are running. The operator decided on 2026-11-12: session capabilities with notify-and-delay (APR-AREQ4), vault payments (APR-AREQ5), a granted captcha-solver provider and per-site modes (BRW-AREQ3), and DMI-AREQ1 approved with D6 (always launchd). AQ6 then AQ7 run on m3 once the operator restores its tmux server's macOS Local Network access (Agent Harbor launches there cannot reach the hub). AQ8 waits on agent-harbor#690. AQ7 waits on two operator decisions (confirm DMI-AREQ1; decision D6 in specs/Computer-Use/Computer-Use.md). AQ8 waits on the Fleet Balance spec pull request (branch specs/fleet-capacity-balance) reaching agents. BRW-AREQ3 is proposed and waits on the operator.
 :last_updated: 2026-11-12
-:current_milestone: AQ1
+:current_milestone: AQ2
 :executive_summary: Close the six Agent Harbor gaps that keep an agent from conducting a compute purchase end to end: email with outside parties, approval requests, tracked correspondence, real-site browsing, macOS desktop from tmux, and prepared orders.
 :manager: @ah-acq-gaps-mgr
 :END:
@@ -26,8 +26,7 @@ with the milestones that implement them.
 |-------------------+-----------------+--------------------------------------------------|
 | nixos-ci-bare-004 | AQ1, AQ3, AQ5   | Email chain; Linux, Mailpit tests                |
 | home-pc           | AQ2, AQ4, AQ8   | Approval chain; Linux                            |
-| m3                | AQ6             | Browser on a real desktop and real sites (macOS) |
-| (operator first)  | AQ7             | Runs as GuiAssert GA7 once DMI-AREQ1 is decided  |
+| m3                | AQ6, AQ7        | Browser and desktop on a real Mac (macOS)        |
 
 Before starting a milestone, pull this file and check its =:depends_on:=
 milestones are =completed=; if not, take the next unblocked one in the queue
@@ -47,7 +46,7 @@ or wait and pull again.
 
 ** AQ1: Replies to agent-started threads reach the agent
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on:
 :complexity: large
 :END:
@@ -55,34 +54,71 @@ or wait and pull again.
 Serves EML-AREQ1.
 
 *** Deliverables
-- [ ] The production email dispatcher gets its inner dispatcher and
+- [X] The production email dispatcher gets its inner dispatcher and
   dispatches through the conversation dispatch path of
   External-Conversation-Routing.md (launch settings, ordering, receipts),
   as chat does.
-- [ ] Every message an agent sends from an agent mailbox is recorded with its
+- [X] Every message an agent sends from an agent mailbox is recorded with its
   =Message-ID=, thread and owner (agent, session or task).
-- [ ] An authenticated message from an unbound sender whose =In-Reply-To= or
-  =References= names a recorded message is dispatched to the thread's owner;
+- [X] An authenticated message from an unbound sender whose =In-Reply-To= or
+  =References= names a recorded message is dispatched to the thread's owner
+  (the owning session itself, resumed if stopped; a task carrying the thread
+  only when it cannot be resumed);
   any other unbound mail is still dropped.
 
 *** Verification
 - test_name: email_reply_from_unbound_sender_to_agent_thread_reaches_owner
   description: An agent sends to vendor@example.test through Mailpit; a reply from that address with In-Reply-To set is dispatched to the owning session exactly once.
-  status: pending
+  file: crates/ah-rest-server/tests/email_agent_threads.rs
+  status: passing 2026-11-13
   negative_control: The same message without In-Reply-To/References is dropped as before.
 - test_name: email_reply_from_colleague_address_matched_by_thread
   description: A reply from another address of the vendor's domain, carrying only References to the agent's message, reaches the owner.
-  status: pending
+  file: crates/ah-rest-server/tests/email_agent_threads.rs
+  status: passing 2026-11-13
 - test_name: email_unbound_sender_dropped_silently
   description: The existing M2 test still passes unchanged.
-  status: pending
+  file: crates/ah-rest-server/tests/email_m2.rs
+  status: passing 2026-11-13
 - test_name: email_reply_failing_dmarc_not_dispatched
   description: A reply to an agent thread that fails the authentication gate is not dispatched.
-  status: pending
+  file: crates/ah-rest-server/tests/email_agent_threads.rs
+  status: passing 2026-11-13
+- test_name: email_reply_to_thread_owned_by_live_session_is_delivered_to_that_session
+  description: A reply to a thread a running session owns is pushed into that session, with no new task, and a redelivery of the message reaches it once.
+  file: crates/ah-rest-server/tests/email_agent_threads.rs
+  status: passing 2026-11-13
+- test_name: email_reply_to_thread_owned_by_stopped_session_resumes_it
+  description: The same reply to a stopped session resumes it and is delivered to it once.
+  file: crates/ah-rest-server/tests/email_agent_threads.rs
+  status: passing 2026-11-13
+- test_name: email_reply_falls_back_to_task_carrying_thread_when_session_cannot_resume
+  description: When the owning session is gone, or its resume is refused, the reply starts a task whose prompt carries the thread (the agent's message and the reply).
+  file: crates/ah-rest-server/tests/email_agent_threads.rs
+  status: passing 2026-11-13
+
+*** Notes
+- A reply to a thread a session owns is delivered to that session itself
+  (EML-AREQ1 as clarified 2026-11-13): pushed to it when it runs, after a
+  resume when it has stopped, through the durable session delivery of the REST
+  prompt endpoint, keyed by the reply's =Message-ID= so a redelivery reaches
+  the session once. Only when the session cannot receive it (gone, another
+  organization, no controller, resume failed and still dormant) a new task of
+  the thread's conversation starts, whose prompt carries the thread so far.
+- The three tests above cover this, beyond the named four.
+- Two further tests ship as well:
+  =email_reply_without_dkim_not_dispatched= (a thread reply is admitted only
+  when DKIM verifies) and
+  =email_conversation_dispatch_launches_task_through_admission= (the
+  production inner dispatcher records a conversation dispatch and launches
+  through admission).
+- New table =email_agent_messages= (migration =20261113000100=); the
+  outbound Message-ID is now assigned by =build_message= so a send can
+  report it.
 
 ** AQ2: Approval requests on the login-request substrate
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on:
 :complexity: large
 :END:
@@ -90,32 +126,98 @@ Serves EML-AREQ1.
 Serves APR-AREQ1, APR-AREQ2 and APR-AREQ4.
 
 *** Deliverables
-- [ ] An approval request kind on the durable request substrate of
+- [x] An approval request kind on the durable request substrate of
   Interactive-Login-Requests.md (lifecycle, resume, REST, audit), carrying
   the step's exact content, evidence, expiry and required
   Organizational-Context category.
-- [ ] An inbox item kind for it (Inbox-Prioritization.md § Inbox Items,
+- [x] An inbox item kind for it (Inbox-Prioritization.md § Inbox Items,
   =InboxItemKind=), with approve, edit-and-approve for text steps, and
   reject with a reason.
-- [ ] Only a person holding the named grant can approve; an agent's attempt
+- [x] Only a person holding the named grant can approve; an agent's attempt
   is refused and audited.
-- [ ] Standing approvals: template plus counterparty set plus expiry, listed,
-  revocable, each use audited.
+- [x] Session capabilities (APR-AREQ4): the capability list; grants with
+  limits (caps per step and period, counterparties or payees, sites,
+  templates, expiry); workspace policy as ceiling and defaults, per-session
+  narrowing or raising up to it, capability profiles, an organization cap;
+  listing, revocation and audit; nothing granted by default.
+- [x] Notify-and-delay: a granted step is announced in the inbox and waits a
+  per-capability cancel window; cancelling stops it; a window of 0 runs at
+  once without an inbox notice (still audited).
 
 *** Verification
 - test_name: approval_request_blocks_until_person_approves
   description: An agent raises a request for a message to a new counterparty; the session is parked until a person with publication.approve approves; the agent then resumes with the approved (edited) text.
-  status: pending
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E binary(approval_requests): 9 passed, 0 failed
 - test_name: approval_request_refuses_agent_approver
   description: An approval attempted with an agent's credentials, or by a person without the grant, is refused and audited; the request stays Pending.
-  status: pending
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  status: passing 2026-11-13; same run; mutation shown: with the grant check in decide_approval_request disabled (=if false && !caller_holds=) the test fails at the ungranted-person assertion (approval_requests.rs:662), re-run 2026-11-13 after the merge; restored, it passes
   falsifying_mutation: Dropping the grant check makes this test fail.
 - test_name: approval_request_expires_and_withdraws
   description: A request past its expiry becomes Expired and the waiting session observes it; a cancelled requester leaves it Withdrawn.
-  status: pending
-- test_name: standing_approval_covers_only_its_scope
-  description: A standing approval for template T and counterparties {A,B} lets T go to A without a request, raises a request for T to C and for another text to A, and stops after revocation.
-  status: pending
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E binary(approval_requests): 9 passed, 0 failed
+- test_name: capability_grant_covers_only_its_limits
+  description: A grant for messaging counterparties {A,B} from template T lets a message Agent Harbor renders from T go to A without an approval request, raises one for T to C, for another template and for free text to A, and stops after revocation.
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E binary(approval_requests): 9 passed, 0 failed
+- test_name: free_text_labelled_with_a_granted_template_still_needs_approval
+  description: A free-text message the agent wrote, labelled with the name of a template the grant covers (or carrying a forged render mark), raises an approval request; only text Agent Harbor renders from the approved template and the agent's field values is covered. The render path refuses text alongside fields, an unknown template, a missing, extra or overlong field, and does not expand a placeholder inside a value.
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E binary(approval_requests): 9 passed, 0 failed; mutation shown: with the template check in CapabilityLimits::covers matching the template name alone (=rendered_from_template= ignored), the test fails at "free text under a granted template's name must wait for a person"; restored, it passes
+  falsifying_mutation: Matching a template by name alone, without requiring that Agent Harbor rendered the text, makes this test fail.
+- test_name: capability_ceiling_caps_session_grant
+  description: A session cannot be raised above its workspace policy's ceiling or the organization cap; the attempt is refused and audited.
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E binary(approval_requests): 9 passed, 0 failed
+- test_name: granted_step_waits_cancel_window
+  description: With a 10-minute window, a granted step is announced in the inbox and runs only after the window; cancelling in the window stops it. With a window of 0 it runs at once and no inbox item appears, but the audit has it.
+  file: crates/ah-rest-server/tests/approval_requests.rs
+  status: passing 2026-11-13; just test-rust-package-focused ah-rest-server -E binary(approval_requests): 9 passed, 0 failed
+- test_name: approval_request_card_approve_edit_and_reject
+  description: The real useApprovalRequests hook and ApprovalRequestCard, against an in-memory stand-in for the approval routes that applies the routes' validation, auto-mount for a pending request and show its content, evidence, expiry and category; Approve, Edit and approve (the edited text is what the server records as approved, edited) and Reject with a reason (the reason is recorded) each reach the decision route with the right body and remove the card; a granted step can only be cancelled (withdraw); requests of other tasks or sessions are not shown. The view model and card tests cover the empty edit, the missing reason, a server refusal that keeps the card and the typed text, and a double submit.
+  file: webui/app/src/hooks/__tests__/useApprovalRequests.test.tsx
+  status: passing 2026-11-13; node .yarn/releases/yarn-4.13.0.cjs vitest run in webui/app (useApprovalRequests.test.tsx, ApprovalRequestCard.test.tsx): 15 passed, 0 failed; in webui/shared (approval-request-vm.test.ts): 11 passed, 0 failed; mutation shown: with the view model sending a plain approval in place of the edited text, the edit-and-approve test fails; restored, it passes
+  falsifying_mutation: Dropping editedText from the edit-and-approve decision makes this test fail.
+  note: the stand-in server is a test double, not the Rust routes; those are covered by approval_requests.rs. The client's routes, query and bodies and the TypeScript types are checked against the Rust contract by js-libs/rest-client/tests/approval-requests.test.ts (request line of the three wrappers; every field and enumeration compared with the schemas of public-repo/api/openapi.json, which does not list the approval paths, so the paths are checked against the routes in crates/ah-rest-server/src/server.rs by reading): 5 passed, 0 failed; mutation shown: renaming the decision route in the client fails it. No browser end-to-end run of the card against a live server was made.
+
+*** Notes
+- A grant limited to message templates covers only a message Agent Harbor
+  renders itself: the workspace policy holds the approved templates
+  (=templates=, text with ={{field}}= placeholders, set by a person holding
+  =org.change=), the agent raises a message step with =template= and
+  =templateFields= and no text, and the server renders the text from the
+  template and those values (each value at most 500 characters, substituted
+  literally, every field required, none extra). The server alone sets
+  =renderedFromTemplate=; the covering check needs it. Text the agent wrote,
+  whatever template name it carries, waits for a person.
+- Capability grants, policies and approval requests are rows of the
+  =login_requests= table (=kind= and =approval= columns, migration
+  20261113000200, numbered after the email agent-messages migration
+  20261113000100 that landed first); the REST surface is =/approval-requests=,
+  =/capability-policy= and =/capability-grants=.
+- An agent is told from a person by the credential the server validated (an
+  SDK token or a JWT with the =agent= role is an agent's). A local server with
+  REST authentication off sees no credential and takes the caller for the
+  developer; see issues/2026-11-12-an-unauthenticated-local-server-cannot-tell-an-agent-from-the-person-on-the-approval-decision-route.org.
+- The WebUI card for the approval item is the task-details
+  =ApprovalRequestCard= (=webui/shared/.../cards/ApprovalRequestCard.tsx=,
+  driven by =ApprovalRequestVM= and polled by =useApprovalRequests=). The
+  inbox item carries only a summary, so the hook loads the full request from
+  =GET /approval-requests?status=pending= and keeps those of the focused task
+  or session. It shows the step's text, counterparty, details, amount, the
+  evidence, the expiry countdown and the required category, and offers
+  approve, edit-and-approve (a step with text only) and reject (reason
+  required), each a POST to the decision route; a granted step in its cancel
+  window shows when it runs and a Cancel step action (the withdraw route). A
+  server refusal (a missing grant, a request no longer pending) is shown on
+  the card, which stays. The electron notification and the CLI label for the
+  item kind already existed.
+- Not built here: the prepared live surface and vault payment method of
+  APR-AREQ3 and APR-AREQ5 (AQ4).
+- The cancel window runs on the server's clock: a read of the request settles
+  a due step at once, and the 30-second sweep settles the rest.
 
 ** AQ3: Agents start threads with new addresses
 :PROPERTIES:
@@ -130,8 +232,9 @@ Serves EML-AREQ2.
 - [ ] An agent tool and REST call to send a first message from an agent
   mailbox (including an organization's own IMAP/SMTP install) to an unbound
   address, recorded as in AQ1.
-- [ ] The send waits on an approval request unless a standing approval covers
-  it; a rejected request sends nothing.
+- [ ] The send waits on an approval request unless the session holds the
+  messaging capability for that counterparty (AQ2); a rejected request sends
+  nothing.
 - [ ] Bounces and complaints suppress further sends to that address.
 
 *** Verification
@@ -152,14 +255,18 @@ Serves EML-AREQ2.
 :complexity: medium
 :END:
 
-Serves APR-AREQ3.
+Serves APR-AREQ3 and APR-AREQ5.
 
 *** Deliverables
 - [ ] An approval request may carry a live surface prepared up to the
   person's step, reusing the login request's surface providers; it is not
   recorded.
-- [ ] Agent Harbor never types into fields marked as payment, identity or
-  address fields; completion by the person's confirmation or a verifiable one.
+- [ ] Without the capability, Agent Harbor never types into fields marked as
+  payment, identity or address fields; completion by the person's
+  confirmation or a verifiable one.
+- [ ] With the payment capability, Agent Harbor fills the payment fields from
+  a vault payment method itself, within the grant's caps and payees; the
+  details never reach the agent's context, transcript or recording.
 
 *** Verification
 - test_name: approval_surface_refuses_typing_into_payment_fields
@@ -167,6 +274,9 @@ Serves APR-AREQ3.
   status: pending
 - test_name: approval_surface_not_recorded
   description: A session with an open approval surface produces no recording frames of it.
+  status: pending
+- test_name: vault_payment_fill_never_reaches_agent_context
+  description: On a fixture checkout, a granted session pays with a vault card; the card number appears in the page's fields but in no model request, transcript, log or recording; a payment over the cap or to another payee raises an approval request instead.
   status: pending
 
 ** AQ5: Tracked correspondence and follow-ups
@@ -195,7 +305,7 @@ Serves EML-AREQ3 and the =at= trigger in Scheduled-Tasks.md.
   description: A reply on a tracked thread deletes its pending follow-up task and shows the thread as waiting on us with one new reply.
   status: pending
 - test_name: correspondence_overdue_follow_up_prepares_reminder
-  description: With no reply by the follow-up instant, a reminder is prepared and, without a standing approval, waits on an approval request.
+  description: With no reply by the follow-up instant, a reminder is prepared and, without the messaging capability, waits on an approval request.
   status: pending
 - test_name: correspondence_reply_new_until_recorded
   description: The reply stays new across restarts until a summary is recorded, then is shown with that summary.
@@ -209,8 +319,7 @@ Serves EML-AREQ3 and the =at= trigger in Scheduled-Tasks.md.
 :requires: os.macos desktop.automation
 :END:
 
-Serves BRW-AREQ1 and BRW-AREQ2. BRW-AREQ3 is proposed; do not change the
-fingerprint posture until the operator decides it.
+Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
 
 *** Deliverables
 - [ ] A real-site suite (scheduled, opt-in, never in CI) of read-only flows on
@@ -223,6 +332,11 @@ fingerprint posture until the operator decides it.
   resuming on the same page.
 - [ ] Handoff measurements per site: challenge to takeover, person's minutes,
   completion; visible in the request and exportable.
+- [ ] A pluggable captcha-solver provider interface with a monthly spend cap
+  and audit, used only when the session holds the captcha capability (AQ2);
+  no provider configured by default, and no real provider account in tests.
+- [X] Per-site modes in the profile configuration: agent, read-only,
+  operator-only.
 
 *** Verification
 - test_name: e2e_login_handoff_via_cdp_screencast
@@ -231,23 +345,50 @@ fingerprint posture until the operator decides it.
 - test_name: browser_challenge_handoff_records_timings
   description: On a fixture challenge page, the handoff request opens, a scripted "person" completes it, the agent resumes on the same page, and the three timings are recorded.
   status: pending
+- test_name: captcha_solver_used_only_with_capability
+  description: On a fixture captcha page, a session without the capability hands off to the person; with it, a fake solver provider is called once and its cost counted against the cap; past the cap it hands off.
+  status: pending
+- test_name: operator_only_site_refused
+  file: crates/ah-cli/tests/browser_site_modes.rs
+  description: An agent navigation to a site in operator-only mode is refused before loading it; read-only mode refuses form submission.
+  status: passing
 - test_name: just browser-real-sites
   description: The live suite runs on m3 and writes a per-site report; a blocked site is reported without retries beyond the configured one.
   status: pending
 
 ** AQ7: macOS desktop control from tmux (DMI-AREQ1)
 :PROPERTIES:
-:status: blocked
+:status: planned
 :depends_on:
 :requires: os.macos desktop.automation
 :external_prereqs: milestones/2026-10-20-GuiAssert-Desktop-Substrate.milestones.org GA7
 :END:
 
-Blocked on the operator: DMI-AREQ1 is =[status:proposed]= and decision D6
-(which process holds the grant) is open in specs/Computer-Use/Computer-Use.md.
-Once decided, the work is GuiAssert GA7 (already in progress, hermetic parts
-built) plus its NEEDS-LIVE runs on a Mac; this plan does not duplicate it.
-Issue: =issues/2026-11-02-desktop-input-run-by-the-ah-cli-cannot-hold-a-stable-macos-grant-inside-tmux.org=.
+DMI-AREQ1 and decision D6 were approved on 2026-11-12: the CLI never
+cold-starts the daemon on macOS; it is always started through launchd, and a
+daemon running as a CLI child is handed over first, so no "not eligible" state
+reaches the user. The work is GuiAssert GA7 (hermetic parts built); this
+milestone brings it in line with D6 and runs its NEEDS-LIVE checks on a Mac.
+Before starting, check GA7's milestone file for an active owner and coordinate
+through it. Issue:
+=issues/2026-11-02-desktop-input-run-by-the-ah-cli-cannot-hold-a-stable-macos-grant-inside-tmux.org=.
+
+*** Deliverables
+- [ ] =ensure_daemon_running= on macOS starts the daemon only through launchd
+  (registering the LaunchAgent if needed) and hands over a CLI-child daemon
+  before serving a desktop request; the =daemon-not-eligible= code and health
+  issue are removed.
+- [ ] GA7's NEEDS-LIVE checks on a Mac: a tmux-hosted =ah desktop click= and
+  =tree= succeed with one grant to Agent Harbor and no terminal grant; M7
+  settled.
+
+*** Verification
+- test_name: desktop_request_to_cli_child_daemon_hands_over_to_launchd
+  description: With a fake launchd, a desktop request to a daemon running as a CLI child is served by a launchd-started successor; no daemon-not-eligible error exists.
+  status: pending
+- test_name: ah desktop click (live, m3, inside tmux)
+  description: NEEDS-LIVE on a Mac: click and tree from a tmux window succeed after one Accessibility and Screen Recording grant to Agent Harbor.
+  status: pending
 
 ** AQ8: Compute purchase remedy
 :PROPERTIES:
@@ -264,12 +405,13 @@ Serves FBAL-AREQ9. Blocked until the Fleet Balance specs (branch
   lines, price with its source and date, delivery details from the
   organization's acquisition document, expiry; raised as an approval request
   needing spend.approve (and legal.approve for a contract or lease).
-- [ ] The order is completed by the person on a prepared surface (AQ4); it
-  is verified when the machine enrolls.
+- [ ] The order is completed by the person on a prepared surface, or by a
+  session holding the payment capability within its caps (AQ4); it is
+  verified when the machine enrolls.
 
 *** Verification
 - test_name: compute_acquire_recommendation_raises_prepared_order
-  description: A fixture review recommending a purchase yields one approval request with the order lines and spend.approve; no agent can complete it.
+  description: A fixture review recommending a purchase yields one approval request with the order lines and spend.approve; a session without the payment capability cannot complete it.
   status: pending
 - test_name: compute_acquire_verified_by_enrollment
   description: The request completes on the person's confirmation and is marked verified when an executor matching the order enrolls.

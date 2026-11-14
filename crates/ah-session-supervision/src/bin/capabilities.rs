@@ -10,6 +10,10 @@ fn main() -> anyhow::Result<()> {
         ah_session_supervision::AGENT_RECOVERY_INVENTORY,
     )
     .map_err(anyhow::Error::msg)?;
+    ah_session_supervision::validate_inventory_against_registry(
+        ah_session_supervision::AGENT_RECOVERY_INVENTORY,
+    )
+    .map_err(anyhow::Error::msg)?;
     let report = ah_session_supervision::render_capability_report_markdown();
     io::stdout()
         .lock()

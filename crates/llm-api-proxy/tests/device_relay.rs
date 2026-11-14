@@ -1554,8 +1554,8 @@ async fn device_relay_opens_one_new_session_for_tunnels_refused_together() {
     );
 }
 
-/// On Linux a stop sent to the device relay reaches the agent, as it does for
-/// the local launch: a launch that shares the agent's terminal
+/// On Linux and macOS a stop sent to the device relay reaches the agent, as it
+/// does for the local launch: a launch that shares the agent's terminal
 /// (`--inherit-child-stdio`) must look to its caller like the uncaptured
 /// launch, in which the agent replaces the launcher, so a session stop ends
 /// the agent (`specs/LLM-Request-Capture.md` § "When capture runs").
@@ -1564,7 +1564,7 @@ async fn device_relay_opens_one_new_session_for_tunnels_refused_together() {
 /// The test sends `SIGTERM` to the relay's PID only. The relay must pass it
 /// on, wait for the agent, and exit with the agent's code; and the agent must
 /// not outlive it.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn device_relay_passes_a_stop_on_to_the_agent_and_exits_with_its_code() {
     let mut log =
@@ -1650,11 +1650,21 @@ async fn device_relay_passes_a_stop_on_to_the_agent_and_exits_with_its_code() {
         std::fs::read_to_string(&stderr_path).unwrap_or_default(),
     ));
 
-    // Whatever the outcome, no agent is left behind by this test.
-    // SAFETY: `kill(pid, 0)` only probes; the PID is the agent's own report.
-    let agent_alive = unsafe { libc::kill(agent_pid, 0) } == 0
-        && std::fs::read_to_string(format!("/proc/{agent_pid}/stat"))
-            .is_ok_and(|stat| !stat.contains(") Z "));
+    // Whatever the outcome, no agent is left behind by this test. An agent
+    // that died with the relay is re-parented and reaped; give that a moment
+    // (on Linux a zombie does not count; macOS has no /proc to tell one).
+    let probe_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let agent_alive = loop {
+        // SAFETY: `kill(pid, 0)` only probes; the PID is the agent's own report.
+        let alive = unsafe { libc::kill(agent_pid, 0) } == 0
+            && (cfg!(not(target_os = "linux"))
+                || std::fs::read_to_string(format!("/proc/{agent_pid}/stat"))
+                    .is_ok_and(|stat| !stat.contains(") Z ")));
+        if !alive || std::time::Instant::now() > probe_deadline {
+            break alive;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     if agent_alive {
         // SAFETY: the agent this test started, by the PID it reported.
         unsafe { libc::kill(agent_pid, libc::SIGKILL) };

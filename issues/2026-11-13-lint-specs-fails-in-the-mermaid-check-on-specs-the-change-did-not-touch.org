@@ -1,0 +1,44 @@
+#+TITLE: just lint-specs fails in its Mermaid check on specs the change did not touch
+
+* Issue
+  :PROPERTIES:
+  :status: filed
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ a7e8e49fab (agents)
+  :area: scripts/lint-specs.sh, scripts/md-mermaid-validate.sh, specs/CLI/task.md, specs/Public
+  :END:
+
+* Observed
+
+  =just lint-specs= in a worktree of =origin/agents= plus an unrelated spec edit
+  ended with:
+
+  #+begin_example
+  Mermaid error: specs/CLI/task.md: block 1 (see /tmp/nix-shell.hj0rXK/mmdc.750242.task.md.g9xP/block_1.mmd)
+  Mermaid error: specs/Public/Active-Proxy.md: block 1 (...)
+  Mermaid error: specs/Public/Spec-Writing.md: block 3 (...)
+  error: Recipe `md-mermaid-check` failed on line 3019 with exit code 1
+  error: recipe `lint-specs` failed on line 3203 with exit code 1
+  #+end_example
+
+  Thirteen blocks in nine files failed. None of them differs from =origin/agents=
+  (=git diff origin/agents --stat -- specs/CLI/task.md specs/Public/= is empty), and
+  =bash scripts/md-mermaid-validate.sh specs/CLI/task.md= alone, in the dev shell,
+  fails the same way. The same run's =lychee= and =vale= steps walked
+  =specs/Public/Public/Public/…= (vale: =EvalSymlinks: too many links=):
+  =specs/Public= is a symlink to =.=.
+
+* Expected
+
+  Not yet investigated: whether the blocks are invalid Mermaid or the =mmdc=
+  renderer fails on this host (the load average was above 100).
+
+* Evidence
+
+  =just lint-specs= and =nix develop --command bash scripts/md-mermaid-validate.sh specs/CLI/task.md=
+  in =/home/zahary/ah/dev/agent-harbor-wt-m2-p3= on 2026-11-13.
+
+* Related
+
+  [[file:2026-10-12-spec-lint-fails-on-existing-glossary-emphasis.org]] (another
+  =lint-specs= step failing on existing content).

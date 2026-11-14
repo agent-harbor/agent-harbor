@@ -154,6 +154,15 @@ fn store(state: &AppState) -> LlmProxyStore<'_> {
     LlmProxyStore::new(state.db.pool())
 }
 
+/// The store for the service routes' token lookups: on the database's read
+/// pool, so introspection never waits for a pooled connection that a writer
+/// holds while it waits for SQLite's write lock, as a session import's index
+/// writes made it do (Fleet-Session-Archive FSA13; `Database::read_pool`).
+/// Both lookups only read.
+fn read_store(state: &AppState) -> LlmProxyStore<'_> {
+    LlmProxyStore::new(state.db.read_pool())
+}
+
 /// Refuse user routes on a deployment that authenticates nobody (module
 /// documentation, "Authentication").
 fn require_authenticated_deployment(state: &AppState) -> ServerResult<()> {
@@ -696,7 +705,7 @@ pub(crate) async fn authenticate_service(
         .filter(|token| token.starts_with(LLM_PROXY_SERVICE_TOKEN_PREFIX))
         .filter(|token| token.len() <= MAX_TOKEN_LEN)
         .ok_or_else(refused)?;
-    let row = store(state).lookup(&token_sha256(token)).await?.ok_or_else(refused)?;
+    let row = read_store(state).lookup(&token_sha256(token)).await?.ok_or_else(refused)?;
     if row.kind != ProxyTokenKind::Service || !row.is_active_at(now_ms()) {
         return Err(refused());
     }
@@ -733,7 +742,7 @@ pub async fn introspect(
             LlmProxyInactiveReason::Unknown,
         )));
     }
-    let Some(row) = store(&state).lookup(&token_sha256(token)).await? else {
+    let Some(row) = read_store(&state).lookup(&token_sha256(token)).await? else {
         return Ok(Json(LlmProxyIntrospectionResponse::inactive(
             LlmProxyInactiveReason::Unknown,
         )));

@@ -24,7 +24,8 @@
 //! a `TMPDIR` nothing honoured) and only surfaced weeks later as a build dying
 //! with `error 112: There is not enough space on the disk`. These tests assert
 //! the contract from inside a process the wrapper actually launched, so a
-//! regression in either half fails here instead.
+//! regression in either half fails here instead. The same holds for the log
+//! file the wrapper hands to every `ah` a test starts.
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -194,5 +195,43 @@ fn per_run_test_root_leaves_max_path_headroom() {
         "the per-run test root {} is {len} characters long; nested tempfile \
          paths below it will exceed the 260-character MAX_PATH default",
         root.display()
+    );
+}
+
+/// Every `ah` a test starts logs into the run's own log file, never into one
+/// the suite inherited.
+///
+/// `AH_LOG_FILE` outranks `HOME` and `AH_HOME` in `ah`'s log-path resolution
+/// (`ah_logging::get_standard_log_path_for_component`), so whatever the suite
+/// exports is where a test's CLI and the daemon it auto-starts write, however
+/// well the test isolated its home. A suite started by an agent Agent Harbor
+/// launched inherits that session's `AH_LOG_FILE`, the developer's real
+/// `~/Library/Logs/agent-harbor.log`, and the wrapper used to keep it: a test
+/// that faked `HOME` and `AH_HOME` still started a daemon with
+/// `--log-file ~/Library/Logs/agent-harbor.log`. The post-run daemon guard
+/// (scripts/check-test-daemons.sh) caught that only when such a daemon was
+/// still alive as the suite ended; this fails on every run that inherited it.
+///
+/// `AH_TEST_LOG_FILE` is the wrapper's explicit override, so when it is set
+/// this asserts the wrapper honoured it instead.
+#[test]
+fn the_ah_log_file_is_the_runs_own() {
+    let root = per_run_root();
+    let log_file = env::var_os("AH_LOG_FILE").map(PathBuf::from).expect(
+        "AH_LOG_FILE must be exported by scripts/run-test-suite.sh, or every `ah` a \
+         test starts logs to the per-user log of the HOME it was given",
+    );
+    let expected = env::var_os("AH_TEST_LOG_FILE")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("ah-logs").join("agent-harbor.log"));
+    assert_eq!(
+        log_file,
+        expected,
+        "AH_LOG_FILE={} is not this run's own log ({}). An AH_LOG_FILE the suite \
+         inherited (the developer's agent session exports its own) must not reach the \
+         tests; name another log for the suite with AH_TEST_LOG_FILE.",
+        log_file.display(),
+        expected.display()
     );
 }

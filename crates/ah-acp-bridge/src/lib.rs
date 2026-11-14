@@ -218,6 +218,11 @@ pub fn session_event_to_notification(
             "[login required] sign in to {}",
             bytes_to_string(&evt.provider)
         )),
+        ApiSessionEvent::ApprovalRequired(evt) => agent_chunk(&format!(
+            "[approval required] {} (needs {})",
+            bytes_to_string(&evt.summary),
+            bytes_to_string(&evt.category)
+        )),
         // Click-to-open link spans are a client-side source map (M4); ACP has
         // no surface for them, so emit an empty agent chunk (no visible text).
         ApiSessionEvent::LinkSpans(_) => agent_chunk(""),
@@ -277,6 +282,10 @@ pub fn session_event_to_notification(
         )),
         ApiSessionEvent::SessionGitCommitPatchId(evt) => agent_chunk(&format!(
             "[commit patch id] {}",
+            bytes_to_string(&evt.commit_sha)
+        )),
+        ApiSessionEvent::SessionGitCommitMessageDigest(evt) => agent_chunk(&format!(
+            "[commit message digest] {}",
             bytes_to_string(&evt.commit_sha)
         )),
         ApiSessionEvent::AgentCacheReport(evt) => agent_chunk(&format!(
@@ -1462,6 +1471,13 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "patch_id_sha256": bytes_to_string(&evt.patch_id_sha256),
             "timestamp": evt.timestamp,
         }),
+        ApiSessionEvent::SessionGitCommitMessageDigest(evt) => json!({
+            "type": "session_git_commit_message_digest",
+            "repo_fingerprint": bytes_to_string(&evt.repo_fingerprint),
+            "commit_sha": bytes_to_string(&evt.commit_sha),
+            "message_digest_sha256": bytes_to_string(&evt.message_digest_sha256),
+            "timestamp": evt.timestamp,
+        }),
         ApiSessionEvent::AgentCacheReport(evt) => json!({
             "type": "agent_cache_report",
             "warm": evt.warm,
@@ -1497,6 +1513,13 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "request": bytes_to_string(&evt.request),
             "provider": bytes_to_string(&evt.provider),
             "surface": bytes_to_string(&evt.surface),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::ApprovalRequired(evt) => json!({
+            "type": "approval_required",
+            "request": bytes_to_string(&evt.request),
+            "category": bytes_to_string(&evt.category),
+            "summary": bytes_to_string(&evt.summary),
             "timestamp": evt.timestamp,
         }),
         ApiSessionEvent::LinkSpans(evt) => json!({

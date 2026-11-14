@@ -35,11 +35,11 @@ pub mod recipe;
 pub mod registry;
 
 pub use capability::{
-    ActiveExecutionProof, CompletionPredicate, CompletionProofKind, Containment, DanglingToolCalls,
-    Declared, DiscoveryMethod, DurableIdentity, IdentityKind, IncompatibilityPolicy,
-    InterruptedSubAgentResumeBehaviorData, LiveUpgradeDeclaration, Materialization, Operation,
-    Operations, Platform, ProbeSpec, PromptTransport, RecoveryCapability, RequestHistory,
-    StateAuthority, TestDisposition,
+    ActiveExecutionProof, AhrImportDeclaration, CompletionPredicate, CompletionProofKind,
+    Containment, DanglingToolCalls, Declared, DiscoveryMethod, DurableIdentity, IdentityKind,
+    IncompatibilityPolicy, InterruptedSubAgentResumeBehaviorData, LiveUpgradeDeclaration,
+    Materialization, Operation, Operations, Platform, ProbeSpec, PromptTransport,
+    RecoveryCapability, RequestHistory, StateAuthority, TestDisposition,
 };
 pub use key::{Backend, CapabilityKey, VersionRange};
 pub use recipe::{
@@ -49,5 +49,6 @@ pub use recipe::{
     StructuredLaunch, ValueSlot,
 };
 pub use registry::{
-    Admission, ProbeOutcome, Refusal, Registry, Selection, canonical_software, registry,
+    Admission, ProbeOutcome, Refusal, Registry, ResumeRecipe, Selection, canonical_software,
+    registry, test_only,
 };

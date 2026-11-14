@@ -329,7 +329,8 @@ fn agentharborfs_fuse_daemon_readiness_check() -> anyhow::Result<()> {
     }
 
     let client = DaemonClient::with_socket_path(harness.socket_path());
-    let status = match client.status_agentharborfs_fuse() {
+    let harness_mount_bytes = harness.mount_point().to_string_lossy().into_owned().into_bytes();
+    let status = match client.status_agentharborfs_fuse(&harness_mount_bytes) {
         Ok(status) => status,
         Err(err) => {
             info!("Skipping AgentHarborFS readiness check: {err}");
@@ -355,7 +356,7 @@ fn agentharborfs_fuse_daemon_readiness_check() -> anyhow::Result<()> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let mut last_state = status.state;
     while std::time::Instant::now() < deadline {
-        match client.status_agentharborfs_fuse() {
+        match client.status_agentharborfs_fuse(&harness_mount_bytes) {
             Ok(s) => {
                 last_state = s.state;
                 if AgentHarborFsFuseState::from_code(s.state) != AgentHarborFsFuseState::Running {

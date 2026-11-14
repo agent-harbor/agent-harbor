@@ -166,12 +166,15 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 19] = [
 /// (`20261111000100_recording_summaries`), which only a single-user server
 /// keeps, and the Manager's evaluation records
 /// (`20261112000100_manager_item_evaluations`), which only a server with a
-/// Manager installed keeps (no real-hosted server installs one yet). The
+/// Manager installed keeps (no real-hosted server installs one yet), and the
+/// messages agents sent from an agent mailbox
+/// (`20261113000100_email_agent_messages`), which only a server polling a
+/// mailbox of its own keeps. The
 /// feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 27] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 28] = [
     "agents",
     "runtimes",
     "operations",
@@ -199,6 +202,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 27] = [
     "session_handles",
     "recording_summaries",
     "manager_item_evaluations",
+    "email_agent_messages",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and
@@ -3908,12 +3912,28 @@ async fn validate_real_hosted_badge_relation(
 /// neither INHERIT nor ADMIN. A request role that inherited the badge role's
 /// privileges would reach the badge relations from every request statement,
 /// which is exactly what the class forbids.
+///
+/// The role must also hold nothing outside the five badge relations
+/// ([`ah_local_db::HOSTED_BADGE_RELATIONS`]): no table, view, sequence or
+/// column privilege on any other relation, in any schema, and no default
+/// privilege that would grant it one on a relation created later. Every
+/// statement the badge service runs as the role (`SET ROLE`) would otherwise
+/// carry that privilege across every organization, past the signed
+/// transaction that bounds the rest of the hosted plane (the badge path
+/// lists a user's sessions in each organization's own signed transaction,
+/// never as the role). Its policies and grants on the five relations are
+/// [`validate_real_hosted_badge_relation`]'s.
 async fn validate_real_hosted_badge_service_role(
     pool: &sqlx::AnyPool,
     names: &ah_platform_api::schema::PgNames,
     badge_role: &str,
 ) -> Result<()> {
-    let posture: Option<(bool, bool, bool, String)> = sqlx::query_as(
+    let badge_tables = ah_local_db::HOSTED_BADGE_RELATIONS
+        .iter()
+        .map(|relation| relation.table)
+        .collect::<Vec<_>>()
+        .join(",");
+    let posture: Option<(bool, bool, bool, String, String)> = sqlx::query_as(
         "SELECT NOT badge.rolcanlogin AND NOT badge.rolinherit AND NOT badge.rolsuper \
                   AND NOT badge.rolcreatedb AND NOT badge.rolcreaterole \
                   AND NOT badge.rolreplication AND NOT badge.rolbypassrls, \
@@ -3932,24 +3952,57 @@ async fn validate_real_hosted_badge_service_role(
                   JOIN pg_catalog.pg_roles grantor ON grantor.oid = membership.grantor \
                   WHERE membership.roleid = badge.oid \
                     AND NOT (membership.admin_option AND NOT membership.inherit_option \
-                             AND NOT membership.set_option AND grantor.rolsuper)), '') \
+                             AND NOT membership.set_option AND grantor.rolsuper)), ''), \
+                COALESCE((SELECT string_agg(entry, ',' ORDER BY entry COLLATE \"C\") FROM ( \
+                  SELECT namespace.nspname::text || '.' || relation.relname::text || ':' \
+                    || privilege.privilege_type AS entry \
+                    FROM pg_catalog.pg_class relation \
+                    JOIN pg_catalog.pg_namespace namespace \
+                      ON namespace.oid = relation.relnamespace \
+                    CROSS JOIN LATERAL aclexplode(relation.relacl) privilege \
+                    WHERE privilege.grantee = badge.oid \
+                      AND NOT (namespace.nspname = 'public' \
+                               AND relation.relname::text \
+                                   = ANY (string_to_array($2, ','))) \
+                  UNION ALL \
+                  SELECT namespace.nspname::text || '.' || relation.relname::text || '.' \
+                    || attribute.attname::text || ':' || privilege.privilege_type \
+                    FROM pg_catalog.pg_attribute attribute \
+                    JOIN pg_catalog.pg_class relation ON relation.oid = attribute.attrelid \
+                    JOIN pg_catalog.pg_namespace namespace \
+                      ON namespace.oid = relation.relnamespace \
+                    CROSS JOIN LATERAL aclexplode(attribute.attacl) privilege \
+                    WHERE privilege.grantee = badge.oid \
+                  UNION ALL \
+                  SELECT 'default:' || defaults.defaclobjtype::text || ':' \
+                    || privilege.privilege_type \
+                    FROM pg_catalog.pg_default_acl defaults \
+                    CROSS JOIN LATERAL aclexplode(defaults.defaclacl) privilege \
+                    WHERE privilege.grantee = badge.oid) outside), '') \
          FROM pg_catalog.pg_roles badge WHERE badge.rolname = $1",
     )
     .bind(badge_role)
+    .bind(&badge_tables)
     .fetch_optional(pool)
     .await
     .context("inspect the badge service role")?;
-    let Some((safe_bits, no_parents, owns_nothing, members)) = posture else {
+    let Some((safe_bits, no_parents, owns_nothing, members, outside_privileges)) = posture else {
         anyhow::bail!(
             "real-hosted badge service role `{badge_role}` is absent; refusing production startup"
         );
     };
     let expected_members = format!("{}:false:false:true", names.request);
-    if !(safe_bits && no_parents && owns_nothing && members == expected_members) {
+    if !(safe_bits
+        && no_parents
+        && owns_nothing
+        && members == expected_members
+        && outside_privileges.is_empty())
+    {
         anyhow::bail!(
             "real-hosted badge service role `{badge_role}` drifted (safe_bits={safe_bits}, \
              no_parents={no_parents}, owns_nothing={owns_nothing}, members={members:?}, \
-             expected members {expected_members:?}); refusing production startup"
+             expected members {expected_members:?}, privileges outside the badge relations \
+             {outside_privileges:?}, expected none); refusing production startup"
         );
     }
     Ok(())
@@ -5506,6 +5559,7 @@ impl DefaultServerDependencies {
             // wake-up step when this is `None` so the Runner picks up
             // the change on its next poll instead.
             scheduled_tasks_wakeup_tx: None,
+            practice_resources: Default::default(),
             scheduled_tasks_clock: std::sync::Arc::new(
                 ah_scheduled_tasks_runtime::SystemClock::new(),
             ),

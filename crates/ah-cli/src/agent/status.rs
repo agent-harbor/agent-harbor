@@ -523,6 +523,16 @@ impl AgentStatusArgs {
                     timestamp, provider, request
                 );
             }
+            SessionEvent::ApprovalRequired(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let category = String::from_utf8_lossy(&e.category);
+                let summary = String::from_utf8_lossy(&e.summary);
+                let request = String::from_utf8_lossy(&e.request);
+                println!(
+                    "[{}] APPROVAL_REQUIRED ({}) {} [request {}]",
+                    timestamp, category, summary, request
+                );
+            }
             SessionEvent::LinkSpans(e) => {
                 let timestamp = format_timestamp(e.timestamp);
                 println!("[{}] LINK_SPANS ({} span(s))", timestamp, e.spans.len());
@@ -623,6 +633,14 @@ impl AgentStatusArgs {
                 let timestamp = format_timestamp(e.timestamp);
                 println!(
                     "[{}] COMMIT PATCH ID: {}",
+                    timestamp,
+                    String::from_utf8_lossy(&e.commit_sha)
+                );
+            }
+            SessionEvent::SessionGitCommitMessageDigest(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] COMMIT MESSAGE DIGEST: {}",
                     timestamp,
                     String::from_utf8_lossy(&e.commit_sha)
                 );

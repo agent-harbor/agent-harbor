@@ -43,6 +43,24 @@ use ah_sandbox_macos::{SbplBuilder, apply_builder};
 #[cfg(target_os = "macos")]
 use std::os::unix::io::{AsRawFd, FromRawFd};
 
+/// The status a launched child's `ExitStatus` frame reports on the session
+/// socket: the child's own exit code, or `128 + N` for a child killed by
+/// signal `N` — the shell's convention, and the one the CLI applies to a
+/// command it runs itself (`stand_in_exit_code` in `ah-cli`), so a
+/// daemon-run command killed by a signal reports the same status as a
+/// locally run one. `wait(2)` reports a child as either exited or signalled
+/// (<https://pubs.opengroup.org/onlinepubs/9799919799/functions/wait.html>),
+/// so the final `1` is unreachable in practice; it keeps the status a
+/// failure rather than inventing one.
+#[cfg(unix)]
+fn session_exit_code(status: std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt as _;
+    status
+        .code()
+        .or_else(|| status.signal().map(|signal| 128 + signal))
+        .unwrap_or(1)
+}
+
 #[cfg(unix)]
 fn lchown_socket_path(path: &Path, uid: u32, gid: u32) -> std::io::Result<()> {
     use std::ffi::CString;
@@ -1473,7 +1491,7 @@ impl DaemonState {
     /// one failure never prevents the other transport from being cleaned up.
     pub async fn shutdown_agentharborfs_transports(&self) -> Result<()> {
         let (fuse_result, interpose_result) = tokio::join!(
-            self.fuse_manager.unmount(),
+            self.fuse_manager.unmount(b""),
             self.interpose_manager.unmount()
         );
         let mut errors = Vec::new();
@@ -1935,8 +1953,12 @@ impl DaemonState {
             Request::MountAgentHarborFsFuse(req) => {
                 self.handle_mount_agentharborfs_fuse(req, &session_id).await
             }
-            Request::UnmountAgentHarborFsFuse(_) => self.handle_unmount_agentharborfs_fuse().await,
-            Request::StatusAgentHarborFsFuse(_) => self.handle_status_agentharborfs_fuse().await,
+            Request::UnmountAgentHarborFsFuse(mount_point) => {
+                self.handle_unmount_agentharborfs_fuse(&mount_point).await
+            }
+            Request::StatusAgentHarborFsFuse(mount_point) => {
+                self.handle_status_agentharborfs_fuse(&mount_point).await
+            }
             Request::MountAgentHarborFsInterpose(req) => {
                 self.do_mount_agentharborfs_interpose(
                     req,
@@ -2133,12 +2155,12 @@ impl DaemonState {
         handle_mount_agentharborfs_fuse(self.fuse_manager(), request, session_id).await
     }
 
-    async fn handle_unmount_agentharborfs_fuse(&self) -> Response {
-        handle_unmount_agentharborfs_fuse(self.fuse_manager()).await
+    async fn handle_unmount_agentharborfs_fuse(&self, mount_point: &[u8]) -> Response {
+        handle_unmount_agentharborfs_fuse(self.fuse_manager(), mount_point).await
     }
 
-    async fn handle_status_agentharborfs_fuse(&self) -> Response {
-        handle_status_agentharborfs_fuse(self.fuse_manager()).await
+    async fn handle_status_agentharborfs_fuse(&self, mount_point: &[u8]) -> Response {
+        handle_status_agentharborfs_fuse(self.fuse_manager(), mount_point).await
     }
 
     async fn do_mount_agentharborfs_interpose(
@@ -3037,7 +3059,7 @@ impl DaemonState {
 
                             match wait_result {
                                 Ok(status) => {
-                                    let code = status.code().unwrap_or(-1);
+                                    let code = session_exit_code(status);
                                     let session_duration = session_start_for_wait.elapsed();
 
                                     // Telemetry: Log exit status and total session duration
@@ -3254,7 +3276,7 @@ impl DaemonState {
 
                         match wait_result {
                             Ok(status) => {
-                                let code = status.code().unwrap_or(-1);
+                                let code = session_exit_code(status);
                                 let session_duration = session_start_no_socket.elapsed();
 
                                 // Telemetry: Log exit status and total session duration
@@ -3677,7 +3699,7 @@ impl DaemonState {
                             }
                             active_sessions_relay.unregister(child_pid).await;
                             if let Ok(status) = wait_result {
-                                let code = status.code().unwrap_or(-1);
+                                let code = session_exit_code(status);
                                 info!(
                                     operation = "run_elevated_exit",
                                     pid = %child_pid,
@@ -4388,10 +4410,39 @@ mod tests {
         let msg = accept_fut.await.expect("join");
         match msg {
             ah_core::task_manager_wire::TaskManagerMessage::ExitStatus(code) => {
-                assert_ne!(code, 0);
+                // Killed by SIGTERM: the shell's `128 + 15`, not `-1`.
+                assert_eq!(code, 128 + 15);
             }
             other => panic!("unexpected second msg {:?}", other),
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod session_exit_code_tests {
+    use super::session_exit_code;
+    use std::os::unix::process::ExitStatusExt as _;
+
+    /// A child's own exit code is reported as is, and a child killed by a
+    /// signal as `128 + N`, not as an invented `-1` (which the `u32` wire
+    /// field carried as `4294967295`).
+    #[test]
+    fn a_signalled_child_reports_128_plus_its_signal() {
+        // `from_raw` takes a raw `wait(2)` status: exit code in bits 8-15,
+        // terminating signal in the low 7 bits.
+        assert_eq!(session_exit_code(std::process::ExitStatus::from_raw(0)), 0);
+        assert_eq!(
+            session_exit_code(std::process::ExitStatus::from_raw(7 << 8)),
+            7
+        );
+        assert_eq!(
+            session_exit_code(std::process::ExitStatus::from_raw(libc::SIGTERM)),
+            128 + libc::SIGTERM
+        );
+        assert_eq!(
+            session_exit_code(std::process::ExitStatus::from_raw(libc::SIGKILL)),
+            128 + libc::SIGKILL
+        );
     }
 }
 

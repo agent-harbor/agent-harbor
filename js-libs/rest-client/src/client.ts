@@ -75,6 +75,8 @@ import type {
   CatalogWorkspace,
   WorkspaceOrgChartResponse,
   WorkspaceTemplateCatalogResponse,
+  ApplyWorkspaceTemplateRequest,
+  ApplyWorkspaceTemplateResponse,
   EnrollWorkspaceRequest,
   ExecutionProfilePreview,
   ExecutionProfilePreviewRequest,
@@ -189,6 +191,9 @@ import type {
   TransitionLoginRequest,
   TransitionLoginResponse,
   CreateLoginRequest,
+  ApprovalRequest,
+  ApprovalRequestListResponse,
+  ApprovalDecisionRequest,
   CreateLoginResponse,
   LoginSurfaceViewerQuery,
   LoginSurfaceResponse,
@@ -3460,6 +3465,29 @@ export class ApiClient {
   }
 
   /**
+   * Applies a Workspace Template to a workspace the server hosts, or previews
+   * the application with `dryRun`
+   * (`POST /api/v1/workspaces/{id}/template`): the server-side
+   * `ah workspace init --template`. Requires workspace-administration
+   * permission on the workspace's team. A server that does not host the
+   * workspace's checkout answers 409, and a refused template or override 422;
+   * both throw and nothing was written.
+   *
+   * @param id - The workspace identity (`ws_<ULID>`)
+   * @param data - The template, overrides, connectors and dry-run flag
+   * @returns The plan and, unless a dry run, what was applied
+   */
+  async applyWorkspaceTemplate(
+    id: string,
+    data: ApplyWorkspaceTemplateRequest,
+  ): Promise<ApplyWorkspaceTemplateResponse> {
+    return this.request(`/workspaces/${encodeURIComponent(id)}/template`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  /**
    * Previews a launch's execution contract
    * (`POST /api/v1/execution-profiles/preview`): the resolved fields with
    * their origins, the dependency closure and field-level diagnostics. Pure:
@@ -6017,6 +6045,58 @@ export class ApiClient {
     return this.request(`/login-requests/${requestId}/transition`, {
       method: 'POST',
       body: JSON.stringify(request),
+    });
+  }
+
+  // ===========================================================================
+  // Approval requests (specs/Interactive-Login-Requests.md § Approval requests)
+  // ===========================================================================
+
+  /**
+   * Lists approval requests, optionally by status and session.
+   *
+   * Backed by `GET /api/v1/approval-requests`. The inbox card for an
+   * `approval_request` item loads the step's exact content, evidence, expiry
+   * and required category here (the inbox item carries only a summary).
+   *
+   * @param status - Optional status filter (e.g. `pending`)
+   * @param sessionId - Optional session filter
+   */
+  async listApprovalRequests(
+    status?: string,
+    sessionId?: string,
+  ): Promise<ApprovalRequestListResponse> {
+    const params = new URLSearchParams();
+    if (status) params.set('status', status);
+    if (sessionId) params.set('sessionId', sessionId);
+    const query = params.toString();
+    return this.request(`/approval-requests${query ? `?${query}` : ''}`);
+  }
+
+  /**
+   * Decides an approval request: approve, edit-and-approve (`editedText`, text
+   * steps only) or reject (`reason` required).
+   *
+   * Backed by `POST /api/v1/approval-requests/{id}/decision`.
+   */
+  async decideApprovalRequest(
+    requestId: string,
+    decision: ApprovalDecisionRequest,
+  ): Promise<ApprovalRequest> {
+    return this.request(`/approval-requests/${encodeURIComponent(requestId)}/decision`, {
+      method: 'POST',
+      body: JSON.stringify(decision),
+    });
+  }
+
+  /**
+   * Withdraws an approval request; for a granted step in its cancel window this
+   * is the cancellation. Backed by `POST /api/v1/approval-requests/{id}/withdraw`.
+   */
+  async withdrawApprovalRequest(requestId: string, reason?: string): Promise<ApprovalRequest> {
+    return this.request(`/approval-requests/${encodeURIComponent(requestId)}/withdraw`, {
+      method: 'POST',
+      body: JSON.stringify(reason ? { reason } : {}),
     });
   }
 

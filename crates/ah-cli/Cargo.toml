@@ -449,6 +449,7 @@ ah-devcontainer = { workspace = true }
 ah-device-id = { workspace = true }
 ah-domain-types = { workspace = true, features = ["clap"] }
 ah-org-context = { workspace = true }
+ah-recovery-capability = { workspace = true }
 # SDS15: `ah desktop snapshot`, `detect-changes` and `detect-windows` are thin
 # CLIs over the capture building blocks (specs/Screen-Activity-Archive.md).
 ah-screen-activity = { workspace = true }
@@ -586,6 +587,7 @@ ah-vm-recipe = { workspace = true }
 ah-voice = { workspace = true, default-features = false }
 ah-workflows = { workspace = true }
 ah-workspace-delta = { workspace = true }
+ah-workspace-template = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1"
 atty = "0.2"
@@ -798,6 +800,9 @@ ah-screen-archive = { workspace = true }
 # GA7 / DMI-AREQ1 boundary test: hosts a real daemon control socket with the
 # test-support null task manager, for the thin client to talk to.
 ah-server = { workspace = true, features = ["test-support"] }
+# `session_supervision_registry_single_source` checks the capability report
+# against the recovery capability registry.
+ah-session-supervision = { path = "../ah-session-supervision" }
 # Build-cache sharing, like `ah-core` above: `ah-rest-server` enables it too.
 ah-starting-point = { workspace = true, features = ["test-support"] }
 # WA2: locates the fault-injecting project materializer fixture built by

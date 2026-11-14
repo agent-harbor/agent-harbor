@@ -19,7 +19,9 @@
 
 * Expected
 
-  APR-AREQ1-APR-AREQ4: an approval request kind on the login-request
-  substrate, naming the Organizational-Context grant it needs, approved only by
-  a person holding it, with a prepared live surface for steps only the person
-  may perform, and narrow standing approvals for templates and counterparties.
+  APR-AREQ1-APR-AREQ5: session capabilities the operator grants (workspace
+  ceiling, per-session grants, limits, a configurable cancel window), and for
+  steps the session may not take alone an approval request on the
+  login-request substrate, naming the Organizational-Context grant it needs,
+  with a prepared live surface; payments from a vault method the agent never
+  sees.

@@ -390,6 +390,9 @@ pub async fn set_extra_defaults(
         )
         .await
         .map_err(|err| ServerError::Internal(format!("failed to write extras fragment: {err}")))?;
+    // A configuration-fragment write: the practice-owned resources of the
+    // organization follow it (Enabled-Practices EP5).
+    state.practice_resources.request(team_ctx.org_id().as_str());
 
     let resp = build_defaults_response(
         &state,

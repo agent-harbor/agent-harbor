@@ -22,12 +22,93 @@ This document captures how Agent Harbor implements the Agent Client Protocol (AC
 
 1. **When `session/new` arrives** (from an ACP client):
    - The server selects the downstream agent (by model prefix or default).
+   - It selects the session's account before any adapter process starts ([§ Credentials](#credentials)).
    - It **prepares a writable workspace** for the session using `prepare_workspace_with_fallback` (FS snapshots spec):
      - Provider chosen automatically (ZFS/Btrfs/AgentHarborFS/Git; falls back to in-place only if explicitly configured).
      - The working copy is mounted so the agent **sees the original repo path** (Cow overlay) whenever supported; otherwise a worktree path is used.
      - A `cleanup_token` is recorded to allow deterministic teardown.
    - Session state stores: snapshot provider, working copy mode, exec path, cleanup token, sandbox policy.
 2. **No workspace?** If snapshotting is disabled (`fs-snapshots=disable`) and working copy is in-place, the server still records that choice but does not copy the FS.
+
+### Credentials
+
+Approved 2026-11-12 by Zahary Karadjov (the operator's answer to VMP-M5 Q11:
+"the account selection should kick in before the third-party agent is
+launched, regardless of the mode").
+
+**Selection runs before any third-party agent process starts, in every
+mode.** The TUI and CLI launchers (`ah <agent>`, `ah agent start`), the ACP
+client (`ah acp client`), an ACP server and a REST or daemon task all run the
+same account selection before they start the agent, and none of them starts
+it on credentials that selection did not choose or explicitly leave to the
+agent's own login:
+
+- **Remote mode.** When `[llm-proxy]` applies to the served agent
+  ([Remote-LLM-Proxy-Launch.md](Remote-LLM-Proxy-Launch.md)), a capture
+  session is opened first and the proxy host chooses the account; the agent
+  process is wrapped in the device relay (`HTTPS_PROXY` to the loopback relay,
+  the placeholder credential, the device token in the relay only). For an ACP
+  adapter the served agent is the one the adapter bridges to (the table of
+  [§ The ACP client](Remote-LLM-Proxy-Launch.md#the-acp-client-decision-q96)),
+  and an adapter remote mode cannot serve is refused rather than started
+  without the proxy.
+- **Otherwise the local policy.** The account is chosen from this host's
+  registry by the launch's local policy
+  ([Account Selection in `ah agent start`](Credentials-Management.md#account-selection-in-ah-agent-start),
+  the [Multi-Account Selection Policy](Credentials-Management.md#multi-account-selection-policy))
+  and projected into the agent's environment. An agent with no active
+  account, or none Agent Harbor can project, keeps its own login, as it would
+  without Agent Harbor.
+
+The launched agent is the agent whose accounts are chosen among. For an ACP
+adapter it is the agent the adapter bridges to, as remote mode serves it:
+
+- **The ACP client** (`ah acp client`, `ah agent start --agent acp`) bridged
+  to Claude's adapter selects among Claude's accounts, as its own launch
+  selects (its `--account`, its home isolation). Its bridged adapter is
+  handed the selected claude.ai login as an ACP server's adapter is (below);
+  the other Anthropic credential variables are blanked in its environment,
+  since the launch environment cannot remove a variable.
+- **An ACP server's adapter** is chosen for exactly as an unsandboxed,
+  non-interactive `--home-isolation host` launch without `--account`
+  ([Stored accounts with the host HOME](Credentials-Management.md#stored-accounts-with-the-host-home)):
+  never by prompting. An ACP server takes no account or strategy of its own.
+  For Claude the adapter gets the account's access token in
+  `ANTHROPIC_AUTH_TOKEN` (or a setup-token account's `CLAUDE_CODE_OAUTH_TOKEN`),
+  and every other Anthropic credential variable is removed from, or blanked
+  in, its environment.
+
+**The choice is recorded on the session.** Where the session has a row in the
+daemon's session registry, the account is bound to it as for any launch
+(`RAR4`). An ACP server session of the access-point loop has no such row; its
+account is recorded in the server's log, one line per adapter process, naming
+the ACP session, the agent, the account and the mode (`remote`, `local` or
+`agent login`), never a credential.
+
+**An ACP server keys its adapter processes by (agent, account).** Sessions on
+different accounts never share one adapter process; sessions on the same
+account share one. Selection runs for every `session/new`: a session whose
+choice names an account that already has an adapter joins it, otherwise a new
+adapter is started with that account's credentials. Because one adapter
+process carries one account, two adapters of one server never hold the same
+login, so they never race to refresh it. A claude.ai login is refreshed by
+Agent Harbor, once, when the adapter is started, and the adapter is handed the
+access token only, never the refresh token; an agent whose carrier is a
+projection home (`CODEX_HOME`, `GROK_HOME`) shares that home with every other
+launch of the account on the host, so a token one of them refreshes is the
+token the next reads, as for host-home launches. In remote mode the relay is the
+adapter's wrapper process, so it lives exactly as long as the pooled adapter.
+
+**Proposed, awaiting the operator's approval:** a server's startup model
+probe (`initialize` and `session/new` only, no prompt) consumes no quota and
+runs its adapter without an account, with the server's own environment. The
+approved text above admits no such exception; until it is decided, this is
+how the access-point loop behaves today, and it is recorded as an open point
+of `issues/2026-11-12-an-acp-server-launch-runs-its-agent-without-account-selection.org`.
+
+**Selection failure.** A selection that fails (a refused capture session, a
+policy that leaves no permitted account, an unreadable named account) fails
+the `session/new` with the selection's error, and no adapter is started.
 
 ---
 

@@ -7,6 +7,69 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 [status:proposed]
 
+<!-- cspell:ignore ANC MACSB -->
+
+## Authoritative Requirements
+
+Namespace `ANC`.
+
+### ANC-AREQ1: The macOS default sandbox binds the supervisor endpoint `[status:approved]`
+
+✓ Implemented. Operator decision of 2026-11-12 ("Port M6 + fix fixtures"),
+recorded in
+`issues/2026-10-22-on-macos-a-default-sandboxed-ah-claude-fails-with-eperm-and-the-event-monitor-cannot-read-its-session.org`.
+
+A sub-session launched under the macOS default sandbox reaches its supervisor
+the way one launched under the Linux local sandbox does (§ "A sandboxed
+sub-session cannot be handed a path, so it is handed a capability"): the
+launching `ah`, outside the profile, binds the append-only endpoint for the
+launch and names it to the agent as `AH_SUPERVISOR_NOTIFY_SOCKET`, and the
+agent receives none of the supervisor's ledger coordinates
+(`AH_SUPERVISOR_DAEMON_DB_PATH`, `AH_HOME`, `AH_DAEMON_DB_PATH`).
+
+Rationale: the macOS arm handed the agent the launcher's whole environment
+and bound no endpoint, so a sandboxed agent there held a read-write handle to
+the supervisor's ledger and, since the profile grants no writes to the
+ledger's directory, still no working route to its supervisor.
+
+Observed when it holds: in a default sandboxed sub-session on macOS the agent
+sees `AH_SUPERVISOR_NOTIFY_SOCKET` and none of the three coordinates, and
+`ah agent issue confirmed` and `withdrawn` publish to the supervisor "through
+the append-only notification endpoint"
+(`tests/launched_sub_session_notifications.rs`, its three sandboxed cells,
+which run on macOS and Linux).
+
+How it is implemented: the macOS arm of `ah agent start` calls the same
+`bind_supervisor_notify_endpoint` as the Linux arm, before it removes the
+coordinates from the environment the agent inherits; the profile allows
+connecting to exactly the endpoint's socket (as given and canonical,
+`allow_unix_socket`); `ah`, which waits for the agent as its stand-in
+(Local-Sandboxing-on-macOS.md, MACSB-AREQ1), holds the endpoint until the
+agent ends.
+
+### ANC-AREQ2: Sandboxed test fixtures write only where the sandbox already grants `[status:approved]`
+
+✓ Implemented. Operator decision of 2026-11-12 ("Port M6 + fix fixtures").
+
+A test that launches a stand-in agent under a local sandbox has the stand-in
+(and any wrapper front it installs) write what it records into the launch's
+workspace, the launch's own temporary directory, or a directory the launch
+explicitly grants, never beside them in the test's temporary root. The
+sandbox profile is not widened to let a fixture write.
+
+Rationale: the Linux sandbox's default mode keeps the host view writable, so
+fixtures writing into the test's root passed there and failed under the
+macOS profile, which grants the workspace, the launch's temporary directory
+and Agent Harbor's own paths only. Widening the profile for a test would make
+the tests assert a weaker sandbox than users get.
+
+Observed when it holds: `launched_sub_session_notifications` (its sandboxed
+cells), `monitor_bootstrap_harness`'s
+`test_one_shot_claude_launch_gets_no_follow_up_turn` and
+`agent_launch_developer_caches` record into `<workspace>/.fixture-records`
+(or the workspace itself) and pass under the macOS default profile, with
+their assertions unchanged.
+
 ## Summary
 
 `ah agent monitor` is a long-running command that streams Agent Harbor
@@ -996,7 +1059,16 @@ decision 3):
   `interrupted`), else `false`. A deleted session's notice is never resumable.
 
 The summary says both in words, so a reader that does not know the fields
-loses nothing. A line written before them carries neither. Like
+loses nothing. The queue derives both from the stored line, as it derives
+`supersession`, rather than storing them: the line's summary names the
+session's outcome word right after its subject id (`<unit> <id> <outcome> …`),
+and a deletion notice's source marks it never resumable. They are read only
+from a `session.finished` with `trust: substrate`; any other line carries
+neither. _Why derived:_ every build that opens the queue's table validates its
+columns exactly, so an added column would make a build one pin older refuse
+the whole store, while a derived field costs an older build nothing. So a line
+written before decision 3 reads as what it said then: `cancelled` and not
+resumable for a session that was stopped or interrupted. Like
 `supersession`, a drain-endpoint notice carries neither field, for the hooks
 that refuse unknown keys.
 
@@ -1118,6 +1190,23 @@ names. A fresh heartbeat from the session's own monitor —
 after a proxy restart, say — means no bootstrap. A database the proxy cannot
 read cannot prove a monitor, so the proxy assumes none: the bootstrap is at most
 once, and a session with no monitor is the failure this exists to prevent.
+
+**The session resolves.** The bound monitor reads the session's record in the
+bound database inside the session's organization, as every in-session reader
+does (§ "Tenancy" in `crates/ah-cli/src/agent/monitor.rs`), and refuses a
+session it does not find there. So `ah agent start` arms the bootstrap only
+for a session that resolves the same way when the launch is prepared: a
+database that does not exist, or one that holds no such session in that
+organization, declines it (logged), and the session gets the tiers that
+remain. A database the launcher cannot read as a file (an enclosing sandbox
+hides it) proves nothing, and leaves the bootstrap armed. Without this, a
+launch that registered no session row was bootstrapped with a monitor that
+failed at once with "no session … in this organization", which the agent
+reported and re-armed (issue
+`2026-10-22-on-macos-a-default-sandboxed-ah-claude-fails-with-eperm-and-the-event-monitor-cannot-read-its-session`,
+observed before a recorded foreground launch registered its row; a launch that
+registers none, such as a standalone `ah agent start`, is the case that
+remains).
 
 **The bound command.** The synthesized call runs
 `AH_SESSION_ID=<id> <ah> agent monitor --session=<id> --database=<path>`, every
@@ -1307,6 +1396,12 @@ stream watcher.
 <a id="manager-context-file-group-deltas-and-scoped-manager-journal-routing"></a>
 
 #### ☐ Manager Context File-Group Deltas and Scoped Manager Journal Routing (`FM-AREQ23`)
+
+_Superseded for the Manager (operator decision, 2026-11-13): there is no long-lived
+Manager session to deliver these deltas to. Each event spawns a Manager session whose
+seed already holds the new entries and edits
+([Manager-Agent.md → The seed](Manager-Agent.md#the-seed-fixed-order-append-only)). The text below is kept as
+the record of the proposal._
 
 Proposed (2026-10-27). For a canonical [Manager session](Manager-Agent.md#the-managers-three-part-context-live-monitor-deltas-and-zero-compaction-rollover)
 (`@fleet-manager` or `@<plan-slug>`), `ah agent monitor` also delivers live **context
@@ -1655,16 +1750,19 @@ the endpoint is built out of it, so it remains the carrier _inside the
 substrate's own launch chain_ — launcher, recorder, the process that builds the
 sandbox — and the allowlist keeps it from the agent.
 
-The boundary is the **Linux local sandbox's**, and it is worth stating that
-precisely rather than by configuration flag. An agent launched through that
-sandbox never receives the path. An agent launched any other way on Linux
-inherits it and is also unsandboxed, so it could open the supervisor's database
-by name regardless and the inheritance widens nothing. An agent launched
-through the macOS or Windows sandbox inherits it **while sandboxed**, because
-neither of those arms filters the child's environment and neither binds an
-endpoint; that is a gap rather than a design, it is recorded as one, and a
-sandboxed agent on those platforms consequently holds a handle this section says
-it should not.
+The boundary is the **local sandbox's**, on Linux and macOS, and it is worth
+stating that precisely rather than by configuration flag. An agent launched
+through the Linux local sandbox or the macOS default (Seatbelt) sandbox never
+receives the path: the Linux arm builds the agent's environment from its
+allowlist, and the macOS arm removes the ledger coordinates from the
+environment the agent inherits and binds the endpoint itself (ANC-AREQ1). An
+agent launched any other way inherits it and is also unsandboxed, so it could
+open the supervisor's database by name regardless and the inheritance widens
+nothing. An agent launched through the Windows sandbox inherits it **while
+sandboxed**, because that arm neither filters the child's environment nor
+binds an endpoint; that is a gap rather than a design, it is recorded as one,
+and a sandboxed agent there consequently holds a handle this section says it
+should not.
 
 **An endpoint belongs to the launch that bound it.** An inherited one names a
 socket scoped to a different sub-session, and since `ah agent issue` prefers an
@@ -1927,8 +2025,9 @@ event is produced.
   can open any database the hook can drain. Unsandboxed, in the dynamic Linux
   posture, and in the macOS and Windows arms, that file is open to the agent
   anyway, and keeping its name from the agent is not access control. The
-  database is the hook's **fallback** route. Where the launch builds a Linux
-  local sandbox, the hook drains through a session-scoped endpoint instead
+  database is the hook's **fallback** route. Where the launch builds a local
+  sandbox (Linux's, or the macOS default Seatbelt profile, which hides the
+  database), the hook drains through a session-scoped endpoint instead
   (§ "The drain endpoint"), so it never writes the ledger from inside the
   sandbox.
 
@@ -2098,12 +2197,18 @@ status 0.
 **In both postures.** `ah agent start`'s own sandbox uses the dynamic posture,
 where the agent could write the database. The endpoint is used there too: one
 route keeps delivery independent of the posture, and the hook never needs a
-write to the ledger from inside any sandbox. A launch that builds no Linux
-sandbox and is handed no endpoint binds none: unsandboxed, a container or VM
-sandbox, or the macOS and Windows arms. Its arm `exec`s the agent or does not
-outlive it. Its hook keeps the database route, which those configurations
-grant the agent, except `ah sandbox`'s macOS arm, which hides the database and
-hosts nothing (§ "Implementation gap").
+write to the ledger from inside any sandbox. `ah agent start`'s macOS
+(Seatbelt) arm does the same: it runs the agent as its child under the profile
+(Local-Sandboxing-on-macOS.md, MACSB-AREQ1), so it binds the hook's, the
+Active Proxy note's and the session's own monitor's endpoints outside the
+profile, admits a connect to exactly each socket, and closes them when the
+agent ends; the profile hides the daemon database
+(Local-Sandboxing-on-macOS.md §5.2). A launch that builds no local sandbox and
+is handed no endpoint binds none: unsandboxed, a container or VM sandbox, or
+the Windows arm. Its arm `exec`s the agent or does not outlive it. Its hook
+keeps the database route, which those configurations grant the agent, except
+`ah sandbox`'s macOS arm, which hides the database and hosts nothing
+(§ "Implementation gap").
 
 **Logging** follows [Logging-Guidelines.md](Logging-Guidelines.md), with
 `component = "ah-cli"`. The host logs under `operation = "notification_drain"`.
@@ -2730,18 +2835,14 @@ organization was read from the request instead of the authenticated context.
 
 ## Implementation gap
 
-- The macOS sandbox arms host no drain endpoint. `ah sandbox`'s Seatbelt arm
-  and `ah agent start`'s both `exec` the workload in place
-  (`ah_macos_launcher::launch_in_sandbox`), so no process outside the sandbox
-  outlives the launch to serve one. `ah sandbox`'s arm hides the daemon
-  database (SDS1), so the hook, the Active Proxy note and the own monitor of a
-  session it sandboxes on macOS have no route to their queue; the monitor
-  refuses with the reason (§ "The command"). `ah agent start`'s Seatbelt arm
-  does not hide Agent Harbor's state, so its agent keeps the database route,
-  and that arm does not yet meet
-  [Sensitive-Data-Sources.md](Sensitive-Data-Sources.md)'s rule that every
-  sandbox profile hides it. Both close when the macOS arms host the workload as
-  a child, as the Linux arms do.
+- `ah sandbox`'s macOS (Seatbelt) arm hosts no drain endpoint. It hides the
+  daemon database (SDS1), so the hook, the Active Proxy note and the own
+  monitor of a session it sandboxes on macOS have no route to their queue; the
+  monitor refuses with the reason (§ "The command"). `ah agent start`'s
+  Seatbelt arm hides Agent Harbor's state and hosts all three endpoints
+  (§ "The drain endpoint", "In both postures"), so an `ah <agent>` launch is
+  not affected; `ah sandbox --session-id` closes it when its macOS arm binds
+  the endpoints the Linux arm binds (`bind_sandbox_drain_endpoints`).
 - Class 1 where there is no queue or no trace: a REST server whose database is PostgreSQL keeps no agent notification queue (the queue is a SQLite store), so its sessions' live conclusions are persisted and recorded with the session but published nowhere (the recorder says so once); and GitHub Copilot CLI and Cursor CLI do not run with the command-trace shim loaded, so their commands are not monitored (the recorder warns).
 
 `SinkKind::AgentSession`, `ah agent monitor` (with own-reader presence), the proxy's first-response monitor bootstrap and its synthesized-turn ledger (`native-stream`, M9), the `native-hook` reader (`ah agent notification-hook`), the Active Proxy's `proxy-inject` response note and its fold and audit record (M5), TUI injection for sessions whose traffic passes no proxy (`inject-next-turn` for Claude Code, and through installed turn-boundary hooks for Gemini CLI, Qwen Code, Goose, Grok, Copilot CLI, Cursor CLI, AntiGravity and opencode; `inject-mid-turn` through Codex's steer path; M6, § "TUI injection"), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`), `process.timeout` (its backoff reminders, each replacing the last, naming `ah agent pty-snapshot|send-keys|kill|list-background` for a command the `auto_background` takeover owns), `loop.detected` and `thinking.stall` (the two behavioural detectors' conclusions, published once and retracted when the pattern stops; § "The two behavioural detectors"), `safety.prompt.parked` (a destructive-removal confirmation the acceptance gate would not answer, published the moment the recognizer sees it, with no command in its `follow_up` because a person answers it on the session's own terminal), the `auto_background` delivery itself (the in-band takeover that detaches a hung foreground command and returns `[AH-ANTI-HALT]` with synthetic exit code 130 in its tool result, with the crash-recovery leases that reap what a killed Agent Harbor left running), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.

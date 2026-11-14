@@ -173,7 +173,21 @@ modified`). Changing a statement, keyword, literal or identifier of a
    an already-applied version (`is back-dated`), and the pin test refuses such
    a file in the tree, because a lower-numbered file would run against a schema
    newer than the one it was written for on every installation that already
-   moved past it. There is no exception list.
+   moved past it. The pin test also compares the tree with the `agents`
+   history (`origin/agents` by default, or `AH_MIGRATION_BASELINE_REF`): a
+   migration added there below the highest version `agents` already pins in
+   its root is refused, so a back-dated file cannot land on `agents` unnoticed.
+   The one exception is operator-approved, dated 2026-11-13:
+   `20261107000500_spend_ledger` reached `agents` after
+   `20261111000100_recording_summaries` had been released, so databases that
+   applied the latter first must still gain the spend tables on an in-place
+   upgrade. The runner tolerates that one version out of order, because
+   `MigrationConfig::back_dated_allowance` lists it
+   (`ah_local_db::migrations::BACK_DATED_ALLOWANCE`). The migration is not
+   renamed or rewritten (rule 6). The allowance admits nothing else: any other
+   back-dated version is still refused with `is back-dated`. Issue:
+   `issues/2026-11-13-a-back-dated-spend-ledger-migration-landed-on-agents-and-breaks-in-place-db-upgrades.org`.
+   Tests: `crates/ah-local-db/tests/migration_back_dated_allowance.rs`.
 3. **No back-dating.** The version of a new migration must exceed the maximum
    existing version in its directory, and the maximum in the
    freeze set (rule 7). Use today's date; if two migrations land
@@ -198,6 +212,10 @@ modified`). Changing a statement, keyword, literal or identifier of a
    ones; they refuse the changed history loudly and are repaired with
    `ah db repair`
    ([Local-State-Recovery.md § Repair](../specs/Local-State-Recovery.md#repair)).
+
+   The 2026-11-13 exception under rule 2 (out-of-order application of
+   `20261107000500_spend_ledger`) does not relax this rule: that migration's
+   SQL stays exactly as it is.
    **While `agents` is a release ref, a rewrite that affects a released
    build ships with a flatten.** If your change renumbers, edits beyond
    comments or deletes a migration that a release tag (`v*`) or a fleet pin
@@ -209,6 +227,7 @@ modified`). Changing a statement, keyword, literal or identifier of a
    untagged fleet pins, so check those yourself. Until the lineage reset is
    on `agents` (the DBISO-M10 push), no flatten can ship, so such a rewrite
    waits for or joins that push.
+
 7. **Landing order is version order (DBISO-AREQ10).** Every migration you
    bring to `dev` or `stable` must be above the maximum version in the
    freeze set. Renumber on your branch when it is not; the `dev` gate's
