@@ -407,9 +407,9 @@ For a local launch, native discovery is fail-closed and requires all of:
    > today), and otherwise the recording reports the classes its transcript
    > would give as unknown, never as zero. The lease files and the ledger of
    > recorded native sessions that `ah session import --upload` skips stay
-   > outside the AHR. The decision names Claude Code; Codex's map on Linux
-   > (its open rollout, above) predates it and is kept as written, a
-   > question put to the operator on 2026-11-13.
+   > outside the AHR. The decision names Claude Code only as today's
+   > example: Codex keeps its session map on Linux (its open rollout,
+   > above), as written (operator, 2026-11-13).
 
 4. A pre-spawn baseline limits replay and descriptor use, but is only an
    additional boundary and never ownership proof by itself. Without an expected
@@ -429,7 +429,9 @@ For a local launch, native discovery is fail-closed and requires all of:
    sessions (Fleet-Session-Archive.md §3 "Exclusions"). A direct launch
    whose agent arguments resume a Claude Code session in place by its id
    (`ah claude -- --resume <id>`, without `--fork-session`) names the id
-   instead (`ah agent record --resume-native-session <id>`): the recorder
+   instead (`ah agent record --resume-native-session <id>`). So does a runner
+   that adopts a session in a live upgrade, whose hand-off's argv resumes the
+   session in place (Live-Upgrades.md § Stop and resume, step 4). The recorder
    takes that session's one main transcript (`<id>.jsonl`) from the
    baseline of the launch's own native roots and follows it, as an
    in-place resume, under the rules below, provided it declares that id
