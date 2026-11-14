@@ -1,0 +1,37 @@
+#+TITLE: The default manager-behavior-paths leave out the autonomy document, so the seed never holds it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ c61bd3825 (agents)
+  :area: crates/ah-config-types/src/manager.rs (=ManagerContextConfig::default=); crates/ah-manager-agent/src/seed_source.rs
+  :END:
+
+* Observed
+
+  =ManagerContextConfig::default()= sets =manager_behavior_paths= to =AGENTS.md= and
+  =.ah/manager=. The journal reader (=read_seed_source=) takes a file into the seed's
+  part 3 only when one of those paths covers it, so with the defaults
+  =.ah/autonomy.md= is never in a Manager seed, and neither is the fallback
+  =ah-lib/roles/default-autonomy.md= when the workspace has no autonomy document.
+
+* Expected
+
+  =specs/Manager-Agent.md= § Context Groups, Group 2 (=manager-behavior-paths=):
+  the Behavior Files include "the workspace autonomy document (=autonomy-doc-path=,
+  default =.ah/autonomy.md=, falling back to =ah-lib/roles/default-autonomy.md= when
+  not overridden)". § The seed, part 3 puts the Behavior Files in the seed.
+
+* Open questions
+
+  - Whether =autonomy-doc-path= joins the default =manager-behavior-paths= or the
+    reader adds it on its own. Its fallback is an =ah-lib= file, not in the workspace
+    root repository, so it has no history to read deltas from. It could be treated
+    like the role prompt (part 2), which changes only with an Agent Harbor release.
+  - There is no =autonomy-doc-path= setting in =ManagerContextConfig= yet.
+
+* Found by
+
+  The adversarial review of the seed builder (2026-11-14). It was not fixed there
+  because the fallback's place in the seed is a spec decision.

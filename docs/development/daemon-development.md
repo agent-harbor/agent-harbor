@@ -24,8 +24,7 @@ You'll be prompted for your password **one time** during installation.
 
 - Creates `/etc/sudoers.d/agent-harbor-dev` with NOPASSWD entries for:
   - Running the daemon binary (`target/debug/ah-fs-snapshots-daemon`)
-  - Stopping the daemon (`pkill`, `launchctl stop`)
-  - Starting the daemon (`launchctl start`)
+  - Stopping and starting a launchd-managed daemon (`launchctl stop`/`start`)
 - **Security**: These permissions are scoped to exact command paths (no wildcards)
 - **Validation**: The script validates sudoers syntax before installation to prevent lockout
 
@@ -115,10 +114,17 @@ Only these specific commands are allowed without password:
 - `sudo /path/to/target/debug/ah-fs-snapshots-daemon [args]`
 - `sudo /path/to/target/release/ah-fs-snapshots-daemon [args]`
   (if `$CARGO_TARGET_DIR` is set, the actual build path is under it instead of `target/`)
-- `sudo pkill -f ah-fs-snapshots-daemon`
 - `sudo launchctl [stop|start|list] *agent-harbor*`
 
 **Everything else still requires your password.** General `sudo` access is NOT granted.
+
+Stopping a script-launched daemon is not among them: `just stop-ah-fs-snapshots-daemon`
+signals only the PID the start script recorded, with `sudo -n kill` when the daemon
+runs as root, and asks for your password once if sudo has no cached credentials. A
+passwordless rule for that would have to be `kill` of any root process, so none is
+installed. Earlier versions of the setup installed `sudo pkill -f ah-fs-snapshots-daemon`,
+which matched every worktree's daemon; nothing uses it now, and rerunning
+`just setup-daemon-dev-sudo` replaces the file without it.
 
 ### Security Considerations
 
@@ -165,8 +171,9 @@ If you prefer to control the daemon manually:
 # Build
 cargo build -p ah-fs-snapshots-daemon
 
-# Stop
-sudo pkill -f ah-fs-snapshots-daemon
+# Stop (signals only the daemon this worktree's start script recorded;
+# never stop it by name -- other worktrees run their own daemons)
+scripts/stop-ah-fs-snapshots-daemon.sh
 
 # Start
 sudo ./"${CARGO_TARGET_DIR:-target}"/debug/ah-fs-snapshots-daemon \

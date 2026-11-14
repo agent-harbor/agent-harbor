@@ -1950,6 +1950,7 @@ mod tests {
             conflicts: Vec::new(),
             layer_errors: Vec::new(),
             layers: Vec::new(),
+            otel_floor: Vec::new(),
         };
         assert_eq!(
             database_values(&resolved),

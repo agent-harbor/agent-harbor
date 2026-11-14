@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-13
+  :resolved: 2026-11-14
   :observed_in: agent-harbor =agents= @ 6cc91e9d2 (=crates/ah-badge-attribution/src/git.rs=, =patch_id=), with git 2.54.0
   :area: crates/ah-badge-attribution/src/git.rs (=patch_id=; since the batching fix, =patch_ids= / =relay_patches=)
   :END:
@@ -49,6 +50,32 @@
   per-user ledger (§ "Commit & PR Deduplication Ledger"). Whether that
   one-time double count is acceptable is an operator decision, which is why
   the batching fix did not make this change.
+
+* Resolution
+
+  Operator decision 2026-11-14 (relayed by fm-mgr): "Fix: raw bytes",
+  accepting the one-time double count. Resolved in the change that adds this
+  section.
+
+  - =relay_patches= (=crates/ah-badge-attribution/src/git.rs=) copies the
+    =diff-tree --stdin -p= output to =git patch-id --stable= byte for byte.
+    It still finds each commit's id line (compared as bytes, without its
+    newline) and still reports a non-blank patch (anything but ASCII
+    whitespace) that =patch-id= gave no id as an error.
+  - =specs/Public-Telemetry-Badges.md= item 4 now says the patch reaches
+    =patch-id= byte for byte, and that non-UTF-8 ids recorded before
+    2026-11-14 used a lossy conversion, so such a change recorded before and
+    rebased after may count twice, once. Recorded under M2's Spec Changes in
+    =milestones/2026-10-22-Public-Telemetry-Badges.milestones.org=.
+  - Tests: =crates/ah-badge-attribution/tests/batched_attribution.rs= keeps
+    the per-commit oracle for every other commit and field, and requires the
+    non-UTF-8 commit's id to equal the real
+    =git diff-tree --no-commit-id -r -M --root -p <commit> -- | git patch-id --stable=
+    and to differ from the oracle's lossy id.
+    =non_utf8_changes_differing_only_in_their_invalid_bytes_get_different_patch_ids=
+    (=tests/git_attribution.rs=) commits two changes differing only in their
+    invalid bytes and asserts their ids differ, each equals Git's, and the
+    lossy conversion would have given them one id.
 
 * Related
 

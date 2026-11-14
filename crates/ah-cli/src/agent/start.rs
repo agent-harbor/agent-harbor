@@ -9674,7 +9674,24 @@ impl AgentStartArgs {
                 // `HOME`, which the profile grants (`configure_macos_launcher`
                 // and the agent's home below).
                 std::env::remove_var(ah_logging::AH_LOG_FILE_ENV);
+                // The private directory of every endpoint the agent is
+                // handed, carried in read-only (`LauncherConfig::deny_write`)
+                // as the Linux arm carries it: the agent connects to the
+                // socket, but cannot unlink it and bind a listener of its own
+                // in its place, which the `TMPDIR` write allowance the
+                // sockets sit under would otherwise permit.
+                let mut endpoint_dirs_read_only: Vec<PathBuf> = Vec::new();
+                let mut carry_read_only = |socket: &Path| {
+                    if let Some(dir) = socket.parent() {
+                        for form in crate::sandbox::seatbelt_path_forms(dir) {
+                            if !endpoint_dirs_read_only.contains(&form) {
+                                endpoint_dirs_read_only.push(form);
+                            }
+                        }
+                    }
+                };
                 if let Some(endpoint) = supervisor_notify_endpoint.as_ref() {
+                    carry_read_only(endpoint.socket_path());
                     let socket = endpoint.socket_path().to_path_buf();
                     tracing::info!(
                         socket = %socket.display(),
@@ -9717,6 +9734,7 @@ impl AgentStartArgs {
                         socket = %socket.display(),
                         "macOS sandbox: admitting a connect to a notification channel endpoint"
                     );
+                    carry_read_only(&socket);
                     for form in crate::sandbox::seatbelt_path_forms(&socket) {
                         if !unix_socket_allow.contains(&form) {
                             unix_socket_allow.push(form);
@@ -9860,6 +9878,10 @@ impl AgentStartArgs {
                 for path in &hidden_state_paths {
                     launcher_config =
                         launcher_config.deny_read(path.to_string_lossy().into_owned());
+                }
+                for dir in &endpoint_dirs_read_only {
+                    launcher_config =
+                        launcher_config.deny_write(dir.to_string_lossy().into_owned());
                 }
                 // MACSB-AREQ2: the loopback carve-outs (ignored when the
                 // network is allowed).
