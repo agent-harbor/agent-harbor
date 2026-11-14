@@ -153,7 +153,7 @@ pub mod server;
 pub mod service_activator;
 pub mod services;
 pub mod session_credentials;
-pub(crate) mod session_deletion;
+pub mod session_deletion;
 pub mod session_delivery;
 pub mod session_git;
 pub mod session_handles;
