@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use super::checks::{
     CheckReport, CheckStatus, Finding, FixRef, HealthCheck, HealthContext, Severity,
 };
+use super::daemon_resources;
 
 /// The daemon check (`--checks daemon`).
 pub struct DaemonCheck;
@@ -43,6 +44,20 @@ impl HealthCheck for DaemonCheck {
         } else {
             match ah_server::pidfile::read_pid_file_opt(&ctx.pid_file) {
                 Ok(file) => {
+                    // Descriptor / UDP-socket pressure: reads /proc only (Linux), so a
+                    // wedged daemon cannot hang it; elsewhere it reads nothing.
+                    if let Some(pid) = file.as_ref().map(|file| file.pid) {
+                        let proc_root = std::path::Path::new("/proc");
+                        if let Some(resources) =
+                            daemon_resources::read_daemon_resources(proc_root, pid)
+                        {
+                            findings.extend(daemon_resources::findings(
+                                pid,
+                                &resources,
+                                daemon_resources::read_host_udp(proc_root, pid).as_ref(),
+                            ));
+                        }
+                    }
                     let daemon = file.and_then(|file| file.build);
                     let client = BuildIdentity::current();
                     if let Some(detail) = ah_server::client::describe_build_identity_mismatch(
