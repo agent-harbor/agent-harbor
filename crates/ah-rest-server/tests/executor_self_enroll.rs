@@ -1312,3 +1312,83 @@ async fn test_unauthenticated_share_denial_is_logged() {
         "a raw caller-supplied value leaked into the decision row: {serialized}"
     );
 }
+
+/// An SVID renewal waits for a concurrent SQLite writer instead of failing
+/// with `database is locked` (State-Persistence.md "Concurrency and Locking":
+/// a transaction that will write must write first; Identity-Lifetimes.md §2).
+///
+/// On a SQLite file in WAL mode, a second connection holds the writer
+/// (`BEGIN IMMEDIATE` and an uncommitted write) when the rotation starts, and
+/// commits 200 ms later. A rotation whose transaction first reads the
+/// issuance and only then takes the identity lock (a write on SQLite) cannot
+/// be promoted to a writer: SQLite answers at once with `SQLITE_BUSY` (5),
+/// without waiting on `busy_timeout`, or with `SQLITE_BUSY_SNAPSHOT` (517)
+/// once the other writer has committed. The fleet hub answered such renewals
+/// `500 store_error` after 8 ms to 3.7 s
+/// (issues/2026-11-14-live-session-index-appends-and-svid-renewals-fail-with-database-is-locked.org).
+#[tokio::test]
+async fn an_svid_rotation_waits_for_a_concurrent_sqlite_writer() {
+    const ORG: &str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    let dir = tempfile::tempdir().expect("dir");
+    let url = ah_local_db::connection::sqlite_url_from_path(&dir.path().join("daemon.sqlite"))
+        .expect("url");
+    let db = std::sync::Arc::new(
+        Database::open(&url, &ah_local_db::PoolConfig::default()).await.expect("db"),
+    );
+    let service = ah_rest_server::enrollment::EnrollmentService::new_for_tests(db.clone());
+    let now = chrono::Utc::now().timestamp();
+    let issued = ah_local_db::IssuedSvidRow {
+        serial_hex: "0a0b0c0d".to_string(),
+        tenant: ORG.to_string(),
+        team_id: None,
+        owner_user_id: None,
+        project: None,
+        vm_id: "vm-renewing".to_string(),
+        spiffe_id: format!("spiffe://ah.local/ah/executor/{ORG}/vm-renewing"),
+        issued_at: now - 60,
+        expires_at: now + 3_600,
+        revoked_at: None,
+        session: None,
+        managed: None,
+    };
+    IssuedSvidStore::new(db.pool())
+        .record_issued(&issued)
+        .await
+        .expect("seed issuance");
+
+    let mut writer = db.pool().acquire().await.expect("writer connection");
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *writer)
+        .await
+        .expect("take the writer");
+    sqlx::query("UPDATE issued_svids SET expires_at = expires_at WHERE serial_hex = '0a0b0c0d'")
+        .execute(&mut *writer)
+        .await
+        .expect("uncommitted write");
+
+    let started = std::time::Instant::now();
+    let release_writer = async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        sqlx::query("COMMIT").execute(&mut *writer).await.expect("commit the writer");
+    };
+    let (rotated, ()) = tokio::join!(
+        ah_rest_server::handlers::executor_enrollment::rotate_svid_by_serial(
+            &service,
+            ORG,
+            &issued.serial_hex,
+        ),
+        release_writer
+    );
+    let elapsed = started.elapsed();
+    let rotated = rotated.unwrap_or_else(|error| {
+        panic!("the rotation must wait for the writer, not fail after {elapsed:?}: {error}")
+    });
+    drop(writer);
+    let row = IssuedSvidStore::new(db.pool())
+        .get_by_serial(&rotated.serial_hex)
+        .await
+        .expect("read the new issuance")
+        .expect("the new issuance is recorded");
+    assert_eq!(row.vm_id, issued.vm_id);
+    assert_eq!(row.spiffe_id, issued.spiffe_id);
+}

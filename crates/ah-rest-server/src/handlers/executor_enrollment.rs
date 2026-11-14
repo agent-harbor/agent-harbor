@@ -2586,6 +2586,13 @@ async fn rotate_svid_for_identity(
         .begin_tenant_tx(tenant)
         .await
         .map_err(|e| RotationError::Internal(e.to_string()))?;
+    // On SQLite, the writer is taken before the issuance is read: a rotation
+    // that read first could not take the identity lock below (a write there)
+    // while another connection writes, and failed at once with "database is
+    // locked" (`IssuedSvidStore::lock_writer_on`).
+    IssuedSvidStore::lock_writer_on(&mut tx)
+        .await
+        .map_err(|e| RotationError::Internal(e.to_string()))?;
     let found = IssuedSvidStore::get_by_serial_for_tenant_on(&mut tx, tenant, serial_hex)
         .await
         .map_err(|e| RotationError::Internal(e.to_string()))?

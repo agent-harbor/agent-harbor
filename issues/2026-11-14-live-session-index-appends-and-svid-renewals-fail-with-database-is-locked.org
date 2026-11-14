@@ -1,0 +1,130 @@
+#+TITLE: Live session-index appends and executor SVID renewals fail at once with "database is locked" on the fleet hub, about 300 times every 7 minutes, because each reads in a deferred SQLite transaction before it writes
+
+* Issue
+  :PROPERTIES:
+  :status: fixed on branch hub-health-dblock -- reproduced by two tests against a real SQLite file
+  :recorded: 2026-11-14
+  :observed_in: the fleet hub on macbook-2012 (systemd unit ah-fleet-hub, pin 21, agent-harbor 0957d4d60c, PID 81128); the code is unchanged on origin/agents f070ae0c17
+  :area: crates/ah-local-db/src/chat_history/session_index.rs (=append_session_index=), crates/ah-rest-server/src/session_index.rs (=index_appended_frames=), crates/ah-rest-server/src/handlers/executor_enrollment.rs (=rotate_svid_for_identity=)
+  :END:
+
+* Observed
+
+  The hub's log (=/var/lib/agent-harbor-hub/.local/share/agent-harbor/acp-access-point.log=,
+  rotating about every 7 minutes) carries only two sources of =database is locked=. Counts per
+  rotated file, read 2026-11-14 13:25Z:
+
+  | file (window)            | session index append, code 5 | code 517 | SVID renewal, code 5 | code 517 |
+  |--------------------------+------------------------------+----------+----------------------+----------|
+  | =.log.2= (13:10-13:18Z)  |                          192 |       39 |                   89 |        5 |
+  | =.log.1= (13:18-13:25Z)  |                          189 |       34 |                   61 |        4 |
+
+  #+begin_example
+  WARN ah_rest_server::session_index: session index: appending events failed session_id="621f6b0c-..." error=Database error: error returned from database: (code: 5) database is locked
+  WARN ah_rest_server::handlers::executor_enrollment: SVID renewal failed error=Database error: error returned from database: (code: 5) database is locked
+  ERROR tower_http::trace::on_failure: response failed classification=Status code: 500 Internal Server Error latency=28 ms
+  #+end_example
+
+  - The failures are spread evenly, one every one to two seconds, not in bursts behind one
+    long writer.
+  - The 154 failed renewals in =.log.1= and =.log.2= answered =500= after 8 ms (min), 57 ms
+    (median), 707 ms (p90), 3,722 ms (max). Every hub pool connection waits up to 60 s for
+    the writer (=PRAGMA busy_timeout = 60000=, =SQLITE_RUNTIME_CONNECTION_PRAGMAS= in
+    =crates/ah-local-db/src/connection.rs=), so none of them waited on the busy timeout: SQLite
+    refused them without calling the busy handler.
+  - No other writer of the hub reports =database is locked=. Its writers whose first statement
+    is a write (=enrollment_jtis= consume, recording appends, =lock_chain_on= etc.) wait and
+    succeed under the same load.
+  - Only the hub opens the database: =/proc/*/fd= shows 48 handles to =daemon.sqlite=, 44 to
+    =daemon.sqlite-wal= and one to =daemon.sqlite-shm=, all held by PID 81128 (its writer and
+    read pools). =state.db= is a separate 2.7 MB database with one handle, also PID 81128's.
+    No second process and no second file is involved.
+  - =daemon.sqlite= is 20.7 GB (5,053,161 pages of 4 KiB), =journal_mode= =wal=, WAL 87 MB.
+    3,704 coding entries in =chat_sessions=, average 440 KB uncompressed (105 KB sealed), the
+    largest 20.3 MB uncompressed (4.5 MB sealed, 24,275 turns).
+
+* Cause
+
+  Both paths open a deferred transaction (=Database::begin_tenant_tx= is =pool.begin()=, a
+  plain =BEGIN=), *read* first, and only then write:
+
+  1. =index_appended_frames= (every live =recording/append=) runs
+     =EncryptedChatHistoryStore::append_session_index= in one transaction: =read_entry=
+     (=SELECT ... FROM chat_sessions=), then decrypts the whole entry, merges the new events,
+     reseals it, and writes it back with a compare-and-set =UPDATE= on its content hash, then
+     inserts the new blind-index rows.
+  2. =rotate_svid_for_identity= (every SVID renewal and rotation) reads the issuance
+     (=get_by_serial_for_tenant_on=) to learn its executor id, and only then takes the
+     identity lock, which on SQLite is the no-op write
+     =UPDATE issued_svids SET revoked_at = revoked_at WHERE 1 = 0=.
+
+  A deferred transaction's first =SELECT= takes a read snapshot. Its first write must then
+  promote it to a writer, and under WAL SQLite refuses that promotion without waiting:
+  - while another connection holds the writer, with =SQLITE_BUSY= (5). The busy handler runs
+    only for a connection holding no read transaction (=sqlite3BtreeBeginTrans= retries only
+    while =inTransaction == TRANS_NONE=), since a reader waiting for a writer that must wait
+    for the reader's snapshot would deadlock
+    (<https://www.sqlite.org/c3ref/busy_timeout.html>, <https://www.sqlite.org/lang_transaction.html>);
+  - once another connection has committed since the snapshot was taken, with
+    =SQLITE_BUSY_SNAPSHOT= (517; <https://www.sqlite.org/rescode.html#busy_snapshot>).
+
+  The append makes the window wide: between its read and its write it decrypts, merges and
+  reseals an entry of up to 20 MB on the hub, while recording appends commit continually. The
+  append's retry loop retried only a lost compare-and-set, so a busy error dropped the
+  events from the live index (the next search's catch-up rebuilds the entry). A renewal that
+  failed this way had already spent its proof (=consume_single_use=), so the executor signed a
+  new one and tried again; two stale enrollments retrying in a loop (handled separately) made
+  those retries frequent.
+
+  Long readers do not cause these errors: under WAL a reader never blocks a writer
+  (<https://www.sqlite.org/wal.html#concurrency>), only a checkpoint. A long reader, such as
+  the 79 s =GET /api/v1/chat-history/sessions= investigated separately, keeps the WAL from
+  being checkpointed past its snapshot, which is how the WAL can grow far past
+  =wal_autocheckpoint = 100= pages; that affects disk use and read speed, not these errors.
+
+* Expected
+
+  =specs/State-Persistence.md= "Concurrency and Locking": "A transaction that will write must
+  write first. ... A read-then-write transaction therefore makes its first statement a
+  write, so it takes the writer lock up front and waits its turn."
+
+  =specs/Fleet-Session-Archive.md= §4 "Never twice": an append "writes the entry back with a
+  compare-and-set on its content hash (a lost race reads again)", and "How a rebuild writes
+  (FSA13)": the index never holds the database's writer for a whole entry.
+
+* Fix
+
+  - Session index: the append's read and its write run in two transactions
+    (=EncryptedChatHistoryStore::append_session_index_retrying=, which =index_appended_frames=
+    now calls). The first reads the entry and is rolled back; the entry is merged, resealed
+    and tokenized with no transaction open; the second's first statement is the
+    compare-and-set =UPDATE=, so it takes SQLite's writer at once and waits for it on
+    =busy_timeout=. A change in between fails the compare-and-set and the append reads
+    again, as the spec says. Taking the writer before the read instead (=BEGIN IMMEDIATE=)
+    would also stop the errors, but would hold SQLite's only writer while a 20 MB entry is
+    decrypted and resealed, against FSA13.
+  - SVID rotation: =IssuedSvidStore::lock_writer_on= is the transaction's first statement. On
+    SQLite it is the issuance tables' no-op write, taken before the issuance is read; on
+    PostgreSQL it does nothing, since the identity's advisory lock after the first read, and
+    the read again under it, already serialize the rotation under READ COMMITTED.
+
+* Evidence
+
+  - Tests, each on a SQLite file in WAL mode with a second connection holding the writer
+    (=BEGIN IMMEDIATE= and an uncommitted write) when the operation starts and committing
+    200 ms later:
+    - =chat_history::session_index::tests::a_live_append_waits_for_a_concurrent_sqlite_writer=
+      (=ah-local-db=), with a third connection holding a read snapshot throughout. Before the
+      fix: =(code: 5) database is locked= after a few ms.
+    - =an_svid_rotation_waits_for_a_concurrent_sqlite_writer=
+      (=crates/ah-rest-server/tests/executor_self_enroll.rs=). Before the fix: the same error.
+  - Live evidence above: log counts and latencies from =acp-access-point.log.1= and =.log.2=
+    (ANSI stripped), =/proc/*/fd= of every process on macbook-2012, and read-only queries
+    (=PRAGMA journal_mode=, =page_count=, =chat_sessions= sizes) through the hub's read-only
+    =sqlite3 -readonly= helper.
+
+* Operator action
+
+  None needed for the database. The errors stop once the hub runs a build with the fix. Until
+  then they cost live-index freshness (repaired by the next search's catch-up) and renewal
+  retries; no data is lost.
