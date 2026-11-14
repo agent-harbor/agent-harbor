@@ -147,6 +147,7 @@ impl LogoutArgs {
                 "wiped": wiped,
                 "forget_device_stub": self.forget_device,
                 "fleet_enrollments_removed": fleet.removed,
+                "declared_enrollments_kept": fleet.declared_kept,
             }))?;
         } else {
             print_line("Logged out: local session revoked.");
@@ -154,6 +155,9 @@ impl LogoutArgs {
                 print_line(&format!(
                     "Removed this computer from the fleet of '{name}' and wiped its enrollment identity."
                 ));
+            }
+            for url in &fleet.declared_kept {
+                print_line(&declared_enrollment_note(url));
             }
             if vault_present {
                 print_line("Vault locked (synced ciphertext kept on disk for offline use).");
@@ -180,6 +184,36 @@ impl LogoutArgs {
 struct FleetTeardown {
     /// Names of the `auto` enrollments removed.
     removed: Vec<String>,
+    /// Servers signed out of whose enrollment the configuration declares
+    /// (Self-Hosted-Fleet.md §3.2.1): the declaration wins, so the daemon
+    /// signs in again and the enrollment stays.
+    declared_kept: Vec<String>,
+}
+
+/// What `ah logout` says about a declared enrollment, rather than letting the
+/// daemon undo the logout silently (CLI/login.md § `ah logout`).
+fn declared_enrollment_note(url: &str) -> String {
+    format!(
+        "Note: the configuration declares this computer's enrollment with {url} \
+         (`enroll = true` in its [servers.<name>] entry). The declaration wins: this computer \
+         stays enrolled, and the per-user daemon signs in again with the entry's API key at \
+         its next pass. To sign out for good, remove `enroll = true` (or the entry) first."
+    )
+}
+
+/// The declared servers among those `server` signed out of (every one, when no
+/// server resolved and every session was cleared), from this process's
+/// configuration and from what the daemon reported.
+fn declared_among(declared: &[String], server: Option<&str>) -> Vec<String> {
+    let same = |a: &str, b: &str| a.trim_end_matches('/') == b.trim_end_matches('/');
+    let mut kept: Vec<String> = declared
+        .iter()
+        .filter(|url| server.is_none_or(|server| same(url, server)))
+        .cloned()
+        .collect();
+    kept.sort();
+    kept.dedup_by(|a, b| same(a, b));
+    kept
 }
 
 /// Remove this host's automatic enrollment for `server` (or for every signed-out
@@ -232,7 +266,21 @@ async fn fleet_teardown(config: &ConfigResult, server: Option<&str>) -> FleetTea
         }
     }
 
-    crate::fleet::poke_daemon_reconcile_best_effort(crate::fleet::DaemonSpawn::Never).await;
+    // The daemon's own pass is the one that signs a declared server in again;
+    // its summary says which servers it treats as declared, which counts even
+    // when this process's configuration does not carry the declaration (a
+    // managed file named only in the daemon's environment).
+    let daemon_summary =
+        crate::fleet::poke_daemon_reconcile_best_effort(crate::fleet::DaemonSpawn::Never).await;
+    let mut declared: Vec<String> =
+        ctx.declared.entries.iter().map(|decl| decl.url.clone()).collect();
+    if let Some(summary) = daemon_summary
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<crate::fleet::ReconcileSummary>(raw).ok())
+    {
+        declared.extend(summary.declared);
+    }
+    teardown.declared_kept = declared_among(&declared, server);
     teardown
 }
 
@@ -315,4 +363,32 @@ async fn remove_operator_enrollment(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declared_among_matches_the_signed_out_server_or_every_one() {
+        let declared = vec![
+            "https://hub.example/".to_string(),
+            "https://other.example".to_string(),
+            "https://hub.example".to_string(),
+        ];
+        assert_eq!(
+            declared_among(&declared, Some("https://hub.example")),
+            vec!["https://hub.example".to_string()]
+        );
+        assert_eq!(declared_among(&declared, None).len(), 2);
+        assert!(declared_among(&declared, Some("https://elsewhere.example")).is_empty());
+    }
+
+    #[test]
+    fn the_note_says_the_declaration_wins_and_how_to_sign_out() {
+        let note = declared_enrollment_note("https://hub.example");
+        assert!(note.contains("The declaration wins"), "{note}");
+        assert!(note.contains("enroll = true"), "{note}");
+        assert!(note.contains("https://hub.example"), "{note}");
+    }
 }
