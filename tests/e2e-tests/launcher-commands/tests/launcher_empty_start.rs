@@ -867,7 +867,8 @@ fn test_the_documented_empty_start_loop_delivers_a_prompt_to_the_printed_id() {
 /// failure reason, so the report and `ah session show` still carry it; the
 /// concise report's next line says "it failed" only of a `failed` outcome
 /// (`SessionReport::next_action`), so here it names the log instead of an
-/// empty `--detail`.
+/// empty `--detail`, and does not state the reason
+/// (`issues/2026-11-14-the-concise-report-of-an-interrupted-run-hides-its-recorded-failure.org`).
 ///
 /// @tag ah-cli
 /// @tag cli
