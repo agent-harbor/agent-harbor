@@ -1208,6 +1208,18 @@ local or remote, which differ only in where a forwarded request goes
   without one, the server delivers each entry as a prompt carrying a feed
   marker, read from the last user message only, and the proxy answers it in the
   same way.
+- **Wires.** The stage reads Anthropic Messages and OpenAI Responses over
+  HTTP. On Responses the last user item is the last `input` item that is a
+  user message, skipping trailing `developer` and `system` messages as on
+  Messages; a `function_call_output` or any other last item is not a feed.
+  The reply is a Responses stream ending in `response.completed` with zero
+  usage. Codex's built-in `openai` provider sends Responses over a
+  WebSocket, in which a turn may carry only the items since its
+  `previous_response_id`, so the last item of one message is not the whole
+  turn's history. The stage therefore needs Codex on an HTTP-only provider, as
+  `ah` launches it when `AH_CODEX_DISABLE_WEBSOCKETS=1`
+  (`crates/ah-agents/src/codex.rs`). Answering on the WebSocket is not
+  specified.
 - **Unlike the bootstrap, a feed turn is not folded out of later requests.**
   The fork's requests must reach the provider carrying the fed entries and
   their fixed replies, so the provider sees an assistant turn the model did not
@@ -1218,7 +1230,10 @@ local or remote, which differ only in where a forwarded request goes
   forwards a feed request with `max_tokens: 1` so that the provider writes the
   cache at that point, discards the provider's output and returns the fixed
   reply. It costs one cache write of the entry and keeps Anthropic's 20-block
-  lookback within reach of the next fork.
+  lookback within reach of the next fork. It applies to Anthropic only. OpenAI
+  caches every request's prefix itself and charges no cache write, so a warm
+  call would cost a full uncached prompt for an entry that the next fork
+  writes anyway.
 
 ### Prefix normalization (Manager technique G)
 
@@ -1231,7 +1246,10 @@ session puts early in its requests, such as agy's conversation ID in its system
 instruction or Claude Code's first-request `# Environment` message, back to the
 values the baseline sent, so that the fork reads the baseline's provider cache.
 The list of details, how a request is matched to its baseline, and the risks
-are in technique G. Like the journal-feed stage, it is part of the proxy in
+are in technique G. On the Responses wire the detail is Codex's message `id`:
+each `codex exec fork` process gives its first developer message a new id
+with the same text. The stage gives a message the first id it saw for the same
+`prompt_cache_key`, role and content. Like the journal-feed stage, it is part of the proxy in
 every mode, and every rewrite is recorded so that the request audit can tell
 what the agent sent from what was forwarded.
 
