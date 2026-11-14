@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: NI-M8 is complete (answer 1 and decision 3, § Hand-off (2026-11-14, part 2)); its open risks are listed there. NI-M7 (the operator's session-ending decisions of 2026-11-12). The ledger-sourced misses of NI-M6's BEFORE sample (issues/2026-11-11-ledger-sourced-sessions-report-no-background-work-their-screens-show.org), then NI-M6's AFTER half once pin 21 is deployed. NI-M2 follow-up: attribute the 75 late continuations and the 42 unattributed task notifications of § Evidence.
+  :next_steps: NI-M8 is complete (answer 1 and decision 3, § Hand-off (2026-11-14, part 2)); its open risks are listed there. Decision 3 lands from =wip/ni-m8-d3= through the landing queue. NI-M7 (the operator's session-ending decisions of 2026-11-12). The ledger-sourced misses of NI-M6's BEFORE sample (issues/2026-11-11-ledger-sourced-sessions-report-no-background-work-their-screens-show.org), then NI-M6's AFTER half once pin 21 is deployed. NI-M2 follow-up: attribute the 75 late continuations and the 42 unattributed task notifications of § Evidence.
   :last_updated: 2026-11-14
   :current_milestone: NI-M4
   :executive_summary: Planned: "needs input" becomes the operator-waiting state only; a session whose sub-agents, background commands or monitors still run is waiting on background work and stays out of the inbox, proven step by step by scenario files.
@@ -660,7 +660,8 @@
     Host note: a background command is reported as exit 130 when the turn ends while it keeps running; run builds detached (=setsid nohup=) and wait on their pid. A full ah-cli test build took 30 to 60 minutes under the host's load on 2026-11-14.
 
 *** Hand-off (2026-11-14, part 2)
-    State: NI-M8 completed. Answer 1 is on =agents= (da4174781d and its spec commit); decision 3 in df83831f5a (feat(ni) =record each native session attribution in the AHR=). Built in a fresh workspace (=~/ah/fixes/ni-m8-d3=, =repro branch=), since the shared checkout was on switch-kills' branch with its uncommitted work.
+    State: NI-M8 completed. Answer 1 is on =agents= (da4174781d and its spec commit); decision 3 in 4574a21868 (feat(ni) =record each native session attribution in the AHR=), on =wip/ni-m8-d3= only. Built in a fresh workspace (=~/ah/fixes/ni-m8-d3=, =repro branch=), since the shared checkout was on switch-kills' branch with its uncommitted work.
+    Landing: decision 3 is not on =agents=. Fourteen pushes lost the race to =agents= (the whole-workspace clippy of the pre-push gate takes 16-30 minutes; =agents= moved faster), so it was pushed to =wip/ni-m8-d3=, where it passed the full pre-push gate. The manager's answer of 2026-11-14: pin 22 does not need it, so nobody retries the push; it lands through the landing queue nixos-ci-bare-001:land-queue is building, and the manager sees it through. Nothing is left for this hand-off's successor to push.
     Evidence: ah-tui feed tests 6/6, ah-agents NI-M8 and resume tests 10/10, ah-cli =test_ni_m8_concurrent_recordings_record_their_attributions{,_native}= and =test_ni_m8_concurrent_recordings_each_count_their_own_sub_agents= 3/3; clippy on the whole workspace at answer 1's push. Each new test went red with its fix disabled (Verification above).
     Review findings fixed: answer 1, the passthrough recorder's hook boundaries did not reach the shadow record, so input queued at a turn end kept the classes unknown for good; decision 3, both recorders stopped draining the log before the watcher's last passes after the agent exited (a short run lost its decision), now drained once more after the watcher ends; a change of verdict between two refusals is logged again; transcripts are recorded as lossy UTF-8 so every payload serializes.
     Not changed, reported:
