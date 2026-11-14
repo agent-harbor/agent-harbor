@@ -1126,7 +1126,7 @@ and a one-shot launch must end after its answer
 **Which agents.** The capability record
 (`crates/ah-agents/src/notification_capability/capability.rs`,
 `VERIFIED_STREAM_WATCH_TOOLS`) names one qualifying facility: Claude Code's
-`Monitor` tool, verified for claude-code 2.1.140 through 2.1.300. Each stdout line
+`Monitor` tool, verified for claude-code 2.1.140 through 2.1.312. Each stdout line
 of its command becomes a `<task-notification>` in the conversation while the
 agent keeps working. The synthesized call fills `command` (the bound monitor
 command), `description`, `persistent: true` when the tool declares it, and
@@ -1315,9 +1315,11 @@ own, or no capture wrapper can be built
 A session outside any proxy is not bootstrapped. That is the boundary of
 this mechanism, not unfinished work: next-turn TUI injection (M6, § "TUI
 injection") is the delivery path for sessions without a proxy. Inside a proxied session the
-bootstrap still needs the agent to offer the tool. The provider gates Claude
-Code's `Monitor` server-side (`tengu_amber_sentinel`, default off). With the gate
-off the tool is neither declared nor announced. Tool search deferring it is no
+bootstrap still needs the agent to offer the tool. Through claude-code 2.1.309
+the provider gates Claude Code's `Monitor` server-side (`tengu_amber_sentinel`,
+default off). With the gate off the tool is neither declared nor announced. From
+2.1.310 there is no gate: the tool is enabled wherever Claude Code has a shell.
+Tool search deferring it is no
 obstacle (§ "Background stream-watching tools (M9)"). An agent with no
 qualifying tool has nothing to call.
 
@@ -1918,7 +1920,7 @@ the shipped bundle at the version the dev shell pins:
 
 | Agent       | Version | Facility                                                         | Output reaches the model                                                                                                                                 | Qualifies                 |
 | ----------- | ------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- |
-| Claude Code | 2.1.272 | `Monitor` (`command`, `description`, `timeout_ms`, `persistent`) | Each stdout line, batched over 200 ms, as a `<task-notification>` folded in after the running tool batch, at turn start, or by starting a turn when idle | **yes** (2.1.140–2.1.300) |
+| Claude Code | 2.1.272 | `Monitor` (`command`, `description`, `timeout_ms`, `persistent`) | Each stdout line, batched over 200 ms, as a `<task-notification>` folded in after the running tool batch, at turn start, or by starting a turn when idle | **yes** (2.1.140–2.1.312) |
 | Claude Code | 2.1.272 | `Bash` `run_in_background`                                       | Only on exit; interim output by reading the output file                                                                                                  | no                        |
 | Codex       | 0.154.0 | unified exec, `write_stdin` polling                              | Streamed to the UI only; the model polls                                                                                                                 | no                        |
 | Gemini CLI  | 0.59.0  | `run_shell_command` `is_background`                              | Polling `read_background_output`; completion only under an opt-in setting                                                                                | no                        |
@@ -1926,8 +1928,10 @@ the shipped bundle at the version the dev shell pins:
 | opencode    | 1.18.x  | none                                                             | —                                                                                                                                                        | no                        |
 | Copilot CLI | 1.0.78  | `bash` `mode: "async"`                                           | Only on completion; polling `read_bash`                                                                                                                  | no                        |
 
-Claude Code's `Monitor` is gated server-side (`tengu_amber_sentinel`, default
-off). A verified version is therefore necessary but not sufficient: the proxy
+Through 2.1.309 Claude Code's `Monitor` is gated server-side
+(`tengu_amber_sentinel`, default off); 2.1.310 removed the gate, leaving the
+tool enabled wherever Claude Code has a shell. A verified version is necessary
+but not sufficient: the proxy
 bootstraps only a request that offers the tool. When tool search is on, Claude
 Code defers `Monitor` (`shouldDefer`). The tool is then left out of `tools` until
 the model loads it, and only its name is listed in the deferred-tool
@@ -1937,7 +1941,7 @@ Deferral only adds a hint when that validation fails. Its two schema variants
 both accept the contract's input: the session-length variant is a strict object
 with `persistent`, and the bounded one (`tengu_breezy_crescent`) is a plain
 object that strips `persistent`. That was observed with the real 2.1.140,
-2.1.200, 2.1.240, 2.1.272 and 2.1.300 binaries against a fake provider, so the
+2.1.200, 2.1.240, 2.1.272, 2.1.300 and 2.1.312 binaries against a fake provider, so the
 proxy bootstraps an announced deferred `Monitor` too. None of these agents acts
 on background output while a foreground command is in flight. Claude Code holds monitor events until the running
 tool batch returns, and that is the record's answer to the question

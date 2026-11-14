@@ -862,10 +862,11 @@ async fn run_real_claude_code(
     let agent = ah_agents::claude::ClaudeAgent::with_binary_path(claude.to_string_lossy());
     let mut command = agent.prepare_launch(config).await.expect("prepare the Claude launch");
 
-    // `Monitor` is gated server-side (`tengu_amber_sentinel`, default off).
-    // Offline, Claude Code reads the gate from the cached feature values in
-    // `.claude.json`; this is the test environment's stand-in for the
-    // provider enabling it. Everything else is the launch as built.
+    // Through 2.1.309 `Monitor` is gated server-side (`tengu_amber_sentinel`,
+    // default off); 2.1.310 dropped the gate, so for a newer pin the seed is
+    // inert. Offline, Claude Code reads the gate from the cached feature
+    // values in `.claude.json`; this is the test environment's stand-in for
+    // the provider enabling it. Everything else is the launch as built.
     let claude_json = home.join(".claude.json");
     let mut seeded: Value = serde_json::from_str(
         &std::fs::read_to_string(&claude_json).expect("the adapter seeded .claude.json"),
@@ -1106,9 +1107,10 @@ async fn run_real_claude_code(
 /// every request carries the pinned conversation id; ending the session ends
 /// the monitor and Claude Code.
 ///
-/// The server-side `tengu_amber_sentinel` gate cannot be satisfied by a
-/// provider offline, so the test seeds Claude Code's cached feature values with
-/// it, which is where Claude Code reads it when it makes no network fetches.
+/// The server-side `tengu_amber_sentinel` gate (claude-code up to 2.1.309)
+/// cannot be satisfied by a provider offline, so the test seeds Claude Code's
+/// cached feature values with it, which is where Claude Code reads it when it
+/// makes no network fetches.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_real_claude_code_runs_the_bootstrapped_monitor() {
     let mut log = TestLog::new("real_claude_code_monitor_bootstrap");
@@ -1128,7 +1130,7 @@ async fn test_real_claude_code_runs_the_bootstrapped_monitor() {
 const LAUNCHED_SESSION: &str = "ses-m9-agent-start";
 
 /// A claude-code version just below the record's verified range
-/// (2.1.140..=2.1.300), whose `Monitor` tool is not verified.
+/// (2.1.140..=2.1.312), whose `Monitor` tool is not verified.
 const UNVERIFIED_CLAUDE_VERSION: &str = "2.1.139";
 
 /// The key the stand-in agent is given as `ANTHROPIC_API_KEY`: what makes
