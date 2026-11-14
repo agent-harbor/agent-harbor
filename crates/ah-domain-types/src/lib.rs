@@ -69,6 +69,7 @@ pub mod telemetry_badge;
 pub mod test_harness;
 pub mod tui_inject;
 pub mod workspace;
+pub mod workspace_starting_point;
 
 // Re-export commonly used types
 pub use agent::{

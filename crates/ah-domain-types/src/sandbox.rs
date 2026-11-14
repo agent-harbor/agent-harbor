@@ -1030,6 +1030,33 @@ impl SandboxBackend {
     }
 }
 
+/// The state of one cell of the Sandbox Spec's backend admission matrix
+/// (`specs/Sandboxing/Sandbox-Spec.md` § "Backend admission").
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum MatrixCell {
+    /// Enforcement observed from inside the sandbox by an end-to-end test.
+    Measured,
+    /// "☐ measure": not yet observed; the backend refuses a spec that relies
+    /// on the field.
+    Unmeasured,
+}
+
+/// The `filesystem` path-class row (`rw_paths`, `overlay_paths`,
+/// `hidden_paths`) of the backend admission matrix for `kind` hosted on
+/// `host_os` (`std::env::consts::OS` spelling).
+///
+/// Measured: the `local` backend on Linux, macOS and Windows
+/// (`crates/ah-cli/tests/sandbox_path_classes.rs`). Unmeasured until SBP-M4
+/// measures them: `devcontainer` and `vm`. `disabled` enforces nothing, and a
+/// `local` backend on another OS has no measured cell. Changing a cell here
+/// must follow the spec's matrix, which it mirrors.
+pub fn path_class_cell(kind: SandboxKind, host_os: &str) -> MatrixCell {
+    match (kind, host_os) {
+        (SandboxKind::Local, "linux" | "macos" | "windows") => MatrixCell::Measured,
+        _ => MatrixCell::Unmeasured,
+    }
+}
+
 /// What of the host filesystem the sandbox sees and may write.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct FilesystemPolicy {
