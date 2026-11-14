@@ -30,7 +30,7 @@
 | Host | OS | Workspace / Window | Milestone Queue (in order) |
 | --- | --- | --- | --- |
 | =nixos-ci-bare-003= | NixOS (ZFS) | =~/ah/fixes/nsp-workspaces= (=nsp-workspaces@nsp-mgr=) | =WA3= (workspace campaign file), =NSP1=, =NSP2=, =NSP3=, =NSP4=, =NSP5=, =NSP6= |
-| =nixos-ci-bare-001= | NixOS | =~/ah/fixes/nsp-aws= (=nsp-aws@nsp-mgr=) | =NSP9=, =NSP7= (after =NSP4= and =RBC3=), =NSP10= |
+| =nixos-ci-bare-003= (moved from =nixos-ci-bare-001= on 2026-11-13: two OOM kills there; 001 has 62 GiB and no headroom) | NixOS (ZFS) | =~/ah/fixes/nsp-aws= (=nsp-aws@nsp-mgr=) | =NSP9=, =NSP7= (after =NSP4= and =RBC3=), =NSP10= |
 | =nixos-ci-bare-001= | NixOS | =~/m/fixes/nsp-reprobuild= (=nsp-reprobuild@nsp-mgr=), a second window | =RBC1= to =RBC5= (reprobuild-specs file) |
 | =m3= | macOS (Apple Silicon) | =~/ah/nsp-adapter= (=nsp-adapter@nsp-mgr=) and =~/m/nsp-reprobuild-mac= (=nsp-reprobuild-mac@nsp-mgr=) | =RBC6= (after =RBC2=), then =WA2b= and =NSP8= |
 | manager (=nsp-mgr=) | any | the manager session | review gates, =NSP11= (external step) |
@@ -385,6 +385,10 @@ Hosts were chosen on 2026-11-13 from =fleet-campaign load=: =home-pc=, =m4= and 
 
    Serves NSP-AREQ9, NSP-AREQ8.
 
+*** Progress notes
+    - 2026-11-14: The NSP9 sessions on nixos-ci-bare-001 were OOM-killed twice on 2026-11-13 (20:28 and 23:20 EET); the track moved to nixos-ci-bare-003, which inherited their uncommitted work (SigV4 signer with the vendored AWS test suite, the credential chain with re-resolution, the =RunInstances= parameters and describe calls, the guest TLS pin helper in =ah-cloud-bootstrap=, and the =ah-cli= callback-address and pin wiring). Measured with that diff: =ah-cloud-vm= 145/145 and =ah-cloud-bootstrap= 26/26 pass. =ah-cli= ran 6411 tests with 168 failures; 151 of them fail on clean =origin/agents= (616b769482) too, and 2 more failed there on a rerun (flaky on the mainline). Those 153 are listed in [[file:2026-11-13-NSP9-ah-cli-baseline-failures.txt][the ah-cli baseline]]. Five failed only with the diff (three =daemon_hot_upgrade_m3= upgrade-status/session-list tests, =daemon_rest agent_record_autostarts_daemon_rest_for_session_discovery=, =session_search_server repeated_appends_and_finalizes_never_index_an_event_twice=). Diagnosis (2026-11-14): the new IMDSv2 credential source makes a real request to 169.254.169.254 (2 s connect timeout) where the old one was a stub; the daemon resolves every cloud adapter at startup (image GC, the M3 reconciler, the M4 operations worker), so on a host that is not an EC2 instance the AWS chain probes IMDS five or six times and the daemon writes its pid file after about 16 s instead of about 5 s (12 s with only the image-GC probe removed). That times out the three =daemon_hot_upgrade_m3= tests (15 s pid-file wait) and makes =daemon_rest agent_record_autostarts_daemon_rest_for_session_discovery= fail deterministically (the =ah= binary with the diff fails it, the same test binary with the clean =ah= passes); =AWS_EC2_METADATA_DISABLED=true= restores the 5 s start. =session_search_server repeated_appends_and_finalizes_never_index_an_event_twice= is flaky on clean =origin/agents= too (3 of 6 direct runs of the clean test binary failed), so it is not a regression. Not fixed yet: the adapter's IMDS probe must not hold up daemon startup on non-EC2 hosts while an EC2-hosted daemon still finds its instance role. Until then only the SigV4 signer and its vendored test suite are committed; the credential chain, launch parameters, the pin helper in =ah-cloud-bootstrap= and the =ah-cli= wiring stay uncommitted in =~/ah/fixes/nsp-aws/agent-harbor=.
+    - The deliverables below stay unticked and the verification entries pending until their tests are reviewed in a passing run of the committed tree.
+
 *** Deliverables
     - [ ] Credentials: the AWS adapter resolves credentials from the =credential_process= form and from =aws configure export-credentials= JSON, from =~/.aws/credentials= profiles with the region read from =[profile name]= in =~/.aws/config=, and from IMDSv2 (replacing the stub); credentials are re-resolved before they expire instead of once at daemon startup.
     - [ ] SigV4: the session-token header is a signed header; signing is proven against AWS's published SigV4 known-answer vectors.
@@ -423,7 +427,7 @@ Hosts were chosen on 2026-11-13 from =fleet-campaign load=: =home-pc=, =m4= and 
       status: pending
       falsifying_mutation: Passing the loopback URL through for cloud turns the test red.
     - test_name: test_empty_tls_pin_is_refused_and_derived_pin_is_correct
-      description: The derived pin equals the SHA-256 of the server certificate's public key in a fixture; an empty pin is refused before =RunInstances=.
+      description: The derived pin equals the SHA-256 of the server's leaf certificate (DER) in a fixture; an empty pin is refused before =RunInstances=.
       status: pending
       negative_control: A wrong pin is detected by the guest-side check.
 
