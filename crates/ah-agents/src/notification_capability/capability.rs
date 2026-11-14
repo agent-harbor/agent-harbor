@@ -449,7 +449,7 @@ pub const VERIFIED_TUI_INJECTION: &[VerifiedTuiInjection] = &[
                    2.1.300..=2.1.312 in the Nix store (2.1.313 not installed), and the real \
                    2.1.312 and 2.1.300 binaries, each run in its TUI under a PTY offline \
                    against the llm-api-proxy scenario server with these two hooks installed, \
-                   behave alike: ESC [ ? 2004 h within 0.3 s of start; a two-line bracketed \
+                   behave alike: ESC [ ? 2004 h within 0.5 s of start; a two-line bracketed \
                    paste followed by CR is one prompt (one `UserPromptSubmit` carrying both \
                    lines); text typed while a Bash call runs is queued and reaches the model \
                    only after that call returns, in the same turn (its `UserPromptSubmit` \
