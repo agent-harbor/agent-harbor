@@ -132,8 +132,9 @@ have been failing, run just that test on `origin/agents` with
   (`vendor/`, patched in by path) selects the members whose locked graph
   reaches it, and nothing when no member compiles it. A selection of half the
   members clippy lints or more lints the whole workspace. The pre-push `clippy-workspace`
-  hook and CI lint the whole workspace, so a green commit can still be refused
-  at push; fix the lint, do not skip the hook. A push that changes no file a
+  hook and CI lint the whole workspace for a push to `agents` (a push to any
+  other branch lints nothing: see "Landing on `agents`" below), so a green
+  commit can still be refused at push; fix the lint, do not skip the hook. A push that changes no file a
   crate compiles (`.rs`, Cargo files, or a non-Rust file a crate includes or
   its build script reads) lints nothing; any other lints the whole
   workspace, which on a warm target directory re-checks only the crates
@@ -156,6 +157,35 @@ have been failing, run just that test on `origin/agents` with
   `docs/contributors/how-to-rebase-branches-and-resolve-conflicts.md`; in
   particular re-sync the `platform` submodule afterwards, or `cargo --locked`
   and the pre-push gate refuse the tree.
+
+## Landing on `agents`
+
+Two ways, chosen per branch. The policy is metacraft-dev-guidelines
+`policies/agents-landing-queue.md`.
+
+- **Registered branch (the landing queue).** Your launcher or manager ran
+  `python3 scripts/land_queue.py register --branch <b> --session <host>:<window>`.
+  You `git push origin <b>`, which runs only the changed-file checks, never the
+  whole-workspace lint. Each push of a registered branch asks the queue to land
+  that tip. The queue merges it into `agents` with other branches (up to 4),
+  gates the merged tree once with the full pre-push gate, and pushes `agents`.
+  Rules:
+  - Only fast-forward your branch: no rebase, no force push (R1).
+  - After a landing, merge `origin/agents` into your branch before your next
+    push (R2).
+  - A first landing needs a base under 24 h old (R3).
+  - A conflict or a red gate comes back to your session as a bounce message.
+    Fix it on your branch, merge `origin/agents` if asked, and push again.
+  - `just land-status --branch <b>` shows the last landing and the bounces.
+  - While the landing mode is `queue`, never push `agents` yourself: the
+    `landing-queue-check` hook refuses it.
+- **Unregistered branch (direct push, today's flow).** Push to `agents`
+  (`git push origin HEAD:agents`). The full pre-push gate runs on your host. A
+  push the remote moved past fails in seconds; fetch, rebase or merge, and push
+  again.
+
+The queue runs as a service on the gate host (`scripts/land_queue.py run`, unit
+`scripts/land-queue.service`). Its tests are `just test-land-queue`.
 
 ## 🧪 Testing Tips
 

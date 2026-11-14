@@ -24,6 +24,8 @@ report shows the gate's decision on a passing push too. `RemoteMovedTests`
 pin the hook that fails, before the lint, a push the remote already moved
 past.
 `CompileTimeReaderTests` pin which `..` literals count as compile-time reads.
+A push to a branch other than `agents` is never linted (rule 0): the landing
+queue's push to `agents` is where the whole-workspace lint runs.
 """
 
 from __future__ import annotations
@@ -685,6 +687,24 @@ class PushGateTests(PushGateFixture, unittest.TestCase):
     """The gate's rules, through `git push`, in the default fixture."""
 
     # -- the gate ----------------------------------------------------------
+
+    def test_a_push_to_a_branch_other_than_agents_lints_nothing_and_records_nothing(self) -> None:
+        # Rule 0: a session pushes its registered branch with the changed-file
+        # checks only; the whole-workspace lint runs where the work lands on
+        # agents (the landing queue's push), and only there.
+        self.commit(self.us, {"crates/alpha/src/lib.rs": NEEDLESS_RETURN}, "a lint, pushed to a topic branch")
+        status, output, linted = self.push(args=("origin", "HEAD:refs/heads/topic"))
+        self.assertEqual(status, 0, output)
+        self.assertEqual(linted, set(), output)
+        self.assertIn("not to agents", output)
+        # The push's decision report (report-<commit>.log) is not a pass.
+        entries = [p for p in self.cache_dir().glob("*") if not p.name.startswith("report-")] if self.cache_dir().exists() else []
+        self.assertEqual(entries, [], "nothing recorded")
+        # The same commit pushed to agents is linted, and the lint blocks it.
+        status, output, linted = self.push()
+        self.assertNotEqual(status, 0, output)
+        self.assertIn("alpha", linted, output)  # cargo stops at alpha's error
+        self.assertRegex(output, LINT)
 
     def test_a_first_push_lints_the_whole_workspace(self) -> None:
         self.commit(self.us, {"crates/alpha/src/lib.rs": "pub fn value() -> i32 {\n    2\n}\n"}, "our change")

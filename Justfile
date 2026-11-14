@@ -4865,6 +4865,20 @@ test-ah-lint-gate:
 test-git-hook-install:
     cd "{{root-dir}}" && python3 -m unittest -q scripts.test_install_git_hooks
 
+# The landing queue for `agents` (scripts/land_queue.py): real git
+# repositories, two concurrent queue instances, races, R1-R3, conflicts, red
+# attribution, timeouts and restarts with a recording gate; then the real
+# clippy gate in the gate tests' seven-crate fixture (docs-only skip, crate
+# change linted, a crate broken through a dependency it never touched, a lost
+# race that reuses the passed tree).
+test-land-queue:
+    cd "{{root-dir}}" && python3 -m unittest -q scripts.test_land_queue
+
+# What the landing queue did with your registered branch: its last landing
+# and recent bounces, read from the workspace record store.
+land-status *args:
+    cd "{{root-dir}}" && python3 scripts/land_queue.py status {{args}}
+
 # DBISO-M5: validate that migration-promotion-gate.yml runs the range check on
 # pull requests into dev and stable and in the merge queue, directly (no SKIP),
 # with full history; executes the step and rejects its regressions.

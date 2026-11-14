@@ -261,10 +261,27 @@ path dependency blocks the commit, a lint in an unrelated crate does not, a
 selection of half the members lints them all, and the pre-push hook runs on a
 vendored change.
 
+### Pre-push: only a push to `agents` is linted
+
+A push to any branch other than `agents` lints nothing:
+
+```
+clippy-push-gate: a push to refs/heads/<branch>, not to agents: ... -> nothing to lint, not recorded
+```
+
+Work lands on `agents` only, and the whole-workspace lint runs once there. A
+session pushing a branch registered with the landing queue runs only the
+pre-commit stage's changed-file checks and the other pre-push hooks. The
+queue then merges the branch into `agents` and lints the merged tree with
+this same hook, as its own push to `agents`. See "Landing on `agents`" in
+`AGENTS.md` and `scripts/land_queue.py`. A direct push to `agents` is linted
+as described below.
+
 ### Pre-push: what the push changes
 
-The pre-push hook runs on every push (`always_run`, no `files` pattern) and
-`scripts/hooks/clippy-push-gate.py` first reads what the push changes: the
+The pre-push hook runs on every push (`always_run`, no `files` pattern). For a
+push to `agents`, `scripts/hooks/clippy-push-gate.py` first reads what the
+push changes: the
 difference between the remote tip prek reports for the ref (prek's
 `PRE_COMMIT_FROM_REF`, the fork point for a new branch) and the pushed commit,
 read as rule 2 below reads an incoming change.

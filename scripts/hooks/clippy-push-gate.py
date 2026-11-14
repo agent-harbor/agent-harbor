@@ -57,6 +57,15 @@ and the gate prints one line saying what to do: the command that checks out
 the submodule cargo could not read (``git submodule update --init
 platform``), or cargo's first error line.
 
+0. A push to any branch but ``agents`` (``GATED_DESTINATIONS``) lints
+   nothing. Work lands on ``agents`` only, and there the whole-workspace lint
+   runs once: in the landing queue's own push of the merged batch
+   (scripts/land_queue.py, metacraft-dev-guidelines
+   ``policies/agents-landing-queue.md`` §1), or in a direct push to
+   ``agents`` while the queue is not in use. A session pushing its
+   registered branch runs only the changed-file checks of the pre-commit
+   stage and the other pre-push hooks.
+
 Only a push skips: the hook outside ``git push`` (CI runs it with
 ``prek run --all-files --hook-stage pre-push``) always lints the whole
 workspace, and in CI (``GITHUB_ACTIONS`` set; the dev shell exports ``CI=1``
@@ -164,6 +173,8 @@ _FUTURE_SLACK_SECONDS = 3600
 #: How many passes with the current key are tried as the base of a merge.
 MAX_CANDIDATES = 16
 CACHE_DIR_NAME = "ah-clippy-push-gate"
+#: The push destinations the whole-workspace lint runs for (rule 0).
+GATED_DESTINATIONS = frozenset({"refs/heads/agents"})
 
 #: Tree paths the hook runs that the crate selection does not count as global.
 #: Their blobs are part of the key, so a change to one (in the pushed tree or
@@ -1057,6 +1068,13 @@ def plan(mode_args: list[str], features: str, excludes: list[str]) -> str:
     if os.environ.get("GITHUB_ACTIONS"):
         _log("CI (GITHUB_ACTIONS): whole workspace, no cache")
         return f"- {whole}"
+    destination = os.environ.get("PRE_COMMIT_REMOTE_BRANCH")
+    if destination and destination not in GATED_DESTINATIONS:
+        _log(
+            f"a push to {destination}, not to agents: the whole-workspace lint runs where work lands "
+            "(the landing queue's push, or a direct push to agents) -> nothing to lint, not recorded"
+        )
+        return "skip"
     change = pushed_change(excludes)
     if change is not None and change.selection.mode == "none":
         for reason in change.selection.reasons:
