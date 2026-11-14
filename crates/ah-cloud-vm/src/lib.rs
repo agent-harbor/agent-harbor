@@ -73,6 +73,7 @@ pub mod nomad;
 pub mod oci;
 pub mod openstack;
 pub mod ovh;
+pub mod sigv4;
 
 pub use carrier::{BootstrapCarrier, CarrierPayload, choose_carrier};
 pub use cloud_images::{
