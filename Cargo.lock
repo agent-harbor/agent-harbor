@@ -2067,6 +2067,7 @@ dependencies = [
  "config-core",
  "data-encoding",
  "dirs 5.0.1",
+ "flate2",
  "fs2",
  "futures-util",
  "hex",

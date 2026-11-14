@@ -14,10 +14,14 @@ repository.workspace = true
 # The in-memory login-link plumbing (`PendingLinkStore`, `PolledLinkInbox`,
 # `RecordingInboundSource`, `InboundEmailSource`): test support only. Production
 # login mail reaches the database-backed `login_mailboxes::LoginMailboxes`.
-test-support = []
+# Also the replay reader of recorded proxy series (`replay`, milestone EWS2),
+# which reads the gzip-compressed fixture with `flate2`.
+test-support = ["dep:flate2"]
 
 [dependencies]
 ah-process-output = { workspace = true }
+# The gzip-compressed recorded fixture of the replay reader (`test-support`).
+flate2 = { workspace = true, optional = true }
 
 # Encryption & key management
 aes-gcm = { version = "0.10.3", features = ["zeroize"] }
@@ -125,6 +129,8 @@ ah-cred-test-server = { path = "../ah-cred-test-server" }
 # The crate's own integration tests use the in-memory test support.
 ah-credentials = { path = ".", features = ["test-support"] }
 config-core = { path = "../config-core" }
+# The replay reader's unit tests (`src/replay.rs`) build without `test-support`.
+flate2 = { workspace = true }
 proptest = "1.6"
 # CRED-AREQ10's guard tests mutate process-global env vars (NEXTEST,
 # AH_TEST_HARNESS, AH_DEV_MODE, the override sentinel); `#[serial]` keeps them
@@ -136,3 +142,9 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
 tracing-subscriber = { workspace = true }
 which = { workspace = true }
 wiremock = "0.6"
+
+# Recomputes the MAS-AREQ7 baseline from the recorded fixture (milestone EWS2):
+# `cargo run -p ah-credentials --features test-support --example ews_baseline`.
+[[example]]
+name = "ews_baseline"
+required-features = ["test-support"]

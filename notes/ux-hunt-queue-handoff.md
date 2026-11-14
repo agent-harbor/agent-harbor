@@ -1,4 +1,4 @@
-# UX-hunt queue: hand-off (2026-11-08, updated 2026-11-10 twice, 2026-11-12, 2026-11-13 and 2026-11-14)
+# UX-hunt queue: hand-off (2026-11-08, updated 2026-11-10 twice, 2026-11-12, 2026-11-13 and 2026-11-14 twice)
 
 State of the UX-hunt queue when its session stopped at its context limit,
 for the session that picks it up. Each item is an open issue under
@@ -473,3 +473,42 @@ hooks ensure --vcs <checkout>` re-anchored them; any other m1 checkout
 
   It has not started; ux-hunt10 stopped at its context limit after the
   `--account` push. g37 stays parked.
+
+Tenth session (ux-hunt11, on m1, pin 21, 2026-11-14): the macOS UX hunt
+
+| Item                                                                                    | Commits on `agents`                                  |
+| --------------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| the sessions sidebar's stale note quotes a 5xx's problem `detail` ("The server says: ") | 48aca0948d (fix), issue closed in 070fdf4c99's range |
+| the dashboard paints its shell while the task list loads (Suspense + lazy accessors)    | 4f042b9399 (fix), issue closed after it              |
+
+- **Hunt results.** `ai --ah-lite` launched claude, codex, agy, grok and
+  opencode and each ran a task. `ai` has **no cursor launcher** ("Unknown
+  agent: cursor", its list is agy amp claude codex gemini grok muse
+  opencode) although `ah cursor` exists; it lives in `~/dotfiles/bin/ai`,
+  so it is for the dotfiles owner. `ah cursor` stops at "Press any key to
+  log in..." on m1 (not logged in; left alone).
+- **Filed, not fixed.**
+  - `issues/2026-11-14-get-api-v1-tasks-projects-every-task-before-it-takes-the-page.org`:
+    `GET /api/v1/tasks?limit=50` took 5 to 9 s (sessions: 69 ms) because
+    `list_tasks` projects the whole tenant history before `offset`/`limit`.
+    Measure first. It is the cause of the slow dashboard.
+  - Addendum to `2026-11-13-most-short-remote-proxy-launches-...`: a long
+    interactive remote-relay claude session (7 min, ~20 requests) also has
+    no `llm_usage` event, and the status row stays `$0.00` / `0% ctx` on
+    every agent. The row cannot tell "silent source" from zero.
+- **Not done.** The Electron app's inbox Prev/Next was not driven (only the
+  WebUI's, which has the same buttons; Next opened a task page). Cards on the
+  dashboard all read "ah claude: claude session", so sessions of one agent
+  are indistinguishable there (not filed).
+- **The WebUI chat-history routes return 503 on m1**: the macOS Keychain has
+  not been asked to approve this ah build (`ah chat-history status` in a
+  terminal, "Always Allow"). That is the operator's step; I did not run it.
+- **How to run WebUI unit tests here:** `yarn install --immutable` once
+  (30 s, inside `nix develop`), `just webui-build-libs`, then
+  `nix develop -c bash -c "cd webui/app && yarn vitest run <file>"`. macOS
+  `sed -i` needs `''`; use the Edit tool. `local-mode-shell.test.tsx` fails
+  on unchanged code.
+- **Pushes** went through `$TMPDIR/push.sh` (fetch, merge, platform
+  submodule update, push, retry) under `nix develop`; no record-store trouble
+  this time. The tmux session I used is gone.
+- **Next:** the tasks-listing issue, then the usage-feed gap; g37 stays parked.
