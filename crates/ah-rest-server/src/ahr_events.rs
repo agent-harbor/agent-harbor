@@ -65,8 +65,26 @@ pub struct AhrEventWriterRegistry {
     /// The recording summary maintainer, told the session whenever its
     /// events lock is released ([`Self::set_recording_summaries`]).
     recording_summaries: OnceLock<Arc<RecordingSummaryMaintainer>>,
+    /// Where [`Self::append_event`] last left each session's `events.ahr`.
+    next_indexes: Mutex<HashMap<String, IndexCursor>>,
     #[cfg(feature = "test-support")]
     hooks: Mutex<test_hooks::Hooks>,
+}
+
+/// The next free AHR event index of a session's `events.ahr`, as of the
+/// file's length when it was last read or written by
+/// [`AhrEventWriterRegistry::append_event`].
+///
+/// A cache only: the file is the authority. Other writers append to the same
+/// file (the REST store's delivery records, through a separate registry, or
+/// another process sharing the recordings directory), always whole blocks
+/// under the session's events lock. So while the file is still the one the
+/// cursor was taken on and has not shrunk, `scanned_len` is a block boundary
+/// and only the bytes after it can hold indexes the cursor has not seen.
+struct IndexCursor {
+    file: FileIdentity,
+    scanned_len: u64,
+    next: u32,
 }
 
 /// A session's held events lock (`events.ahr.lock`), released when dropped.
@@ -141,7 +159,7 @@ impl WriterCache {
 ///   ReFS; the 128-bit id is. `std` opens the handle with its default share
 ///   mode (read, write and delete), so taking the identity never stops a
 ///   re-import from removing the file.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct FileIdentity {
     #[cfg(unix)]
     dev_ino: (u64, u64),
@@ -268,6 +286,7 @@ impl AhrEventWriterRegistry {
             recordings_dir,
             policy,
             recording_summaries: OnceLock::new(),
+            next_indexes: Mutex::new(HashMap::new()),
             #[cfg(feature = "test-support")]
             hooks: Mutex::new(test_hooks::Hooks::default()),
         }
@@ -457,7 +476,144 @@ impl AhrEventWriterRegistry {
         Ok(guard)
     }
 
-    /// Write a session event to the AHR file if the policy says to.
+    /// Append a session event at the next free index of the session's
+    /// `events.ahr`, and return that index; `None` when the policy writes no
+    /// AHR.
+    ///
+    /// The index is allocated under the session's events lock from the file
+    /// itself: one more than the highest index any writer has put in it. That
+    /// is the rule [`Self::write_delivery_event_once`] follows for a file it
+    /// shares, so the recording aggregator and the delivery projection never
+    /// give one index to two events, and a daemon that adopts an existing
+    /// recording after a restart continues after its last index. Each
+    /// session's indexes are its own and contiguous. The file is read only
+    /// from where this registry last left it ([`IndexCursor`]), so a live
+    /// session costs a `stat`, not a rescan, per event. The flush is part of
+    /// success: the next allocation reads the file.
+    pub fn append_event(&self, session_id: &str, event: &SessionEvent) -> Result<Option<u32>> {
+        if !self.policy.writes_to_ahr() {
+            return Ok(None);
+        }
+
+        let _file_lock = self.lock_session_events(session_id)?;
+        let writer = self.get_or_create_writer(session_id)?;
+        let mut writer_guard = writer.lock().map_err(|error| {
+            anyhow::anyhow!("AHR writer lock poisoned for session {session_id}: {error}")
+        })?;
+        // A record this writer still buffers holds an index the file does not
+        // show yet.
+        writer_guard
+            .flush_current_block()
+            .with_context(|| format!("flushing AHR before allocating an index for {session_id}"))?;
+        let event_idx = self.next_event_index_locked(session_id)?;
+        writer_guard
+            .append_record(session_event_to_record(event, event_idx, session_id))
+            .with_context(|| {
+                format!("appending event {event_idx} to AHR for session {session_id}")
+            })?;
+        writer_guard
+            .flush_current_block()
+            .with_context(|| format!("flushing event {event_idx} for session {session_id}"))?;
+        drop(writer_guard);
+
+        // The lock is still held, so the file ends with this record.
+        let next = event_idx
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("AHR event index space exhausted for {session_id}"))?;
+        let events_path = events_ahr_path(&self.recordings_dir, session_id);
+        let cursor = std::fs::metadata(&events_path).and_then(|metadata| {
+            Ok(IndexCursor {
+                file: FileIdentity::of(&events_path)?,
+                scanned_len: metadata.len(),
+                next,
+            })
+        });
+        let mut cursors = self
+            .next_indexes
+            .lock()
+            .map_err(|error| anyhow::anyhow!("AHR index cursors lock poisoned: {error}"))?;
+        match cursor {
+            Ok(cursor) => {
+                cursors.insert(session_id.to_string(), cursor);
+            }
+            // The next allocation reads the whole file instead.
+            Err(_) => {
+                cursors.remove(session_id);
+            }
+        }
+
+        trace!(session_id = %session_id, event_idx, "Appended event to AHR");
+        Ok(Some(event_idx))
+    }
+
+    /// The next free index of a session's `events.ahr` (0 for an empty or
+    /// missing file). The caller holds the session's events lock and has
+    /// flushed this registry's writer, so the file ends at a block boundary.
+    fn next_event_index_locked(&self, session_id: &str) -> Result<u32> {
+        let events_path = events_ahr_path(&self.recordings_dir, session_id);
+        let length = match std::fs::metadata(&events_path) {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => {
+                return Err(anyhow::Error::new(error)
+                    .context(format!("reading the size of {}", events_path.display())));
+            }
+        };
+        let identity = FileIdentity::of(&events_path)
+            .with_context(|| format!("identifying {}", events_path.display()))?;
+        // Copied out, so the cursors' mutex is not held across the read.
+        let known = self
+            .next_indexes
+            .lock()
+            .map_err(|error| anyhow::anyhow!("AHR index cursors lock poisoned: {error}"))?
+            .get(session_id)
+            .filter(|cursor| cursor.file == identity && cursor.scanned_len <= length)
+            .map(|cursor| (cursor.scanned_len, cursor.next));
+        let next = match known {
+            Some((scanned_len, next)) if scanned_len == length => next,
+            Some((scanned_len, next)) => {
+                match next_event_index_after(&events_path, scanned_len, next) {
+                    Ok(next) => next,
+                    // A tail that does not start where the cursor stopped: the
+                    // file was rewritten in place, so read it all.
+                    Err(error) => {
+                        debug!(
+                            session_id = %session_id,
+                            error = %error,
+                            "AHR index cursor does not fit the file; reading it from the start"
+                        );
+                        next_event_index_after(&events_path, 0, 0)?
+                    }
+                }
+            }
+            None => next_event_index_after(&events_path, 0, 0)?,
+        };
+        self.next_indexes
+            .lock()
+            .map_err(|error| anyhow::anyhow!("AHR index cursors lock poisoned: {error}"))?
+            .insert(
+                session_id.to_string(),
+                IndexCursor {
+                    file: identity,
+                    scanned_len: length,
+                    next,
+                },
+            );
+        Ok(next)
+    }
+
+    /// Forget where [`Self::append_event`] left a session's file.
+    fn forget_index_cursor(&self, session_id: &str) {
+        if let Ok(mut cursors) = self.next_indexes.lock() {
+            cursors.remove(session_id);
+        }
+    }
+
+    /// Write a session event to the AHR file at `event_idx` if the policy
+    /// says to.
+    ///
+    /// The caller chooses the index. A writer whose file other writers share
+    /// takes one from the file with [`Self::append_event`] instead.
     ///
     /// Returns Ok(()) even if writing is skipped (policy disabled, etc.)
     /// so callers don't need to handle the "not writing" case.
@@ -700,9 +856,11 @@ impl AhrEventWriterRegistry {
             // disagree, which must not be papered over. A non-delivery record
             // there means the file is shared with the recording aggregator,
             // which writes a recorder-attached session's history under the
-            // AHR-only rule with its own indices: then the delivery takes the
-            // next free index like any AHR-only projection, and its identity
-            // (scanned above) is what makes the write idempotent.
+            // AHR-only rule: then the delivery takes the next free index like
+            // any AHR-only projection, and its identity (scanned above) is
+            // what makes the write idempotent. The aggregator allocates its
+            // own indexes from the file by the same rule
+            // ([`Self::append_event`]), so it continues after this record.
             anyhow::ensure!(
                 !self.policy.writes_to_sqlite() || !preferred_holds_a_delivery,
                 "AHR event index {preferred_event_idx} for session {session_id} contains \
@@ -856,6 +1014,8 @@ impl AhrEventWriterRegistry {
             .map
             .remove(session_id);
         drop(removed);
+        // The recreated file may reuse the removed one's inode.
+        self.forget_index_cursor(session_id);
         let events_path = events_ahr_path(&self.recordings_dir, session_id);
         let removed = match std::fs::remove_file(&events_path) {
             Ok(()) => {
@@ -918,6 +1078,9 @@ impl AhrEventWriterRegistry {
             close_cached_writer(session_id, cached);
             debug!(session_id = %session_id, "Finalized AHR events writer");
         }
+        // Bounds the cursors by the live sessions; a later append reads the
+        // file once.
+        self.forget_index_cursor(session_id);
     }
 
     /// Evict least-recently-used writers until the cache has room for one
@@ -2004,6 +2167,38 @@ fn is_error_event_payload(payload: &[u8]) -> bool {
 /// Resume cursors and index acknowledgements only need the durable event count;
 /// replaying every payload here makes daemon startup and reconnect paths scale
 /// with historic tool/log payload volume.
+/// One more than the highest AHR event index in `events_ahr_path` from byte
+/// `offset` on, or `next` when that is larger. `offset` must be a block
+/// boundary.
+fn next_event_index_after(events_ahr_path: &Path, offset: u64, next: u32) -> Result<u32> {
+    let mut file = File::open(events_ahr_path)
+        .with_context(|| format!("opening {}", events_ahr_path.display()))?;
+    file.seek(SeekFrom::Start(offset))
+        .with_context(|| format!("seeking {} to {offset}", events_ahr_path.display()))?;
+    let mut reader = AhrReader::from_reader(BufReader::new(file));
+    let mut maximum = None::<u32>;
+    reader
+        .visit_agent_event_records(|_timestamp, event_idx, _tag, _payload| {
+            maximum = Some(maximum.map_or(event_idx, |current| current.max(event_idx)));
+            Ok(())
+        })
+        .with_context(|| {
+            format!(
+                "scanning AHR event indexes of {} from {offset}",
+                events_ahr_path.display()
+            )
+        })?;
+    match maximum {
+        None => Ok(next),
+        Some(maximum) => maximum.checked_add(1).map(|after| after.max(next)).ok_or_else(|| {
+            anyhow::anyhow!(
+                "AHR event index space exhausted in {}",
+                events_ahr_path.display()
+            )
+        }),
+    }
+}
+
 pub fn count_agent_events(events_ahr_path: &Path) -> Result<usize> {
     if !events_ahr_path.exists() {
         debug!(
@@ -2294,6 +2489,78 @@ mod tests {
 
         assert_eq!(first.expect("projection lands"), (true, 2));
         assert_eq!(replay.expect("replay is idempotent"), (false, 2));
+    }
+
+    /// The AHR event indexes of `path`, in file order.
+    fn agent_event_indexes(path: &Path) -> Vec<u32> {
+        let mut reader = AhrReader::new(path).expect("open events.ahr");
+        let mut indexes = Vec::new();
+        reader
+            .visit_agent_event_records(|_timestamp, event_idx, _tag, _payload| {
+                indexes.push(event_idx);
+                Ok(())
+            })
+            .expect("scan events.ahr");
+        indexes
+    }
+
+    /// `append_event` allocates from the file, so the indexes another writer
+    /// takes in it (the REST store's delivery records, through its own
+    /// registry) are never given out again, a registry opened on an existing
+    /// recording continues after it, and a re-import starts over at 0.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn appended_events_continue_after_every_other_writer_of_the_file() {
+        let mut log = FailureLog::new("append-event-shared-file");
+        let tmp = TempDir::new().expect("tempdir");
+        let recorder =
+            AhrEventWriterRegistry::new(tmp.path().to_path_buf(), EventStoragePolicy::AhrOnly);
+        let status = |ts| SessionEvent::status(SessionStatus::Running, ts);
+        let mut allocated = Vec::new();
+        for ts in 0..3 {
+            allocated.push(recorder.append_event("shared", &status(ts)).expect("append"));
+        }
+        let rest = AhrEventWriterRegistry::new(
+            tmp.path().to_path_buf(),
+            EventStoragePolicy::SqliteIndexed,
+        );
+        let delivered = SessionEvent::user_input("third task".to_string(), "text", None, None, 9);
+        let delivery = rest
+            .write_delivery_event_once("shared", &delivered, "op-1", 0, 0)
+            .expect("delivery");
+        allocated.push(recorder.append_event("shared", &delivered).expect("echo"));
+        let replay = rest
+            .write_delivery_event_once("shared", &delivered, "op-1", 0, 0)
+            .expect("delivery replay");
+        let restarted =
+            AhrEventWriterRegistry::new(tmp.path().to_path_buf(), EventStoragePolicy::AhrOnly);
+        allocated.push(restarted.append_event("shared", &status(10)).expect("after restart"));
+        let path = events_ahr_path(tmp.path(), "shared");
+        let indexes = agent_event_indexes(&path);
+        let _ = writeln!(
+            log.file,
+            "allocated={allocated:?} delivery={delivery:?} replay={replay:?} indexes={indexes:?}"
+        );
+
+        assert_eq!(
+            delivery,
+            (true, 3),
+            "the delivery takes the next free index"
+        );
+        assert_eq!(replay, (false, 3), "the delivery replays idempotently");
+        assert_eq!(
+            allocated,
+            [0, 1, 2, 4, 5].map(Some).to_vec(),
+            "the recorder skips the delivery's index"
+        );
+        assert_eq!(indexes, (0..6).collect::<Vec<u32>>());
+
+        restarted.truncate_session("shared").expect("truncate");
+        assert_eq!(
+            restarted.append_event("shared", &status(11)).expect("after re-import"),
+            Some(0),
+            "a re-imported recording starts over"
+        );
     }
 
     /// The guard that remains: under the indexed policy, a different delivery
