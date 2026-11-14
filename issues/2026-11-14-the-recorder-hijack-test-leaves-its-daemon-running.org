@@ -1,0 +1,34 @@
+#+TITLE: The recorder-hijack test leaves its daemon running, and the test-daemon guard fails the run
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor =agents= =c63fc48eb0= on home-pc (clean), and lu-m6c =aefe0bc7a6=
+  :area: =crates/ah-cli/tests/recorder_daemon_channel.rs= (=another_sessions_agent_cannot_register_as_a_sessions_recorder=, its =Fixture=)
+  :related: [[file:2026-11-06-recorder-terminal-input-e2e-launches-leave-daemons-the-test-daemon-guard-reports.org]], [[file:2026-11-05-leaked-test-daemons-poll-host-zfs-and-melt-the-host.org]]
+  :END:
+
+* Expected
+
+  A test stops every daemon it starts, or gives the daemon a home of its own
+  that the test removes. =scripts/check-test-daemons.sh= enforces this after
+  each run: a daemon of the run that outlives its test fails the run.
+
+* Observed
+
+  =just test-rust-package-focused ah-cli -E 'binary(recorder_daemon_channel)'=
+  on a clean =agents= tree: the test passes, but the run exits 1 because the
+  guard reports this test's daemon still alive:
+
+  #+begin_example
+  ERROR: 1 ah daemon(s) of this test run (...) outlived the tests that started them
+    test:    ah-cli::recorder_daemon_channel another_sessions_agent_cannot_register_as_a_sessions_recorder
+    AH_HOME: /tmp/ah-rdc-EVaojH/h
+    command: .../debug/ah --log-file .../recorder-daemon-channel/hijack-1613847.log daemon serve --daemon-child ...
+  #+end_example
+
+  It happened on both runs (clean =agents= and lu-m6c), with the host under
+  load (load average about 22 on 32 cores). The daemon's home stayed in
+  place, so the fixture's teardown did not stop the daemon its =ah= commands
+  auto-started. Not investigated further.
