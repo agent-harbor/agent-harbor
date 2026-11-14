@@ -5371,6 +5371,8 @@ impl DefaultServerDependencies {
             task_context_files: Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
             browser_hosts: None,
+            direct_sessions: Arc::default(),
+            handoff_hosts: Arc::default(),
             onboarding: None,
             daemon_channels: Default::default(),
             session_presence: Default::default(),

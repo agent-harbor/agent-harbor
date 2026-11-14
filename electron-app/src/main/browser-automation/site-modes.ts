@@ -257,6 +257,26 @@ export function siteModeForUrl(policy: SitePolicy, url: string): SiteModeMatch |
     : { mode: best.mode, site: best.site };
 }
 
+/**
+ * The explicit `sites` entry that covers the host of `url` (the most
+ * specific one), or `null` when none does: the policy's `default` is not an
+ * entry, and a URL without a matchable network host has none. A browser the
+ * daemon hosts for an agent session lets such an entry, when its mode is
+ * not `operator-only`, reach this machine's or its network's local
+ * addresses (`egress-proxy.ts`).
+ */
+export function explicitSiteRuleFor(policy: SitePolicy, url: string): SiteModeRule | null {
+  const host = normalizedUrlHost(url);
+  if (host === null) return null;
+  let best: SiteModeRule | null = null;
+  for (const rule of policy.sites) {
+    if (ruleCovers(rule.site, host) && (best === null || rule.site.length > best.site.length)) {
+      best = rule;
+    }
+  }
+  return best;
+}
+
 /** Whether `mode` lets an agent send a request with `method`. */
 export function siteModePermitsMethod(mode: SiteMode, method: string): boolean {
   if (mode === 'agent') return true;
@@ -478,6 +498,17 @@ export const PROFILE_METADATA_FILE = 'metadata.json';
  * never lifts a restriction.
  */
 export function loadProfileSitePolicy(profileRoot: string): SitePolicy | undefined {
+  const policy = loadProfileSiteModes(profileRoot);
+  return policy === undefined || isUnrestrictedSitePolicy(policy) ? undefined : policy;
+}
+
+/**
+ * The profile's `siteModes` block as written, even when it restricts
+ * nothing (an all-`agent` block still names the sites the operator meant the
+ * profile for); `undefined` without a metadata file or a block. Fails closed
+ * as {@link loadProfileSitePolicy} does.
+ */
+export function loadProfileSiteModes(profileRoot: string): SitePolicy | undefined {
   const path = join(profileRoot, PROFILE_METADATA_FILE);
   let text: string;
   try {
@@ -505,7 +536,7 @@ export function loadProfileSitePolicy(profileRoot: string): SitePolicy | undefin
       `${path} has an invalid ${SITE_MODES_KEY} block: ${(error as Error).message}`,
     );
   }
-  return isUnrestrictedSitePolicy(policy) ? undefined : policy;
+  return policy;
 }
 
 /**
