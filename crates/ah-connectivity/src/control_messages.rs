@@ -1,5 +1,6 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
+// cspell:ignore HRCS HRRD HRNH HRID HRIM HRTN HRGH HRGU
 
 //! QUIC control connection message types for executor<->access point communication.
 //!
@@ -759,7 +760,172 @@ pub enum ControlMessage {
 /// connection follows its SVID"). The close reason is
 /// [`HELLO_ACK_SVID_NOT_ACTIVE`], so the executor's next `Hello` meets the
 /// same, expected refusal.
-pub const SVID_NOT_ACTIVE_CLOSE_CODE: u32 = 0x5356_4944;
+pub const SVID_NOT_ACTIVE_CLOSE_CODE: u32 = u32::from_be_bytes(*b"SVID");
+
+// -----------------------------------------------------------------------------
+// Hello refusal close codes (`specs/Executor-Enrollment.md` §4.2.1)
+// -----------------------------------------------------------------------------
+//
+// A gateway that refuses an executor's `Hello` closes the QUIC connection with
+// one of these application error codes (RFC 9000 §20.2: the application code
+// space is the application's to define) and a fixed, short reason phrase
+// ([`HelloRefusal::close_reason`]). The code is what lets an executor, and the
+// operator reading its `ah login status`, tell one refusal from another: the
+// connection a refusing gateway dropped used to close with code 0 and no
+// reason, whatever the cause.
+//
+// Every code follows the convention [`SVID_NOT_ACTIVE_CLOSE_CODE`] set: four
+// ASCII bytes read big-endian, so a code is recognizable in a packet capture
+// or a hex dump. The `Hello` refusals share the `HR` ("Hello refused") prefix.
+// The SVID refusal keeps `SVID`, the code a live connection is closed with when
+// its SVID stops being active, so both say the same thing about the identity.
+// <https://www.rfc-editor.org/rfc/rfc9000.html#section-20.2>
+
+/// The executor's control stream never opened: accepting it failed (in
+/// practice, the connection was already lost).
+pub const HELLO_REFUSED_NO_CONTROL_STREAM_CLOSE_CODE: u32 = u32::from_be_bytes(*b"HRCS");
+
+/// The first control message could not be read: the stream failed, it was
+/// empty or too large, or it was not a well-formed control message.
+pub const HELLO_REFUSED_UNREADABLE_CLOSE_CODE: u32 = u32::from_be_bytes(*b"HRRD");
+
+/// The first control message was well formed, but it was not a `Hello`.
+pub const HELLO_REFUSED_NOT_HELLO_CLOSE_CODE: u32 = u32::from_be_bytes(*b"HRNH");
+
+/// No executor identity could be read from the verified peer certificate: no
+/// certificate, no SPIFFE URI SAN, or a malformed one.
+pub const HELLO_REFUSED_IDENTITY_UNREADABLE_CLOSE_CODE: u32 = u32::from_be_bytes(*b"HRID");
+
+/// The `Hello` claimed another executor id than the one the presented SVID
+/// names.
+pub const HELLO_REFUSED_IMPERSONATION_CLOSE_CODE: u32 = u32::from_be_bytes(*b"HRIM");
+
+/// The `Hello` claimed another organization than the one the presented SVID
+/// authorizes.
+pub const HELLO_REFUSED_TENANT_MISMATCH_CLOSE_CODE: u32 = u32::from_be_bytes(*b"HRTN");
+
+/// Another gateway holds this executor's ownership lease; the executor
+/// reconnects (to another replica, or here once the lease has expired).
+pub const HELLO_REFUSED_GATEWAY_CLAIM_HELD_CLOSE_CODE: u32 = u32::from_be_bytes(*b"HRGH");
+
+/// The gateway could not record its ownership claim (its database failed).
+pub const HELLO_REFUSED_GATEWAY_CLAIM_UNAVAILABLE_CLOSE_CODE: u32 = u32::from_be_bytes(*b"HRGU");
+
+/// Why a gateway refused an executor's `Hello`, as carried by the QUIC
+/// application close that ends the refused connection.
+///
+/// The gateway closes with [`Self::close_code`] and [`Self::close_reason`];
+/// the executor maps a close code back with [`Self::from_close_code`] and
+/// names it with [`Self::name`] when it reports the failed handshake. The
+/// reasons are fixed strings: they never carry a tenant, a serial or anything
+/// else the executor did not send itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HelloRefusal {
+    /// [`HELLO_REFUSED_NO_CONTROL_STREAM_CLOSE_CODE`].
+    NoControlStream,
+    /// [`HELLO_REFUSED_UNREADABLE_CLOSE_CODE`].
+    Unreadable,
+    /// [`HELLO_REFUSED_NOT_HELLO_CLOSE_CODE`].
+    NotHello,
+    /// [`HELLO_REFUSED_IDENTITY_UNREADABLE_CLOSE_CODE`].
+    IdentityUnreadable,
+    /// [`HELLO_REFUSED_IMPERSONATION_CLOSE_CODE`].
+    Impersonation,
+    /// The presented SVID is unknown, revoked or expired:
+    /// [`SVID_NOT_ACTIVE_CLOSE_CODE`] with the [`HELLO_ACK_SVID_NOT_ACTIVE`]
+    /// reason, exactly as a live connection whose SVID stops being active is
+    /// closed.
+    SvidNotActive,
+    /// [`HELLO_REFUSED_TENANT_MISMATCH_CLOSE_CODE`].
+    TenantMismatch,
+    /// [`HELLO_REFUSED_GATEWAY_CLAIM_HELD_CLOSE_CODE`].
+    GatewayClaimHeld,
+    /// [`HELLO_REFUSED_GATEWAY_CLAIM_UNAVAILABLE_CLOSE_CODE`].
+    GatewayClaimUnavailable,
+}
+
+impl HelloRefusal {
+    /// Every refusal, for lookups and exhaustive tests.
+    pub const ALL: [Self; 9] = [
+        Self::NoControlStream,
+        Self::Unreadable,
+        Self::NotHello,
+        Self::IdentityUnreadable,
+        Self::Impersonation,
+        Self::SvidNotActive,
+        Self::TenantMismatch,
+        Self::GatewayClaimHeld,
+        Self::GatewayClaimUnavailable,
+    ];
+
+    /// The QUIC application error code the gateway closes with.
+    pub const fn close_code(self) -> u32 {
+        match self {
+            Self::NoControlStream => HELLO_REFUSED_NO_CONTROL_STREAM_CLOSE_CODE,
+            Self::Unreadable => HELLO_REFUSED_UNREADABLE_CLOSE_CODE,
+            Self::NotHello => HELLO_REFUSED_NOT_HELLO_CLOSE_CODE,
+            Self::IdentityUnreadable => HELLO_REFUSED_IDENTITY_UNREADABLE_CLOSE_CODE,
+            Self::Impersonation => HELLO_REFUSED_IMPERSONATION_CLOSE_CODE,
+            Self::SvidNotActive => SVID_NOT_ACTIVE_CLOSE_CODE,
+            Self::TenantMismatch => HELLO_REFUSED_TENANT_MISMATCH_CLOSE_CODE,
+            Self::GatewayClaimHeld => HELLO_REFUSED_GATEWAY_CLAIM_HELD_CLOSE_CODE,
+            Self::GatewayClaimUnavailable => HELLO_REFUSED_GATEWAY_CLAIM_UNAVAILABLE_CLOSE_CODE,
+        }
+    }
+
+    /// A stable snake_case name for logs and the status surface.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::NoControlStream => "hello_refused_no_control_stream",
+            Self::Unreadable => "hello_refused_unreadable",
+            Self::NotHello => "hello_refused_not_hello",
+            Self::IdentityUnreadable => "hello_refused_identity_unreadable",
+            Self::Impersonation => "hello_refused_impersonation",
+            Self::SvidNotActive => "svid_not_active",
+            Self::TenantMismatch => "hello_refused_tenant_mismatch",
+            Self::GatewayClaimHeld => "hello_refused_gateway_claim_held",
+            Self::GatewayClaimUnavailable => "hello_refused_gateway_claim_unavailable",
+        }
+    }
+
+    /// The fixed reason phrase the gateway closes with. It names the refusal
+    /// and nothing else.
+    pub const fn close_reason(self) -> &'static str {
+        match self {
+            Self::NoControlStream => "hello refused: control stream not opened",
+            Self::Unreadable => "hello refused: unreadable control message",
+            Self::NotHello => "hello refused: first control message is not a Hello",
+            Self::IdentityUnreadable => "hello refused: no executor identity in the SVID",
+            Self::Impersonation => "hello refused: executor id does not match the SVID",
+            Self::SvidNotActive => HELLO_ACK_SVID_NOT_ACTIVE,
+            Self::TenantMismatch => "hello refused: tenant mismatch",
+            Self::GatewayClaimHeld => "hello refused: executor is owned by another gateway",
+            Self::GatewayClaimUnavailable => "hello refused: gateway ownership is unavailable",
+        }
+    }
+
+    /// The refusal a close code stands for, if it is one of these codes.
+    pub fn from_close_code(code: u64) -> Option<Self> {
+        Self::ALL.into_iter().find(|refusal| u64::from(refusal.close_code()) == code)
+    }
+
+    /// Whether the same executor, presenting the same identity and the same
+    /// `Hello`, would meet this refusal again on every attempt: only a change
+    /// of configuration or identity material can lift it. The other refusals
+    /// are about the attempt (a lease another gateway holds expires, a
+    /// database recovers, a lost connection is redialed). [`Self::SvidNotActive`]
+    /// is not counted here: it has a recovery of its own, a re-mint.
+    pub const fn is_persistent(self) -> bool {
+        matches!(
+            self,
+            Self::Unreadable
+                | Self::NotHello
+                | Self::IdentityUnreadable
+                | Self::Impersonation
+                | Self::TenantMismatch
+        )
+    }
+}
 
 /// The executor renewed its SVID over the enrollment endpoint
 /// (`specs/Executor-Enrollment.md` §3.7, "Renewal") and tells the gateway
@@ -1802,5 +1968,56 @@ mod tests {
         assert!(!hello_ack_refused_for_svid(Some(
             "gateway claim is held by another node"
         )));
+    }
+
+    /// The Hello refusal close codes are part of the wire contract
+    /// (`specs/Executor-Enrollment.md` §4.2.1): their values, names and
+    /// reasons are pinned, each code is distinct, each maps back to its
+    /// refusal, and every reason is short fixed text.
+    #[test]
+    fn hello_refusal_close_codes_are_distinct_and_round_trip() {
+        assert_eq!(SVID_NOT_ACTIVE_CLOSE_CODE, 0x5356_4944);
+        assert_eq!(
+            HelloRefusal::ALL.map(|refusal| (refusal.close_code(), refusal.name())),
+            [
+                (0x4852_4353, "hello_refused_no_control_stream"),
+                (0x4852_5244, "hello_refused_unreadable"),
+                (0x4852_4e48, "hello_refused_not_hello"),
+                (0x4852_4944, "hello_refused_identity_unreadable"),
+                (0x4852_494d, "hello_refused_impersonation"),
+                (0x5356_4944, "svid_not_active"),
+                (0x4852_544e, "hello_refused_tenant_mismatch"),
+                (0x4852_4748, "hello_refused_gateway_claim_held"),
+                (0x4852_4755, "hello_refused_gateway_claim_unavailable"),
+            ]
+        );
+        let mut codes: Vec<u32> = HelloRefusal::ALL.map(HelloRefusal::close_code).to_vec();
+        codes.sort_unstable();
+        codes.dedup();
+        assert_eq!(
+            codes.len(),
+            HelloRefusal::ALL.len(),
+            "codes must be distinct"
+        );
+        for refusal in HelloRefusal::ALL {
+            assert_eq!(
+                HelloRefusal::from_close_code(u64::from(refusal.close_code())),
+                Some(refusal)
+            );
+            let reason = refusal.close_reason();
+            assert!(reason.len() <= 64 && reason.is_ascii(), "{reason:?}");
+        }
+        assert_eq!(
+            HelloRefusal::SvidNotActive.close_reason(),
+            HELLO_ACK_SVID_NOT_ACTIVE
+        );
+        assert_eq!(HelloRefusal::from_close_code(0), None);
+        assert_eq!(HelloRefusal::from_close_code(0x4842_0007), None);
+        // Only refusals no retry can lift are persistent; the identity refusal
+        // has its own recovery (a re-mint).
+        assert!(HelloRefusal::TenantMismatch.is_persistent());
+        assert!(HelloRefusal::Impersonation.is_persistent());
+        assert!(!HelloRefusal::GatewayClaimHeld.is_persistent());
+        assert!(!HelloRefusal::SvidNotActive.is_persistent());
     }
 }
