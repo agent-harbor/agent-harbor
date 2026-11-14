@@ -470,12 +470,15 @@ through Electron's `webContents.debugger`, with Electron's own capture as
 the fallback when no screencast frame arrives; clicks, keys and pasted
 text go back through `Input.dispatchMouseEvent`, `Input.dispatchKeyEvent`
 and `Input.insertText`. The view lives exactly as long as the handoff.
-The person reaches it from another machine through the daemon's
-same-origin proxy, `/api/v1/notifications/{id}/remote-view` and its `/ws`,
-behind the person's UI credential (the desktop app's token or the signed-in
-WebUI's cookie), with the daemon's own `Host` and `Origin` checks and
-Content-Security-Policy; the view's token stays between the daemon and the
-view ([Browser-Command § Who can answer](Browser-Command.md#handing-the-page-to-a-person)).
+The person reaches it from another machine through the daemon's proxy,
+`/api/v1/notifications/{id}/remote-view` and its `/ws`, behind the person's
+UI credential (the desktop app's token or the signed-in WebUI's cookie),
+with the daemon's own `Host` and `Origin` checks, for a handoff one of the
+daemon's own browser helpers raised. The proxied page is served under CSP
+`sandbox allow-scripts`, in an opaque origin, so no page ever runs script in
+the daemon's origin; its socket presents a one-time ticket the page was
+issued. The view's token stays between the daemon and the view
+([Browser-Command § Who can answer](Browser-Command.md#handing-the-page-to-a-person)).
 
 The same API exists on `ah desktop`; see
 [Computer-Use.md](../Computer-Use/Computer-Use.md) § Human-attention

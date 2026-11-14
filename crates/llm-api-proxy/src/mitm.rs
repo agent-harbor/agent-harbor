@@ -6377,22 +6377,31 @@ async fn apply_monitor_bootstrap(
     // endpoint (agy's Cloud Code requests are not Messages requests).
     #[cfg(feature = "manager-feed-poc")]
     let body = normalize_prefix_poc(target, headers, body);
+    // TEST-ONLY (feature `manager-feed-poc`, Manager option E measurement):
+    // answer a marked journal-feed turn without forwarding it, on Anthropic
+    // Messages and on OpenAI Responses (Codex), so ahead of the Messages-only
+    // gate below.
+    #[cfg(feature = "manager-feed-poc")]
+    if let (Some(stage), Some(wire)) = (
+        crate::manager_feed_poc::stage(),
+        crate::manager_feed_poc::feed_wire(method, target),
+    ) {
+        if let Some((_, decoded)) = decode_request_body(headers, &body) {
+            if let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&decoded) {
+                if stage.is_feed_turn(wire, &payload) {
+                    return BootstrapStage::Respond(
+                        stage.answer(wire, target, headers, &payload).await,
+                    );
+                }
+            }
+        }
+    }
     let Some(endpoint) = monitor_bootstrap::messages_endpoint(method, target) else {
         return BootstrapStage::Forward(body);
     };
     let Some((codec, decoded)) = decode_request_body(headers, &body) else {
         return BootstrapStage::Forward(body);
     };
-    // TEST-ONLY (feature `manager-feed-poc`, Manager option E measurement):
-    // answer a marked journal-feed turn without forwarding it.
-    #[cfg(feature = "manager-feed-poc")]
-    if let Some(stage) = crate::manager_feed_poc::stage() {
-        if let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&decoded) {
-            if stage.is_feed_turn(&payload) {
-                return BootstrapStage::Respond(stage.answer(target, headers, &payload).await);
-            }
-        }
-    }
     // Parsing every inference body only for a fold would tax every exchange of
     // every session; the reserved id prefix is a cheap test for a synthesized
     // turn, and an unsettled bootstrap needs the parse to decide anyway.

@@ -140,6 +140,8 @@ async fn spawn_m6_server(host_memory_bytes: u64) -> anyhow::Result<M6Server> {
         task_context_files: Arc::new(TaskContextFileRegistry::new()),
         pdf_renderer: None,
         browser_hosts: None,
+        direct_sessions: Default::default(),
+        handoff_hosts: Default::default(),
         onboarding: None,
         sdk_tokens: Arc::new(ah_rest_server::sdk_auth::SdkTokenIssuer::new_ephemeral()),
         ui_auth: Default::default(),
