@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-10-20
+  :resolved: 2026-11-13
   :observed_in: agent-harbor @ dd54fdf96 (`agents`); source read, not run
   :area: `webui/e2e-tests/start-servers.sh` (startup block "Kill any existing server processes"), reached by `just webui-test-e2e` and the other WebUI Playwright recipes
   :END:
@@ -104,3 +105,15 @@
 
   - =scripts/kill-worktree-ah-fs-snapshots-daemons.sh=: the fix for the same
     defect in the snapshot daemon's cleanup.
+
+* Resolution
+
+  The first option. =start-servers.sh= starts the SSR sidecar under job
+  control, so the sidecar's subshell, yarn and vinxi form a process group of
+  their own, and records the group's ID and its leader's start time in
+  =webui/e2e-tests/.tmp/ssr-sidecar.pgid=. The cleanup, and the next start
+  in the same checkout (after a crashed run), stop that group, and only
+  while its leader still has the recorded start time. The =pkill -f= and the
+  =lsof :3002= kills are gone; another checkout's server on 3002 is left to
+  vinxi's port auto-selection. This follows the fleet rule that a test
+  kills only the PIDs it started (dotfiles 5126e11).
