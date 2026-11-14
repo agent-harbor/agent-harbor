@@ -1113,22 +1113,37 @@ enum ConnectionOutcome {
     /// state is the proof that any revocation episode in progress is over.
     Disconnected,
     /// The `Hello`/`HelloAck` exchange failed without the access point saying
-    /// anything about the identity — a stream error, or a rejection about this
-    /// *attempt* (wrong tenant, the gateway claim is held by another node).
+    /// anything about the SVID's liveness — a stream error, or a rejection that
+    /// a re-mint cannot fix (wrong tenant, the gateway claim is held by another
+    /// node).
     ///
-    /// A reconnect can fix it, exactly as [`ConnectionOutcome::Disconnected`]
-    /// can, but it is deliberately a distinct answer: the identity was never
-    /// accepted, so it must NOT clear the re-mint rate limit's counter. Folding
-    /// the two together let one transport hiccup between two refusals restart
-    /// the mint schedule at zero, which is precisely the unthrottled mint loop
-    /// the limit exists to prevent.
+    /// A reconnect may fix it, as it can fix [`ConnectionOutcome::Disconnected`]
+    /// (for a refusal the gateway names as persistent, only once someone
+    /// changes the configuration), but it is deliberately a distinct answer:
+    /// the identity was never accepted, so it must NOT clear the re-mint rate
+    /// limit's counter. Folding the two together let one transport hiccup
+    /// between two refusals restart the mint schedule at zero, which is
+    /// precisely the unthrottled mint loop the limit exists to prevent.
     ///
     /// Carries the failure, already rendered for the status surface: when the
-    /// access point closed the connection or a stream, the QUIC close code and
-    /// its sanitized reason
+    /// access point closed the connection or a stream, the QUIC close code
+    /// (named when it is one of the gateway's `Hello` refusals,
+    /// Executor-Enrollment §4.2.1) and its sanitized reason
     /// ([`ah_connectivity::quic_close::describe_error_chain`]), which is what
     /// tells a refused identity from an overloaded or restarted hub.
-    HandshakeFailed(String),
+    HandshakeFailed {
+        /// The rendered failure.
+        failure: String,
+        /// The access point named a refusal that every retry of this
+        /// identity and this `Hello` meets again
+        /// ([`HelloRefusal::is_persistent`]: a tenant mismatch, an
+        /// impersonation, …). The supervisor then walks the §6.7.1 schedule
+        /// toward its cap, as it does for a connect that keeps failing,
+        /// instead of retrying at its first step forever.
+        ///
+        /// [`HelloRefusal::is_persistent`]: ah_connectivity::control_messages::HelloRefusal::is_persistent
+        persistent: bool,
+    },
     /// The server refused the identity itself (§2.4.1 long absence). Carries the
     /// refusal the peer sent, for the status surface.
     IdentityRefused(String),
@@ -1284,7 +1299,10 @@ async fn run_enrollment_task(
                         remint_attempts = 0;
                         attempt = 1;
                     }
-                    ConnectionOutcome::HandshakeFailed(failure) => {
+                    ConnectionOutcome::HandshakeFailed {
+                        failure,
+                        persistent,
+                    } => {
                         // Same reconnect treatment, but the episode counter
                         // stands: nothing here says the server would accept
                         // this identity.
@@ -1296,7 +1314,17 @@ async fn run_enrollment_task(
                         // the row looking merely "degraded".
                         s.record_error(format!("Hello/HelloAck handshake failed: {failure}"));
                         drop(s);
-                        attempt = 1;
+                        // A refusal the hub says every retry meets again (a
+                        // tenant mismatch, an impersonation) backs off along
+                        // the schedule, exactly as a connect that keeps failing
+                        // does; retrying it at the first step would hammer the
+                        // hub every second until someone changed the
+                        // configuration. A reload still wakes the wait early.
+                        attempt = if persistent {
+                            attempt.saturating_add(1).max(1)
+                        } else {
+                            1
+                        };
                     }
                     ConnectionOutcome::IdentityRefused(reason) => {
                         match recover_refused_identity(
@@ -1800,16 +1828,33 @@ async fn drive_connection(
             // closing. Keep the whole chain, with the QUIC close (variant,
             // code, sanitized peer reason) both in the text and as fields.
             let (failure, close) = ah_connectivity::quic_close::describe_error_chain(&err);
+            // Executor-Enrollment §4.2.1: a gateway that refuses a `Hello`
+            // closes with a code naming the refusal.
+            let refusal = close
+                .as_ref()
+                .filter(|c| c.kind == "application_closed")
+                .and_then(|c| c.code)
+                .and_then(ah_connectivity::control_messages::HelloRefusal::from_close_code);
             warn!(
                 component = "ah-enrollment-pool",
                 enrollment = %name,
                 error = %failure,
                 close_kind = close.as_ref().map(|c| c.kind),
                 close_code = close.as_ref().and_then(|c| c.code),
+                close_name = close.as_ref().and_then(|c| c.code_name.as_deref()),
                 close_reason = close.as_ref().and_then(|c| c.reason.as_deref()),
                 "Hello/HelloAck handshake failed; treating as disconnect"
             );
-            return ConnectionOutcome::HandshakeFailed(failure);
+            // The close code only names the refusal and sets the backoff. It
+            // does not reclassify the failure: an SVID-not-active close whose
+            // `HelloAck` marker was not read stays a failed handshake, as it
+            // was before the gateway named its closes. The next attempt renews
+            // an SVID that merely expired (`renew_before_connect`), which a
+            // pool without a re-mint recovery would otherwise end as terminal.
+            return ConnectionOutcome::HandshakeFailed {
+                failure,
+                persistent: refusal.is_some_and(|refusal| refusal.is_persistent()),
+            };
         }
     }
 
@@ -2541,6 +2586,14 @@ fn operation_runner_for(
     crate::server::operation_runner::OperationRunner::for_this_process(Arc::new(registry))
 }
 
+/// How long the executor waits, after reading a refusing `HelloAck`, for the
+/// gateway to close the connection with the code that names the refusal
+/// (Executor-Enrollment §4.2.1). The gateway closes as soon as the executor
+/// acknowledges the `HelloAck`, so this is a round trip in practice; the bound
+/// only matters for a peer that never closes, and the supervisor backs off
+/// after a failed handshake anyway.
+const HUB_REFUSAL_CLOSE_WAIT: Duration = Duration::from_secs(2);
+
 async fn send_hello_and_await_ack(
     name: &str,
     conn: &quinn::Connection,
@@ -2616,7 +2669,17 @@ async fn send_hello_and_await_ack(
             if ah_connectivity::control_messages::hello_ack_refused_for_svid(Some(&detail)) {
                 return Ok(HelloOutcome::IdentityRefused(detail));
             }
-            anyhow::bail!("HelloAck rejected enrollment: {detail}")
+            let rejected = format!("HelloAck rejected enrollment: {detail}");
+            // A gateway closes a refused connection right after the executor
+            // has read the refusing `HelloAck`, with a close code naming the
+            // refusal (Executor-Enrollment §4.2.1). Wait for that close, briefly,
+            // and keep it in the chain: the caller's `describe_error_chain`
+            // renders and classifies it. An older gateway closes with code 0
+            // when it drops the connection, which is just as quick.
+            match tokio::time::timeout(HUB_REFUSAL_CLOSE_WAIT, conn.closed()).await {
+                Ok(close) => Err(anyhow::Error::new(close).context(rejected)),
+                Err(_) => Err(anyhow::anyhow!(rejected)),
+            }
         }
         other => anyhow::bail!(
             "expected HelloAck reply, got {:?}",

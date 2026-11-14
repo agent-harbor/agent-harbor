@@ -1406,6 +1406,27 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // in the set every sandbox hides
         // (`ah_domain_types::agent_harbor_state`).
         let step_up_factors_path = daemon_db_path.with_file_name("step-up-factors.json");
+        // The connector proposal directory (Department SaaS Connectors M3) is
+        // the same kind of state: it holds the approver credential that lets
+        // the owner's own tools decide a proposal, so it sits beside the
+        // database in the set every sandbox hides. (The proposals themselves
+        // are in the database.)
+        let connector_proposals_dir = daemon_db_path.with_file_name("connector-proposals");
+        // Created here, owner-only and with its approver credential, before
+        // the daemon can launch or serve any session: a sandbox hides only the
+        // state paths that exist when it starts, so a directory a request
+        // created later would be visible to the agent that made the request
+        // (`ah_extensions::proposal::credential`). Building the server repeats
+        // this idempotently; a failure leaves proposals failing closed.
+        if let Err(err) = ah_rest_server::handlers::proposals::initialize_approver_credential(
+            &connector_proposals_dir,
+        ) {
+            warn!(
+                path = %connector_proposals_dir.display(),
+                %err,
+                "failed to initialize the connector proposal directory"
+            );
+        }
         let webui_password_path =
             ah_rest_server::webui_password::password_file_beside(&daemon_db_path);
         let webui_passkey_path =
@@ -1564,6 +1585,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             manager_agent: Some(manager_agent),
             inbox_claims,
             step_up_factors_path: Some(step_up_factors_path),
+            connector_proposals_dir: Some(connector_proposals_dir),
             // Self-Hosted-Fleet §3.9: the WebUI password hash, beside the same
             // database (`ah server set-password` writes the same file).
             webui_password_path: Some(webui_password_path),
@@ -1653,6 +1675,29 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         recording_index_pool = Some(state.db.pool().clone());
         prompt_subscriber_controller = state.task_controller.clone();
         state.tray_metrics = Some(tray_metrics.clone());
+        // A session's `ah browser` runs its scripts in browser hosts this
+        // daemon starts outside the session's sandbox
+        // (`crate::browser_session`, `specs/Browser-Automation/Browser-Command.md`
+        // § "From inside a sandbox").
+        match std::env::current_exe() {
+            Ok(ah_binary) => {
+                // Its browsers never reach this daemon's own ports
+                // (`crate::browser_session::DAEMON_PORTS_ENV`).
+                let mut hosts = crate::browser_session::DaemonBrowserHosts::new(
+                    ah_binary,
+                    std::path::PathBuf::from(&lease_db_path),
+                )
+                .with_daemon_ports([bound.port(), session_bound.port()]);
+                if let Some(store) = state.notification_routes.clone() {
+                    hosts = hosts.with_store(store);
+                }
+                state.browser_hosts = Some(std::sync::Arc::new(hosts));
+            }
+            Err(error) => tracing::warn!(
+                %error,
+                "the daemon cannot find its own executable; sessions' browser runs are unavailable"
+            ),
+        }
 
         // Remote-Mode M4: the resident daemon is the desktop tray's aggregator.
         // Its loopback `GET /api/v1/metrics/tokens?scope=fleet` merges local

@@ -1,0 +1,65 @@
+#+TITLE: The plugin protocol compatibility checker misses a constraint a minor adds under a free-form property
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ 4bf2c0635
+  :area: =crates/ah-plugin-protocol/src/conformance.rs= (=check_compatibility=)
+  :END:
+
+* Observed
+
+  The protocol 1.1 schema as first written for milestone M9 of
+  =milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org= typed
+  =PluginManifest.contributes.slots= as an array of a new definition
+  =SlotContribution= with =required: ["id", "location"]=. In 1.0,
+  =contributes= was ={ "type": "object" }= with no properties, so a 1.0
+  plugin's =hello= with =contributes.slots: [{ "id": "ci-badge" }]= was
+  valid, and under that 1.1 schema it was rejected. =check_compatibility=
+  against the recorded 1.0 schema still returned =Compatible=.
+
+  The checker compares only the =required= sets and property types of the
+  =$defs= the baseline already had, and re-validates the baseline's golden
+  packets. A constraint the candidate adds below a property the baseline
+  left free-form (a new =properties=, =items=, =type= or =required= inside
+  =contributes=, or inside a new definition that property now references)
+  is in no baseline =$defs= entry, and no 1.0 golden carried a =slots=
+  entry without a =location=, so neither pass sees it. Narrowing an =enum=
+  is not compared either.
+
+* Expected
+
+  =specs/Plugin-Framework.md= § V1 Contract Freeze: minor versions are
+  strictly additive, "no existing field is removed or retyped and no new
+  required field is added", and the kit "ships a compatibility checker that
+  classifies a candidate contract against the baseline as additive ... or
+  breaking". A candidate that rejects a packet the baseline accepted is
+  breaking, and the checker should say so.
+
+* Evidence
+
+  The M9 review relaxed =SlotContribution= (no =required=, no =type=) and
+  =contributes.slots= (no =type=), and added to
+  =crates/ah-plugin-protocol/tests/slot_upsert.rs=,
+  =protocol_1_1_is_an_additive_minor_of_1_0=, a check that 1.0-valid
+  =hello= packets with =slots= of several shapes still validate. With
+  =required: ["id", "location"]= restored in the schema, that check fails
+  while =check_compatibility= still reports =Compatible= (inferred from the
+  checker's code: it reads =required= only from definitions present in the
+  baseline).
+
+* Suggested direction
+
+  Walk the schema from each method's =params= reference, not only the
+  =$defs= map, and flag any constraint the candidate adds at a path where the
+  baseline had none (=type=, =required=, =properties= with typed members,
+  =items=, a narrowed =enum=). Alternatively, generate packets that are
+  valid under the baseline at each free-form point and re-validate them,
+  which is cheaper but only as good as the generator.
+
+* Related
+
+  =specs/Plugin-Framework.md= § V1 Contract Freeze; milestone M9 of
+  =milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org= (protocol
+  1.1).

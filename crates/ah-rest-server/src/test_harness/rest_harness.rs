@@ -281,6 +281,7 @@ impl RestHarness {
             servers_catalog_observer: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
+            browser_hosts: None,
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
             ui_auth: Arc::clone(&ui_auth),
             data_access: Default::default(),

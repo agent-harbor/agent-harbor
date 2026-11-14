@@ -996,7 +996,7 @@
       and written after it. Per-agent boundary detection is a version-pinned
       capability row (~VERIFIED_TUI_INJECTION~ / ~TuiTier~ in
       ~crates/ah-agents/src/notification_capability/capability.rs~): Claude
-      Code 2.1.140..=2.1.300 next-turn, the other rows below; other agents, and versions outside a
+      Code 2.1.140..=2.1.312 next-turn (2.1.300 when delivered; extended 2026-11-14), the other rows below; other agents, and versions outside a
       range, degrade to ~none~. `ah agent start` decides the tier
       (~tui_inject_for_launch~) and hands the recorder the decision over its
       IPC socket before the agent starts (~send_tui_inject_decision~,
@@ -2614,7 +2614,8 @@
       the process tree cannot tell; foreground is the safe default. Each wording
       is read only in its own agent's results (`AgentBackgroundLaunches::for_agent`,
       the recorded agent's watcher), and Claude Code's only for a command whose
-      `AI_AGENT` tag reports a version it was verified for (2.1.140–2.1.300);
+      `AI_AGENT` tag reports a version it was verified for (2.1.140–2.1.312;
+      2.1.300 when delivered, extended 2026-11-14);
       Gemini CLI and Codex report no version, so theirs are pinned to the agent
       alone
     - [X] `monitor` delivery mode: publishes Class 1 process-timeout events onto
@@ -3114,13 +3115,13 @@
       file: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs
 
     - test_name: test_agent_background_launches_are_read_from_tool_results
-      description: The agents' reports of a command left running in the background are read from their native session entries — Claude Code's output file in each phrasing (run in background, timeout auto-backgrounding, Ctrl+B, moved to deliver a message, the colon-less task form), Gemini CLI's pid in both phrasings, Codex's unified exec "Process running with session ID" in the result's header with its call's `cmd` — and a finished command, a Codex result with an exit code (also one whose own output quotes the header), a result without its call or another tool's output report nothing; each agent's wording is read only in its own results (`AgentBackgroundLaunches::for_agent`), so another agent's, Qwen's, Goose's, an unknown agent's or an unnamed reader's report nothing; the command string never reaches the log
+      description: The agents' reports of a command left running in the background are read from their native session entries — Claude Code's output file in each phrasing (run in background, timeout auto-backgrounding, Ctrl+B, moved to deliver a message, a background sub-agent's cap from 2.1.311, the colon-less task form), Gemini CLI's pid in both phrasings, Codex's unified exec "Process running with session ID" in the result's header with its call's `cmd` — and a finished command, a Codex result with an exit code (also one whose own output quotes the header), a result without its call or another tool's output report nothing; each agent's wording is read only in its own results (`AgentBackgroundLaunches::for_agent`), so another agent's, Qwen's, Goose's, an unknown agent's or an unnamed reader's report nothing; the command string never reaches the log
       status: passing
       falsifying_mutation: Not recognising Codex's running session (`.filter(|_| false)`): left None right Some(CommandString("cargo build --release")); separately, reading the whole Codex result instead of its header: left Some(CommandString("cat notes.txt")) right None; separately, reading Claude Code's wording for every other agent (`_ => Some(BackgroundReporter::ClaudeCode)`): left Some(OutputFile(…)) right None
       file: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs
 
     - test_name: test_a_command_reports_its_agent_and_version
-      description: A Claude Code Bash-tool shell's `AI_AGENT=claude-code_<version>_agent` reports the agent and its dotted version (pre-release kept); other tags, malformed versions and other variables report nothing; its background reports are read only at 2.1.140–2.1.300 (not 2.1.139, 2.1.301 or an unparsable version); the reported version's capability record answers
+      description: A Claude Code Bash-tool shell's `AI_AGENT=claude-code_<version>_agent` reports the agent and its dotted version (pre-release kept); other tags, malformed versions and other variables report nothing; its background reports are read only at 2.1.140–2.1.312 (not 2.1.139, 2.1.313 or an unparsable version); the reported version's capability record answers
       status: passing
       falsifying_mutation: Not re-dotting the version (`release.join("-")`): left Some(ReportedAgent { version: "2-1-272" }) right Some(ReportedAgent { version: "2.1.272" })
       file: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs

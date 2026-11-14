@@ -115,7 +115,10 @@ pub(super) fn settle_terminal_status(
 /// `interrupted` may equally carry a daemon's own startup mark from before
 /// this execution, which the launch's outcome must still replace.
 #[derive(Debug, Clone, Default)]
-pub struct RecorderTerminalStatus(std::sync::Arc<std::sync::Mutex<Option<RecordedEnd>>>);
+pub struct RecorderTerminalStatus {
+    status: std::sync::Arc<std::sync::Mutex<Option<RecordedEnd>>>,
+    handed_over: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
 
 /// What [`RecorderTerminalStatus`] holds: the status, and whether it is the
 /// `interrupted` of a crash ([`RecorderTerminalStatus::is_crash`]).
@@ -146,7 +149,7 @@ impl RecorderTerminalStatus {
     }
 
     fn record_end(&self, status: ah_rest_api_contract::types::SessionStatus, crash: bool) {
-        if let Ok(mut slot) = self.0.lock() {
+        if let Ok(mut slot) = self.status.lock() {
             *slot = Some(RecordedEnd { status, crash });
         }
     }
@@ -155,7 +158,10 @@ impl RecorderTerminalStatus {
     /// failed before its agent exited, or was never run).
     #[must_use]
     pub fn get(&self) -> Option<ah_rest_api_contract::types::SessionStatus> {
-        self.0.lock().ok().and_then(|slot| slot.as_ref().map(|end| end.status.clone()))
+        self.status
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|end| end.status.clone()))
     }
 
     /// Whether the status the recorder emitted is the `interrupted` it read
@@ -174,10 +180,29 @@ impl RecorderTerminalStatus {
     /// the launch also annotated `agent-not-started`.
     #[must_use]
     pub fn is_crash(&self) -> bool {
-        self.0
+        self.status
             .lock()
             .ok()
             .is_some_and(|slot| slot.as_ref().is_some_and(|end| end.crash))
+    }
+
+    /// Record that this recorder's session goes on under another runner: the
+    /// agent's end was a hand-over that the new runner confirmed, or that was
+    /// rolled back onto a runner that confirmed its resume
+    /// (`specs/Live-Upgrades.md` § Stop and resume, § Failure and rollback).
+    /// The session did not end, so the launch hosting this recorder has
+    /// nothing to settle ([`Self::handed_over`]).
+    pub fn mark_handed_over(&self) {
+        self.handed_over.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the session went on under another runner when this recorder
+    /// ended: the launch that hosts the recorder must leave the session's row,
+    /// report and notifications alone, which belong to the runner that ends
+    /// the session.
+    #[must_use]
+    pub fn handed_over(&self) -> bool {
+        self.handed_over.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -187,6 +212,19 @@ mod tests {
         RecorderStop, RecorderTerminalStatus, settle_terminal_status, terminal_status_for_exit,
     };
     use ah_rest_api_contract::types::SessionStatus;
+
+    /// LU-M6 slice 3c: the hand-over mark is shared by the clones of a slot (the
+    /// launch settling the session reads what the recorder it runs wrote), is
+    /// unset until the recorder marks it, and is not a terminal status.
+    #[test]
+    fn the_hand_over_mark_is_shared_and_is_not_a_status() {
+        let slot = RecorderTerminalStatus::default();
+        let launch = slot.clone();
+        assert!(!launch.handed_over());
+        slot.mark_handed_over();
+        assert!(launch.handed_over(), "the launch sees the recorder's mark");
+        assert_eq!(launch.get(), None, "a hand-over emits no terminal status");
+    }
 
     /// Bug B regression: the launcher's terminal status event MUST mirror
     /// the child process's exit code. Pre-fix the Unix branch hardcoded

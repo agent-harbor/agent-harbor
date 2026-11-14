@@ -870,6 +870,26 @@ async fn run() -> Result<()> {
                 // below is built from them, so they are applied first. (The
                 // recorder applies them again: idempotent.)
                 ah_tui::runner_adopt::apply(&mut args)?;
+                // A runner that adopted a detached launch's session is the
+                // runner that ends it, so it settles the launch (the report,
+                // `session.finished`, the row) when its agent ends, and owns
+                // the run directory from now on: the launch that started the
+                // session settled nothing when its runner handed over
+                // (`specs/Live-Upgrades.md` § Stop and resume, step 3).
+                let settlement = if args.adoption.adopted.is_some() {
+                    let unit = args
+                        .agent_software
+                        .as_deref()
+                        .and_then(|value| value.parse::<ah_domain_types::AgentSoftware>().ok())
+                        .map_or("agent", |agent| agent.cli_arg());
+                    ah_cli::detach::LaunchSettlement::for_this_process(unit, None).await
+                } else {
+                    None
+                };
+                if let Some(settlement) = &settlement {
+                    args.terminal_status = Some(settlement.recorder_status());
+                    settlement.own_run_directory();
+                }
                 args.anti_halting = ah_cli::live_anti_halting::setup_for_recording(
                     args.session_id.as_deref(),
                     args.no_monitoring,
@@ -926,6 +946,9 @@ async fn run() -> Result<()> {
                 };
                 if let Some(export) = &otel_export {
                     export.finish().await;
+                }
+                if let Some(settlement) = settlement {
+                    settlement.settle(&result).await;
                 }
                 result
             }
@@ -1174,6 +1197,14 @@ async fn run() -> Result<()> {
         Some(Commands::Inbox { subcommand }) => {
             ah_cli::inbox_cmd::handle_inbox_command(subcommand, &config_result.config, cli.json)
                 .await
+        }
+        Some(Commands::Proposals { subcommand }) => {
+            ah_cli::proposals_cmd::handle_proposals_command(
+                subcommand,
+                &config_result.config,
+                cli.json,
+            )
+            .await
         }
         Some(Commands::SessionFile(args)) => args.run(cli.json).await,
         Some(Commands::System { subcommand }) => subcommand.run().await,

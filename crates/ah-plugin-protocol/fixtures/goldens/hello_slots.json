@@ -1,0 +1,19 @@
+{
+  "method": "hello",
+  "params": {
+    "protocol": "1.1",
+    "plugins": [
+      {
+        "id": "ci-status",
+        "version": "0.1.0",
+        "experimental": true,
+        "surfaces": ["tui"],
+        "contributes": {
+          "panels": [{ "id": "ci-detail", "title": "CI", "minSize": { "w": 30, "h": 4 } }],
+          "slots": [{ "id": "ci", "location": "session-viewer.status-bar" }]
+        },
+        "capabilities": {}
+      }
+    ]
+  }
+}

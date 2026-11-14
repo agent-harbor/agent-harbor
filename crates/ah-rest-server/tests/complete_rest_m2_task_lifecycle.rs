@@ -268,6 +268,7 @@ async fn spawn_m2_server_with_recordings_dir(
         servers_catalog_observer: None,
         task_context_files: Arc::new(TaskContextFileRegistry::new()),
         pdf_renderer: None,
+        browser_hosts: None,
         onboarding: None,
         sdk_tokens: Arc::new(ah_rest_server::sdk_auth::SdkTokenIssuer::new_ephemeral()),
         ui_auth: Default::default(),

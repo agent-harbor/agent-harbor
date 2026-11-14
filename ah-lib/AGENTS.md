@@ -57,6 +57,7 @@ These assets are consumed directly by AI agents working on software implementati
     - `Testing-Architecture.md`: Integration test architecture and mock policies.
     - `Recording-Issues.md`: Where a defect found while doing other work goes — search before filing, ground the expectation in a spec, do not duplicate a plan, and closing an issue is deleting its file.
     - `Configuring-Issue-Filing.md`: Making a workspace's issue-filing process persistent — the supported backends, inferring a proposal from workspace evidence, and writing a house guide pointed at by path. Cited by `ah agent issue new`'s unconfigured error.
+    - `Acquiring-Compute.md`: The situations and options to weigh when a fleet is short of compute, and the workspace-specific compute acquisition document (template `templates/Compute-Acquisition.md`) that names the measurements and the agentic and human procedures an acquisition review follows.
 - **Specifications (`specs/`)**:
   - Formal machine-parseable format specifications (e.g. `Milestones-Files.md`, `Feature-Catalog.md`).
 

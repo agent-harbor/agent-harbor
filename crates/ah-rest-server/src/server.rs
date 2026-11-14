@@ -315,6 +315,10 @@ impl Server {
         let mut dependency_tasks = DependencyTaskGuard::new(dependency_abort_handles);
         validate_security_config(&config)?;
         validate_share_origin_at_boot(&config)?;
+        // Department SaaS Connectors M3: the connector proposal directory and
+        // its approver credential exist before this server serves its first
+        // request (idempotent; the dependency builder and the daemon do it too).
+        crate::handlers::proposals::initialize_configured_approver_credential(&config);
         // EX11: register the database so the LIVE per-tenant plugin enable/disable
         // handlers persist enablement to the durable `extensions` config fragment and
         // regenerate the host-file projection FROM configuration (survives restart),
@@ -1439,28 +1443,36 @@ impl Server {
                 "/login-requests/:id/transition",
                 post(handlers::login::transition_login_request),
             )
-            // Browser handoffs an agent session raises through the daemon
-            // (BRW-AREQ2; the notification store is hidden in its sandbox).
-            // Session capability token only (`crate::data_auth`).
+            // A session's browser, run by the daemon outside the session's
+            // sandbox, and the measurements of its handoffs (BRW-AREQ2).
+            // Session capability token only (`crate::data_auth`); a session
+            // cannot raise a handoff (`crate::browser_handoffs`).
+            .route("/browser-handoffs", get(crate::browser_handoffs::list))
             .route(
-                "/browser-handoffs",
-                post(crate::browser_handoffs::raise).get(crate::browser_handoffs::list),
+                "/browser-runs",
+                post(crate::browser_hosts::run).layer(DefaultBodyLimit::max(
+                    crate::browser_hosts::MAX_RUN_REQUEST_BYTES,
+                )),
             )
             .route(
-                "/browser-handoffs/:id",
-                get(crate::browser_handoffs::status),
+                "/browser-instances",
+                post(crate::browser_hosts::create_instance)
+                    .get(crate::browser_hosts::list_instances),
             )
             .route(
-                "/browser-handoffs/:id/remote-view-answer",
-                post(crate::browser_handoffs::remote_view_answer),
+                "/browser-instances/:profile",
+                delete(crate::browser_hosts::kill_instance),
+            )
+            // The person opens a handoff's live page through the daemon,
+            // behind their UI credential, from wherever they reach it
+            // (`crate::handoff_view_proxy`).
+            .route(
+                "/notifications/:id/remote-view",
+                get(crate::handoff_view_proxy::page),
             )
             .route(
-                "/browser-handoffs/:id/measurements",
-                put(crate::browser_handoffs::measurements).layer(DefaultBodyLimit::max(64 * 1024)),
-            )
-            .route(
-                "/browser-handoffs/:id/end",
-                post(crate::browser_handoffs::end),
+                "/notifications/:id/remote-view/ws",
+                get(crate::handoff_view_proxy::socket),
             )
             // Approval requests (APR-AREQ1, APR-AREQ2): an irreversible outward
             // step an agent prepared waits on a person holding the grant.
@@ -1714,6 +1726,22 @@ impl Server {
             // GET /inbox - the waiting items in the next-item selector's order
             // (specs/Inbox-Prioritization.md § "Next-Item Selector")
             .route("/inbox", get(handlers::inbox::get_inbox))
+            // Department SaaS Connectors M3: write-gated tool proposals — the
+            // Connector Tool Gateway's hold endpoint, the proposal reads, and the
+            // approve/reject decisions that run the held call once.
+            .route(
+                "/proposals",
+                post(handlers::proposals::create_proposal).get(handlers::proposals::list_proposals),
+            )
+            .route("/proposals/:id", get(handlers::proposals::get_proposal))
+            .route(
+                "/proposals/:id/approve",
+                post(handlers::proposals::approve_proposal),
+            )
+            .route(
+                "/proposals/:id/reject",
+                post(handlers::proposals::reject_proposal),
+            )
             // POST/DELETE /inbox/items/:itemId/claim - a Manager's claim on
             // a waiting item (specs/REST-Service/API.md § Claim an inbox item)
             .route(

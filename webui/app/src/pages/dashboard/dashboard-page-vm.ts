@@ -48,6 +48,7 @@ export function createDashboardPageVM(services: DashboardServices) {
     diffSession: services.diffSession,
     createShare: services.createShare,
     pluginInbox: services.pluginInbox,
+    browserHandoffs: services.browserHandoffs,
     /** The team switcher's state, or `undefined` when there is nothing to switch. */
     teamSwitcher: createMemo(() => {
       const teams = services.teams;

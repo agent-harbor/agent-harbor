@@ -1,0 +1,86 @@
+#+TITLE: No test shows that a REST session's ah.command_exec spans carry their CoW snapshot ids
+
+* Issue
+  :PROPERTIES:
+  :status: open (dropped from OpenTelemetry M5's verification by operator decision on 2026-11-12, relayed by fm-mgr)
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor otel-export eecb04199 (= origin/agents), Linux; the M5 campaign test run with a temporary dump of its command spans' attributes (reverted)
+  :area: crates/ah-tui/src/record.rs (the headless passthrough recorder: trace_agent_command, the IPC snapshot path that calls RecorderTelemetry::snapshot_taken), crates/ah-recorder/src/event_fusion.rs (EventFusionBuffer::attach_telemetry), crates/ah-rest-server/src/executor.rs (working-copy modes and --fs-snapshots), crates/ah-rest-server/tests/verification.rs
+  :related: [[file:../milestones/2026-10-22-OpenTelemetry-Observability-Export.milestones.org][OpenTelemetry-Observability-Export M5]], [[file:../specs/OpenTelemetry-Observability-Export.md][OpenTelemetry-Observability-Export.md]], [[file:../specs/AHR-Event-Fusion.md][AHR-Event-Fusion.md]]
+  :END:
+
+* Observed
+
+  OpenTelemetry M5's deliverable 2 asked the end-to-end campaign test to
+  exercise CoW snapshots, i.e. =ah.command_exec= spans carrying
+  =ah.snapshot.pre_id= / =ah.snapshot.post_id=. It never has, and the
+  operator dropped that item from M5 on 2026-11-12.
+
+  History: the first cause was
+  =issues/2026-11-10-the-recorder-takes-the-launcher-for-the-agent-so-commands-an-ah-launched-agent-runs-trigger-no-snapshots.org=
+  (the passthrough recorder spanned the =ah <agent>= launcher's children).
+  06e0339e7 fixed it, and 73ccf53f6 closed the issue on 2026-11-12. This
+  issue is the remaining verification gap, not that defect.
+
+  Measured on eecb04199 (2026-11-14). The campaign test
+  =e2e_multi_agent_campaign_trace_tree_and_shielding_verified_at_otlp_collector=
+  passed with a temporary dump of every =ah.command_exec= span the collector
+  received. There were four: three =bash=, one =zsh=, spread over all three
+  sessions. These are the agents' own shell commands, so the launcher defect
+  is gone. Each carries =process.executable.name= / =.path=, =process.pid=,
+  =process.parent_pid=, =process.working_directory=, =process.exit_code=,
+  =process.command_args=, =ah.command.execution_id= and =ah.session_id=. None
+  carries =ah.snapshot.pre_id= or =ah.snapshot.post_id=.
+
+  This is expected for that run, and not yet a defect. The test creates
+  every session with =working_copy_mode: in_place=. For =in_place= the REST
+  executor provisions nothing and launches the agent with
+  =--fs-snapshots disable= (=ensure_fs_snapshots_arg=), so there is no
+  snapshot for a span to name. Even a =cow-overlay= REST session gets
+  =--continuous-snapshots off=: its continuous snapshots are the server's
+  own, taken only when the session opts in
+  (=auto_snapshot::session_snapshot_provider=). No test runs a REST session with a snapshotting
+  working copy and checks its command spans. The only tests of the
+  association are the recorder-level ones in
+  =crates/ah-recorder/src/snapshot_association.rs= and =event_fusion.rs=
+  (OpenTelemetry M3). So whether a CoW REST session's command spans carry
+  snapshot ids is *not measured*. The REST path delivers its snapshots
+  through the passthrough recorder's IPC snapshot channel
+  (=RecorderTelemetry::snapshot_taken=); that this reaches the command spans
+  of the agent-command feed added by 06e0339e7 is inferred from code
+  reading only.
+
+* Expected
+
+  =specs/OpenTelemetry-Observability-Export.md=, § "Recorder spans": an
+  =ah.command_exec= span carries =ah.snapshot.pre_id= (the session's latest
+  snapshot when the command started) and =ah.snapshot.post_id= (the first
+  snapshot registered after it ended). =specs/AHR-Event-Fusion.md=, "How
+  the shim identifies top-level executions": a command the agent runs
+  takes a snapshot. The spec makes no exception for REST-launched sessions.
+
+* Acceptance (the trace check the fix must add)
+
+  Add this check to the end-to-end campaign test (or to a REST-launched
+  test named in its place in OpenTelemetry M5's record):
+
+  - At least one session runs with a CoW working copy and opts in to the
+    server's continuous snapshots.
+  - At the OTLP collector, that session's trace has =ah.command_exec= spans
+    that name the commands the agent's scenario scripted, under =ah.turn= ->
+    =ah.session= -> =ah.campaign=.
+  - Each such span carries =ah.snapshot.pre_id= and =ah.snapshot.post_id=.
+  - The =post_id= of one command equals the =pre_id= of the next command in
+    the same session.
+  - Negative control: an =in_place= session's command spans carry neither
+    attribute.
+
+  If that check fails, this issue is a defect, and the fix is whatever makes
+  it pass.
+
+* Related
+
+  - =issues/2026-11-10-credential-rotation-never-reaches-a-rest-sessions-trace.org=
+    and
+    =issues/2026-11-14-no-production-trace-carries-an-active-proxy-transaction-span.org=:
+    the two other items the same operator decision dropped from M5.

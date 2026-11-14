@@ -191,22 +191,19 @@ The default stays m4 and `guard.IdleThreshold` is unchanged
 (`tests/test_host_modes.py` pins it, and every checker rejects an m1-mini
 export in its default mode).
 
-Status of the m1-mini runs (2026-11-08): all measured except the VMP-M5
-brain bench. The turn-end bench: "Turn end on m1-mini" below; its check
+Status of the m1-mini runs (2026-11-14): all measured. The turn-end bench: "Turn end on m1-mini" below; its check
 passes under Q1. The m1-mini
 VMP-M2 baseline and the VMP-M3 rerun, which alternate the two talker
 deploys repeat by repeat (A/B), are complete (5 of 5 repeats each), and
 the comparison's check passes under Q4 with one outlier recorded: "Talker
 reply on m1-mini (VMP-M3)" below. The STT prompt rerun: "STT prompt on
-m1-mini" below. The VMP-M5 brain bench was not run there: the operator
-allowed its Claude Code sessions on m1-mini (Q3), but driven over ssh
-Claude Code is not signed in there (`claude auth status`: `loggedIn` false,
-for the brain's pinned 2.1.272 and the desktop's 2.1.312), since the login
-keychain that holds its credentials cannot be read from an ssh session, and
-no login step may be taken for the bench. The plan's VMP-M3, M5 and M6
-sections have the details. 2026-11-12: signed in from a desktop-session
-tmux server, the brain bench was attempted and stopped by the account's
-weekly usage limit ("Brain: first useful event", "On m1-mini" below).
+m1-mini" below. The VMP-M5 brain bench ran there on 2026-11-14, through
+Agent Harbor's account selection, and its check passes ("Brain: first
+useful event", "On m1-mini" below). Before that it could not run: driven
+over ssh, Claude Code was not signed in there, and the first attempt from
+a desktop-session tmux server, on 2026-11-12, was stopped by the account's
+weekly usage limit (the same section has the history). The plan's VMP-M3,
+M5 and M6 sections have the details.
 
 ## Talker connections during the 2026-11-02 runs
 
@@ -638,7 +635,8 @@ request sent, the brain's "other" time — the loaded median within the
 reference IQR of the reference median, and an exact two-sided Mann-Whitney
 p ≥ 0.05); the checker recomputes it from the control's raw values.
 
-**Not measured yet (2026-11-03): m4 was never idle.** Its 1-minute load
+**On m4: not measured (2026-11-03), m4 was never idle; the bench moved to
+m1-mini (decided 2026-11-04 by Zahary Karadjov; "On m1-mini" below).** Its 1-minute load
 average stayed at 17–62 (02:25–03:12) from other sessions' builds and Spotlight, so no run
 could be accepted, and no reference runs under 4 could be taken for a load
 control. What the six pilot turns (m4 load 25–35, so diagnostic only,
@@ -669,8 +667,8 @@ Ways to cut it, with the estimate and how it was made:
 | Warm read-only fork per question                             | little latency (the session is already warm); isolation and parallel partial work | prompt → first update 0.93–1.12 s, before the first model call 0.07–0.08 s              |
 | No user hooks in the brain's session                         | 0.1–0.4 s per turn                                                                | `hook_execution_complete` totals (Stop 0.06–0.35 s, UserPromptSubmit 0.06–0.07 s)       |
 
-**On m1-mini (`--host-mode m1-mini`; not run, 2026-11-08; attempted and
-stopped, 2026-11-12, see below).** The operator
+**On m1-mini (`--host-mode m1-mini`): measured on 2026-11-14, through
+Agent Harbor's account selection.** The operator
 allowed this bench's Claude Code sessions on m1-mini (Q3, decided
 2026-11-07 by Zahary Karadjov: one at a time, each ended after its run,
 nothing left running, no other agent work there, no audio or microphone).
@@ -679,14 +677,91 @@ pressure per run with no limit, discards only runs that fail outright, runs
 each question's variants back to back with the first rotating by repeat
 (`brain_bench.plan`), and the export's run table lists both hosts' load in
 the order the runs ran; `check_brain_results.py --host-mode m1-mini` checks
-all of it. The planned command, from `PoC/voice-mode` on m1-mini:
+all of it. The run, from `PoC/voice-mode` in a fresh m1-mini checkout of
+`c580f4809` (the inline gate VMP-M2 measured) with the m1-mini harness and
+the `--brain-ah-acp-server` route of `28b457f5f` on top, and its check:
 
 ```bash
-latency/run.sh brain --repeat 3 --host-mode m1-mini --stamp 20261108-m1-brain --export latency/results/2026-11-08-m1-mini-brain
-python3 latency/check_brain_results.py latency/results/2026-11-08-m1-mini-brain.json --host-mode m1-mini
+latency/run.sh brain --repeat 3 --host-mode m1-mini --brain-ah-acp-server --stamp 20261114-m1-brain-ah2 --export latency/results/2026-11-14-m1-mini-brain-ah2
+python3 latency/check_brain_results.py latency/results/2026-11-14-m1-mini-brain.json --host-mode m1-mini
 ```
 
-It was not run: the bench is driven over ssh, and over ssh Claude Code is
+The export is committed under the plan's name for it,
+[results/2026-11-14-m1-mini-brain.md](results/2026-11-14-m1-mini-brain.md)
+(and `.json`); the JSON is byte for byte the bench's, and the markdown
+differs only by prettier's table padding and a `cspell:ignore` line. Neither
+file names itself, so only the stamp inside (`20261114-m1-brain-ah2`) keeps
+the name it was written under.
+
+Everyday-use figures: measured on m1-mini, the operator's desktop, under
+its everyday load (decided 2026-11-04 by Zahary Karadjov). They are not
+idle-host figures and are not comparable in absolute terms with the m4
+VMP-M2 baseline. 18 runs accepted and 0 rejected, every run answered, model
+telemetry on every answering turn, no usage limit reached. m1-mini's
+1-minute load was 2.5–6.0 before and after the runs, memory pressure
+normal; gpu-server-002's 29.9–113.4 (recorded, no limit in this mode).
+
+The brain ran through `ah acp server` (`--brain-ah-acp-server`; `ah` 0.6.17
+built from agents `28b457f5f`), which selected each session's account
+before it started Claude Code's adapter. All 18 sessions, in local mode,
+took the same stored account, after the warning "Scored policy excluded
+every candidate; falling back to most-recently-used" (28 accounts, the 4 at
+their limits set aside, 24 candidates): the scored policy's choice itself was not exercised,
+a defect recorded in agent-harbor
+`issues/2026-11-13-the-scored-account-policy-excludes-every-claude-candidate-and-falls-back-to-most-recently-used.org`.
+
+First useful event, seconds from the true end of speech, median and range
+of the 3 runs:
+
+| Question | `late`              | `early`             | `early-facts`    |
+| -------- | ------------------- | ------------------- | ---------------- |
+| branch   | 29.33 (16.01–46.80) | 51.17 (27.21–62.28) | 2.61 (2.27–2.61) |
+| repos    | 33.73 (29.82–39.75) | 87.79 (17.96–94.16) | 3.81 (3.73–3.94) |
+
+The request left the conductor 2.82 and 3.02 s after the end of speech
+late (median, branch and repos), 0.67 and 0.93 s early, 0.29 and 0.61 s
+early with facts. What the runs show, from their breakdowns:
+
+- **Early partials did not make the answer sooner here.** They send the
+  request about 2.2 s sooner, but the brain's turn after it (13–93 s
+  without facts) depends on how the agent searches, which varies from run
+  to run by far more than that: late runs made 4–7 model requests and 4–9
+  tool calls, early runs 2–15 and 2–23. The two slowest runs, early/repos
+  r2 and r3 (87.8 and 94.2 s), made 13 and 15 model requests and 16 and 23
+  tool calls, and early/repos r1, with 2 and 2, was the fastest repos run
+  without facts (18.0 s). In four of the six early runs the stable partial
+  was wrong or short ("Which repositories are in this works?" in all three
+  repos runs, "Which branch is the platform?" in branch r2), so the answer
+  came from an amend after the first turn was cancelled (`differs`,
+  `extends`). The answers spread as well: from six to twenty-one
+  repositories, counted from the checkouts or from the manifest. Three runs
+  per case cannot tell whether the cancelled turn changes the agent's
+  search or chance does.
+- **Not the hosts.** gpu-server-002 serves only the talker and STT, which
+  come before the request is sent; the brain's turn runs on m1-mini against
+  the provider. The slowest run began at gpu-server-002's lowest load
+  (29.9), and m1-mini's load stayed at 2.5–6.0.
+- **Model:** 89 requests, time to first token median 1.02 s (0.86–9.36 s;
+  4 above 3 s), 1.3–13.9 s each (median 3.2 s).
+- **Tools:** file searches (`Find`) took 0.5–12.8 s each (median 3.7 s);
+  7 of the 68 searched the workspace's parent (`~/ah`); none hit the 20 s
+  timeout the m4 pilot did.
+- **Pre-fetched workspace facts** leave one model request (1.9–3.5 s) and no
+  tool call in all six runs, the first useful event at 2.3–3.9 s, and the
+  answers agree (the branch; 21 repositories).
+- **The route through Agent Harbor adds nothing measurable to the turn:**
+  "other" (prompt assembly, the adapter, ACP, Agent Harbor's relay and
+  access point) 0.02–0.11 s, the first model request 0.05–0.09 s after the
+  prompt; hooks 0.10–0.16 s. The brain's start (account selection, access
+  point, adapter and warm-up), before the measured turn, took 3.5–4.5 s.
+
+So of the cuts above, pre-fetched facts are the one that changes the
+answer's latency by an order of magnitude; early partials help only once
+the brain's turn is short and stable, as it is with the facts (early-facts
+answered 2.3–3.9 s after the end of speech, its request sent 0.17–0.89 s
+after it).
+
+History. Until 2026-11-12 it could not run: the bench is driven over ssh, and over ssh Claude Code is
 not signed in on m1-mini (`claude auth status --json`: `loggedIn` false,
 `authMethod` none, for the brain's Claude Code 2.1.272 and the desktop's
 2.1.312). Its credentials are in the login keychain (the item exists), which
@@ -703,8 +778,8 @@ error: …", stop reason `error`; the brain's telemetry, `api_error` with
 status 429). The bench of the time accepted them as unanswered runs; it was
 stopped after 4 runs and nothing was exported. The bench now stops on such
 a refusal (exit 5, above). m1-mini's 1-minute load during those runs was
-77–127 (13.8 before). The rerun is planned for after the reset, with the
-stamp and export dated on the rerun day (the plan's VMP-M5, "m1-mini").
+77–127 (13.8 before). The rerun then waited for Agent Harbor's account selection in every mode
+(the operator's answer to the plan's Q11), and ran on 2026-11-14 (above).
 
 ## STT prompt: on-screen identifiers (VMP-M6)
 
@@ -1122,9 +1197,12 @@ and Gemini shows Google's consent gate, which the voice path does not answer
    mid-sentence pauses.
 4. Done in VMP-M5 (above): the brain gets the stable partial at once, and
    `/v1/brain/events` amends or cancels the request in flight when the final
-   transcript differs. Still open: the measurement on an idle m4, and a fast
-   first stage (a quick LLM that decides "work or nothing" in < 1 s before
-   the agent runs).
+   transcript differs. Measured on m1-mini on 2026-11-14 ("On m1-mini"
+   above): early partials did not shorten the brain's answer there, and
+   pre-fetched workspace facts did (2.6 and 3.8 s median). The idle-m4
+   measurement is not planned: the plan retired it as superseded by the
+   m1-mini run. Still open: a fast first stage (a quick LLM that decides
+   "work or nothing" in < 1 s before the agent runs).
 5. Done in VMP-M6 (conductor `--screen`): screen context goes to the talker
    as mid-session items while the user is silent and the talker idle, not in
    the instructions; the identifiers go to STT as its prompt (above).

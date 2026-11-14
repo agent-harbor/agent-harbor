@@ -845,6 +845,133 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
 - **Notes**: Distinct from the Background Process; the two have separate login
   registrations so either can be disabled alone.
 
+## Fleet Balance
+
+**Capacity Pool**
+
+- **Definition**: One requirement class (OS family, architecture and required
+  capabilities) together with the executors that satisfy it and the ready work
+  that needs it. Balance is computed per pool, because work that needs macOS
+  cannot use idle Linux executors.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Balance-Model.md → Capacity pools](Fleet-Balance/Balance-Model.md#capacity-pools).
+  Work without requirements is in the pool `any`.
+
+**Sustainable Sessions**
+
+- **Definition**: The unit of the balance: the number of agent sessions a
+  resource could keep running for the balance horizon (default 5 hours),
+  counting those already running.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Balance-Model.md → The common unit](Fleet-Balance/Balance-Model.md#the-common-unit).
+  Not a concurrency limit and not a session count.
+
+**Binding Resource**
+
+- **Definition**: The one of inference, compute and backlog whose sustainable
+  sessions are fewest in a pool, and which therefore sets the pool's throughput.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Balance-Model.md → Binding resource and state](Fleet-Balance/Balance-Model.md#binding-resource-and-state).
+  Distinct from the **bottleneck** named by Fleet-Capacity's backlog-pressure
+  signal, which the balance model generalizes.
+
+**Deficit**
+
+- **Definition**: A pool's binding resource together with its size: the
+  sustainable sessions it would have to grow by before the next resource binds.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Balance-Model.md → Deficits](Fleet-Balance/Balance-Model.md#deficits).
+  A backlog deficit means too little ready work, not too much.
+
+**Perishable Surplus**
+
+- **Definition**: Capacity whose value is lost if it goes unused: quota that
+  resets unused, and rented executors that idle.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Balance-Model.md → Perishable surplus](Fleet-Balance/Balance-Model.md#perishable-surplus).
+  Idle owned machines are slack, not perishable surplus.
+
+**Remedy**
+
+- **Definition**: A proposed action that grows a pool's binding resource, or
+  releases perishable surplus, with its options, autonomy level and lifecycle.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Remedies.md](Fleet-Balance/Remedies.md). Kinds: inference,
+  compute, backlog and release.
+
+**Purchase Request**
+
+- **Definition**: A durable inbox request in which a person completes a
+  purchase of LLM capacity on the provider's own page, in a browser surface
+  Agent Harbor opened and prepared. Agent Harbor then onboards what was bought.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Inference-Remedies.md → The purchase request](Fleet-Balance/Inference-Remedies.md#the-purchase-request).
+  Modelled on the **LoginRequest**. Agent Harbor never types into payment
+  fields.
+
+**Managed Executor**
+
+- **Definition**: An executor rented from the Agent Harbor platform, which
+  provisions and operates it. Linux and Windows managed executors are
+  confidential-computing guests that must pass attestation before they receive
+  work or credentials.
+- **Code**: Planned in the open-source tree; the platform side is in the
+  commercial `platform/` submodule.
+- **Notes**: See [Compute-Remedies.md → Rent managed TEE executors](Fleet-Balance/Compute-Remedies.md#4-rent-managed-tee-executors).
+  Its executor `ownership` is `managed`. Not to be confused with the **Managed
+  Agent Sandbox Executor**, which observes agent runs controlled by a third
+  party.
+
+**Compute Acquisition Document**
+
+- **Definition**: A workspace's or person's own document stating how they get
+  more compute and give it back: their situation, the options they consider,
+  how they read Agent Harbor's measurements, and which steps agents and people
+  take. Acquisition reviews follow it.
+- **Code**: Planned. Configured by `fleet.compute-acquisition.guide-path`.
+- **Notes**: Written with the ah-lib guide
+  [Acquiring-Compute.md](../ah-lib/guides/Acquiring-Compute.md) and its template.
+  Agent Harbor defines the measurements, not the decision rule.
+
+**Hub Trust Level**
+
+- **Definition**: Whether a connected hub (`[servers.<name>] trust`) may judge
+  executors on its own (`trusted`) or needs an executor endorsement from one of
+  the user's devices for every action that gives an executor work or secrets
+  (`untrusted`).
+- **Code**: Planned. No code yet.
+- **Notes**: See [Hub-Trust.md](Hub-Trust.md). Self-hosted hubs default to
+  `trusted`. The commercial Agent Harbor hub is always `untrusted`.
+
+**Executor Endorsement**
+
+- **Definition**: A statement signed by a user's device key, after that device
+  verified an executor's TEE attestation, that authorizes an untrusted hub to
+  place sessions on, relay credentials to, attach workspaces to and manage that
+  one executor until it expires.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Hub-Trust.md → Executor endorsement](Hub-Trust.md#executor-endorsement).
+  Checked by every party that releases something to the executor, never taken
+  from the hub's word.
+
+**Cost per Session-Hour**
+
+- **Definition**: What one owned host, rented executor or subscription cost over
+  a period, divided by the session-hours of work it delivered in that period.
+  Built only from prices and charges the operator pays.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Fleet-Economics.md → Measures](Fleet-Balance/Fleet-Economics.md#measures).
+  Not an API-price estimate, which WUI-AREQ1 keeps off every surface.
+
+**Issue-Hunting Campaign**
+
+- **Definition**: A curated-backlog campaign that spends otherwise idle
+  capacity on finding confirmed defects in a workspace: spec review, conformance
+  audit, review sweep, test gap or QA session.
+- **Code**: Planned. No code yet.
+- **Notes**: See [Issue-Hunting-Campaigns.md](Fleet-Balance/Issue-Hunting-Campaigns.md).
+  It stops when its yield of confirmed issues falls below its floor.
+
 ## Usage Guidance
 
 1. Prefer **Tool Invocation**, **Shell Execution**, **Process Execution** in specs and docs.

@@ -242,6 +242,13 @@ pub enum ExtrasCommands {
         #[arg(long)]
         reason: Option<String>,
     },
+    /// Run a connector's MCP server behind the Connector Tool Gateway: read-only
+    /// tools run, write-gated tools are held as approval proposals instead of
+    /// running, forbidden tools are refused. The launch path wraps every
+    /// connector's stdio MCP server in this command; run it by hand only to
+    /// test a connector's policy.
+    #[command(name = "connector-gateway")]
+    ConnectorGateway(super::gateway::GatewayArgs),
     /// Publish an Extra: sign + version + content-address it and write the
     /// artifact to a registry. An outward publish requires the
     /// `publication.approve` grant; `--org-internal` publishes to the workspace's
@@ -274,6 +281,13 @@ impl ExtrasArgs {
             ExtrasCommands::Disable(args) => args.run(config, false, json),
             ExtrasCommands::Info { name } => info_extra(config, &name, json),
             ExtrasCommands::Options(args) => args.run(config, json).await,
+            ExtrasCommands::ConnectorGateway(args) => {
+                let status = args.run(config).await?;
+                if !status.success() {
+                    anyhow::bail!("the connector's MCP server exited with {status}");
+                }
+                Ok(())
+            }
             ExtrasCommands::Add {
                 name,
                 from,

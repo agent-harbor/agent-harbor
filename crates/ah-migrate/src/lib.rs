@@ -680,6 +680,15 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///   its approval request.
 /// * `email_suppressions`: the addresses an organization no longer writes to.
 ///
+/// Write-gated connector proposals (Department-SaaS-Connectors.md § Approval
+/// Proposals, "The proposal store is what runs"; migration
+/// `20261113000900_connector_proposals`), a single-operator feature: a
+/// multi-tenant server answers `404` on every proposal route, so no hosted
+/// path reads or writes them:
+///
+/// * `connector_proposals`: each held call, its decision and its effect state;
+/// * `connector_proposal_effects`: the effect log, one row per execution claim.
+///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
 /// as are the commit sweep's own tables (see
@@ -687,7 +696,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 30] = [
+const UNSERVED_TENANT_TABLES: [&str; 32] = [
     "agents",
     "runtimes",
     "operations",
@@ -718,6 +727,8 @@ const UNSERVED_TENANT_TABLES: [&str; 30] = [
     "email_agent_messages",
     "email_outbound_messages",
     "email_suppressions",
+    "connector_proposals",
+    "connector_proposal_effects",
 ];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";

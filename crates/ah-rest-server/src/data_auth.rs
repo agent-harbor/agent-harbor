@@ -166,20 +166,37 @@ pub fn is_session_tool_route(method: &Method, path: &str) -> bool {
     *method == Method::POST && SESSION_TOOL_PATHS.contains(&path)
 }
 
-/// The browser handoff routes an agent session's `ah browser` raises and
-/// follows a handoff through (`specs/Browser-Automation/Browser-Command.md`
-/// § "Handing the page to a person"; `crate::browser_handoffs`). Inside a
-/// sandbox the notification store is hidden, so the session asks the daemon,
-/// with its capability token, on the session listener.
+/// The listing of a session's browser handoffs
+/// (`specs/Browser-Automation/Browser-Command.md` § "Handing the page to a
+/// person"; `crate::browser_handoffs`): `ah browser handoffs list` inside a
+/// session, which cannot open the notification store its sandbox hides.
 pub const SESSION_HANDOFFS_PATH: &str = "/api/v1/browser-handoffs";
+/// A session's browser runs: `ah browser` inside a session sends its script
+/// here and the daemon runs it in a browser host outside the session's
+/// sandbox (`crate::browser_hosts`).
+pub const SESSION_BROWSER_RUNS_PATH: &str = "/api/v1/browser-runs";
+/// A session's browser instances (`ah browser instance new|list|kill`
+/// inside a session; `crate::browser_hosts`).
+pub const SESSION_BROWSER_INSTANCES_PATH: &str = "/api/v1/browser-instances";
 
-/// Whether `path` is [`SESSION_HANDOFFS_PATH`] or under it. These routes take
-/// a session capability token and nothing else: they are an agent session's
-/// way to raise a request for the person, never the person's way to answer
-/// it (the person answers in the inbox, `/api/v1/notifications/{id}/respond`).
-pub fn is_session_handoff_route(path: &str) -> bool {
-    path.strip_prefix(SESSION_HANDOFFS_PATH)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+/// Whether `path` is one of the session browser routes
+/// ([`SESSION_HANDOFFS_PATH`], [`SESSION_BROWSER_RUNS_PATH`],
+/// [`SESSION_BROWSER_INSTANCES_PATH`]) or under one. These routes take a
+/// session capability token and nothing else: they are an agent session's
+/// way to use a browser through the daemon, never the person's (the person
+/// answers a handoff in the inbox, `/api/v1/notifications/{id}/respond`, and
+/// opens its live page at `/api/v1/notifications/{id}/remote-view`).
+pub fn is_session_browser_route(path: &str) -> bool {
+    [
+        SESSION_HANDOFFS_PATH,
+        SESSION_BROWSER_RUNS_PATH,
+        SESSION_BROWSER_INSTANCES_PATH,
+    ]
+    .iter()
+    .any(|prefix| {
+        path.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
 }
 
 /// The account limits ingest route (`POST`, milestone AL15): devices and
@@ -1084,8 +1101,8 @@ pub async fn data_endpoint_auth_middleware(
     if is_breakage_reports_route(&path) {
         return authorize_breakage_reports_route(&state, req, next, &path).await;
     }
-    if is_session_handoff_route(&path) {
-        return authorize_session_handoff_route(&state, req, next, &path).await;
+    if is_session_browser_route(&path) {
+        return authorize_session_browser_route(&state, req, next, &path).await;
     }
     let Some(required) = data_endpoint_sources(req.method(), &path) else {
         if matches!(
@@ -1487,13 +1504,15 @@ async fn authorize_session_tool(
     }
 }
 
-/// Admit a request to a browser handoff route ([`is_session_handoff_route`])
+/// Admit a request to a session browser route ([`is_session_browser_route`])
 /// only with a session capability token of a live session, on a single-user
-/// daemon. The token need list no data source: raising a request for the
-/// person reads nothing. Every other credential, and none, is refused (`401`):
-/// a UI credential has no business raising an agent's request, and the
-/// handlers scope every call to the token's session.
-async fn authorize_session_handoff_route(
+/// daemon. The layer requires no data source: listing a session's own
+/// handoffs reads nothing else, and the browser routes check the profile's
+/// grant (`browser-profile:<name>`) themselves, because the profile is in the
+/// request body (`crate::browser_hosts`). Every other credential, and none,
+/// is refused (`401`): a UI credential has no business driving an agent's
+/// browser, and the handlers scope every call to the token's session.
+async fn authorize_session_browser_route(
     state: &AppState,
     mut req: Request,
     next: Next,
@@ -1501,7 +1520,7 @@ async fn authorize_session_handoff_route(
 ) -> Response {
     let resolved = if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
         Err(ServerError::DataAuthRequired(
-            "browser handoffs are raised through a single-user daemon only".to_string(),
+            "a session's browser runs through a single-user daemon only".to_string(),
         ))
     } else {
         match presented_credential(req.headers()) {
@@ -1509,7 +1528,7 @@ async fn authorize_session_handoff_route(
                 authorize_session_token(state, token, &[], true).await
             }
             _ => Err(ServerError::DataAuthRequired(
-                "a browser handoff is raised with the session's capability token \
+                "a session's browser routes take the session's capability token \
                  (AH_SESSION_TOKEN)"
                     .to_string(),
             )),
@@ -1524,10 +1543,10 @@ async fn authorize_session_handoff_route(
         Err(error) => {
             tracing::warn!(
                 target: "ah_audit",
-                event = "session_handoff_auth_failure",
+                event = "session_browser_auth_failure",
                 path = %path,
                 reason = %error,
-                "refused a request to a browser handoff route"
+                "refused a request to a session browser route"
             );
             let mut response = error.into_response();
             if response.status() == StatusCode::UNAUTHORIZED {
@@ -1618,7 +1637,7 @@ pub async fn session_listener_gate(
         Presented::SessionToken(token) => {
             if data_endpoint_sources(req.method(), req.uri().path()).is_none()
                 && !is_session_tool_route(req.method(), req.uri().path())
-                && !is_session_handoff_route(req.uri().path())
+                && !is_session_browser_route(req.uri().path())
             {
                 return ServerError::Forbidden(
                     "a session capability token is accepted only on data endpoints".to_string(),

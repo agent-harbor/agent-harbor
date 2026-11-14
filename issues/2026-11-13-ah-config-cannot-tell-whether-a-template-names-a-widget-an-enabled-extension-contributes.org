@@ -1,0 +1,43 @@
+#+TITLE: ah config cannot tell whether a template names a widget an enabled Extension contributes
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ 4bf2c0635
+  :area: =crates/ah-config-types/src/status_bar_template.rs=, =crates/config-core/src/loader.rs=
+  :END:
+
+* Observed
+
+  =tui.status-bar.template = "{halts} {nobody.nothing} {spacer} {context}"=
+  loads without a fault: the configuration loader accepts any name of the
+  =<plugin-id>.<widget-id>= shape, because it has no record of which
+  Extensions are enabled and which status row widgets their plugins'
+  manifests declare. Only the session viewer rejects the template, once the
+  plugin host's =hello= shows no enabled plugin declares the widget (or at
+  once when no plugin host feeds the viewer).
+
+* Expected
+
+  =specs/Session-Viewer-Status-Bar.md= § Configuration: "A name that is
+  neither built in nor contributed by an enabled Extension ... is a
+  configuration error: =ah config= reports it with the key's origin".
+
+* Evidence
+
+  =crates/config-core/tests/status_bar_template_layer.rs= (a dotted name
+  loads); =crates/ah-tui/tests/status_row_template.rs=,
+  =an_unknown_widget_rejects_the_template_and_names_it= (the viewer rejects
+  it).
+
+* Suggested direction
+
+  Give the configuration loader (or =ah config= alone) the enabled
+  Extensions' plugin manifests: =ah-extensions= already validates each
+  =ui_plugin='s =ah-plugin.json=. Its trade-off: =ah config= then depends on
+  installed Extension payloads, not on configuration files alone.
+
+* Related
+
+  Milestone M9 of =milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org=.
