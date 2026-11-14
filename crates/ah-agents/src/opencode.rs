@@ -445,6 +445,13 @@ impl OpenCode {
         Self { binary_path }
     }
 
+    /// The binary this executor launches: the one an `ah opencode` launch
+    /// runs, and so the one whose store a continuation import must match
+    /// (`opencode_session::schema_template_from_binary`).
+    pub fn binary_path(&self) -> &str {
+        &self.binary_path
+    }
+
     /// Parse version from `opencode --version` output.
     ///
     /// Expected formats:

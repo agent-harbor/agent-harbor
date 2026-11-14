@@ -19,10 +19,11 @@
 //! 2. **Import** the AHR through the production `ah session resume-ahr
 //!    --no-launch`: the AHR reader of `ah session export` and the target's
 //!    production `AgentSessionWriter`, under its versioned
-//!    `AhrImportCapability`. A native agent (Claude Code, Codex) is installed
-//!    in its own isolated store; a structured-context file (goose, Gemini,
-//!    Qwen) is written where the agent's store reads it. The test converts
-//!    nothing itself.
+//!    `AhrImportCapability` of the version the cell probed
+//!    (`--target-version`). A native agent (Claude Code, Codex) is installed
+//!    in its own isolated store; a structured-context file (goose, OpenCode,
+//!    Gemini, Qwen) is written where the agent's store reads it. The test
+//!    converts nothing itself.
 //! 3. **Start the mocked LLM** (`llm-api-proxy` with a continuation scenario).
 //! 4. **Resume** the exact native id the import reported, with the argv and
 //!    environment rendered from the registry's resume recipe
@@ -31,10 +32,13 @@
 //! 5. **Verify** the first LLM request carries the required history markers
 //!    (the first prompt, file and tool names, the last turn) and tool history.
 //!
-//! OpenCode and Grok Build still materialise their history with this file's
-//! own readers and the production writers (OpenCode needs a schema template
-//! from the exact installed binary, Grok its search index); the native resume
-//! history matrix runs no arm for them and fails their cells as gaps.
+//! OpenCode's import fills the empty store the installed `opencode` migrates
+//! itself (`ah_agents::opencode_session::schema_template_from_binary`), the
+//! store schema of that exact release. Grok Build still materialises its
+//! history with this file's own reader and session layout around the
+//! production writer (its session is a directory beside a shared search
+//! index, which the production import does not write); the native resume
+//! history matrix runs no arm for it and fails its cell as a gap.
 //!
 //! # The native resume history matrix
 //!
@@ -57,16 +61,12 @@
 //! resumed agent.
 
 use acp_client_runs_scenario::agent_types::AgentType;
-use acp_client_runs_scenario::config_gen::{
-    OPENCODE_TEST_MODEL_ID, OPENCODE_TEST_MODEL_NAME, OPENCODE_TEST_PROVIDER_ID,
-    generate_opencode_config, opencode_test_env,
-};
+use acp_client_runs_scenario::config_gen::opencode_test_env;
 use acp_client_runs_scenario::native_tui_harness::write_claude_onboarding_skip;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
 use acp_client_runs_scenario::test_daemon::ScopedTestDaemonEnvironment;
 use ah_agents::agy_session::AntiGravitySessionWriter;
 use ah_agents::grok_session::{GrokSessionWriter, validate_grok_session_structure};
-use ah_agents::opencode_session::OpenCodeSessionWriter;
 use ah_core::{
     AgentSessionWriter, AgentType as CoreAgentType, ObservedEvent, ObservedEventKind,
     ObservedEventTimeline, SessionMetadata, ToolResult as AhToolResult,
@@ -1916,17 +1916,16 @@ async fn native_resume_history_cell(software: AgentSoftware, report: &mut String
     use ah_recovery_capability::Backend;
 
     let registry = ah_recovery_capability::registry();
-    let entry = registry
-        .classification(software, Backend::NativeCli)
-        .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
-    let _ = writeln!(
-        report,
-        "cell={software:?}\nentry={}\ntested_versions={:?}\ndisposition={:?}\ndangling_tool_calls={:?}",
-        entry.revision_id(),
-        entry.key.versions,
-        entry.disposition,
-        entry.dangling_tool_calls.behavior,
-    );
+    for entry in registry.entries_of(software, Backend::NativeCli) {
+        let _ = writeln!(
+            report,
+            "cell={software:?}\nentry={}\ntested_versions={:?}\ndisposition={:?}\ndangling_tool_calls={:?}",
+            entry.revision_id(),
+            entry.key.versions,
+            entry.disposition,
+            entry.dangling_tool_calls.behavior,
+        );
+    }
     let refusal_kind = |refusal: &ah_recovery_capability::Refusal| {
         serde_json::to_value(refusal)
             .ok()
@@ -2000,6 +1999,9 @@ async fn native_resume_history_cell(software: AgentSoftware, report: &mut String
         AgentSoftware::Qwen => {
             Box::pin(run_resume_from_ahr_qwen_impl(launch, version, None)).await?
         }
+        AgentSoftware::Opencode => {
+            Box::pin(run_resume_from_ahr_opencode_impl(launch, version, None)).await?
+        }
         other => {
             return native_resume_gap(
                 report,
@@ -2029,9 +2031,10 @@ async fn native_resume_history_cell(software: AgentSoftware, report: &mut String
     let _ = writeln!(report, "resume=delivered the recorded history");
     // SS-7: only an entry that is `Supported` and names its evidence test
     // promises supervision; every other entry's cell is reported as not
-    // supported and cannot pass, whatever its resume showed. The evidence an
-    // entry is promoted on is this cell's resume, recorded above.
-    match &entry.disposition {
+    // supported and cannot pass, whatever its resume showed. The entry is the
+    // one the probe selected, and the evidence it is promoted on is this
+    // cell's resume, recorded above.
+    match &selection.capability.disposition {
         ah_recovery_capability::TestDisposition::Supported { evidence_test }
             if evidence_test == NATIVE_RESUME_HISTORY_MATRIX =>
         {
@@ -2637,7 +2640,7 @@ async fn run_resume_from_ahr_goose_impl(
         cwd: &project_dir,
         session_id: Some(ah_agents::goose::goose_session_id(Utc::now(), 1)),
         output: Some(db_path.clone()),
-        target_version: None,
+        target_version: version.clone(),
     })
     .await?;
     let resume_session_id = import.native_session_id.clone();
@@ -2776,110 +2779,8 @@ async fn run_resume_from_ahr_goose_impl(
 }
 
 // ---------------------------------------------------------------------------
-// AHR -> OpenCode SQLite `opencode.db` conversion + resume (SW2)
+// AHR -> OpenCode SQLite `opencode.db` import + resume (SW2)
 // ---------------------------------------------------------------------------
-
-/// Convert AHR `SessionEvent`s into an [`ObservedEventTimeline`] the
-/// [`OpenCodeSessionWriter`] serializes into a native `opencode.db`. Results
-/// are pre-indexed by execution id and each `ToolUse` folds into a single
-/// `ToolExecution`.
-fn ahr_events_to_opencode_timeline(
-    events: &[ApiSessionEvent],
-    session_id: &str,
-    cwd: &str,
-) -> ObservedEventTimeline {
-    // The synthesized session must name the SAME provider/model the resume is
-    // launched against (`generate_opencode_config` registers exactly this pair
-    // and points it at the mock proxy).
-    //
-    // opencode resolves the model of a session it is continuing from the
-    // `providerID`/`modelID` recorded on that session's own messages; `-m` does
-    // NOT override them. Naming a foreign pair here (this used to say
-    // `openai`/`gpt-4`) makes every resume die with `ProviderModelNotFoundError`
-    // before a single request reaches the proxy — and a pair that DID resolve
-    // would be worse, sending the migrated history to a real vendor endpoint
-    // instead of the mock. Verified across opencode 1.14.51 … 1.17.18.
-    let metadata = SessionMetadata::new(session_id.to_string(), PathBuf::from(cwd))
-        .with_model(OPENCODE_TEST_MODEL_NAME)
-        .with_provider(OPENCODE_TEST_PROVIDER_ID);
-    let mut timeline = ObservedEventTimeline::new(CoreAgentType::OpenCode, metadata);
-
-    let mut results: HashMap<String, (String, bool)> = HashMap::new();
-    for event in events {
-        if let ApiSessionEvent::ToolResult(tr) = event {
-            let exec_id = String::from_utf8_lossy(&tr.tool_execution_id).to_string();
-            let content = String::from_utf8_lossy(&tr.tool_output).to_string();
-            let is_error = matches!(tr.status, SessionToolStatus::Failed);
-            results.insert(exec_id, (content, is_error));
-        }
-    }
-
-    let mut seq = 0u64;
-    let mut next_seq = || {
-        let s = seq;
-        seq += 1;
-        s
-    };
-
-    for event in events {
-        match event {
-            ApiSessionEvent::UserInput(ui) => {
-                let content = String::from_utf8_lossy(&ui.content).to_string();
-                if content.is_empty() {
-                    continue;
-                }
-                timeline.push_event(ObservedEvent::new(
-                    format!("opencode-ahr-{}", next_seq()),
-                    ObservedEventKind::UserMessage { content },
-                    next_seq(),
-                ));
-            }
-            ApiSessionEvent::Thought(t) => {
-                let content = String::from_utf8_lossy(&t.thought).to_string();
-                if content.is_empty() {
-                    continue;
-                }
-                timeline.push_event(ObservedEvent::new(
-                    format!("opencode-ahr-{}", next_seq()),
-                    ObservedEventKind::AgentMessage {
-                        content,
-                        is_thinking: false,
-                    },
-                    next_seq(),
-                ));
-            }
-            ApiSessionEvent::ToolUse(tu) => {
-                let tool_name = String::from_utf8_lossy(&tu.tool_name).to_string();
-                let tool_args_str = String::from_utf8_lossy(&tu.tool_args).to_string();
-                let args: serde_json::Value =
-                    serde_json::from_str(&tool_args_str).unwrap_or(serde_json::json!({}));
-                let exec_id = String::from_utf8_lossy(&tu.tool_execution_id).to_string();
-                let (content, is_error) = results
-                    .get(&exec_id)
-                    .cloned()
-                    .unwrap_or_else(|| ("Tool execution was interrupted".to_string(), false));
-                let result = if is_error {
-                    AhToolResult::error(content)
-                } else {
-                    AhToolResult::success(content)
-                };
-                timeline.push_event(ObservedEvent::new(
-                    format!("opencode-ahr-{}", next_seq()),
-                    ObservedEventKind::ToolExecution {
-                        tool_name,
-                        args,
-                        result,
-                        duration_ms: 0,
-                    },
-                    next_seq(),
-                ));
-            }
-            _ => {}
-        }
-    }
-
-    timeline
-}
 
 /// Assert the synthesized opencode `opencode.db` embeds every required AHR
 /// history marker across its `message`/`part` `data` columns so the resumed
@@ -2908,149 +2809,6 @@ fn assert_opencode_db_contains_required_history(db_path: &Path) {
     );
 }
 
-/// Assert the synthesized `opencode.db` names the hermetic test provider on
-/// EVERY message, and never a real vendor.
-///
-/// A resuming opencode binary takes the session's model from the
-/// `providerID`/`modelID` recorded on the session's own messages — `-m` does not
-/// override them. If those name something else, one of two things happens and
-/// both invalidate the arm: an unresolvable pair kills the process with
-/// `ProviderModelNotFoundError` before any request is issued (the observed
-/// failure across opencode 1.14.51 … 1.17.18), and a RESOLVABLE foreign pair
-/// silently ships the migrated conversation to a real vendor endpoint instead of
-/// the mock proxy. Fail loudly on the synthesized artifact rather than let the
-/// downstream request-log assertion report a confusing absence.
-fn assert_opencode_db_targets_test_provider(db_path: &Path) {
-    let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .expect("open synthesized opencode.db");
-    let mut stmt = conn.prepare("SELECT data FROM message").expect("prepare message read");
-    let rows = stmt.query_map([], |row| row.get::<_, String>(0)).expect("query message data");
-    let mut checked = 0usize;
-    for row in rows {
-        let data = row.expect("message data row");
-        let json: serde_json::Value =
-            serde_json::from_str(&data).expect("parse synthesized message.data");
-        let provider = json["providerID"]
-            .as_str()
-            .or_else(|| json["model"]["providerID"].as_str())
-            .unwrap_or_else(|| panic!("synthesized message carries no providerID: {data}"));
-        let model = json["modelID"]
-            .as_str()
-            .or_else(|| json["model"]["modelID"].as_str())
-            .unwrap_or_else(|| panic!("synthesized message carries no modelID: {data}"));
-        assert_eq!(
-            (provider, model),
-            (OPENCODE_TEST_PROVIDER_ID, OPENCODE_TEST_MODEL_NAME),
-            "Synthesized opencode.db targets {provider}/{model}, but the resume is launched \
-             against the hermetic {OPENCODE_TEST_PROVIDER_ID}/{OPENCODE_TEST_MODEL_NAME} \
-             provider registered by generate_opencode_config"
-        );
-        checked += 1;
-    }
-    assert!(
-        checked > 0,
-        "Synthesized opencode.db has no message rows to check"
-    );
-}
-
-/// Build a version-exact schema template by letting the real opencode binary
-/// migrate a throwaway empty `opencode.db`. Every in-window release (1.14.x ..
-/// 1.17.x) persists to SQLite but with version-specific migration bookkeeping
-/// (`__drizzle_migrations` vs a `migration` table) and auxiliary tables, so the
-/// only robust way to obtain a resumable schema is to let the binary create it.
-async fn build_opencode_schema_template(
-    launch: &acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch,
-) -> Result<Vec<u8>> {
-    let dir = tempfile::tempdir()?;
-    let home = dir.path().join("home");
-    let data = home.join(".local/share");
-    let config = home.join(".config");
-    let proj = dir.path().join("proj");
-    for d in [&home, &data, &config, &proj] {
-        std::fs::create_dir_all(d)?;
-    }
-    init_git_repo(&proj)?;
-
-    // Point the LLM at a closed port so opencode migrates its database on start
-    // without ever completing a request. opencode does NOT exit promptly on a
-    // failed connection (it retries), so we poll for the migrated database and
-    // then terminate the process rather than waiting for it to exit.
-    let mut cmd = tokio::process::Command::new(&launch.program);
-    cmd.args(&launch.prefix_args);
-    cmd.arg("run")
-        .arg("-m")
-        .arg("openai/gpt-4")
-        .arg("warm up the database")
-        .env("HOME", &home)
-        .env("XDG_DATA_HOME", &data)
-        .env("XDG_CONFIG_HOME", &config)
-        .env("OPENAI_API_KEY", "template-key")
-        .env("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")
-        // OpenCode >= 1.16 names its SQLite store per release channel
-        // (`opencode-<channel>.db`, e.g. `opencode-stable.db`), collapsing to
-        // plain `opencode.db` only for latest/beta/prod or when this env var is
-        // set. AH's session writer/resume/watcher all target `opencode.db`, and
-        // the production launcher pins the same variable, so mirror it here to
-        // template (and later resume from) the canonical single-file name.
-        .env("OPENCODE_DISABLE_CHANNEL_DB", "1")
-        .kill_on_drop(true)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    // cwd AND `$PWD`: `opencode` bootstraps an instance for `process.cwd()`
-    // and a SECOND one for `$PWD`, and runs the turn in the latter.
-    // See `ah_core::child_working_dir`.
-    ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &proj);
-
-    let mut child = cmd.spawn().context("spawn opencode for schema template")?;
-    let db_path = data.join("opencode").join("opencode.db");
-
-    // Wait until the database has been created and fully migrated (the tables the
-    // writer inserts into all exist) AND opencode has inserted its own `project`
-    // row — the writer reuses that row (with its version-specific NOT NULL
-    // columns) for the session's FK, so it must be present in the template.
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let migrated = loop {
-        if db_path.exists() {
-            if let Ok(conn) = Connection::open(&db_path) {
-                let tables_ready = ["session", "message", "part"].iter().all(|t| {
-                    conn.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| {
-                        r.get::<_, i64>(0)
-                    })
-                    .is_ok()
-                });
-                let has_project = conn
-                    .query_row("SELECT count(*) FROM project", [], |r| r.get::<_, i64>(0))
-                    .map(|n| n > 0)
-                    .unwrap_or(false);
-                if tables_ready && has_project {
-                    break true;
-                }
-            }
-        }
-        if Instant::now() >= deadline {
-            break false;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    };
-
-    let _ = child.kill().await;
-    let _ = child.wait().await;
-
-    if !migrated {
-        anyhow::bail!(
-            "opencode did not migrate a database at {} within 60s while building the schema template",
-            db_path.display()
-        );
-    }
-
-    // Fold the WAL into the main file, then read a single self-contained db.
-    {
-        let conn = Connection::open(&db_path).context("open opencode template db")?;
-        let _ = conn.pragma_update(None, "wal_checkpoint", "TRUNCATE");
-    }
-    std::fs::read(&db_path).context("read opencode schema template bytes")
-}
-
 /// SW2 fallback entry point: resolve `opencode` via `which::which` when
 /// `AH_INSTALLED_OPENCODE_VERSIONS` is unset at build time (tracked as a soft
 /// skip).
@@ -3074,6 +2832,7 @@ async fn run_resume_from_ahr_opencode_via_which(env_var: &str) -> Result<()> {
         None,
     )
     .await
+    .map(drop)
 }
 
 /// SW2 per-install entry point for OpenCode. Resolves the versioned binary and
@@ -3087,82 +2846,68 @@ async fn run_resume_from_ahr_opencode_for_install(version: &str, install_dir: &s
     )?;
     let archive_dir =
         acp_client_runs_scenario::version_matrix::require_agent_archive_dir("opencode", version)?;
-    run_resume_from_ahr_opencode_impl(launch, Some(version.to_string()), Some(archive_dir)).await
+    run_resume_from_ahr_opencode_impl(launch, Some(version.to_string()), Some(archive_dir))
+        .await
+        .map(drop)
 }
 
-/// Level 3 test body (SW2): record a session via AHR, synthesize a native
-/// opencode SQLite `opencode.db` via [`OpenCodeSessionWriter`] (schema-templated
-/// off the exact installed binary), resume the real opencode binary from it, and
-/// verify the first LLM request contains the original conversation history.
+/// Level 3 test body (SW2): record a session via AHR, import it into
+/// opencode through the production `ah session resume-ahr` (its
+/// `ah_agents::OpenCodeSessionWriter` filling the empty store the installed opencode
+/// migrates itself, written where the binary reads it), resume the exact
+/// session id with the registry's recipe, and verify a resumed LLM request
+/// contains the original conversation history.
 async fn run_resume_from_ahr_opencode_impl(
     launch: acp_client_runs_scenario::version_matrix::ResolvedAgentLaunch,
     version: Option<String>,
     archive_dir: Option<PathBuf>,
-) -> Result<()> {
+) -> Result<ResumedSession> {
     init();
     let resume_phase_started = Instant::now();
-    match (&version, &archive_dir) {
-        (Some(ver), Some(dir)) => tracing::info!(
-            "Test: resume_from_ahr_opencode (version {}, binary {}, archive {})",
-            ver,
-            launch.describe(),
-            dir.display(),
-        ),
-        _ => tracing::info!(
-            "Test: resume_from_ahr_opencode (fallback — no per-version binary pinned; binary {})",
-            launch.describe(),
-        ),
-    }
-
+    log_resume_arm("opencode", &launch, &version, &archive_dir);
     let _ = assert_mock_agent_binary();
 
     // Phase 1: record a session via REST server + mock-agent.
-    let (ahr_events, _capture_dir, _ahr_path) =
+    let (ahr_events, _capture_dir, ahr_path) =
         record_ahr_session_within_phase_budget("claude_code_all_events.yaml", resume_phase_started)
             .await?;
     tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
 
-    // Phase 2a: obtain a version-exact schema template from the real binary.
-    let template_bytes = build_opencode_schema_template(&launch).await?;
-    tracing::info!(
-        "Built opencode schema template ({} bytes) from the pinned binary",
-        template_bytes.len()
-    );
-
-    // Phase 2b: synthesize an opencode.db from the AHR via the real writer.
+    // Phase 2: the production import of the AHR into opencode's store, the
+    // single `<XDG_DATA_HOME>/opencode/opencode.db` the binary reads when its
+    // store name is not channel-suffixed (`OPENCODE_DISABLE_CHANNEL_DB`, as
+    // the production launcher sets it).
     let resume_dir = tempfile::tempdir()?;
     let resume_home = resume_dir.path().join("home");
     std::fs::create_dir_all(&resume_home)?;
     let project_dir = resume_dir.path().join("project");
     std::fs::create_dir_all(&project_dir)?;
     init_git_repo(&project_dir)?;
-
-    let resume_session_id = format!("ses_{}", Uuid::new_v4().as_simple());
-    let project_cwd = project_dir.to_string_lossy().to_string();
-    let timeline = ahr_events_to_opencode_timeline(&ahr_events, &resume_session_id, &project_cwd);
-    assert!(
-        !timeline.events.is_empty(),
-        "AHR should yield at least one opencode timeline event"
-    );
-
-    let writer = OpenCodeSessionWriter::with_schema_template(template_bytes);
-    let session_content =
-        writer.generate_session_file(&timeline, timeline.len(), &timeline.session)?;
-
-    // OpenCode keeps a single SQLite store at
-    // <XDG_DATA_HOME>/opencode/opencode.db.
-    let opencode_data = resume_home.join(".local").join("share").join("opencode");
-    std::fs::create_dir_all(&opencode_data)?;
-    let db_path = opencode_data.join("opencode.db");
-    std::fs::write(&db_path, &session_content.bytes)?;
+    let db_path = resume_home.join(".local").join("share").join("opencode").join("opencode.db");
+    let import = import_ahr_through_production(ImportRequest {
+        ahr: &ahr_path,
+        agent: "opencode",
+        home: &resume_home,
+        env: Vec::new(),
+        cwd: &project_dir,
+        session_id: Some(format!("ses_{}", Uuid::new_v4().as_simple())),
+        output: Some(db_path.clone()),
+        target_version: version.clone(),
+    })
+    .await?;
+    let resume_session_id = import.native_session_id.clone();
     assert_opencode_db_contains_required_history(&db_path);
-    assert_opencode_db_targets_test_provider(&db_path);
-
+    // The model the session names: a resuming opencode takes it from the
+    // session's own messages, not from `-m`, so the mocked endpoint is
+    // registered under exactly that provider and model.
+    let (session_provider, session_model) = opencode_db_model(&db_path)?;
     tracing::info!(
-        "Wrote opencode.db: {} ({} bytes, session id {})",
+        "Wrote opencode.db: {} ({} bytes, session id {}, model {}/{})",
         db_path.display(),
         std::fs::metadata(&db_path)?.len(),
         resume_session_id,
+        session_provider,
+        session_model,
     );
 
     // Phase 3: start the LLM mock proxy and resume opencode.
@@ -3209,8 +2954,12 @@ async fn run_resume_from_ahr_opencode_impl(
     // provider and no longer gives every supported OpenCode release a
     // deterministic model catalog, so the process may reject the model and
     // exit before sending any request.
-    let opencode_config =
-        generate_opencode_config(resume_dir.path(), proxy.port(), &resume_session_id)?;
+    let opencode_config = write_opencode_mock_config(
+        resume_dir.path(),
+        proxy.port(),
+        &session_provider,
+        &session_model,
+    )?;
     let opencode_log_path = resume_test_log_path("opencode-native-resume");
     let mut opencode_log = OpenOptions::new()
         .create_new(true)
@@ -3246,7 +2995,7 @@ async fn run_resume_from_ahr_opencode_impl(
             .map_err(|error| anyhow::anyhow!("render opencode's registry recipe: {error}"))?,
         )
         .arg("-m")
-        .arg(OPENCODE_TEST_MODEL_ID)
+        .arg(format!("{session_provider}/{session_model}"))
         // Without this, a failing resume prints only opencode's opaque
         // `{"name":"UnknownError","message":"Unexpected server error. Check
         // server logs for details."}` envelope and the actual cause stays in a
@@ -3362,7 +3111,7 @@ async fn run_resume_from_ahr_opencode_impl(
             log_size,
         );
     }
-    assert!(
+    anyhow::ensure!(
         verification_passed,
         "No OpenCode resumed request contained the exact AHR-derived history: {detail}; \
          exit_status={status:?}; log={} size={} bytes",
@@ -3370,7 +3119,75 @@ async fn run_resume_from_ahr_opencode_impl(
         log_size,
     );
 
-    Ok(())
+    Ok(ResumedSession { import, argv })
+}
+
+/// The `(providerID, modelID)` every message of the opencode store at
+/// `db_path` names. A resuming opencode takes the model from the session's
+/// messages, so the arm registers the mocked endpoint under it.
+fn opencode_db_model(db_path: &Path) -> Result<(String, String)> {
+    let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("open {}", db_path.display()))?;
+    let mut stmt = conn.prepare("SELECT data FROM message")?;
+    let mut models = std::collections::BTreeSet::new();
+    for data in stmt.query_map([], |row| row.get::<_, String>(0))? {
+        let json: serde_json::Value = serde_json::from_str(&data?)?;
+        let field = |name: &str| {
+            json[name].as_str().or_else(|| json["model"][name].as_str()).map(str::to_string)
+        };
+        if let (Some(provider), Some(model)) = (field("providerID"), field("modelID")) {
+            models.insert((provider, model));
+        }
+    }
+    anyhow::ensure!(
+        models.len() == 1,
+        "the imported opencode session names {models:?}, not exactly one model"
+    );
+    Ok(models.into_iter().next().expect("one model"))
+}
+
+/// An opencode configuration whose only reachable provider is the mocked
+/// endpoint, registered as `provider`/`model` (the pair the imported session
+/// names), so the resumed history can reach nothing else. Every other
+/// built-in provider is disabled.
+fn write_opencode_mock_config(
+    dir: &Path,
+    proxy_port: u16,
+    provider: &str,
+    model: &str,
+) -> Result<PathBuf> {
+    let disabled: Vec<&str> = ["anthropic", "openai", "google"]
+        .into_iter()
+        .filter(|name| *name != provider)
+        .collect();
+    let config = serde_json::json!({
+        "$schema": "https://opencode.ai/config.json",
+        "provider": {
+            provider: {
+                "name": "Mocked LLM",
+                "npm": "@ai-sdk/openai-compatible",
+                "options": {
+                    "baseURL": format!("http://localhost:{proxy_port}/v1"),
+                    "apiKey": MOCK_LLM_KEY,
+                },
+                "models": {
+                    model: {
+                        "id": "gpt-4",
+                        "tool_call": true,
+                        "limit": { "context": 128000, "output": 4096 },
+                    },
+                },
+            },
+        },
+        "model": format!("{provider}/{model}"),
+        "small_model": format!("{provider}/{model}"),
+        "lsp": false,
+        "disabled_providers": disabled,
+    });
+    let path = dir.join("opencode-mock-llm.jsonc");
+    std::fs::write(&path, serde_json::to_string_pretty(&config)?)
+        .with_context(|| format!("write {}", path.display()))?;
+    Ok(path)
 }
 
 /// Scan EVERY request payload in `log_path` and return `(true, …)` if any of
@@ -3537,10 +3354,11 @@ fn record_resume_arm_gap(agent: &str, reason: &str) -> Result<()> {
 // goose binary resumes from it. See the per-version `resume_from_ahr_goose`
 // matrix above (mirrors the claude/codex resume arms).
 
-// Agent-Session-Scheme-Support SW2 removed the opencode resume-arm gap: opencode
-// now synthesizes a native SQLite `opencode.db` via `OpenCodeSessionWriter`
-// (schema-templated off the exact installed binary) and a real opencode binary
-// resumes from it. See the per-version `resume_from_ahr_opencode` matrix above.
+// Agent-Session-Scheme-Support SW2 removed the opencode resume-arm gap: the
+// production `ah session resume-ahr` writes a native SQLite `opencode.db`
+// through `OpenCodeSessionWriter` (into the empty store the installed binary
+// migrates itself) and a real opencode binary resumes from it. See the
+// per-version `resume_from_ahr_opencode` matrix above.
 
 // ---------------------------------------------------------------------------
 // AHR -> Gemini auto-session (`ConversationRecord` JSONL) conversion + resume (SW3)
@@ -3672,7 +3490,7 @@ async fn run_resume_from_ahr_gemini_impl(
         cwd: &project_dir,
         session_id: Some(resume_session_id.clone()),
         output: Some(session_path.clone()),
-        target_version: None,
+        target_version: version.clone(),
     })
     .await?;
     let resume_session_id = import.native_session_id.clone();
@@ -4012,7 +3830,7 @@ async fn run_resume_from_ahr_qwen_impl(
         cwd: &canonical_project,
         session_id: Some(resume_session_id.clone()),
         output: Some(session_path.clone()),
-        target_version: None,
+        target_version: version.clone(),
     })
     .await?;
     let resume_session_id = import.native_session_id.clone();

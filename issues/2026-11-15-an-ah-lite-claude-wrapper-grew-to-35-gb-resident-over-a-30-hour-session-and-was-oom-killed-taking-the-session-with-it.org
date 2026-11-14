@@ -1,0 +1,46 @@
+#+TITLE: An ah-lite claude wrapper grew to 35 GB resident over a ~30-hour session and was OOM-killed, taking the session with it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-15
+  :observed_in: agent-harbor-cli 0.6.17 (fleet pin) on a Linux host; filed against agents @ 94318257e32
+  :area: crates/ah-cli (the =ah claude= direct launcher as used by =ai --ah-lite=)
+  :END:
+
+* Observed
+
+  A campaign driver ran as =ai --ah-lite claude --resume <id>= (so
+  =.ah-wrapped claude --no-record --no-sandbox --working-copy in-place
+  --fs-snapshots disable ...= wrapping Claude Code) for about 30 hours on a
+  125 GB host. At 2026-11-15 00:51 the kernel OOM killer chose that wrapper:
+
+  : Out of memory: Killed process 27842 (.ah-wrapped) total-vm:315206648kB, anon-rss:35337260kB
+
+  Its tmux spawn scope then failed with =oom-kill= ("85.9G memory peak, 264.8G
+  memory swap peak" for the scope), the agent session ended and the window
+  closed. Every other =.ah-wrapped claude= wrapper on the fleet at the same
+  time, some running for over two days, held under 0.2 GB, so the growth is
+  specific to something this session did: long turns with many background
+  sub-agents, task notifications and tool output, and one resume.
+
+* Expected
+
+  The launcher's memory stays bounded by what it must hold (the PTY bridge,
+  the current screen and bounded buffers), whatever the session's length and
+  output volume; a long agent session never takes the host's memory.
+
+* Evidence
+
+  Kernel and user journal on the host at 00:51-00:52 (lines quoted above).
+  The session transcript continues to 00:52 and resumes cleanly, so the
+  wrapper, not Claude Code, held the memory. Not reproduced; no heap profile.
+
+* Suggested direction
+
+  Run a long synthetic session through the direct launcher with
+  =--no-record= and watch RSS: candidates are unbounded scrollback or
+  screen-history buffers, the activity or anti-halting stream retained per
+  event, and per-notification state that is never dropped. Add a regression
+  test that feeds a few GB of output through the launcher and asserts a
+  bounded RSS.
