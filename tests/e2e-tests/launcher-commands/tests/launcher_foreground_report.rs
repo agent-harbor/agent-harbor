@@ -39,7 +39,7 @@ use std::process::{Command, Output};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use launcher_commands_e2e::resolve_ah_bin;
+use launcher_commands_e2e::{private_daemon, resolve_ah_bin};
 
 /// How long any one invocation may take. A launch starts the fixture's daemon
 /// cold, which on a loaded host is most of a minute for a debug build.
@@ -248,6 +248,7 @@ impl Fixture {
                 "AH_DETACHED_RUNS_DIR",
                 self.root.path().join("detached-runs"),
             )
+            .env_remove("AH_LOG_FILE")
             .env_remove("AH_PRIORITY")
             .env_remove("AH_DETACH_AGENTS")
             .env_remove("IN_AGENT_SHELL")
@@ -526,25 +527,7 @@ impl Fixture {
     /// Stop this fixture's local daemon, if one runs, and wait for it to exit.
     /// (`ah` has no `daemon stop`; the PID file names the process.)
     fn stop_daemon(&self) {
-        let Some(pid) = std::fs::read_to_string(self.ah_home.join("server.pid"))
-            .ok()
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-            .and_then(|pid_file| pid_file["pid"].as_u64())
-            .and_then(|pid| libc::pid_t::try_from(pid).ok())
-        else {
-            return;
-        };
-        // SAFETY: plain signals to one pid; a stale pid is a no-op (ESRCH).
-        unsafe { libc::kill(pid, libc::SIGTERM) };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        // SAFETY: signal 0 only probes.
-        while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        // SAFETY: as above; only a daemon that outlived the grace is killed.
-        if unsafe { libc::kill(pid, 0) } == 0 {
-            unsafe { libc::kill(pid, libc::SIGKILL) };
-        }
+        private_daemon::stop_private_daemon(&self.ah_home);
     }
 }
 

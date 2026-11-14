@@ -920,7 +920,10 @@ async fn all_task_history(harness: &ScenarioHarness, task_id: &str) -> Result<Ta
             .await
             .context("parsing task status")?;
         let task_terminal = task.get("status").and_then(Value::as_str).is_some_and(|status| {
-            matches!(status, "completed" | "failed" | "cancelled" | "stopped")
+            matches!(
+                status,
+                "completed" | "failed" | "cancelled" | "stopped" | "interrupted"
+            )
         });
 
         let output = TaskHistory {
@@ -1147,7 +1150,10 @@ fn history_has_terminal_status(history: &Value) -> bool {
     history["events"].as_array().into_iter().flatten().any(|event| {
         event["type"].as_str() == Some("status")
             && event["status"].as_str().is_some_and(|status| {
-                matches!(status, "completed" | "failed" | "cancelled" | "stopped")
+                matches!(
+                    status,
+                    "completed" | "failed" | "cancelled" | "stopped" | "interrupted"
+                )
             })
     })
 }

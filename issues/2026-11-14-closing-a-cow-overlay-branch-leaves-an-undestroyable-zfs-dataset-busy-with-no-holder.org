@@ -1,0 +1,93 @@
+#+TITLE: Closing a ZFS cow-overlay branch frequently leaves its dataset undestroyable ("dataset is busy") with no holder — sometimes clears on retry, sometimes leaks a ~48G snapshot indefinitely
+
+* Issue
+  :PROPERTIES:
+  :status: open -- reproduced repeatedly; CORRECTED: each leak is ~1.7 GB (not 48 GB) and the daemon reaper DOES clear it (~40 min). See Correction.
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor-cli 0.6.16 branch provider (zfs, cow-overlay) on nixos-ci-bare-002; driven via `fleet-campaign close --ah-branch` which calls `ah branch rm`
+  :area: ZFS cow-overlay branch teardown (`ah branch rm` / the fs-snapshots daemon's snapshot cleanup) — the `zfs:cow-v2` cleanup token path
+  :END:
+
+* Correction (2026-11-14, same day, by the filing agent)
+
+  Two figures in the first draft (below) were wrong; corrected here:
+
+  - **Space per leak is ~1.7 GB, not ~48 GB.** The 48 GB was the origin snapshot's =REFER=
+    (the whole home dataset's referenced size), not its =USED=. Measured with
+    =zfs list -o name,used,refer=: branch-49c3f471's snapshot =USED= 1.32 GB, its clone 421 MB.
+  - **The leak is not indefinite — the daemon reaper clears it, just slowly.** branch-79122ea9,
+    called "still leaked at the fourth check" below, was gone from =zfs list= and =ah branch list=
+    ~40 min after close (reaped by the daemon). No privileged =zfs destroy= is needed to reclaim it.
+
+  So the real defect is narrower than the draft implies: =ah branch rm= / =fleet-campaign close
+  --ah-branch= returns FAILURE and leaves the branch "terminating" on a ZFS "busy" that is transient
+  (often clears within a minute) to ~40 min, an immediate retry frequently still fails, and the
+  reaper that does clean it up is slow. It is a misleading-failure + slow-reap UX bug consuming
+  ~1.7 GB transiently per occurrence, not a permanent 48 GB leak. The Impact section below should be
+  read with that correction.
+
+* Observed
+
+  Driving an issue-fixing campaign that cuts one AH cow-overlay branch per fix
+  (`ah branch create --fs-snapshots zfs --working-copy cow-overlay`, ~2 s each) and
+  tears it down on completion (`fleet-campaign close --ah-branch <slug>` → `ah branch rm`),
+  the teardown fails a large fraction of the time:
+
+  : CLOSED nixos-ci-bare-002:<win> (removed ah branch <slug>)
+  : Caused by:
+  :   0: Failed to clean durable ZFS branch branch-XXXX
+  :   2: ... cannot destroy 'zfs_root/root/home-ah_branch_branch-XXXX': dataset is busy
+
+  The window is removed, but the ZFS dataset (and its origin snapshot) are not. Two
+  distinct outcomes, both seen the same day on the same host:
+
+  - **Transient** (branch-261ddfc5): first `ah branch rm` failed "dataset is busy"; a
+    retry ~1 min later succeeded ("No resources found for branch"). The clone was
+    unmounted with no holder by then.
+  - **Persistent** (branch-79122ea9): `ah branch rm` failed "dataset is busy" on three
+    successive attempts over ~35 minutes and the branch was still listed
+    (`ah branch list` shows the snapshot + clone) at the fourth check. Investigated on
+    the host:
+    - no process has the clone in its cwd (`/proc/*/cwd` scan: none);
+    - the clone is **not mounted** (`grep -c <branch> /proc/mounts` = 0; the mountpoint
+      dir does not exist);
+    - the dataset has **no snapshots, clones, or holds** of its own
+      (`zfs list -t snapshot -r`, `zfs holds` both empty).
+    Yet `zfs destroy` keeps reporting "busy". Nothing an unprivileged operator can see is
+    holding it, and the branch stays "terminating".
+
+* Impact
+
+  Each leaked branch pins its origin snapshot — `zfs_root/root/home@ah_snapshot_branch-XXXX`
+  referenced ~48 GB in one measurement. A campaign that cuts and closes one branch per fix
+  accumulates these on the host; with a meaningful leak rate the host's pool fills over a
+  run. The transient case also means `close`/`rm` cannot be trusted to have cleaned up when
+  it returns, and reclaiming a persistent leak appears to need a privileged `zfs destroy -f`
+  (or a daemon restart), which an unprivileged campaign driver cannot do.
+
+* Expected
+
+  `ah branch rm` (and the daemon's cleanup) should tear a cow-overlay branch down reliably:
+  - on a transient "dataset is busy" (ZFS async unmount/teardown still settling), retry with
+    backoff before returning failure, so `close`/`rm` does not return with the branch still live;
+  - a branch marked "terminating" with no remaining holder, mount, snapshot, clone or hold
+    should be reaped by the daemon's reaper within a bounded time, not left indefinitely;
+  - when `zfs destroy` reports "busy" with no discoverable holder, surface what the kernel
+    thinks is referencing it (e.g. the result of `zfs destroy` with verbose/again), so the
+    leak is diagnosable rather than silent.
+
+* Repro (shape)
+
+  On a ZFS host: `ah branch create --cwd <ws> --name b --fs-snapshots zfs --working-copy
+  cow-overlay`; run a build/test workload inside the branch (the io-mon suite spawns
+  `systemd-run --user --scope` test processes); let it finish; `ah branch rm --yes b`
+  immediately. A fraction fail "dataset is busy"; a retry clears some, others persist with no
+  holder. The persistent ones correlate with the heavier workloads (adversarial-review runs
+  that executed the full `tests/linux` + `tests/posix` suites).
+
+* Notes
+
+  Related but distinct from issues/2026-10-25-a-killed-sandbox-job-leaves-its-branch-closure-running-for-days.org
+  (that is a killed job leaving a *process* closure; here the job finished cleanly and the
+  leak is the *ZFS dataset* with no process). Found while dogfooding the AH cow-overlay fast
+  path for the fleet issue-fixing campaign.

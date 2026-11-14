@@ -25,6 +25,7 @@ pub mod live_mouse;
 pub mod live_relay;
 pub mod live_usage_feed;
 pub mod llm_traffic;
+pub mod local_context_source;
 pub mod msg;
 pub mod native_tui_question_pipe;
 pub mod notification_inject;

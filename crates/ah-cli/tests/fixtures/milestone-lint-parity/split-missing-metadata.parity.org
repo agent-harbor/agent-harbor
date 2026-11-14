@@ -1,0 +1,14 @@
+#+TITLE: Split Page Without Metadata
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Introduction present on a split page
+  :END:
+
+* Milestone Content
+
+** Not an ID: Body
+*** Verification
+    - test_name: test_split_body
+      description: Body
+      status: pending

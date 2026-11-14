@@ -650,6 +650,14 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// * `spend_window_rollups`: per-scope, per-window running totals;
 /// * `spend_budget_overrides`: the audit log of approved top-ups.
 ///
+/// The deletions of direct sessions their origin has not acknowledged
+/// (Session-Activity-States.md § How an execution ends, decision 6;
+/// migration `20261114000200_direct_session_deletions`), which only a
+/// single-user server, the one that serves the reverse stream, keeps:
+///
+/// * `direct_session_deletions`: each deletion its origin has not
+///   acknowledged yet.
+///
 /// Recording summaries (Session-Activity-States.md § "Recording summaries
 /// are kept as recordings are written"; migration
 /// `20261111000100_recording_summaries`), which only a single-user server,
@@ -705,7 +713,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 34] = [
+const UNSERVED_TENANT_TABLES: [&str; 35] = [
     "agents",
     "runtimes",
     "operations",
@@ -727,6 +735,7 @@ const UNSERVED_TENANT_TABLES: [&str; 34] = [
     "account_limit_device_status",
     "cache_gap_samples",
     "direct_sessions",
+    "direct_session_deletions",
     "spend_ledger_entries",
     "spend_window_rollups",
     "spend_budget_overrides",

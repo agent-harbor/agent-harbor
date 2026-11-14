@@ -1168,7 +1168,15 @@ async fn run() -> Result<()> {
                 cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
                     std::env::current_dir().expect("cannot determine current directory")
                 });
-            ah_cli::lint::run(args, &repo_root).await
+            // Schemas resolve through the same ah-lib chain as every other
+            // command (`--ah-lib`, `--ah-lib-overlay`, configuration), and
+            // journal entries are found under the configured journal dirs.
+            let context = ah_cli::lint::LintContext::new(
+                &repo_root,
+                ah_lib.clone(),
+                &ah_cli::lint::configured_journal_dirs(&config_result.config),
+            );
+            ah_cli::lint::run_with_context(args, &repo_root, &context).await
         }
         Some(Commands::Manager(ref args)) => {
             let workspace_root =

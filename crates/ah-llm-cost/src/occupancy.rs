@@ -12,9 +12,12 @@
 //! conversation) and, for Anthropic, a turn's input count omits the cached
 //! prompt.
 //!
-//! The windows come from the price table's `context_window` column
-//! ([`PriceTable::context_window`]); a model the table gives none for is
-//! measured against [`DEFAULT_CONTEXT_WINDOW_TOKENS`], as LRC-AREQ3 says.
+//! The window is, in order: the usage record's own `contextWindowTokens`
+//! (the holder of the request decided it, so a request that asked for the 1M
+//! window by a beta header on a 200K model is measured against 1M;
+//! [`effective_context_window`] is what the holder runs), the price table's
+//! `context_window` column ([`PriceTable::context_window`]), then
+//! [`DEFAULT_CONTEXT_WINDOW_TOKENS`], as LRC-AREQ3 says.
 //!
 //! What LRC-AREQ4 adds (the share of each prompt part, the cache lifetime and
 //! the cost if cold) is computed by the proxy that holds the plaintext and is
@@ -37,9 +40,15 @@ pub const ONE_MILLION_CONTEXT_WINDOW_TOKENS: u64 = 1_000_000;
 /// The suffix that names a model's 1M-token variant.
 pub const ONE_MILLION_VARIANT_SUFFIX: &str = "[1m]";
 
+/// The `anthropic-beta` value prefix that asks for the 1M-token window
+/// (`context-1m-2025-08-07`): <https://docs.anthropic.com/en/docs/build-with-claude/context-windows>.
+pub const ONE_MILLION_BETA_PREFIX: &str = "context-1m-";
+
 /// Where a model's context window came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowBasis {
+    /// The usage record's own `contextWindowTokens`.
+    Record,
     /// The price table's `context_window` for the model's row.
     Catalog,
     /// The model id names its `[1m]` variant.
@@ -84,6 +93,32 @@ impl PriceTable {
     }
 }
 
+/// The window a request ran with, as the component that holds the request
+/// decides it for the usage record's `contextWindowTokens` (LRC-AREQ1, "The
+/// effective context window"): 1,000,000 when the request asked for the 1M
+/// window (a `context-1m-*` value among the comma-separated values of its
+/// `anthropic-beta` header(s), or a model id ending in `[1m]`), else the price
+/// table's `context_window` for the model, else `None` (the field is left
+/// absent, and readers fall back to the default).
+///
+/// `anthropic_beta` is every `anthropic-beta` header value of the request.
+pub fn effective_context_window<'a>(
+    table: &PriceTable,
+    model: &str,
+    anthropic_beta: impl IntoIterator<Item = &'a str>,
+) -> Option<u64> {
+    let asked_for_1m = anthropic_beta.into_iter().any(|header| {
+        header
+            .split(',')
+            .any(|beta| beta.trim().to_ascii_lowercase().starts_with(ONE_MILLION_BETA_PREFIX))
+    });
+    if asked_for_1m {
+        return Some(ONE_MILLION_CONTEXT_WINDOW_TOKENS);
+    }
+    let window = table.context_window(model);
+    (window.basis != WindowBasis::Default).then_some(window.tokens)
+}
+
 /// The tokens one request occupies: every input token, cached or not, plus
 /// its output (LRC-AREQ3).
 pub fn occupied_tokens(breakdown: &UsageBreakdown) -> u64 {
@@ -123,11 +158,18 @@ pub struct ContextOccupancy {
 }
 
 impl ContextOccupancy {
-    /// The occupancy of `record` against its model's window.
+    /// The occupancy of `record` against its window: the record's own first
+    /// (LRC-AREQ1), else the model's.
     pub fn of(record: &UsageRecord, table: &PriceTable) -> Self {
         let breakdown = record.breakdown();
         let tokens = occupied_tokens(&breakdown);
-        let window = table.context_window(&record.model);
+        let window = match record.context_window_tokens.filter(|tokens| *tokens > 0) {
+            Some(tokens) => ContextWindow {
+                tokens,
+                basis: WindowBasis::Record,
+            },
+            None => table.context_window(&record.model),
+        };
         Self {
             request_id: record.request_id.clone(),
             model: record.model.clone(),

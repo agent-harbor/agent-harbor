@@ -22,6 +22,21 @@ use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+/// Capsule policy setting that records whether the launch allocates its own
+/// workspace and whether the capsule's working directory is already that
+/// workspace (`specs/Agent-Session-Supervision.md` section 3.1, rule 7).
+pub const WORKSPACE_BINDING_SETTING: &str = "workspaceBinding";
+/// Capsule policy setting naming the branch (ownership root) of a workspace the
+/// launch allocates; the obligation's `branch_id` carries the same value.
+pub const WORKSPACE_BRANCH_SETTING: &str = "workspaceBranchId";
+/// [`WORKSPACE_BINDING_SETTING`] value of a capsule committed before the
+/// workspace exists: its working directory is the directory the workspace is
+/// derived from, not a directory a process may be launched in.
+pub const WORKSPACE_PROVISIONAL: &str = "provisional";
+/// [`WORKSPACE_BINDING_SETTING`] value of a capsule whose working directory is
+/// the realized workspace of [`WORKSPACE_BRANCH_SETTING`].
+pub const WORKSPACE_BOUND: &str = "bound";
+
 /// Stable policy inputs whose independent digests are persisted in a capsule.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -65,7 +80,63 @@ pub struct CanonicalLaunchIntent {
     pub native_identities: NativeSessionIdentities,
 }
 
+/// The branch (ownership root) id of the workspace a session's first launch
+/// allocates, derived from the session id alone.
+///
+/// Derivation instead of random minting is the idempotency seam: the
+/// obligation is committed naming this id before the workspace exists, the
+/// allocator (`ah branch create --branch-id`) is handed the same id, and a
+/// retry of the same session can only ever name the same branch, so a repeated
+/// start can neither create a second branch nor leave one nothing names. The
+/// shape is the one `ah branch create` mints (`branch-<uuid>`), which is
+/// embeddable in a substrate name (`[A-Za-z0-9_.-]`).
+pub fn workspace_branch_id(session_id: &str) -> String {
+    /// A fixed, random namespace for session-derived workspace branch ids.
+    const NAMESPACE: uuid::Uuid = uuid::Uuid::from_u128(0x7d1c_2e9a_55b3_4f0e_8a6c_31d4_b9e0_a2c7);
+    format!(
+        "branch-{}",
+        uuid::Uuid::new_v5(&NAMESPACE, session_id.as_bytes())
+    )
+}
+
+/// Whether `capsule` was committed before its workspace existed and so still
+/// has to be replaced by the final capsule
+/// (`SessionObligationStore::bind_launch_capsule`).
+pub fn capsule_is_provisional(capsule: &ah_local_db::RedactedLaunchCapsule) -> bool {
+    capsule.policy_settings.get(WORKSPACE_BINDING_SETTING).map(String::as_str)
+        == Some(WORKSPACE_PROVISIONAL)
+}
+
 impl CanonicalLaunchIntent {
+    /// Name the workspace branch this launch allocates, and whether the
+    /// working directory already is that workspace (`bound`) or only the
+    /// directory it is derived from (`provisional`). The branch id is also the
+    /// ownership root, so it is the obligation's owner identity.
+    pub fn with_workspace_branch(mut self, branch_id: &str, binding: &str) -> Self {
+        self.branch_id = Some(branch_id.to_string());
+        self.owner_id = Some(branch_id.to_string());
+        self.policy_settings
+            .insert(WORKSPACE_BRANCH_SETTING.to_string(), branch_id.to_string());
+        self.policy_settings
+            .insert(WORKSPACE_BINDING_SETTING.to_string(), binding.to_string());
+        self
+    }
+
+    /// [`Self::build`] that keeps the identity of an obligation already
+    /// admitted for this session, so the final capsule of a launch that
+    /// admitted a provisional one derives the same obligation and start-effect
+    /// root rather than a second obligation.
+    pub fn build_for_existing(
+        self,
+        obligation_id: &str,
+        start_effect_root_id: &str,
+    ) -> Result<NewSessionObligation> {
+        let mut admission = self.build()?;
+        admission.obligation_id = obligation_id.to_string();
+        admission.start_effect_root_id = start_effect_root_id.to_string();
+        Ok(admission)
+    }
+
     /// Deterministically build the durable admission without consulting mutable
     /// runtime state. The resulting IDs are stable across retries of the same
     /// request and change if any launch-relevant field changes.

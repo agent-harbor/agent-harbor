@@ -23,6 +23,14 @@
 //! real one: `ah` is the built binary, run as a process, through both the
 //! recorder re-exec and the `--no-record` path. The provider credentials are
 //! fake, non-secret values that only satisfy the adapters' launch-time checks.
+//!
+//! A recorded launch starts the local daemon (`ah server start`, with no idle
+//! timeout), which outlives it. Every launch here therefore runs with the
+//! test's own `HOME`, `AH_HOME` (where that daemon writes `daemon.log`), pid
+//! file, sockets and database (`launcher_commands_e2e::private_daemon_env`), a
+//! `PrivateDaemonStop` stops the daemon when the case ends, pass or fail, and
+//! each case fails if that daemon survived or wrote the caller's real log
+//! directory (`PrivateDaemonStop::stop_and_verify`).
 
 use ah_process_output::ReliableOutput;
 use std::path::Path;
@@ -30,7 +38,10 @@ use std::process::Command;
 use std::time::Duration;
 
 use anyhow::Result;
-use launcher_commands_e2e::{ProxyHandle, resolve_ah_bin, resolve_scenario_file};
+use launcher_commands_e2e::{
+    PrivateDaemonStop, ProxyHandle, apply_env, private_daemon_env, resolve_ah_bin,
+    resolve_scenario_file,
+};
 use tokio::process::Command as TokioCommand;
 
 fn test_log_path(launcher: &str) -> std::path::PathBuf {
@@ -173,7 +184,9 @@ async fn run_basic_launcher_scenario(
 
     let tmp = tempfile::tempdir()?;
     let workspace = tmp.path();
-    let fake_home = workspace.join(".test-home");
+    // `private_daemon_env` makes `<root>/home` the launch's HOME; the host-home
+    // override names the same directory.
+    let fake_home = workspace.join("home");
     let ah_home = workspace.join(".test-ah-home");
     std::fs::create_dir_all(&fake_home)?;
     std::fs::create_dir_all(&ah_home)?;
@@ -218,10 +231,15 @@ async fn run_basic_launcher_scenario(
         cmd.env("AH_ANTIGRAVITY_BINARY", agy_mock_program(&mock_bin));
     }
 
+    // The recorded launch starts the local daemon, which outlives it: give it
+    // this test's own HOME, AH_HOME (and daemon.log), pid file, sockets and
+    // database, and stop it when the test ends, pass or fail. Declared after
+    // `tmp`, so the daemon is stopped before its directory is removed.
+    apply_env(cmd.as_std_mut(), &private_daemon_env(workspace, &ah_home));
+    let mut daemon_stop = PrivateDaemonStop::new(&ah_home);
     let child = cmd
         .env("NO_COLOR", "1")
         .env("_AH_TEST_HOME", &fake_home)
-        .env("AH_HOME", &ah_home)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
@@ -240,6 +258,7 @@ async fn run_basic_launcher_scenario(
 
     // Clean up proxy
     let _ = proxy.kill().await;
+    let daemon_leak = daemon_stop.stop_and_verify();
 
     let greeting_file = workspace.join("greeting.txt");
     let greeting = std::fs::read_to_string(&greeting_file).ok();
@@ -282,6 +301,10 @@ async fn run_basic_launcher_scenario(
         proxy.agent_requests_dir().display(),
         log_failure_hint(&log_path)
     );
+
+    if let Err(leak) = daemon_leak {
+        panic!("ah {launcher} left its local daemon behind:\n{leak}");
+    }
 
     Ok(())
 }
@@ -456,7 +479,6 @@ async fn run_passthrough_launch(
     .current_dir(&workspace)
     .env(agent.binary_env, &stand_in)
     .env("_AH_TEST_HOME", &fake_home)
-    .env("AH_HOME", &ah_home)
     // Request capture would put a proxy between `ah` and the agent; whether
     // each agent tolerates it is HL3's subject, not this test's.
     .env("AH_REQUEST_CAPTURE", "0")
@@ -469,6 +491,9 @@ async fn run_passthrough_launch(
     for (key, value) in agent.fake_env {
         cmd.env(key, value);
     }
+    // A recorded launch starts the local daemon; see `run_basic_launcher_scenario`.
+    apply_env(cmd.as_std_mut(), &private_daemon_env(tmp.path(), &ah_home));
+    let mut daemon_stop = PrivateDaemonStop::new(&ah_home);
 
     let child = cmd.spawn()?;
     let output =
@@ -479,6 +504,7 @@ async fn run_passthrough_launch(
                 agent.launcher
             ),
         };
+    let daemon_leak = daemon_stop.stop_and_verify();
     let recorded_argv = std::fs::read_to_string(&argv_log).unwrap_or_default();
     let recorded_env = std::fs::read_to_string(&env_log).unwrap_or_default();
     std::fs::write(
@@ -517,6 +543,12 @@ async fn run_passthrough_launch(
         agent.launcher,
         log_failure_hint(&log_path)
     );
+    if let Err(leak) = daemon_leak {
+        panic!(
+            "ah {} ({path_label}) left its local daemon behind:\n{leak}",
+            agent.launcher
+        );
+    }
     Ok(())
 }
 
