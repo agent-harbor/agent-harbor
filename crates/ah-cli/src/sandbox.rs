@@ -308,6 +308,60 @@ async fn stop_before_sandbox(
     crate::agent::launch_wait::die_by(signal)
 }
 
+/// The sandboxed command ran and ended unsuccessfully: `ah sandbox` exits
+/// with [`Self::exit_code`], the command's own code, or `128 + N` when
+/// signal `N` ended it (`specs/CLI/sandbox.md` § Exit Codes;
+/// MACSB-AREQ1 in `specs/Sandboxing/Local-Sandboxing-on-macOS.md`), as if
+/// the command had replaced the launcher.
+///
+/// [`SandboxRunArgs::run`] returns it as its error once the launch has
+/// cleaned up after the command, and the `ah` binary exits with its code
+/// instead of the generic failure status `1`. Only the macOS arm reports a
+/// failed command this way; the Linux arm keeps its `0`/`1` status
+/// (`specs/REST-Service/Direct-Sandbox-Launch.md` § Exit codes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxCommandFailed {
+    exit_code: i32,
+    description: String,
+}
+
+impl SandboxCommandFailed {
+    /// The command, which this process waited for, ended with `status`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn from_status(status: std::process::ExitStatus) -> Self {
+        Self {
+            exit_code: ah_proc_contain::forward_signals::stand_in_exit_code(status),
+            description: format!(
+                "Failed to execute command inside sandbox: the command ended with {status}"
+            ),
+        }
+    }
+
+    /// The command the privileged daemon ran ended with `code`, the daemon's
+    /// shell-convention status (the command's code, or `128 + N`). A code
+    /// outside `1..=255`, which a process cannot exit with (`exit(256)`
+    /// would read as success), is reported as `1`.
+    pub fn from_daemon_code(code: i32) -> Self {
+        Self {
+            exit_code: if (1..=255).contains(&code) { code } else { 1 },
+            description: format!("daemon-launched process exited with status {code}"),
+        }
+    }
+
+    /// The status `ah sandbox` exits with.
+    pub fn exit_code(&self) -> i32 {
+        self.exit_code
+    }
+}
+
+impl std::fmt::Display for SandboxCommandFailed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.description)
+    }
+}
+
+impl std::error::Error for SandboxCommandFailed {}
+
 fn combine_sandbox_execution_and_workspace_cleanup<T>(
     execution: Result<T>,
     cleanup: Result<()>,
@@ -6389,9 +6443,7 @@ async fn launch_locally(
     if status.success() {
         Ok(())
     } else {
-        Err(anyhow::anyhow!(
-            "Failed to execute command inside sandbox: the command ended with {status}"
-        ))
+        Err(SandboxCommandFailed::from_status(status).into())
     }
 }
 
@@ -6468,20 +6520,6 @@ pub(crate) async fn run_seatbelt_stand_in(
     handle.close();
     let _ = forwarder.join();
     status
-}
-
-/// The exit code a stand-in launcher reports for its command's `status`: the
-/// command's own code, or `128 + N` for a command killed by signal `N`, the
-/// shell convention, as if the command had replaced the launcher. (The same
-/// rule as `ah_proc_contain::forward_signals::stand_in_exit_code`, which is
-/// built on Linux only.)
-#[cfg(target_os = "macos")]
-pub(crate) fn stand_in_exit_code(status: std::process::ExitStatus) -> i32 {
-    use std::os::unix::process::ExitStatusExt as _;
-    status
-        .code()
-        .or_else(|| status.signal().map(|signal| 128 + signal))
-        .unwrap_or(1)
 }
 
 #[cfg(target_os = "macos")]
@@ -7067,9 +7105,11 @@ where
     });
     match outcome {
         DaemonLaunchOutcome::Exited(0) => Ok(()),
-        DaemonLaunchOutcome::Exited(status) => Err(anyhow::anyhow!(
-            "daemon-launched process exited with status {status}"
-        )),
+        // The daemon reports the status as a shell would
+        // (`session_exit_code`: the code, or `128 + N` for signal `N`).
+        DaemonLaunchOutcome::Exited(code) => {
+            Err(SandboxCommandFailed::from_daemon_code(code).into())
+        }
         DaemonLaunchOutcome::NotStarted(error) => {
             tracing::warn!(
                 error = %ErrorChain(&error),
@@ -10939,6 +10979,14 @@ mod tests {
                 "the daemon-run workload's status was not reported: {error:#}; log={}",
                 log.display()
             );
+            assert_eq!(
+                error
+                    .downcast_ref::<SandboxCommandFailed>()
+                    .map(SandboxCommandFailed::exit_code),
+                Some(7),
+                "`ah sandbox` would not exit with the daemon-run workload's status; log={}",
+                log.display()
+            );
             assert!(
                 elapsed >= run_for,
                 "returned before the workload ended; log={}",
@@ -11102,6 +11150,35 @@ mod tests {
                 log.display()
             );
         }
+    }
+
+    /// The status `ah sandbox` exits with for a failed command is the
+    /// command's (`specs/CLI/sandbox.md` § Exit Codes): its code, `128 + N`
+    /// for signal `N`, and the daemon's shell-convention code as reported,
+    /// except one no process can exit with.
+    ///
+    /// @tag sandbox
+    /// @spec specs/CLI/sandbox.md
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_sandbox_command_exits_with_its_own_status() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let exited = SandboxCommandFailed::from_status(std::process::ExitStatus::from_raw(7 << 8));
+        assert_eq!(exited.exit_code(), 7, "{exited}");
+        let killed =
+            SandboxCommandFailed::from_status(std::process::ExitStatus::from_raw(libc::SIGTERM));
+        assert_eq!(killed.exit_code(), 128 + libc::SIGTERM, "{killed}");
+        assert_eq!(SandboxCommandFailed::from_daemon_code(137).exit_code(), 137);
+        assert_eq!(SandboxCommandFailed::from_daemon_code(256).exit_code(), 1);
+        assert_eq!(SandboxCommandFailed::from_daemon_code(-1).exit_code(), 1);
+        // `main` finds it under the context the workspace clean-up adds.
+        let wrapped = anyhow::Error::new(exited).context("workspace cleanup failed");
+        assert_eq!(
+            wrapped
+                .downcast_ref::<SandboxCommandFailed>()
+                .map(SandboxCommandFailed::exit_code),
+            Some(7)
+        );
     }
 
     #[cfg(target_os = "macos")]

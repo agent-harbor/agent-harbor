@@ -552,10 +552,15 @@ workspace it prepared is a Git worktree the launch owns (`--fs-snapshots git`),
 that process is the worktree's only owner, so it does not `exec`: it runs the
 workload as a child under the same profile (`sandbox-exec -p`, the same SBPL
 the in-process launcher applies), forwards `SIGHUP`/`SIGTERM` to it, waits
-for it, removes the worktree, and reports a failed workload in its own exit
-status (non-zero, as the Linux launch reports it). A launch with a private
-temporary directory (MACSB-AREQ1, approach 2) runs the workload the same way,
-so that it can remove the directory afterwards. `ah sandbox` removes a
+for it, removes the worktree, and exits with the workload's status, as it
+would have under `exec`: the workload's own code, or `128+N` for a workload
+killed by signal `N` ([CLI/sandbox.md § Exit Codes](../CLI/sandbox.md#exit-codes)).
+A workload the privileged daemon ran (approach 1) is reported the same way,
+from the status the daemon sends over the session socket (§15). A launch with
+a private temporary directory (MACSB-AREQ1, approach 2) runs the workload the
+same way, so that it can remove the directory afterwards; the directory, the
+notification drain endpoints and the worktree are all removed before the
+launcher exits. `ah sandbox` removes a
 launch-owned Git worktree on every exit of the command, a failure after the
 preparation included
 ([FS-Snapshots-Overview.md § Operational Notes](../FS-Snapshots/FS-Snapshots-Overview.md),
@@ -617,7 +622,7 @@ as soon as the workload is spawned, and the exit status arrives only in step 8
 The CLI bounds the wait for that reply (5 seconds) and for the daemon to
 attach to the session socket (10 seconds), and nothing after it: the workload
 runs as long as it runs, and its status is the launch's result (success for
-`0`, otherwise an error naming the status). A command never runs twice. The CLI falls back to its local launcher only when the
+`0`; otherwise `ah sandbox` exits with that status, §13). A command never runs twice. The CLI falls back to its local launcher only when the
 daemon provably started nothing — the socket could not be reached, or the
 daemon answered with a refusal. A request that went out and got no
 well-formed reply in time, or a daemon that accepted and then left the session

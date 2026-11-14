@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (one point needs a product decision)
+  :status: open (the exit-status decision is resolved, 2026-11-14)
   :recorded: 2026-11-02
   :observed_in: agent-harbor @ d03927c50b5 (agents), by reading the code during the HL16 WTLEAK fix; the macOS paths were implemented and reviewed by inspection on a Linux host, not executed
   :area: crates/ah-cli/src/sandbox.rs (launch_locally, stop_before_sandbox), crates/ah-macos-launcher/src/lib.rs (stand_in_command, launch_in_sandbox), crates/ah-cli/src/agent/launch_worktree.rs, crates/ah-cli/src/agent/start.rs
@@ -50,6 +50,11 @@
     exit with the status in the error), not with the command's own exit
     code; under =execv= the process was the command and its exit code was
     the command's. This is a product choice to confirm, not a leak.
+    /Resolved 2026-11-14/: macOS =ah sandbox= exits with the command's code,
+    or =128+N= for signal =N= (=SandboxCommandFailed=), as
+    =specs/CLI/sandbox.md= § Exit Codes and MACSB-AREQ1 already required;
+    § 13 now says so. Linux still exits =1=, recorded in
+    =2026-11-14-ah-sandbox-on-linux-exits-1-for-a-failed-command-where-the-cli-spec-propagates-its-status.org=.
   - The command's =argv[0]= becomes the resolved program path
     (=sandbox-exec= execs it), where =execv= passed the configured name.
 
@@ -66,10 +71,8 @@
 
 * Decision needed
 
-  - Whether the macOS stand-in should reproduce the command's exit code (as
-    =execv= did) or report failures as the Linux launch does (as it does
-    now). The spec text in =specs/Sandboxing/Local-Sandboxing-on-macOS.md=
-    § 13 describes the current behaviour and should follow the decision.
+  - (Decided 2026-11-14: the macOS stand-in reproduces the command's exit
+    code, =128+N= for a signal death; § 13 follows.)
 
   The remaining points are defects with a known direction: hold stop
   signals on macOS before preparation (portable =PendingStopSignals=),
