@@ -1726,6 +1726,22 @@ struct RunningRecorder {
     stderr_path: PathBuf,
 }
 
+impl Drop for RunningRecorder {
+    /// A recorder a failing test leaves running is killed with its process
+    /// group (the launch, its agent and the turn's tool command), so it can
+    /// neither outlive the test nor respawn the daemon [`Fixture`]'s `Drop`
+    /// stops (the recorder is declared after the fixture, so it is dropped
+    /// first). Only a recorder not yet reaped is signalled: until it is, its
+    /// pid, and the group it leads, cannot belong to anyone else.
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            // SAFETY: a plain signal to the group this unreaped child leads.
+            unsafe { libc::killpg(self.child.id() as libc::pid_t, libc::SIGKILL) };
+            let _ = self.child.wait();
+        }
+    }
+}
+
 /// The agent [`Fixture::signal_noting_agent`] wrote.
 struct SignalNotingAgent {
     /// The `--acp-agent-cmd`.
