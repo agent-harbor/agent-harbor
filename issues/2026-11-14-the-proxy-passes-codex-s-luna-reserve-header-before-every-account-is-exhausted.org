@@ -1,0 +1,43 @@
+#+TITLE: The proxy has no setting for Codex's Luna Reserve fallback, so the opt-in header passes whenever Codex sends it, before every OpenAI account is exhausted
+
+* Issue
+  :PROPERTIES:
+  :status: filed
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor @ fb6c91225
+  :area: crates/ah-llm-api-proxy, crates/ah-cli (codex launch), specs/Remote-LLM-Proxy.md
+  :END:
+
+* Observed
+
+  Not yet investigated in code. The operator decided on 2026-11-14 (Credentials-Management.md,
+  OD-30) that Luna Reserve is a user setting and that the proxy strips the opt-in header
+  `x-openai-codex-luna-reserve: 1` from Codex requests until every OpenAI account is really
+  exhausted. The filing agent did not read the proxy's request path; whether the proxy drops,
+  passes or never sees the header today is unknown.
+
+* Expected
+
+  [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]] RLP-AREQ8 (proposed, 2026-11-14): with the
+  setting off, no Codex request carries the opt-in; with it on, Codex launches with the feature
+  enabled and the proxy withholds the opt-in until every OpenAI account is really exhausted.
+  Operator: "codex will think the feature is enabled while our proxy will actively drop it from
+  the requests until it's really necessary."
+
+* Evidence
+
+  The decision text is OD-30 in Credentials-Management.md § Operator decisions. The related
+  collector rule (collectors never send the header) is in Account-Limits-Dashboard.md.
+
+* Suggested direction
+
+  Three parts are needed and none exists as far as this record knows: a user-config key, the
+  Codex launch reading it, and a proxy rewrite that decides per request using the "all OpenAI
+  accounts exhausted" fact from the limit book. "Really exhausted" needs a definition (every
+  active, servable account limited, including accounts only one device holds). The alternative
+  of disabling the feature in Codex's own config loses the fallback at exhaustion.
+
+* Related
+
+  [[file:2026-10-26-the-codex-status-screen-route-of-the-agent-screen-collector-opts-the-account-in-to-luna-reserve.org][The Codex status screen route opts the account in to Luna Reserve]]; Credentials-Management.md
+  OD-30 and MAS-INV22.

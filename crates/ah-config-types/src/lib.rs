@@ -55,6 +55,7 @@ pub mod sharing;
 pub mod spend;
 pub mod starting_point;
 pub mod status_bar_gutter;
+pub mod status_bar_template;
 pub mod sudo;
 pub mod telemetry;
 pub mod ui;

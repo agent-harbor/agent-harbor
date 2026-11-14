@@ -264,6 +264,11 @@ channel's lifecycle and outcome, the operations settlement, the TUI's
 cards), except the session view and the inbox, which this section
 changes; giving an interrupted session's parent task, notification and
 operation outcome a meaning of their own is not part of this decision.
+One reader differs by a later operator decision (2026-11-13): a scheduled
+task's run fails when a session of its task ends `interrupted`, so
+`notify_on_failure` still alerts for a crash, while a `stopped` session
+ends the run `Cancelled` and silent
+([Scheduled-Tasks.md § Run history](Scheduled-Tasks.md#run-history)).
 
 **Neither ends a wait.** In every channel (the session list and detail,
 `ah session list` / `show`, a hub's projection of an uploaded recording,
@@ -535,22 +540,47 @@ that publishes no state at all.
    that predate them keep working.
 
 4. **`PtyExit` gets an optional signal, versioned so that old peers ignore
-   it.** A recorder that reads its agent from a remote PTY source then reads
-   a remote signal death as a local one (`interrupted`, decision 2 and
-   NI-OD5) instead of `failed`. The signal travels in a new frame appended to
-   the task-manager union (so every existing selector keeps its tag), which
-   carries a version byte and the signal number and is sent immediately
-   before `PtyExit` on the same connection. A peer that predates it fails to
-   decode the selector, drops that frame as an unknown payload without
-   closing the connection, and reads the `PtyExit` that follows exactly as
-   before, so it keeps today's `failed`. A sender never omits `PtyExit`, and
-   a reader that sees no signal frame reads the exit as before.
-   _Why:_ a remote session read `failed` for the same event a local session
-   reads as `interrupted`, so the same crash showed differently depending on
-   where the agent ran. Changing `PtyExit`'s own payload would make every
-   older peer fail to decode the exit itself, and a follower that cannot
-   decode the exit waits for the socket to close. An appended frame costs an
-   old peer one dropped payload and nothing else.
+   it.** A recorder that reads its agent from a remote PTY source (the
+   remote-session daemon's command-exec channel,
+   [SSH-Remote-Sessions.md](SSH-Remote-Sessions.md) §4.5) then reads a
+   remote signal death as a local one. The signal travels in a new frame,
+   `PtyExitSignal`, appended to the task-manager union (so every existing
+   selector keeps its tag). It carries a version byte (`1`), whether the
+   child died by a signal, and the signal number (`0` when the platform
+   does not say which: the remote daemon's PTY backend reports only that
+   it was a signal). The daemon sends it on every exit, immediately
+   **after** `PtyExit` on the same connection, and then closes the
+   connection. A recorder that predates the frame stops reading at
+   `PtyExit`, as it always did, so it never sees the frame and reads the
+   exit exactly as before. A recorder that knows the frame reads one more
+   frame after `PtyExit`, for at most a second: the signal frame gives it
+   the signal, and the connection closing or anything else means no signal
+   is known (a daemon that predates the frame), so it reads the exit as
+   before. A sender never omits `PtyExit`. A reader ignores a signal frame
+   whose version it does not know, as if none had come.
+
+   What it changes: since decision 2 a remote agent's bare non-zero exit is
+   `interrupted` already, and so is a remote signal death, whose exit code
+   the PTY backend reports as `1`. The signal decides what kind of
+   `interrupted` it is. Without it a remote signal death counts as a crash
+   (`RecorderTerminalStatus::is_crash`): a launch that observed its agent
+   never start settles it `failed`, and a parent's `session.finished`
+   quotes the exit as the cause. With it, a remote signal death is a lost
+   execution, as a local one is: it stays `interrupted` and quotes no
+   cause.
+
+   _Why:_ a remote session read a signal death differently from a local
+   session reading the same event, so the same end showed differently
+   depending on where the agent ran. Changing `PtyExit`'s own payload would
+   make every older peer fail to decode the exit itself, and a follower
+   that cannot decode the exit waits for the socket to close. The frame
+   comes after `PtyExit`, not before it, because the recorder's remote
+   reader ends at the first frame it cannot decode: a frame before
+   `PtyExit` would cost a recorder one version older the exit itself,
+   while one after it is never read by that recorder (amended 2026-11-13
+   when building it: the decision first placed the frame before
+   `PtyExit`, and said the change turns a remote signal death from
+   `failed` into `interrupted`, which decision 2 had already done).
 
 5. **The IDE plugins show `Stopped` and `Interrupted` as their own states,
    each marked resumable where that applies**, not as a failure. In VS Code's
@@ -772,12 +802,25 @@ the main one) and keeps one ledger of tasks, keyed by task id:
   without one. It then records `session.activity.ledger-rebuilt` with the number of
   projections replayed. The ledger's classes stay unobservable until the
   rebuild is complete, and once it is, they are known when T0 holds. A
-  recording whose projections cannot all be read (a projection whose payload
-  does not decode, a read error) leaves them unobservable for the runner's
-  lifetime, as does a session with no recording. They are never read as
-  empty, the runner logs why, and it records no `ledger-rebuilt`. A
   recording made before this rule holds no projections, and it rebuilds an
   empty ledger.
+
+  A recording whose projections cannot all be read (a projection whose
+  payload does not decode, a read error, a tail cut inside a block) leaves
+  the rebuild incomplete, as does a session with no recording. The runner
+  logs why, records no `ledger-rebuilt`, and never reads the classes as
+  empty. They stay unobservable only until the transcript the watcher
+  follows reaches a quiescent point (manager's answer, 2026-11-14), never
+  for the session's whole life: the first moment, once T0 holds, at which
+  the session's turn has ended and the ledger, fed only this runner's own
+  lines and the turn's boundaries, reports every class empty (no tool call,
+  sub-agent, background command, Monitor or wakeup open, and nothing
+  queued) makes them known, from then on. A turn end with any of them still
+  open leaves them unobservable until it ends or expires (T3, T7, T9) while
+  the turn stays ended, or until a later turn end. What
+  the unread projections held cannot change a count from there: the tasks
+  they described were the earlier agent's, which T6 ended, and the
+  runner's own agent starts none that the ledger does not read.
 
   What the rebuild restores is the ledger's own memory, not tasks: the tool
   calls by id, so a result read after the restart is read as its call's.

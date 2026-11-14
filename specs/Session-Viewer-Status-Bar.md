@@ -1,7 +1,7 @@
 ---
 title: Session Viewer Status Bar
 status: Approved (operator, 2026-11-05)
-last_updated: 2026-11-12
+last_updated: 2026-11-13
 ---
 
 # Session Viewer Status Bar
@@ -369,7 +369,10 @@ up whole segments, in this order:
 
 `tui.status-bar.drop-order` ([Configuration](#configuration)) replaces steps
 6 to 12 with the user's own order of widget names; a widget it does not list
-drops before every listed one.
+drops before every listed one. The unlisted widgets of steps 6 to 12 drop in
+the default order; a listed contributed widget takes its shorter forms before
+it drops, like in step 6; and a listed widget outside steps 6 to 12 (the
+leader caption, say) drops at its place in the list.
 
 A row too narrow for the short forms with no indicator at all gives up the
 switch affordance, then the inbox segment, then the leader caption, and the
@@ -606,12 +609,26 @@ The keys live in the user configuration and follow the
 set them. As implemented (M5): the viewer reads `cost` and
 `cost-rate-window` from the user file alone, and `ah config` validates them
 through the configuration schema (`[tui.status-bar]`, `cost` one of `real`,
-`api-equivalent`, `cost-rate-window` one of `1m` to `5m`); the template and
-drop-order keys arrive with SVSB-AREQ8. As implemented (M14): `gutter` is read
-from the user file alone too and validated the same way (`"auto"`, an integer
-0 to 4, or an array of two such integers); a value of another shape is
-reported by `ah config` and leaves the default, `"auto"`. A template is the widgets' names in braces, in order, separated by
-spaces:
+`api-equivalent`, `cost-rate-window` one of `1m` to `5m`). As implemented
+(M14): `gutter` is read from the user file alone too and validated the same
+way (`"auto"`, an integer 0 to 4, or an array of two such integers); a value of
+another shape is reported by `ah config` and leaves the default, `"auto"`. As
+implemented (M9): the four template keys and `drop-order` are read from the
+user file alone too. A template is parsed by one grammar
+(`crates/ah-config-types/src/status_bar_template.rs`) in the configuration
+loader and in the viewer; the loader reports a template that does not parse,
+and a `drop-order` entry that names no widget, as a fault of its layer, naming
+the key, the file and the widget, which `ah config` prints like every layer
+fault ([Configuration.md § A layer that does not load](Configuration.md#a-layer-that-does-not-load)).
+Whether a `<plugin-id>.<widget-id>` is contributed by an enabled Extension the
+viewer learns from the plugin host's `hello`
+([Contributed widgets](#contributed-widgets)), so the viewer rejects a
+template naming an undeclared one; `ah config` checks only the name's shape
+(issues/2026-11-13-ah-config-cannot-tell-whether-a-template-names-a-widget-an-enabled-extension-contributes.org). The viewer says a
+template was rejected for 10 seconds from the first frame it is rejected in,
+as `tui.status-bar.<key> rejected: <reason>`, and not again while the
+rejection is the same. A template is the widgets' names in braces, in order,
+separated by spaces:
 
 | Widget                    | Segment                                                      |
 | ------------------------- | ------------------------------------------------------------ |
@@ -654,7 +671,11 @@ degrading every widget the same way:
 - whether it is shown at the moment (a hidden widget takes no space);
 - its **action**: open one of the plugin's `panel` contributions as a popup
   above the widget, run one of its [input commands](Input-Commands.md), or open
-  a link; or none.
+  an `http` or `https` link; or none. On the wire it is `slot/upsert`'s
+  `action`: `{ "kind": "panel", "panel": "<panel-id>" }`,
+  `{ "kind": "command", "command": "<name>" }` or
+  `{ "kind": "link", "href": "<url>" }`. A link of another scheme is no action:
+  a plugin cannot make the viewer open a local file or a custom scheme.
 
 The plugin receives the viewed session's id and the view, and updates the
 widget by sending new content; the host redraws at most once per frame and
@@ -664,6 +685,18 @@ answered, or whose plugin is unhealthy
 takes no space. Contributed widgets appear in a template only when named; an
 Extension's enablement alone adds nothing to the row. Their text is
 sanitized as the host sanitizes all plugin text (no control sequences).
+
+As implemented (M9): the viewer reads the stream the dashboard reads
+(`GET /api/v1/plugin/tui-frames`, behind `experimental.plugins`, at the
+address `AH_PLUGIN_TUI_FRAMES_ADDR` names). The plugin host says `hello` with
+the manifests of the plugins it runs for the viewer's tenant, which declare
+their widgets as `contributes.slots[]` of location `session-viewer.status-bar`;
+an upsert for a widget no manifest declares is dropped. The cap is applied per
+plugin over any one-second window. A plugin is unhealthy while the host
+process that runs it is down (crashed, or restarting): its widgets take no
+space until it upserts them again. The panel popup is at most 60 by 12 cells,
+its bottom edge on the row above the widget; the host is told its box
+(`contribution/resize`) and the plugin renders the panel for it.
 
 ## Not in the row
 
@@ -684,8 +717,14 @@ sanitized as the host sanitizes all plugin text (no control sequences).
 ## Implementation
 
 - `crates/ah-tui/src/view/status_bar.rs`: the shared renderer (`StatusRow`,
-  `NARROWING_STEPS`) and the gutter's resolution (`resolve_status_row_gutter`,
-  the table `STATUS_ROW_INSETS`); `crates/ah-recorder/src/screen_gutter.rs`:
+  `StatusRow::from_template`, `narrowing_steps`), the templates
+  (`StatusTemplate`, `StatusTemplateState`, `StatusBarLayout`) and the
+  gutter's resolution (`resolve_status_row_gutter`, the table
+  `STATUS_ROW_INSETS`); `crates/ah-config-types/src/status_bar_template.rs`:
+  the template grammar the configuration loader and the viewer share;
+  `crates/ah-tui/src/view_model/contributed_widgets.rs` and
+  `crates/ah-tui/src/status_widgets.rs`: the contributed widgets, their
+  plugins' health and their actions; `crates/ah-recorder/src/screen_gutter.rs`:
   the gutter's measurement and hysteresis, which `TerminalState` runs on each
   full redraw and resize, so every native view measures the same way.
 - `crates/ah-tui/src/view_model/context_breakdown.rs` and

@@ -31,7 +31,7 @@ pub mod org_chart;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use ah_rest_api_contract::org::RequestCategory;
+pub use ah_rest_api_contract::org::RequestCategory;
 use ah_rest_api_contract::sharing::{OrgContextAuthority, WorkspaceRole};
 use ah_rest_api_contract::suggestions::SuggesterAuthority;
 use serde::Deserialize;
@@ -200,6 +200,16 @@ pub struct Person {
     /// reference. Inline [`Person::about`] takes precedence when both are set.
     #[serde(default)]
     pub about_file: Option<String>,
+}
+
+/// One level of an escalation chain: a role and the people who hold it
+/// ([`OrgContext::escalation_levels`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EscalationLevel<'a> {
+    /// The role asked at this level.
+    pub role: &'a str,
+    /// The people holding the role, in roster order.
+    pub people: Vec<&'a str>,
 }
 
 /// The `[escalation]` block: a per-category ordered list of roles to ask, plus a
@@ -924,6 +934,28 @@ impl OrgContext {
             }
         }
         out
+    }
+
+    /// The **levels** of a category's escalation chain: for each role of the
+    /// [`escalation_chain`](Self::escalation_chain), in order, the people who
+    /// hold it (roster order). A person who holds two chain roles appears at
+    /// each of their levels (unlike [`escalation_people`](Self::escalation_people),
+    /// which de-duplicates), because the level a spend request is routed to
+    /// depends on which role's turn it is. A level nobody holds is kept (with
+    /// no people) so callers can name the gap.
+    pub fn escalation_levels(&self, category: RequestCategory) -> Vec<EscalationLevel<'_>> {
+        self.escalation_chain(category)
+            .into_iter()
+            .map(|role| EscalationLevel {
+                role,
+                people: self
+                    .people
+                    .iter()
+                    .filter(|person| person.roles.iter().any(|r| r == role))
+                    .map(|person| person.id.as_str())
+                    .collect(),
+            })
+            .collect()
     }
 
     /// The first person whose `ah_user_ids` contains `ah_user_id` (the primary
@@ -3106,6 +3138,286 @@ roles = ["r1"]
                 "{bad}: {err:?}"
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Department SaaS Connectors M3: write-gated proposals meet the org
+    // context's escalation chain and spend envelopes.
+    //
+    // A write-gated call is held the way the server's gateway endpoint
+    // (`POST /api/v1/proposals`) holds it: the connector policy's decision
+    // (`ah_extensions::capability::evaluate_connector_tool`, the one the stdio
+    // interceptor takes before it declines to forward the call) and then
+    // `ah_extensions::proposal::hold_write_gated_call`, over a real temporary
+    // workspace, the real `finance-and-legal` Workspace Template's
+    // org sections and a real manifest schema. Nothing is a test double. That
+    // the held call never reaches the connector is the interceptor's claim,
+    // tested against a recording connector in `ah-cli`
+    // (`test_connector_gateway_allows_read_only_and_rejects_forbidden_tools`);
+    // here no route to a connector exists at all, which is the production
+    // shape of the server half.
+    // -----------------------------------------------------------------------
+
+    /// A multi-level org: a finance lead with a $200 envelope under a founder
+    /// with an unlimited one, counsel for legal, a marketing lead for
+    /// publication.
+    const PROPOSAL_ORG: &str = r#"
+schema = "ah.org-context.v1"
+
+[[roles]]
+id = "founder"
+grants = ["*"]
+
+[[roles]]
+id = "finance_lead"
+grants = ["spend.approve"]
+
+[[roles]]
+id = "marketing_lead"
+grants = ["publication.approve"]
+
+[[people]]
+id = "ana"
+roles = ["finance_lead"]
+ah_user_ids = ["acct-ana"]
+
+[[people]]
+id = "zed"
+roles = ["founder"]
+ah_user_ids = ["acct-zed"]
+
+[[people]]
+id = "mia"
+roles = ["marketing_lead"]
+ah_user_ids = ["acct-mia"]
+
+[escalation]
+"spend.approve" = ["finance_lead", "founder"]
+"publication.approve" = ["marketing_lead", "founder"]
+default = ["founder"]
+
+[spend]
+finance_lead = { monthly_usd = 200 }
+founder = { monthly_usd = "unlimited" }
+"#;
+
+    #[test]
+    fn test_write_gated_tool_creates_proposal_artifact_and_routes_to_escalation_chain() {
+        // The dev-dependency on ah-extensions (which depends on this crate) brings
+        // a second compiled copy of this crate: the proposal API takes ITS
+        // `OrgContext`, so the test builds its orgs through that copy.
+        use ah_extensions::ConnectorPolicy;
+        use ah_extensions::ah_org_context::{OrgContext as ExtOrg, parse_lenient as ext_parse};
+        use ah_extensions::capability::{ConnectorToolDecision, evaluate_connector_tool};
+        use ah_extensions::proposal::{
+            HeldProposal, HoldContext, HoldRequest, NoticeRecipient, ProposalError, RoutingOutcome,
+            hold_write_gated_call, is_proposal_id,
+        };
+        use ah_extensions::test_support::{
+            CMS_PUBLISHER_TOML, STRIPE_FINANCE_TOML, connector_policy,
+        };
+
+        let workspace = tempfile::tempdir().unwrap();
+        let stripe = connector_policy(STRIPE_FINANCE_TOML);
+        let cms = connector_policy(CMS_PUBLISHER_TOML);
+
+        // The org of the real finance-and-legal template: one owner role with
+        // spend.approve and legal.approve and a $200 monthly envelope.
+        let template_cfg =
+            template_workspace_config("finance-and-legal", &[("monthly_spend_cap_usd", "200")]);
+        let template_org = ExtOrg::from_config(Some(
+            &serde_json::from_value(template_cfg["org"].clone()).expect("template [org]"),
+        ))
+        .expect("template org resolves");
+        let multi_level = ext_parse(PROPOSAL_ORG).expect("multi-level org");
+
+        let invoke = |policy: &ConnectorPolicy,
+                      org: &ExtOrg,
+                      extension: &str,
+                      tool: &str,
+                      arguments: Value|
+         -> Result<HeldProposal, ProposalError> {
+            // The interceptor holds (does not forward) exactly the calls the
+            // policy classifies as write-gated.
+            assert!(
+                matches!(
+                    evaluate_connector_tool(policy, tool),
+                    ConnectorToolDecision::WriteGated(_)
+                ),
+                "{tool} is write-gated"
+            );
+            hold_write_gated_call(
+                HoldRequest {
+                    extension,
+                    policy,
+                    tool,
+                    arguments,
+                    session_id: Some("s-1"),
+                    supporting_documents: Vec::new(),
+                    workspace_root: workspace.path(),
+                },
+                &HoldContext {
+                    org,
+                    now: chrono::Utc::now(),
+                },
+            )
+        };
+
+        // 1. A refund within the owner's envelope (template org).
+        let refund = invoke(
+            &stripe,
+            &template_org,
+            "stripe-finance",
+            "stripe.refunds.create",
+            json!({ "amount_usd": 150, "charge": "ch_1" }),
+        )
+        .expect("a write-gated tool is held");
+        // What the agent is told instead of the tool's result.
+        let answer = refund.agent_answer();
+        assert_eq!(answer["status"], "proposal_queued");
+        assert_eq!(answer["proposal_id"], refund.record.id.as_str());
+        assert!(is_proposal_id(&refund.record.id));
+        // The proposal is a Markdown file in departments/<dept>/outbox/.
+        assert_eq!(
+            refund.record.artifact_path,
+            format!("departments/finance/outbox/refunds/{}.md", refund.record.id)
+        );
+        assert_eq!(
+            answer["artifact_path"],
+            refund.record.artifact_path.as_str()
+        );
+        let markdown =
+            std::fs::read_to_string(workspace.path().join(&refund.record.artifact_path)).unwrap();
+        assert!(markdown.contains("# Approval proposal"), "{markdown}");
+        assert!(
+            markdown.contains("\"charge\": \"ch_1\""),
+            "the exact payload is in the artifact"
+        );
+        assert!(markdown.contains("150.00") && markdown.contains("`spend.approve`"));
+        assert!(markdown.contains("`s-1`"), "the requesting session");
+        // The role spend envelope was checked: 150 <= 200, routed to the
+        // template's single spend.approve role.
+        let routing = &refund.record.routing;
+        assert_eq!(routing.chain, ["finance_legal_owner"]);
+        assert_eq!(routing.outcome, RoutingOutcome::Routed);
+        assert_eq!(routing.amount_usd, Some(150.0));
+        // The DraftApproval goes to the escalation chain's role (the template
+        // owner has no bound account yet, so by role).
+        assert_eq!(refund.notices.len(), 1);
+        assert_eq!(
+            refund.notices[0].recipient,
+            NoticeRecipient::Role("finance_legal_owner".to_string())
+        );
+        assert_eq!(
+            refund.notices[0].extras["approval_category"],
+            "spend.approve"
+        );
+        assert_eq!(
+            refund.notices[0].extras["escalation_chain"],
+            json!(["finance_legal_owner"])
+        );
+
+        // 2. A refund above the template owner's $200 envelope: held, but no
+        //    one in the chain can approve it, and the artifact says so.
+        let big = invoke(
+            &stripe,
+            &template_org,
+            "stripe-finance",
+            "stripe.refunds.create",
+            json!({ "amount_usd": 5000 }),
+        )
+        .expect("held even when no envelope covers it");
+        assert_eq!(
+            big.record.routing.outcome,
+            RoutingOutcome::EnvelopeExhausted
+        );
+        assert!(
+            std::fs::read_to_string(workspace.path().join(&big.record.artifact_path))
+                .unwrap()
+                .contains("No approver in the chain has a spend envelope that covers the amount")
+        );
+
+        // 3. A multi-level chain: the same $5000 escalates past the finance
+        //    lead's $200 envelope to the founder, and only the founder is told.
+        let escalated = invoke(
+            &stripe,
+            &multi_level,
+            "stripe-finance",
+            "stripe.refunds.create",
+            json!({ "amount_usd": 5000 }),
+        )
+        .expect("held");
+        assert_eq!(escalated.record.routing.chain, ["finance_lead", "founder"]);
+        assert_eq!(escalated.record.routing.notify_level, Some(1));
+        assert_eq!(
+            escalated.notices.iter().map(|n| n.recipient.clone()).collect::<Vec<_>>(),
+            [NoticeRecipient::User("acct-zed".to_string())]
+        );
+        // ...while $150 stays with the finance lead.
+        let within = invoke(
+            &stripe,
+            &multi_level,
+            "stripe-finance",
+            "stripe.refunds.create",
+            json!({ "amount_usd": 150 }),
+        )
+        .expect("held");
+        assert_eq!(within.record.routing.notify_level, Some(0));
+        assert_eq!(
+            within.notices.iter().map(|n| n.recipient.clone()).collect::<Vec<_>>(),
+            [NoticeRecipient::User("acct-ana".to_string())]
+        );
+
+        // 4. cms.publish_post routes to publication.approve with no amount.
+        let post = invoke(
+            &cms,
+            &multi_level,
+            "cms-publisher",
+            "cms.publish_post",
+            json!({ "slug": "hi" }),
+        )
+        .expect("held");
+        assert_eq!(post.agent_answer()["status"], "proposal_queued");
+        assert!(post.record.artifact_path.starts_with("departments/marketing/outbox/posts/"));
+        assert_eq!(post.record.approval_category, "publication.approve");
+        assert_eq!(post.record.amount_usd, None);
+        assert_eq!(post.record.routing.chain, ["marketing_lead", "founder"]);
+        assert_eq!(
+            post.notices.iter().map(|n| n.recipient.clone()).collect::<Vec<_>>(),
+            [NoticeRecipient::User("acct-mia".to_string())]
+        );
+
+        // 5. A refund with no amount is refused rather than checked against
+        //    nothing, and leaves no artifact: five proposals exist, no more.
+        let outcome = invoke(
+            &stripe,
+            &multi_level,
+            "stripe-finance",
+            "stripe.refunds.create",
+            json!({ "charge": "ch_2" }),
+        );
+        assert!(
+            matches!(&outcome, Err(ProposalError::Amount(_))),
+            "{:?}",
+            outcome.map(|held| held.record.id)
+        );
+
+        // Exactly the five held proposals wrote an artifact; the refused call
+        // wrote none. (Recording them is the server's: the REST server's
+        // proposal store.)
+        fn artifacts(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    artifacts(&path, found);
+                } else if entry.file_name().to_string_lossy().starts_with("prop_") {
+                    found.push(path);
+                }
+            }
+        }
+        let mut written = Vec::new();
+        artifacts(workspace.path(), &mut written);
+        assert_eq!(written.len(), 5, "{written:?}");
     }
 }
 

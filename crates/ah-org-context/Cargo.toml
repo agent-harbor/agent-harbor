@@ -24,5 +24,8 @@ toml = { workspace = true }
 # manifests the product ships are the ones under test. ah-extensions itself
 # depends on this crate; Cargo allows that cycle for dev-dependencies, and no
 # type crosses the boundary (only manifest data does).
-ah-extensions = { workspace = true }
+ah-extensions = { workspace = true, features = ["test-support"] }
 ah-lib-loader = { workspace = true }
+# The proposal tests hold calls at a given time (`HoldContext::now`).
+chrono = { workspace = true }
+tempfile = { workspace = true }

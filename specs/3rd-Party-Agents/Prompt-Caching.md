@@ -286,8 +286,9 @@ Codex 0.167.1, and two findings there apply beyond the Manager:
 - A fleet launch that resumes a native session gets a fresh account, so it reads
   only the system prompt.
 - Claude Code 2.1.322's first request of a session ends in a `system`-role
-  message, which resumed requests lack. Its first resume therefore writes the
-  first turn again.
+  message whose content is a list of text blocks; resumed requests carry the
+  same text as a plain string. Its first resume therefore writes the first
+  turn again.
 
 Measured for the Manager's per-event sessions
 ([Manager Agent → How a Manager Session Is Made](../Manager-Agent.md#how-a-manager-session-is-made-candidates-under-evaluation),
@@ -323,6 +324,23 @@ prefix the requests carry; it gives no cache figure.
   are carried unchanged. Rewinding the parent itself
   (`RevertToCascadeStep`) keeps its ID, which is why an earlier prototype that
   rewound measured about 98% cache reads.
+- **Technique G, proxy prefix normalization (2026-11-14).** The proxy's
+  TEST-ONLY normalizer ran on the requests these agents really sent
+  ([Manager Agent → G. Proxy prefix normalization](../Manager-Agent.md#g-proxy-prefix-normalization)).
+  The mock serves agy's requests translated to chat completions, so the system
+  prompt is `messages[0]`.
+
+  | Agent       | Version | Mechanism                                | Prefix without G                    | Prefix with G | What G rewrote                                         |
+  | ----------- | ------- | ---------------------------------------- | ----------------------------------- | ------------- | ------------------------------------------------------ |
+  | agy         | 1.5.5   | `ForkConversation`                       | diverges at the system prompt       | match         | the fork's `Conversation ID` to the parent's           |
+  | Claude Code | 2.1.322 | process fork (`--resume --fork-session`) | diverges at the environment message | match         | the environment message, string to text blocks         |
+  | Claude Code | 2.1.300 | process fork                             | match                               | match         | nothing (the environment is in the first user message) |
+
+  The tests are `e2e_agy_fork_conversation_prefix` and
+  `e2e_g_restores_the_first_requests_environment_in_a_claude_fork`, run with
+  the test crate's `manager-feed-poc` feature. `AH_TEST_CLAUDE` names the
+  Claude Code binary, here 2.1.322, the version measured live.
+
 - **Versions.** The dev shell pins agy 1.2.3, which has no `acp` subcommand,
   so the agy row runs an agy named by `AH_TEST_AGY`. The Claude Code and
   opencode in the dev shell (2.1.300 and 1.14.31) are newer or older than the

@@ -120,6 +120,7 @@ impl Mitm {
             capture_attribution: Default::default(),
             account_cache: Default::default(),
             monitor_bootstrap: None,
+            spend_gate: None,
             notification_injector: None,
             task_tracker: None,
             collection_mode: guard,
@@ -136,6 +137,9 @@ impl Mitm {
 
     fn client(&self, hosts: &[&str], http1_only: bool) -> reqwest::Client {
         let mut builder = reqwest::Client::builder()
+            // Connect straight to the local listener: an ambient HTTPS_PROXY must
+            // not intercept the client.
+            .no_proxy()
             .use_rustls_tls()
             .tls_built_in_root_certs(false)
             .add_root_certificate(

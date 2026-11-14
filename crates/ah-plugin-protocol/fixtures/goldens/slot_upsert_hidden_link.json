@@ -1,0 +1,9 @@
+{
+  "method": "slot/upsert",
+  "params": {
+    "contributionId": "ci-status:ci",
+    "visible": false,
+    "forms": [{ "text": "CI" }],
+    "action": { "kind": "link", "href": "https://ci.example/runs/42" }
+  }
+}

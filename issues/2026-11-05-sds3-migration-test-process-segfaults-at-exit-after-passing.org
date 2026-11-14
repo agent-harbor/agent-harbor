@@ -40,6 +40,16 @@ A full =just test-rust-package-focused ah-local-db= under =env -u LD_PRELOAD=
 open heap-corruption reports (see Context), so the shim is a suspect, but
 it has not been ruled in or out.
 
+A second signal on 2026-11-13: a full =just test-rust-package-focused
+ah-local-db= under =env -u LD_PRELOAD= (branch =saas-connectors=, the merge of
+=origin/agents= =a25cd9a76= into Department-SaaS-Connectors M3 =acc499cd0=)
+failed only this test, again after its body had passed, this time aborting
+with SIGABRT and glibc's =double free or corruption (fasttop)= instead of
+SIGSEGV. A heap double free in teardown fits both signals. The shim was not
+preloaded, so this run rules the shim out as the only cause. The next full
+run of the same package (2026-11-14 01:00, the merge of =origin/agents=
+=e515c4022=, same flags) passed all 802 tests, so it is still intermittent.
+
 * Expected
 
 A test whose body passes exits cleanly. Process teardown of SQLCipher-backed

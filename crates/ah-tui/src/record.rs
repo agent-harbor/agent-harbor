@@ -3238,6 +3238,31 @@ fn session_event_from_rate_limit_absorbed(
     )
 }
 
+/// The AHR spend event of one soft-threshold spend signal
+/// (`specs/Spend-Circuit-Breakers.md` §"Boundary 1"): `SpendWarning`.
+///
+/// The breaker-armed signal (`kind == 1`) has no AHR session event in M3; its
+/// `BudgetCircuitBreakerTripped` event belongs to M5 and is not in the
+/// contract yet, so this returns `None` for it.
+fn session_event_from_spend_signal(
+    data: &ah_core::expected_events_client::SpendSignalData,
+) -> Option<SessionEvent> {
+    if data.kind != 0 {
+        return None;
+    }
+    Some(SessionEvent::SpendWarning(
+        ah_rest_api_contract::SessionSpendWarningEvent {
+            scope: data.scope.clone(),
+            window: data.window.clone(),
+            unit: data.unit.clone(),
+            limit: data.limit,
+            spent: data.spent,
+            soft_warn_percent: data.soft_warn_percent,
+            timestamp: data.recorded_at_ms / 1_000,
+        },
+    ))
+}
+
 /// The Class 1 publisher a session-silence incident is delivered through,
 /// wrapped so it can ride on [`RecordArgs`] beside the anti-halting setup.
 ///
@@ -9438,8 +9463,11 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                         } else {
                             ah_agent_activity::Signal::TurnStarted
                         };
-                        apply_activity_and_forward(&activity, signal, awaiting_input, &hook_feed, hook_events.as_ref()).await;
-                        let events = apply_to_state_feed(hook_state_feed.as_deref(), &activity, |_, _| Vec::new());
+                        apply_activity_and_forward(&activity, signal.clone(), awaiting_input, &hook_feed, hook_events.as_ref()).await;
+                        let events = apply_to_state_feed(hook_state_feed.as_deref(), &activity, |feed, _| {
+                            feed.turn_boundary(&signal);
+                            Vec::new()
+                        });
                         forward_state_feed_events(&hook_feed, hook_events.as_ref(), events).await;
                         let response = match result {
                             Ok(()) => ah_recorder::ipc::Response::success(0, 0, ah_recorder::now_ns()),
@@ -10000,6 +10028,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             handover_signal.clone(),
             event_forwarder,
             runner_files.as_mut(),
+            terminal_status_sink.as_ref(),
         )
         .await;
     }
@@ -11729,6 +11758,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::RateLimitAbsorbed(data)) => {
                             let _ = llm_request_event_tx
                                 .send(session_event_from_rate_limit_absorbed(&data));
+                        }
+                        Ok(ah_core::expected_events_client::ExpectedEventRequest::SpendSignal(data)) => {
+                            if let Some(event) = session_event_from_spend_signal(&data) {
+                                let _ = llm_request_event_tx.send(event);
+                            }
                         }
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::LlmTraffic(data)) => {
                             if let Some(event) = llm_traffic_policy.session_event(&data) {
@@ -15838,6 +15872,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             if let Some(client) = held_daemon_client {
                 let _ = client.close().await;
             }
+            // The session goes back to the old runner: nothing to settle.
+            if let Some(terminal) = terminal_status_sink.as_ref() {
+                terminal.mark_handed_over();
+            }
             context
                 .finish_stand_down(last_emitted)
                 .context("writing the final manifest of a runner that stands down")?;
@@ -15848,8 +15886,15 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             return Ok(());
         };
         let outcome = run_successor(context, plan, last_emitted, &leftovers).await;
-        return conclude_native_handover(context, plan, &leftovers, held_daemon_client, outcome)
-            .await;
+        return conclude_native_handover(
+            context,
+            plan,
+            &leftovers,
+            held_daemon_client,
+            outcome,
+            terminal_status_sink.as_ref(),
+        )
+        .await;
     }
 
     // The agent was stopped at its login prompt, or after a long silence in a
@@ -20132,9 +20177,25 @@ mod daemon_session_client_migration_tests {
             native_session_id: "native-1".into(),
             previous_agent: None,
         };
-        let error = super::conclude_native_handover(&context, &plan, &[], Some(forwarder), outcome)
-            .await
-            .expect_err("a failed hand-over is an error");
+        let slot = super::RecorderTerminalStatus::default();
+        let error = super::conclude_native_handover(
+            &context,
+            &plan,
+            &[],
+            Some(forwarder),
+            outcome,
+            Some(&slot),
+        )
+        .await
+        .expect_err("a failed hand-over is an error");
+        // The rollback failed too, so the session ended: the launch hosting
+        // this runner keeps the terminal status `interrupted` and is not told
+        // the session went on under another runner.
+        assert_eq!(slot.get(), Some(SessionStatus::Interrupted));
+        assert!(
+            !slot.handed_over(),
+            "a failed rollback leaves no hand-over mark"
+        );
         let exit = error
             .downcast_ref::<crate::runner_handover::RunnerExit>()
             .expect("it ends the runner with EX_TEMPFAIL");
@@ -20827,9 +20888,55 @@ struct SessionStateFeed {
     /// emits: each applied line's ledger projection, and the rebuild's
     /// report (Session-Activity-States.md T10).
     to_record: Vec<SessionEvent>,
-    /// The rebuild from the recording this runner continues failed: the
-    /// ledger's classes stay unobservable for its lifetime (T10).
-    rebuild_failed: bool,
+    /// The rebuild from the recording this runner continues could not be
+    /// read: the ledger's classes stay unobservable until the followed
+    /// transcript reaches a quiescent turn end (T10). `None` once they are
+    /// known, and for a runner whose rebuild is complete or that continues
+    /// nothing.
+    incomplete_rebuild: Option<IncompleteRebuild>,
+}
+
+/// What a runner whose ledger rebuild is incomplete watches for: the first
+/// turn end, once T0 holds, at which the ledger reports every class empty
+/// from this runner's own lines alone (Session-Activity-States.md T10, the
+/// manager's answer of 2026-11-14).
+struct IncompleteRebuild {
+    /// The ledger's classes as this runner's own lines report them: every
+    /// signal the feed applies, applied to a record that observes them all
+    /// from the start. The session's record cannot answer this, since an
+    /// unobservable class turns known on the first signal that reads it.
+    own_lines: ah_agent_activity::ActivityTracker,
+    /// Set by [`SessionStateFeed::observe_followed`] when T0 holds and every
+    /// watcher event has been applied, for the step it runs in to check the
+    /// turn end against the session's record.
+    check: bool,
+}
+
+impl IncompleteRebuild {
+    fn new() -> Self {
+        Self {
+            own_lines: ah_agent_activity::ActivityTracker::new(
+                ah_agent_activity::ClaudeTaskLedger::observability(),
+            ),
+            check: false,
+        }
+    }
+
+    /// Whether the ledger reports every class empty: no tool call,
+    /// sub-agent, Monitor, background command or wakeup open, nothing queued.
+    fn quiescent(&self) -> bool {
+        let record = self.own_lines.record();
+        [
+            &record.tool_executions,
+            &record.sub_agents,
+            &record.watchers,
+            &record.background,
+            &record.schedules,
+            &record.queued_input,
+        ]
+        .iter()
+        .all(|class| class.items().is_empty())
+    }
 }
 
 /// Whether `event` is written to the recording only, and never sent to the
@@ -20874,7 +20981,8 @@ impl SessionStateFeed {
     /// `rebuild` is what a runner that continues a recording read of its
     /// ledger (Session-Activity-States.md T10): the projections are replayed
     /// into the ledger now, before any line of this runner's watcher. A
-    /// rebuild that could not be read keeps the classes unobservable.
+    /// rebuild that could not be read keeps the classes unobservable until a
+    /// quiescent turn end ([`IncompleteRebuild`]).
     fn for_launch(
         agent_software: Option<&str>,
         followed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -20893,7 +21001,7 @@ impl SessionStateFeed {
             followed,
             classes_observed: false,
             to_record: Vec::new(),
-            rebuild_failed: false,
+            incomplete_rebuild: None,
         };
         match rebuild {
             None => {}
@@ -20915,7 +21023,7 @@ impl SessionStateFeed {
                 ));
             }
             Some(crate::runner_adopt::LedgerRebuild::Unreadable(_)) => {
-                feed.rebuild_failed = true;
+                feed.incomplete_rebuild = Some(IncompleteRebuild::new());
             }
         }
         Some(feed)
@@ -20971,12 +21079,19 @@ impl SessionStateFeed {
     /// line read before the watcher caught up is applied after. Until then
     /// (no transcript taken, or the resumed one left in the pre-spawn
     /// baseline) they stay unobservable, never empty.
+    ///
+    /// A runner whose rebuild is incomplete (T10) makes them known only at a
+    /// quiescent turn end, which the step this runs in checks against the
+    /// session's record ([`Self::step`]); here it only arms that check.
     fn observe_followed(&mut self, drained: bool) -> Vec<ah_agent_activity::Signal> {
         if self.classes_observed
-            || self.rebuild_failed
             || !drained
             || !self.followed.load(std::sync::atomic::Ordering::Relaxed)
         {
+            return Vec::new();
+        }
+        if let Some(incomplete) = self.incomplete_rebuild.as_mut() {
+            incomplete.check = true;
             return Vec::new();
         }
         self.classes_observed = true;
@@ -21043,9 +21158,54 @@ impl SessionStateFeed {
     ) -> Vec<SessionEvent> {
         let now_ms = session_state_clock_ms();
         for signal in signals(self, now_ms) {
+            if let Some(incomplete) = self.incomplete_rebuild.as_mut() {
+                incomplete.own_lines.apply(signal.clone());
+                // Nothing reads them; dropped so they do not accumulate.
+                let _ = incomplete.own_lines.take_discrepancies();
+            }
+            tracker.apply(signal);
+        }
+        if let Some(signal) = self.complete_at_quiescent_turn_end(tracker) {
             tracker.apply(signal);
         }
         self.publish(tracker, now_ms)
+    }
+
+    /// A turn boundary the caller applied to the session's record itself
+    /// (the passthrough recorder's hooks), for what a runner whose rebuild
+    /// is incomplete watches: the turn's end starts the T9 bound of the
+    /// input still queued, as it does in the session's record.
+    fn turn_boundary(&mut self, signal: &ah_agent_activity::Signal) {
+        if let Some(incomplete) = self.incomplete_rebuild.as_mut() {
+            incomplete.own_lines.apply(signal.clone());
+            let _ = incomplete.own_lines.take_discrepancies();
+        }
+    }
+
+    /// The ledger's classes as known, once, for a runner whose rebuild is
+    /// incomplete (T10): when [`Self::observe_followed`] armed the check in
+    /// this step (T0 holds, every event applied), the session's turn has
+    /// ended, and this runner's own lines leave every class empty.
+    fn complete_at_quiescent_turn_end(
+        &mut self,
+        tracker: &ah_agent_activity::ActivityTracker,
+    ) -> Option<ah_agent_activity::Signal> {
+        let incomplete = self.incomplete_rebuild.as_mut()?;
+        if !std::mem::take(&mut incomplete.check)
+            || tracker.record().turn != ah_agent_activity::Turn::Ended
+            || !incomplete.quiescent()
+        {
+            return None;
+        }
+        self.incomplete_rebuild = None;
+        self.classes_observed = true;
+        info!(
+            "the ledger rebuild was incomplete; the followed transcript reached a quiescent turn \
+             end, so the ledger's classes are known from here"
+        );
+        Some(ah_agent_activity::Signal::ClassesObserved(
+            ah_agent_activity::ClaudeTaskLedger::observability(),
+        ))
     }
 }
 
@@ -21344,8 +21504,9 @@ mod activity_wiring_tests {
     }
 
     /// A runner that continues a recording (Session-Activity-States.md T10):
-    /// one whose rebuild could not be read never makes the ledger's classes
-    /// known, even once its watcher follows the transcript; one that rebuilt
+    /// one whose rebuild could not be read does not make the ledger's classes
+    /// known once its watcher follows the transcript (only at a quiescent turn
+    /// end, tested below); one that rebuilt
     /// reports it to the recording only, and makes them known as T0 says.
     #[test]
     fn a_continuing_runners_state_feed_waits_for_its_rebuild() {
@@ -21393,6 +21554,217 @@ mod activity_wiring_tests {
         assert!(
             observes(&mut feed),
             "rebuilt and followed: the classes become known"
+        );
+    }
+
+    /// A runner whose rebuild could not be read (Session-Activity-States.md
+    /// T10, the manager's answer of 2026-11-14), driven as the recorders
+    /// drive it: transcript lines and turn boundaries, then the watcher
+    /// loop's T0 check.
+    struct ContinuingRunner {
+        feed: SessionStateFeed,
+        tracker: ah_agent_activity::ActivityTracker,
+        followed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// The native recorder applies a hook's boundary through the feed's
+        /// step; the passthrough one applies it to the record itself.
+        native: bool,
+    }
+
+    impl ContinuingRunner {
+        fn new(native: bool) -> Self {
+            let followed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let unreadable = crate::runner_adopt::LedgerRebuild::Unreadable("cut".into());
+            let feed = SessionStateFeed::for_launch(
+                Some("claude"),
+                Some(followed.clone()),
+                Some(&unreadable),
+            )
+            .expect("a feed");
+            let tracker =
+                ah_agent_activity::ActivityTracker::new(ah_agent_activity::Observability::none());
+            Self {
+                feed,
+                tracker,
+                followed,
+                native,
+            }
+        }
+
+        fn line(&mut self, line: serde_json::Value) {
+            let raw = line.to_string();
+            self.feed.step(&mut self.tracker, |feed, now_ms| {
+                feed.ledger.raw_line_signals(&raw, now_ms)
+            });
+        }
+
+        /// A turn boundary as each recorder applies a hook's: the native one
+        /// as a signal of the feed's step; the passthrough one to the record,
+        /// then a step that hands the feed the boundary.
+        fn hook(&mut self, signal: ah_agent_activity::Signal) {
+            if self.native {
+                self.feed.step(&mut self.tracker, |_, _| vec![signal]);
+            } else {
+                self.tracker.apply(signal.clone());
+                self.feed.step(&mut self.tracker, |feed, _| {
+                    feed.turn_boundary(&signal);
+                    Vec::new()
+                });
+            }
+        }
+
+        /// The clock, `ahead_ms` past the session-state clock.
+        fn tick_ahead(&mut self, ahead_ms: u64) {
+            let now_ms = session_state_clock_ms() + ahead_ms;
+            self.feed.step(&mut self.tracker, |_, _| {
+                vec![ah_agent_activity::Signal::Tick { now_ms }]
+            });
+        }
+
+        fn turn_end(&mut self) {
+            self.hook(ah_agent_activity::Signal::Parked(
+                ah_agent_activity::ParkKind::TurnEnded,
+            ));
+        }
+
+        /// The watcher loop's tick: T0's check, every event applied.
+        fn check(&mut self, drained: bool) {
+            self.feed.step(&mut self.tracker, |feed, _| feed.observe_followed(drained));
+        }
+
+        /// Whether the classes the ledger alone reads are known: the two no
+        /// line of these tests touches.
+        fn known(&self) -> bool {
+            let record = self.tracker.record();
+            [&record.sub_agents, &record.schedules]
+                .iter()
+                .all(|class| matches!(class, ah_agent_activity::Observed::Known(_)))
+        }
+    }
+
+    fn monitor_started(id: &str) -> [serde_json::Value; 2] {
+        [
+            serde_json::json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "toolu_m", "name": "Monitor",
+                 "input": {"command": "tail -f build.log"}}]}}),
+            serde_json::json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "toolu_m", "content": "started"}]},
+             "toolUseResult": {"taskId": id, "persistent": true}}),
+        ]
+    }
+
+    fn task_stopped(id: &str) -> [serde_json::Value; 2] {
+        [
+            serde_json::json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "toolu_s", "name": "TaskStop",
+                 "input": {"task_id": id}}]}}),
+            serde_json::json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "toolu_s", "content": "stopped"}]}}),
+        ]
+    }
+
+    /// T10 with T9: input left queued at a turn end keeps an incomplete
+    /// rebuild unobservable until the T9 bound counts it taken, which needs
+    /// the turn end to reach what the feed watches on both recorders (review
+    /// finding: the passthrough recorder's hooks did not).
+    #[test]
+    fn an_incomplete_rebuild_is_known_once_queued_input_counts_as_taken() {
+        for native in [false, true] {
+            let mut run = ContinuingRunner::new(native);
+            run.followed.store(true, std::sync::atomic::Ordering::Relaxed);
+            run.hook(ah_agent_activity::Signal::TurnStarted);
+            run.line(serde_json::json!({
+                "type": "queue-operation", "operation": "enqueue", "content": "and the docs"
+            }));
+            run.turn_end();
+            run.check(true);
+            assert!(
+                !run.known(),
+                "input is queued at the turn end (native: {native})"
+            );
+            run.tick_ahead(ah_agent_activity::QUEUED_INPUT_TAKEN_AFTER_STOP_MS * 2);
+            run.check(true);
+            assert!(
+                run.known(),
+                "the queued input counts as taken (T9) (native: {native}): {:?}",
+                run.tracker.record()
+            );
+        }
+    }
+
+    /// T10: an incomplete rebuild is unobservable only until the followed
+    /// transcript reaches a quiescent turn end, and known from there on. Not
+    /// before T0 holds, nor while lines wait to be applied.
+    #[test]
+    fn an_incomplete_rebuild_is_known_from_a_quiescent_turn_end() {
+        for native in [false, true] {
+            incomplete_rebuild_known_from_a_quiescent_turn_end(native);
+        }
+    }
+
+    fn incomplete_rebuild_known_from_a_quiescent_turn_end(native: bool) {
+        let mut run = ContinuingRunner::new(native);
+        run.hook(ah_agent_activity::Signal::TurnStarted);
+        run.turn_end();
+        run.check(true);
+        assert!(!run.known(), "the watcher follows no transcript yet (T0)");
+
+        run.followed.store(true, std::sync::atomic::Ordering::Relaxed);
+        run.check(false);
+        assert!(!run.known(), "lines are still waiting to be applied");
+
+        run.hook(ah_agent_activity::Signal::TurnStarted);
+        run.check(true);
+        assert!(!run.known(), "the turn runs");
+
+        run.turn_end();
+        run.check(true);
+        assert!(
+            run.known(),
+            "a turn end with nothing open makes the classes known: {:?}",
+            run.tracker.record()
+        );
+        assert_eq!(
+            run.tracker.record().sub_agents,
+            ah_agent_activity::Observed::Known(Vec::new())
+        );
+        run.hook(ah_agent_activity::Signal::TurnStarted);
+        run.check(true);
+        assert!(run.known(), "and they stay known");
+    }
+
+    /// T10: a turn end with a task the ledger read still open leaves an
+    /// incomplete rebuild unobservable; the next turn end after the task
+    /// ends makes it known.
+    #[test]
+    fn an_incomplete_rebuild_stays_unknown_at_a_turn_end_with_a_task_open() {
+        for native in [false, true] {
+            incomplete_rebuild_unknown_with_a_task_open(native);
+        }
+    }
+
+    fn incomplete_rebuild_unknown_with_a_task_open(native: bool) {
+        let mut run = ContinuingRunner::new(native);
+        run.followed.store(true, std::sync::atomic::Ordering::Relaxed);
+        run.hook(ah_agent_activity::Signal::TurnStarted);
+        monitor_started("bmon1").into_iter().for_each(|line| run.line(line));
+        run.turn_end();
+        run.check(true);
+        assert!(!run.known(), "a Monitor runs at the turn end");
+
+        run.hook(ah_agent_activity::Signal::TurnStarted);
+        task_stopped("bmon1").into_iter().for_each(|line| run.line(line));
+        run.check(true);
+        assert!(!run.known(), "the turn runs");
+        run.turn_end();
+        run.check(true);
+        assert!(
+            run.known(),
+            "the Monitor ended: this turn end is quiescent: {:?}",
+            run.tracker.record()
+        );
+        assert_eq!(
+            run.tracker.record().watchers,
+            ah_agent_activity::Observed::Known(Vec::new())
         );
     }
 
@@ -21585,5 +21957,51 @@ mod deep_research_event_tests {
                 "{missing:?}"
             );
         }
+    }
+}
+
+/// The recorder's mapping of spend signals to session events (Spend
+/// Circuit-Breakers M3, Deliverable 3): a soft-threshold signal becomes
+/// `SessionEvent::SpendWarning` with the signal's fields, and the breaker-armed
+/// signal writes no session event until M5 adds its event.
+#[cfg(test)]
+mod spend_signal_tests {
+    use super::*;
+    use ah_core::expected_events_client::SpendSignalData;
+
+    fn signal(kind: u8) -> SpendSignalData {
+        SpendSignalData {
+            session_id: b"ses-recorder".to_vec(),
+            kind,
+            scope: b"role:implementer".to_vec(),
+            window: b"per_branch".to_vec(),
+            unit: b"usd".to_vec(),
+            limit: 300_000,
+            spent: 240_000,
+            soft_warn_percent: 80,
+            hard_limit_percent: 100,
+            recorded_at_ms: 1_800_000_000_999,
+        }
+    }
+
+    #[test]
+    fn a_soft_threshold_signal_maps_to_spend_warning() {
+        match session_event_from_spend_signal(&signal(0)) {
+            Some(SessionEvent::SpendWarning(event)) => {
+                assert_eq!(event.scope, b"role:implementer".to_vec());
+                assert_eq!(event.window, b"per_branch".to_vec());
+                assert_eq!(event.unit, b"usd".to_vec());
+                assert_eq!(event.limit, 300_000);
+                assert_eq!(event.spent, 240_000);
+                assert_eq!(event.soft_warn_percent, 80);
+                assert_eq!(event.timestamp, 1_800_000_000, "ms are recorded in seconds");
+            }
+            other => panic!("expected SpendWarning, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_breaker_armed_signal_writes_no_session_event_before_m5() {
+        assert!(session_event_from_spend_signal(&signal(1)).is_none());
     }
 }

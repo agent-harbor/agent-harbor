@@ -18,6 +18,11 @@ Each option serves one Manager journal and answers the same Manager events:
   that sends each feed with `max_tokens: 1` before answering it, so that the
   provider writes a cache entry.
 
+`--normalize` adds technique G on the local path: the same TEST-ONLY build rewrites a
+fork's unstable prefix details back to its baseline's
+(crates/llm-api-proxy/src/manager_prefix_norm_poc.rs). Option D, agy's, is measured by
+scripts/measure_manager_fork_agy.py.
+
 Paths:
 
 - `fleet`: the agent runs under `ah <agent> --name <run name> --`, through the fleet
@@ -153,6 +158,12 @@ class Runner:
             env["AH_TEST_MANAGER_FEED_LEDGER"] = str(self.out / "feed-ledger.jsonl")
             if self.option == "E-warm":
                 env["AH_TEST_MANAGER_FEED_WARM"] = "1"
+        if self.args.normalize:
+            # Technique G: one state file across the run's proxy processes stands
+            # in for the one proxy instance that sees the baseline and its forks.
+            env["AH_TEST_MANAGER_NORMALIZE"] = "1"
+            env["AH_TEST_MANAGER_NORMALIZE_LEDGER"] = str(self.out / "normalize-ledger.jsonl")
+            env["AH_TEST_MANAGER_NORMALIZE_STATE"] = str(self.out / "normalize-state.json")
         return command + ["--", self.agent], env
 
     def call(self, role: str, agent_args: list[str]) -> dict[str, Any]:
@@ -302,11 +313,12 @@ def cmd_run(args: argparse.Namespace) -> int:
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
     runner = Runner(args.agent, args.path, args.option, out, args)
-    meta = {"agent": args.agent, "option": args.option, "path": args.path, "run_id": runner.run_id,
+    option = args.option + ("+G" if args.normalize else "")
+    meta = {"agent": args.agent, "option": option, "path": args.path, "run_id": runner.run_id,
             "seed_entries": SEED_ENTRIES, "events": EVENTS, "feeds_between": FEEDS_BETWEEN_EVENTS,
             "started": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
     (out / "meta.json").write_text(json.dumps(meta, indent=2))
-    print(f"run {args.option} {args.agent} {args.path} -> {out}", flush=True)
+    print(f"run {option} {args.agent} {args.path} -> {out}", flush=True)
     try:
         run_option(runner)
     except (RuntimeError, subprocess.TimeoutExpired) as error:
@@ -402,6 +414,8 @@ def main() -> int:
     run.add_argument("--proxy-bin", default="target/debug/llm-api-proxy")
     run.add_argument("--shim", default=None)
     run.add_argument("--call-timeout", type=int, default=600)
+    run.add_argument("--normalize", action="store_true",
+                     help="local path: technique G, the proxy's prefix normalization (manager-feed-poc build)")
     run.add_argument("--account-file", default=None,
                      help="fleet path: a file naming the account every launch uses (never printed)")
     report = sub.add_parser("report")
@@ -412,6 +426,8 @@ def main() -> int:
     if args.command == "run":
         if args.option.startswith("E") and args.path != "local":
             parser.error("option E runs only on the local path (the feed stage is test-only)")
+        if args.normalize and args.path != "local":
+            parser.error("--normalize runs only on the local path (the stage is test-only)")
         return cmd_run(args)
     return 2
 

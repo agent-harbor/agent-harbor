@@ -771,6 +771,9 @@ ah-credentials-tests = { path = "../ah-credentials-tests" }
 # SDS10: `e2e_endpoint_broker_hides_credential_and_enforces_read_only` runs a
 # password-requiring PostgreSQL cluster for the endpoint broker.
 ah-endpoint-broker = { workspace = true, features = ["test-support"] }
+# Department SaaS Connectors M3: the gateway and proposal tests drive a local
+# stub MCP server and the connector manifests (`ah_extensions::test_support`).
+ah-extensions = { workspace = true, features = ["test-support"] }
 # Task-Resource-Management M12: the live Tart+Incus container substrate for the
 # two-replica non-cooperative-crash cell gate (macOS-via-Tart / Linux-direct).
 ah-m15-substrate = { workspace = true }
