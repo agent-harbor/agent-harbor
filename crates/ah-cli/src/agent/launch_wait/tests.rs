@@ -605,6 +605,171 @@ fn test_a_kill_from_the_supervisor_reads_as_tree_wide() {
     assert_eq!(killed_by(0, 0), SignalOrigin::Sent);
 }
 
+/// What the macOS signal handler reads from a delivery. Darwin 25 delivers a
+/// `kill(2)` with `si_code` 0 rather than `SI_USER`, and the terminal's
+/// signals the same way (measured, `specs/CLI/server.md` § Signals and exit
+/// status),
+/// so the sender decides: one from the command supervisor the launch runs
+/// under is a tree-wide stop whatever `si_code` says, and the agent must not
+/// be sent a second copy. Any other delivery with `si_code` 0 has no origin
+/// (the terminal rule applies); a `SI_USER` one is a `kill(2)`.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[cfg(target_os = "macos")]
+#[test]
+#[serial_test::parallel(env)]
+fn test_a_darwin_delivery_from_the_supervisor_reads_as_tree_wide_whatever_its_code() {
+    let delivery = |si_code: libc::c_int, si_pid: libc::pid_t| {
+        // SAFETY: `siginfo_t` is plain data, for which all zeroes is valid.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        info.si_signo = libc::SIGTERM;
+        info.si_code = si_code;
+        info.si_pid = si_pid;
+        info
+    };
+    assert_eq!(
+        siginfo_origin(&delivery(0, 4242), 4242),
+        (SignalOrigin::TreeWide, 4242)
+    );
+    assert_eq!(
+        siginfo_origin(&delivery(DARWIN_SI_USER, 4242), 4242),
+        (SignalOrigin::TreeWide, 4242)
+    );
+    assert_eq!(
+        siginfo_origin(&delivery(0, 4243), 4242),
+        (SignalOrigin::Unknown, 4243)
+    );
+    assert_eq!(
+        siginfo_origin(&delivery(0, 4242), 0),
+        (SignalOrigin::Unknown, 4242)
+    );
+    assert_eq!(
+        siginfo_origin(&delivery(DARWIN_SI_USER, 4243), 4242),
+        (SignalOrigin::Sent, 4243)
+    );
+    assert_eq!(
+        siginfo_origin(&delivery(0, 0), 0),
+        (SignalOrigin::Unknown, 0)
+    );
+}
+
+/// Set in a re-run of
+/// [`test_the_darwin_listener_reads_the_supervisors_kill_as_tree_wide`]: the
+/// directory the re-run notes its readiness and its records in.
+#[cfg(target_os = "macos")]
+const DARWIN_LISTENER_PROBE_ENV: &str = "AH_LAUNCH_WAIT_TEST_DARWIN_LISTENER";
+
+/// The macOS listener against real deliveries: a re-run of this test binary
+/// stands for a launch whose command supervisor (`AH_TREE_SIGNAL_SENDER`) is
+/// this test process. The `SIGTERM` this process sends it with `kill(2)`
+/// reads as tree-wide, from this process, though Darwin reports its
+/// `si_code` as 0; the `SIGHUP` the re-run sends itself is not tree-wide,
+/// and names the re-run as its sender. The read goes through
+/// `start::launch_tree_signal_sender`, as an adopted-row launch's does.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[cfg(target_os = "macos")]
+#[test]
+#[serial_test::parallel(env)]
+fn test_the_darwin_listener_reads_the_supervisors_kill_as_tree_wide() {
+    if let Ok(dir) = std::env::var(DARWIN_LISTENER_PROBE_ENV) {
+        // The re-run stands for the launch: it installs the listener, says
+        // so, and notes the two deliveries it reads.
+        let dir = PathBuf::from(dir);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        runtime.block_on(async {
+            let (listener, mut signals) = StopSignalListener::install().expect("install");
+            std::fs::write(dir.join("ready"), "").expect("note readiness");
+            async fn next(
+                signals: &mut tokio::sync::mpsc::UnboundedReceiver<ReceivedSignal>,
+            ) -> ReceivedSignal {
+                tokio::time::timeout(Duration::from_secs(20), signals.recv())
+                    .await
+                    .expect("a record in time")
+                    .expect("the listener runs")
+            }
+            let from_supervisor = next(&mut signals).await;
+            // SAFETY: a plain signal to this process, whose action is installed.
+            unsafe { libc::kill(libc::getpid(), libc::SIGHUP) };
+            let from_itself = next(&mut signals).await;
+            drop(listener);
+            let noted = format!(
+                "{} {:?} {}\n{} {:?} {}\n",
+                from_supervisor.signal,
+                from_supervisor.origin,
+                from_supervisor.sender,
+                from_itself.signal,
+                from_itself.origin,
+                from_itself.sender,
+            );
+            let staged = dir.join("records.tmp");
+            std::fs::write(&staged, noted).expect("note");
+            std::fs::rename(&staged, dir.join("records")).expect("note");
+        });
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    // SAFETY: a plain syscall.
+    let me = unsafe { libc::getpid() };
+    let mut launch = rerun(
+        "test_the_darwin_listener_reads_the_supervisors_kill_as_tree_wide",
+        &[
+            (
+                DARWIN_LISTENER_PROBE_ENV,
+                dir.path().to_string_lossy().into_owned(),
+            ),
+            (
+                ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV,
+                me.to_string(),
+            ),
+        ],
+    );
+    let launch_pid = launch.id() as libc::pid_t;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !dir.path().join("ready").exists() {
+        if std::time::Instant::now() >= deadline {
+            let _ = launch.kill();
+            let output = launch.reliable_wait_with_output().expect("reap the re-run");
+            panic!(
+                "the re-run did not install its listener: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        // Waiting on the re-run to install its listener.
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // SAFETY: a plain signal to this test's own child, whose action is
+    // installed.
+    unsafe { libc::kill(launch_pid, libc::SIGTERM) };
+    let output = launch.reliable_wait_with_output().expect("reap the re-run");
+    assert!(
+        output.status.success(),
+        "the re-run failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let records = std::fs::read_to_string(dir.path().join("records")).expect("the records");
+    let lines: Vec<&str> = records.lines().collect();
+    assert_eq!(
+        lines.first().copied(),
+        Some(format!("{} TreeWide {me}", libc::SIGTERM).as_str()),
+        "{records}"
+    );
+    let from_itself = lines.get(1).copied().unwrap_or_default();
+    assert!(
+        from_itself.starts_with(&format!("{} ", libc::SIGHUP))
+            && !from_itself.contains("TreeWide")
+            && from_itself.ends_with(&format!(" {launch_pid}")),
+        "{records}"
+    );
+}
+
 /// Re-run this test binary for the single test `test` (of this module), with
 /// `env`: how a test observes what ends a process — a signal death, a
 /// parent-death signal — without ending its own.

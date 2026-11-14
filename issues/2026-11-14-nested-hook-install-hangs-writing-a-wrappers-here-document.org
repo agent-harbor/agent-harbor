@@ -1,0 +1,57 @@
+#+TITLE: The nested hook install hangs writing a wrapper's here-document, and with it every dev-shell entry
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-14
+  :observed_in: agent-harbor =agents= =28a82fc0043= on m3 (macOS 26, Darwin 25.5); dev-shell bash 5.3.9
+  :area: =scripts/install-git-hooks.sh= (=ah_hooks_wrapper_entry=, =ah_hooks_install_nested=)
+  :END:
+
+* Observed
+
+  =./scripts/nix-env.sh -c 'git commit …'= hung in dev-shell entry, at
+  "install-git-hooks: installing the hooks of the nested checkout
+  platform", three times in a row on 2026-11-14/15 (over ten minutes the
+  first time, before the subshell was killed). Another checkout on the
+  same host (=acq-browser/agent-harbor-wt-aq6=) sat in the same place for
+  over 28 minutes at the same time.
+
+  Each time the subshell that writes a wrapper (stdout redirected to
+  =<platform hooks>/.ah-install.<pid>.*/hooks/<hook>.ah-wrap.*=) sat in
+  =write(2)= inside bash's =do_redirections= / =do_redirection_internal=
+  (macOS =sample=), with no child, while the install held
+  =.git/modules/platform/ah-install-git-hooks.lock{,.d}=. That is the
+  =cat <<'EOF'= of the =current= wrapper template in
+  =ah_hooks_wrapper_entry= (line 332, about 4.7 KB): bash 5.3 writes a
+  here-document it judges small enough into a pipe before it runs =cat=,
+  and the write did not complete. Killing the subshell made bash report
+
+  #+begin_example
+  scripts/install-git-hooks.sh: line 332: cannot create temp file for here-document: No space left on device
+  install-git-hooks: no wrapper template 'current'
+  install-git-hooks: could not wrap the pre-commit shim prek wrote
+  #+end_example
+
+  though the volume had about 150 GB free and =TMPDIR= was writable, so
+  the =ENOSPC= is how the interrupted write is reported, not what caused
+  it. The install then hung the same way on the next wrapper; once both
+  were killed it failed ("installing platform's hooks failed") and the
+  dev shell, and the commit, went on. Why the pipe write blocks on this
+  host (the host runs many agents, and Darwin gives a pipe a smaller
+  buffer under pipe-memory pressure) was not established.
+
+* Expected
+
+  The script's own contract (header, =ah_hooks_lock=): waiting is bounded
+  and a failed install is reported while the shell still opens. A wrapper
+  that cannot be written should fail the install, not block every
+  dev-shell entry, commit and push indefinitely.
+
+* Suggested direction
+
+  Find what bash does with a here-document once creating its temp file
+  failed (the blocked =write= into the redirection looks like the
+  here-document written to a pipe that nothing reads yet), and either
+  write the templates without a here-document (=printf= of a variable) or
+  bound the wrapper write with a timeout.
