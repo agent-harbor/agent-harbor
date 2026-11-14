@@ -120,10 +120,46 @@ pub fn build_nested_router(
         // The same WebUI password sessions the other routes admit (§3.9).
         ui_auth: Some(state.ui_auth.clone()),
     };
-    Some(nested.layer(axum::middleware::from_fn_with_state(
-        create_tenant_layer(tenant_config),
-        tenant_middleware,
-    )))
+    Some(
+        nested
+            .layer(axum::middleware::from_fn_with_state(
+                create_tenant_layer(tenant_config),
+                tenant_middleware,
+            ))
+            // Outermost, so it sees the request before the tenant middleware.
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                inject_person_credential,
+            )),
+    )
+}
+
+/// Mark a request that carries the person's UI credential
+/// ([`crate::data_auth::person_ui_credential`]) with
+/// [`ah_notification_routing::PersonCredential`], which the handlers require
+/// to answer, or to read the secret of, a request only the person may answer
+/// (a browser handoff; `ah_notification_routing::person_answer`). The request
+/// then carries the single-user context the UI credential authenticates, as
+/// on the other human-UI routes. A request without one (or with an invalid
+/// one) is passed on unmarked: ordinary notifications keep their access, and
+/// the handlers refuse it only what needs the person.
+async fn inject_person_credential(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    mut req: Request<Body>,
+    next: Next,
+) -> axum::response::Response {
+    if let Some(credential) =
+        crate::data_auth::person_ui_credential(&state, req.headers(), req.method())
+    {
+        crate::data_auth::insert_single_user_context(
+            &mut req,
+            &crate::data_auth::DataPrincipal::HumanUi { credential },
+        );
+        req.extensions_mut().insert(ah_notification_routing::PersonCredential {
+            responder: format!("ui:{}", credential.short()),
+        });
+    }
+    next.run(req).await
 }
 
 /// Middleware that pulls the [`TenantContext`] inserted by the tenant

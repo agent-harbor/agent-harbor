@@ -65,7 +65,7 @@ const MAX_BODY_CHARS: usize = 20_000;
 const STORE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// JSON-RPC error code of a handoff that ended without the person finishing
 /// it (the `data.code` says how).
-const HANDOFF_RPC_ERROR: i64 = -32010;
+pub(crate) const HANDOFF_RPC_ERROR: i64 = -32010;
 /// Version of the `payload.extras.handoff` object.
 const HANDOFF_RECORD_SCHEMA: u32 = 1;
 
@@ -162,6 +162,11 @@ pub(crate) struct HandoffRecord {
     /// The agent session the script ran in, when `AH_SESSION_ID` names one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_session_id: Option<String>,
+    /// Why an answer recorded on the request was not taken for the person's
+    /// (it carried no valid proof; `ah_notification_routing::person_answer`).
+    /// The handoff then ends `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_refused: Option<String>,
 }
 
 impl HandoffRecord {
@@ -301,6 +306,12 @@ impl HandoffParams {
                 Some(secs as u32)
             }
         };
+        // The view's URL is the handoff's secret: the person's answer is bound
+        // to it (`ah_notification_routing::person_answer`), so a handoff
+        // without one could never be answered.
+        let visual_handoff_url = text("visualHandoffUrl")
+            .filter(|url| !url.is_empty() && url.len() <= 2048 && url::Url::parse(url).is_ok())
+            .ok_or_else(|| anyhow!("visualHandoffUrl must be the remote view's URL"))?;
         let response_schema = object.get("response_schema").filter(|v| !v.is_null()).cloned();
         if response_schema.as_ref().is_some_and(|schema| !schema.is_object()) {
             bail!("response_schema must be a JSON Schema object");
@@ -315,7 +326,7 @@ impl HandoffParams {
             expect_response,
             response_schema,
             expires_in_secs,
-            visual_handoff_url: text("visualHandoffUrl"),
+            visual_handoff_url: Some(visual_handoff_url),
             page_url: text("pageUrl"),
         })
     }
@@ -562,6 +573,7 @@ impl HandoffBroker {
             challenge_to_takeover_secs: None,
             person_secs: None,
             agent_session_id: self.context.agent_session_id.clone(),
+            answer_refused: None,
         };
         record.refresh_durations();
         {
@@ -671,13 +683,17 @@ impl HandoffBroker {
             let response = ResponsePayload::Selection {
                 choice_id: choice.to_string(),
             };
-            if let Err(error) = ah_notification_routing::record_response(
+            // The view accepted the press only from a holder of its token,
+            // which reaches the person's delivery alone, so this is the
+            // person's answer (`ah_notification_routing::person_answer`).
+            if let Err(error) = ah_notification_routing::record_person_answer(
                 &store,
                 &parts.registry(&store),
                 &parts.context.org_id,
                 id,
                 response,
-                None,
+                ah_notification_routing::PersonAnswerVia::RemoteView,
+                "remote_view",
             )
             .await
             {
@@ -751,6 +767,7 @@ impl HandoffBroker {
             for (id, record) in all {
                 if let Some(id) = id {
                     parts.persist(id, &record).await;
+                    parts.scrub_secret(id).await;
                 }
             }
             let _ = done_tx.send(());
@@ -823,6 +840,20 @@ impl BrokerParts {
         }
     }
 
+    /// The handoff is over: its view is closed, so its URL (the secret the
+    /// person's answer is bound to) leaves the store.
+    async fn scrub_secret(&self, id: uuid::Uuid) {
+        let Ok(store) = self.store().await else {
+            return;
+        };
+        if let Err(error) =
+            ah_notification_routing::scrub_person_answer_secret(&store, &self.context.org_id, id)
+                .await
+        {
+            tracing::warn!(%id, %error, "could not remove the handoff's view URL from the request");
+        }
+    }
+
     fn with_handoff<T>(&self, handoff_id: &str, f: impl FnOnce(&mut Handoff) -> T) -> Option<T> {
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         state.handoff_mut(handoff_id).map(f)
@@ -832,6 +863,29 @@ impl BrokerParts {
     async fn run_handoff(self, params: HandoffParams, initial: HandoffRecord) {
         let handoff_id = params.handoff_id.clone();
         let result = self.raise_and_wait(&params, initial).await;
+        // Only the person's answer resumes the script as theirs: the answer
+        // must carry the proof bound to this handoff's view URL, checked
+        // against our own copy of it, not the store's.
+        let result = match result {
+            Ok(resolved) => {
+                let secret = params.visual_handoff_url.as_deref().unwrap_or_default();
+                match ah_notification_routing::verify_person_answer(&resolved.notification, secret)
+                {
+                    Ok(()) => Ok(resolved),
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "ah_audit",
+                            event = "handoff_answer_refused",
+                            notification_id = %resolved.notification.id,
+                            reason = %error,
+                            "a handoff request was answered without the person's proof"
+                        );
+                        Err(HandoffWaitError::NotThePerson(error))
+                    }
+                }
+            }
+            Err(error) => Err(error),
+        };
         let (outcome, response, finished_at) = match &result {
             Ok(resolved) => (
                 outcome_of_response(&resolved.response),
@@ -846,10 +900,15 @@ impl BrokerParts {
             }
             Err(_) => (HandoffOutcome::Failed, None, Some(Utc::now())),
         };
+        let refused = match &result {
+            Err(HandoffWaitError::NotThePerson(error)) => Some(error.to_string()),
+            _ => None,
+        };
         let Some((rpc_id, expect_response, record, notification_id)) =
             self.with_handoff(&handoff_id, |handoff| {
                 if handoff.record.outcome == HandoffOutcome::Pending {
                     handoff.record.finish(outcome, finished_at);
+                    handoff.record.answer_refused = refused.clone();
                 }
                 (
                     handoff.rpc_id.clone(),
@@ -863,6 +922,7 @@ impl BrokerParts {
         };
         if let Some(id) = notification_id {
             self.persist(id, &record).await;
+            self.scrub_secret(id).await;
         }
         let reply = match outcome.rejection_code() {
             None => rpc_result(
@@ -915,6 +975,9 @@ impl BrokerParts {
             response_schema: params.response_schema.clone(),
             expires_in_secs: params.expires_in_secs,
             visual_handoff_url: params.visual_handoff_url.clone(),
+            // Only the person answers a handoff (BRW-AREQ2 measures *their*
+            // time): an ordinary answer is refused by the store layer.
+            answer_by_person: true,
         };
         let guard = InstanceIdleGuard::new(&self.context.instance_id);
         let parts = self.clone();
@@ -949,13 +1012,47 @@ enum HandoffWaitError {
     Store(anyhow::Error),
     #[error(transparent)]
     Router(RouterError),
+    #[error(
+        "the request was answered without the person's credential ({0}); the answer is not taken for the person's"
+    )]
+    NotThePerson(ah_notification_routing::PersonAnswerError),
+}
+
+/// The path segment of a remote view's URL that precedes its token
+/// (`http://127.0.0.1:<port>/handoff/<64 hex>`, `remote-view.ts`).
+const VIEW_TOKEN_PATH: &str = "/handoff/";
+/// What a view token reads as in logs.
+const REDACTED_VIEW_TOKEN: &str = "<redacted>";
+
+/// `text` with every remote-view token replaced by `<redacted>`: the run of
+/// hex digits after each `/handoff/`. The token is the secret a person's
+/// answer to a handoff is bound to, so no log line may carry it; the lines
+/// the Electron host writes (its JSON-RPC requests carry the view's URL) are
+/// passed through this before they are traced.
+pub(crate) fn redact_view_tokens(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(VIEW_TOKEN_PATH) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(VIEW_TOKEN_PATH) {
+        let (head, tail) = rest.split_at(at + VIEW_TOKEN_PATH.len());
+        out.push_str(head);
+        let token_len = tail.bytes().take_while(u8::is_ascii_hexdigit).count();
+        if token_len > 0 {
+            out.push_str(REDACTED_VIEW_TOKEN);
+        }
+        rest = &tail[token_len..];
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
 }
 
 fn rpc_result(id: Value, result: Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "result": result })
 }
 
-fn rpc_error(id: Value, code: i64, message: &str, data_code: Option<&str>) -> Value {
+pub(crate) fn rpc_error(id: Value, code: i64, message: &str, data_code: Option<&str>) -> Value {
     let mut error = json!({ "code": code, "message": message });
     if let Some(data_code) = data_code {
         error["data"] = json!({ "code": data_code });
@@ -1154,6 +1251,34 @@ mod tests {
     }
 
     #[test]
+    fn view_tokens_are_redacted_from_log_lines() {
+        let token = "0123456789abcdef".repeat(4);
+        let line = format!(
+            r#"{{"jsonrpc":"2.0","id":"host-1","method":"requestHumanAttention","params":{{"visualHandoffUrl":"http://127.0.0.1:5123/handoff/{token}","pageUrl":"http://shop.localhost/handoff/"}}}}"#
+        );
+        let redacted = redact_view_tokens(&line);
+        assert!(!redacted.contains(&token), "{redacted}");
+        assert!(
+            redacted.contains("http://127.0.0.1:5123/handoff/<redacted>"),
+            "{redacted}"
+        );
+        // A `/handoff/` with no token after it is left as it is.
+        assert!(
+            redacted.contains("http://shop.localhost/handoff/\""),
+            "{redacted}"
+        );
+        let ws = format!("GET /handoff/{token}/ws twice /handoff/{token}");
+        assert_eq!(
+            redact_view_tokens(&ws),
+            "GET /handoff/<redacted>/ws twice /handoff/<redacted>"
+        );
+        assert!(matches!(
+            redact_view_tokens("no secret here"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
     fn params_parse_and_validate() {
         let parsed = HandoffParams::parse(&params(json!({}))).expect("valid");
         assert_eq!(parsed.kind, AttentionKind::Captcha);
@@ -1169,6 +1294,9 @@ mod tests {
             json!({ "expect_response": "yes" }),
             json!({ "response_schema": "string" }),
             json!({ "handoffId": "" }),
+            json!({ "visualHandoffUrl": null }),
+            json!({ "visualHandoffUrl": "" }),
+            json!({ "visualHandoffUrl": "not a url" }),
         ] {
             assert!(
                 HandoffParams::parse(&params(bad.clone())).is_err(),
@@ -1241,6 +1369,7 @@ mod tests {
             challenge_to_takeover_secs: None,
             person_secs: None,
             agent_session_id: None,
+            answer_refused: None,
         }
     }
 
@@ -1446,6 +1575,115 @@ mod tests {
         let summary = site_summaries(&loaded);
         assert_eq!(summary[0]["site"], "shop.localhost");
         assert_eq!(summary[0]["completed"], 1);
+
+        // The view's answer was recorded as the person's, through the view,
+        // and the view's URL (its token) left the store with the handoff.
+        let row = rt.block_on(async {
+            let store = open_store(&tmp.path().join("daemon.sqlite")).await.unwrap();
+            let id = uuid::Uuid::parse_str(loaded[0].notification_id.as_deref().unwrap()).unwrap();
+            store.get_notification("org-test", id).await.unwrap().unwrap()
+        });
+        assert_eq!(row.payload.extras["answer_by"], "person");
+        assert_eq!(row.payload.extras["person_answer"]["via"], "remote_view");
+        assert!(
+            row.payload.extras.get("visual_handoff_url").is_none(),
+            "the view URL must not outlive the handoff: {}",
+            row.payload.extras
+        );
+    }
+
+    /// An agent-side answer is not the person's: an ordinary answer through
+    /// the notification library is refused and the request stays open; a row
+    /// forged straight into the store (no proof bound to the view URL) ends
+    /// the handoff `failed` with the refusal recorded, never `done`.
+    #[test]
+    fn an_answer_without_the_persons_proof_is_not_theirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let broker = HandoffBroker::new(context(&tmp));
+        assert!(
+            broker
+                .on_host_request(json!(3), HOST_REQUEST_HUMAN_ATTENTION, params(json!({})))
+                .is_none()
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while broker.lock().handoffs[0].notification_id.is_none() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let id = broker.lock().handoffs[0].notification_id.unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let store = open_store(&tmp.path().join("daemon.sqlite")).await.unwrap();
+            let refused = ah_notification_routing::record_response(
+                &store,
+                &SinkRegistry::new(),
+                "org-test",
+                id,
+                ResponsePayload::Selection {
+                    choice_id: "done".to_string(),
+                },
+                None,
+            )
+            .await;
+            assert!(
+                matches!(refused, Err(RouterError::PersonAnswerRequired(_))),
+                "{refused:?}"
+            );
+        });
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(
+            broker.take_responses().is_empty(),
+            "the refused answer resumed the script"
+        );
+        // Forge the answer below the library.
+        rt.block_on(async {
+            let store = open_store(&tmp.path().join("daemon.sqlite")).await.unwrap();
+            let deliveries = store.list_deliveries(id).await.unwrap();
+            store
+                .update_delivery_state(
+                    deliveries[0].id,
+                    ah_notification_routing::DeliveryState::Responded,
+                    Some(&ResponsePayload::Selection {
+                        choice_id: "done".to_string(),
+                    }),
+                )
+                .await
+                .unwrap();
+            store
+                .update_notification_state(
+                    "org-test",
+                    id,
+                    ah_notification_routing::NotificationState::Completed,
+                )
+                .await
+                .unwrap();
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let replies = loop {
+            let replies = broker.take_responses();
+            if !replies.is_empty() {
+                break replies;
+            }
+            assert!(std::time::Instant::now() < deadline, "no reply");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(
+            replies[0]["error"]["data"]["code"], "HANDOFF_UNAVAILABLE",
+            "{}",
+            replies[0]
+        );
+        assert_eq!(replies[0]["error"]["data"]["handoff"]["outcome"], "failed");
+        assert!(
+            replies[0]["error"]["data"]["handoff"]["answer_refused"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("proof")),
+            "{}",
+            replies[0]
+        );
+        let records = broker.finalize(true);
+        assert_eq!(records[0].outcome, HandoffOutcome::Failed);
+        assert_eq!(records[0].completed, Some(false));
+        assert!(records[0].taken_over_at.is_none(), "nobody took over");
     }
 
     #[test]

@@ -465,6 +465,20 @@ Serves BRW-AREQ1, BRW-AREQ2 and BRW-AREQ3.
 - Not done: reaching the view from another machine (the daemon's proxy), and
   showing the measurements in the WebUI inbox card (they are in the
   notification's extras the inbox reads).
+- Follow-up (2026-11-14): the run-script script runs in a sandboxed renderer
+  process (no Node.js, no network) instead of =node:vm=; a handoff is
+  person-answered (only the view's token-gated Done/Decline or =/respond=
+  with the person's UI credential answer it; the answer carries a proof the
+  waiter checks; the view URL is redacted from reads, logs and, at the end,
+  the store); durable instances forward the host's handoff requests to the
+  calling =ah=. Threat model: Browser-Command.md § Handing the page to a
+  person. Tests: =browser_script_sandbox= (escape probes),
+  =browser_handoff_is_answered_only_by_the_person=,
+  =browser_durable_instance_handoff_records_timings= (ah-cli),
+  =notification_person_answer= (ah-rest-server), the person-answer cases of
+  =request_attention_integration= (ah-notification-routing). Still open: a
+  sandboxed agent cannot raise a handoff (the store is hidden),
+  issues/2026-11-14-a-sandboxed-agent-cannot-hand-off-because-the-notification-store-is-hidden.org.
 
 ** AQ7: macOS desktop control from tmux (DMI-AREQ1)
 :PROPERTIES:
