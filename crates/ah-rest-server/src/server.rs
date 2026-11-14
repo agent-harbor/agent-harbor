@@ -315,6 +315,10 @@ impl Server {
         let mut dependency_tasks = DependencyTaskGuard::new(dependency_abort_handles);
         validate_security_config(&config)?;
         validate_share_origin_at_boot(&config)?;
+        // Department SaaS Connectors M3: the connector proposal directory and
+        // its approver credential exist before this server serves its first
+        // request (idempotent; the dependency builder and the daemon do it too).
+        crate::handlers::proposals::initialize_configured_approver_credential(&config);
         // EX11: register the database so the LIVE per-tenant plugin enable/disable
         // handlers persist enablement to the durable `extensions` config fragment and
         // regenerate the host-file projection FROM configuration (survives restart),
@@ -1714,6 +1718,22 @@ impl Server {
             // GET /inbox - the waiting items in the next-item selector's order
             // (specs/Inbox-Prioritization.md § "Next-Item Selector")
             .route("/inbox", get(handlers::inbox::get_inbox))
+            // Department SaaS Connectors M3: write-gated tool proposals — the
+            // Connector Tool Gateway's hold endpoint, the proposal reads, and the
+            // approve/reject decisions that run the held call once.
+            .route(
+                "/proposals",
+                post(handlers::proposals::create_proposal).get(handlers::proposals::list_proposals),
+            )
+            .route("/proposals/:id", get(handlers::proposals::get_proposal))
+            .route(
+                "/proposals/:id/approve",
+                post(handlers::proposals::approve_proposal),
+            )
+            .route(
+                "/proposals/:id/reject",
+                post(handlers::proposals::reject_proposal),
+            )
             // POST/DELETE /inbox/items/:itemId/claim - a Manager's claim on
             // a waiting item (specs/REST-Service/API.md § Claim an inbox item)
             .route(

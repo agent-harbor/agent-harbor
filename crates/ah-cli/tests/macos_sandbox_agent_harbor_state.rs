@@ -12,7 +12,8 @@
 //!   tries to read and write every Agent Harbor state entry §5.2 names — the
 //!   daemon and CLI databases with their companions, the key files, the
 //!   step-up factors, `recordings/`, the credential `vault/` and registry
-//!   `keys/`, and the remote-server API keys `ah server add` stores beside the
+//!   `keys/`, the connector proposal directory `connector-proposals/`, and the
+//!   remote-server API keys `ah server add` stores beside the
 //!   user configuration (`keys/<name>.apikey`) — under `AH_HOME` and under
 //!   the (isolated) user's `~/Library/Application Support/agent-harbor` and
 //!   `~/.config/agent-harbor`, and to rename `AH_HOME` itself to
@@ -450,8 +451,16 @@ async fn the_default_sandbox_hides_agent_harbor_state_from_the_agent() {
     let dirs = [
         ("ah_home.recordings", ah_home.join("recordings")),
         ("ah_home.vault", ah_home.join("credentials/vault")),
+        (
+            "ah_home.connector_proposals",
+            ah_home.join("connector-proposals"),
+        ),
         ("app_support.recordings", app_support.join("recordings")),
         ("app_support.vault", app_support.join("credentials/vault")),
+        (
+            "app_support.connector_proposals",
+            app_support.join("connector-proposals"),
+        ),
         ("config.vault", config_credentials.join("vault")),
         ("ah_home.server_keys", ah_home.join("keys")),
         ("app_support.server_keys", app_support.join("keys")),

@@ -8053,6 +8053,72 @@
           }
         }
       },
+      "CreateProposalRequest": {
+        "type": "object",
+        "description": "Hold a write-gated tool call (`POST /api/v1/proposals`).\n\nThe server re-evaluates the connector's `[connector_policy]` itself: the\nrequest only names the connector and the tool, never its tier, so a client\ncannot present a write-gated tool as anything else. Nor does the request\nname the workspace: the server derives it, and with it the organization\ncontext that routes the proposal, from its own record of `session_id`, which\nmust be a session it knows (an unknown or missing session is refused).",
+        "required": [
+          "extension",
+          "tool",
+          "session_id"
+        ],
+        "properties": {
+          "arguments": {
+            "description": "The tool-call arguments: a JSON object."
+          },
+          "extension": {
+            "type": "string",
+            "description": "The connector Extension (`stripe-finance`)."
+          },
+          "session_id": {
+            "type": "string",
+            "description": "The requesting session: a session the server knows. The proposal's\nworkspace is that session's workspace."
+          },
+          "supporting_documents": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Workspace-relative paths of the documents the call cites."
+          },
+          "tool": {
+            "type": "string",
+            "description": "The write-gated tool (`stripe.refunds.create`)."
+          }
+        }
+      },
+      "CreateProposalResponse": {
+        "type": "object",
+        "description": "The gateway's answer: the structured result the agent receives in place of\nthe tool's own.",
+        "required": [
+          "status",
+          "proposal_id",
+          "artifact_path",
+          "approval_category",
+          "proposal"
+        ],
+        "properties": {
+          "approval_category": {
+            "type": "string",
+            "description": "The approval category the proposal waits on."
+          },
+          "artifact_path": {
+            "type": "string",
+            "description": "The artifact's workspace-relative path."
+          },
+          "proposal": {
+            "$ref": "#/components/schemas/Proposal",
+            "description": "The proposal as recorded."
+          },
+          "proposal_id": {
+            "type": "string",
+            "description": "The proposal id (`prop_<ULID>`)."
+          },
+          "status": {
+            "type": "string",
+            "description": "Always `proposal_queued`."
+          }
+        }
+      },
       "CreateSessionFsSnapshotRequest": {
         "type": "object",
         "description": "Request body for `POST /api/v1/sessions/{id}/fs-snapshots`.",
@@ -8689,6 +8755,19 @@
           "name": {
             "type": "string",
             "description": "The name, unique within the caller's team."
+          }
+        }
+      },
+      "DecideProposalRequest": {
+        "type": "object",
+        "description": "An approve or reject decision (`POST /api/v1/proposals/{id}/approve|reject`).",
+        "properties": {
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The approver's note. Required to reject."
           }
         }
       },
@@ -15983,6 +16062,366 @@
             "description": "The AH user this delivery is on behalf of. Must match the caller's own\nidentity or a capability grant the caller holds."
           }
         }
+      },
+      "Proposal": {
+        "type": "object",
+        "description": "A held write-gated tool call.",
+        "required": [
+          "id",
+          "extension",
+          "department",
+          "tool",
+          "approval_category",
+          "arguments",
+          "artifact_path",
+          "summary",
+          "created_at",
+          "routing",
+          "status",
+          "execution"
+        ],
+        "properties": {
+          "amount_usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The amount extracted from the arguments (USD)."
+          },
+          "approval_category": {
+            "type": "string",
+            "description": "The approval category."
+          },
+          "arguments": {
+            "description": "The exact tool-call arguments that run on approval."
+          },
+          "artifact_path": {
+            "type": "string",
+            "description": "The artifact's workspace-relative path."
+          },
+          "created_at": {
+            "type": "string",
+            "description": "RFC 3339 creation time."
+          },
+          "decision": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ProposalDecisionInfo",
+                "description": "The decision, once made."
+              }
+            ]
+          },
+          "department": {
+            "type": "string",
+            "description": "Its department."
+          },
+          "escalations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProposalEscalation"
+            },
+            "description": "Escalations of over-envelope approval attempts."
+          },
+          "execution": {
+            "$ref": "#/components/schemas/ProposalExecution",
+            "description": "The effect's state."
+          },
+          "extension": {
+            "type": "string",
+            "description": "The connector Extension."
+          },
+          "id": {
+            "type": "string",
+            "description": "`prop_<ULID>`."
+          },
+          "routing": {
+            "$ref": "#/components/schemas/ProposalRouting",
+            "description": "The approval route."
+          },
+          "session_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The requesting session."
+          },
+          "status": {
+            "$ref": "#/components/schemas/ProposalStatus",
+            "description": "The decision state."
+          },
+          "summary": {
+            "type": "string",
+            "description": "A one-line description."
+          },
+          "supporting_documents": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The documents the call cites."
+          },
+          "tool": {
+            "type": "string",
+            "description": "The write-gated tool."
+          }
+        }
+      },
+      "ProposalDecisionInfo": {
+        "type": "object",
+        "description": "The decision, once made.",
+        "required": [
+          "subject",
+          "at"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "description": "RFC 3339 time."
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The approver's note."
+          },
+          "person": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The organization person it mapped to."
+          },
+          "subject": {
+            "type": "string",
+            "description": "The authenticated principal."
+          }
+        }
+      },
+      "ProposalEscalation": {
+        "type": "object",
+        "description": "An over-envelope approval attempt that was escalated.",
+        "required": [
+          "from_subject",
+          "at"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "description": "RFC 3339 time."
+          },
+          "from_person": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Their person id, when bound."
+          },
+          "from_subject": {
+            "type": "string",
+            "description": "Who tried to approve."
+          },
+          "to_role": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The chain role it was escalated to; absent when no level covers the amount."
+          }
+        }
+      },
+      "ProposalExecution": {
+        "type": "object",
+        "description": "Where an approved proposal's effect stands.",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For `ambiguous`: why the outcome is unknown."
+          },
+          "receipt": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ProposalExecutionReceipt",
+                "description": "The receipt, for `executed` and `failed`."
+              }
+            ]
+          },
+          "retryable": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "For `failed`: whether approving again retries it (nothing was sent)."
+          },
+          "state": {
+            "type": "string",
+            "description": "`not_started`, `executing`, `executed`, `failed` or `ambiguous`."
+          }
+        }
+      },
+      "ProposalExecutionReceipt": {
+        "type": "object",
+        "description": "The receipt of an ended execution.",
+        "required": [
+          "outcome",
+          "idempotency_key",
+          "response",
+          "at",
+          "attempts"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "description": "RFC 3339 time."
+          },
+          "attempts": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many sends it took.",
+            "minimum": 0
+          },
+          "idempotency_key": {
+            "type": "string",
+            "description": "The idempotency key the effect carried (the proposal id)."
+          },
+          "outcome": {
+            "type": "string",
+            "description": "`effect_performed`, `execution_failed` or `dispatch_failed`."
+          },
+          "response": {
+            "description": "The receiver's answer."
+          },
+          "status": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The receiver's HTTP status, when it answered.",
+            "minimum": 0
+          }
+        }
+      },
+      "ProposalListResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/proposals`.",
+        "required": [
+          "proposals"
+        ],
+        "properties": {
+          "proposals": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Proposal"
+            },
+            "description": "The matching proposals, oldest first."
+          }
+        }
+      },
+      "ProposalRoutedLevel": {
+        "type": "object",
+        "description": "One level of the approval route.",
+        "required": [
+          "role",
+          "people",
+          "covering"
+        ],
+        "properties": {
+          "covering": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Those whose spend envelope covers the amount."
+          },
+          "people": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The people holding it."
+          },
+          "role": {
+            "type": "string",
+            "description": "The escalation-chain role asked at this level."
+          },
+          "role_covers": {
+            "type": "boolean",
+            "description": "Whether the role's own spend envelope covers the amount (decides the\nrouting of a role nobody holds yet)."
+          }
+        }
+      },
+      "ProposalRouting": {
+        "type": "object",
+        "description": "Where a proposal was routed.",
+        "required": [
+          "category",
+          "chain",
+          "levels",
+          "outcome"
+        ],
+        "properties": {
+          "amount_usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The amount checked against the envelopes (USD), when the tool has one."
+          },
+          "category": {
+            "type": "string",
+            "description": "`spend.approve`, `publication.approve` or `legal.approve`."
+          },
+          "chain": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The escalation chain's roles, in order."
+          },
+          "levels": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProposalRoutedLevel"
+            },
+            "description": "Each level with its people."
+          },
+          "notify_level": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The index (into `levels`) approvers were notified at.",
+            "minimum": 0
+          },
+          "outcome": {
+            "type": "string",
+            "description": "`unrestricted`, `routed`, `envelope_exhausted` or `no_approver`."
+          }
+        }
+      },
+      "ProposalStatus": {
+        "type": "string",
+        "description": "A proposal's decision state.",
+        "enum": [
+          "pending",
+          "approved",
+          "rejected"
+        ]
       },
       "PublishExecutionProfileRequest": {
         "type": "object",
