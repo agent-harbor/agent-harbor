@@ -307,9 +307,9 @@ fn assert_refused_naming_both(fixture: &Fixture, out: &Output, log: &FailureLog,
         log.path().display()
     );
     assert!(
-        stderr.contains("claude") && stderr.contains("goose"),
-        "{what}: the refusal must name the account's agent (claude) and the launched agent \
-         (goose) ({}):\n{stderr}",
+        stderr.contains("names a claude account") && stderr.contains("needs a goose account"),
+        "{what}: the refusal must say the account is claude's and the launch needs goose's \
+         ({}):\n{stderr}",
         log.path().display()
     );
 }
@@ -406,7 +406,14 @@ async fn ah_goose_acp_runs_goose_acp_and_never_claude() {
     let mut log = FailureLog::new(SUITE, "ah_goose_acp_runs_goose_acp_and_never_claude");
     let fixture = Fixture::new().await;
     for account in [Some(GOOSE_ACCOUNT), None] {
-        let _ = fixture.launch("goose", &["--acp"], account, &mut log);
+        let out = fixture.launch("goose", &["--acp"], account, &mut log);
+        // The stand-in does not speak ACP, so the launch itself fails after
+        // `goose acp` ran; the refusal this test must not see is another one.
+        assert!(
+            !stderr_of(&out).contains("needs a goose account"),
+            "ah goose --acp (account: {account:?}) was refused ({})",
+            log.path().display()
+        );
         assert!(
             !fixture.claude_ran.exists(),
             "ah goose --acp (account: {account:?}) started Claude Code ({})",
@@ -419,4 +426,41 @@ async fn ah_goose_acp_runs_goose_acp_and_never_claude() {
             log.path().display()
         );
     }
+}
+
+/// A label of another agent's account is refused the same way when the
+/// launch's agent is named with `ah agent start --agent`, which does not go
+/// through a launcher's own label check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_start_with_an_explicit_agent_refuses_another_agents_account_label() {
+    let mut log = FailureLog::new(
+        SUITE,
+        "agent_start_with_an_explicit_agent_refuses_another_agents_account_label",
+    );
+    let fixture = Fixture::new().await;
+    let label = format!("claude:{CLAUDE_ACCOUNT}");
+    let out = fixture.run(
+        &[
+            "agent",
+            "start",
+            "--agent",
+            "goose",
+            "--non-interactive",
+            "--fs-snapshots",
+            "disable",
+            "--working-copy",
+            "in-place",
+            "--account",
+            &label,
+            "--prompt",
+            "Reply with OK.",
+        ],
+        &mut log,
+    );
+    assert_refused_naming_both(
+        &fixture,
+        &out,
+        &log,
+        "ah agent start --agent goose --account claude:<name>",
+    );
 }

@@ -357,7 +357,19 @@ async fn resolve_account_noting(
                      account, and this launch needs a {launched} account: {launched} cannot \
                      use another agent's credential, and the launch does not start {other} \
                      instead. Pass one of {launched}'s accounts (`ah accounts list` shows \
-                     them), or launch {other}.",
+                     them), or launch {other}.{held}",
+                    held = if ah_credentials::held::account_agents_serving(launched)
+                        .contains(&other)
+                    {
+                        format!(
+                            " A held {other} login serves {launched} only through a remote \
+                             LLM proxy, never in a local launch.",
+                            other = other.cli_arg(),
+                            launched = launched.cli_arg(),
+                        )
+                    } else {
+                        String::new()
+                    },
                     other = other.cli_arg(),
                     launched = launched.cli_arg(),
                 );

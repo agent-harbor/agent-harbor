@@ -8432,21 +8432,26 @@ impl AgentStartArgs {
             // (a server's executor runs `self.agent`, and the projection reads
             // the label's account), must be the label's: checked here, before
             // the Direct API dispatch builds its REST client.
-            let account =
-                if self.agent == AgentSoftware::Acp || self.direct_remote_base_url().is_some() {
-                    account.for_agent(&given, self.credential_agent())?
-                } else {
-                    account
-                };
-            // A launch whose agent is named narrows a bare name to that
-            // agent's accounts, as a label does, so an account of another
-            // agent is never found for it (the account's agent would
-            // otherwise replace the launched one,
-            // `effective_agent_for_account`). The ACP client whose bridged
-            // agent is not known has no agent to narrow to.
-            let narrowed_to = Some(self.credential_agent())
-                .filter(|agent| self.launch_affinity.agent_pinned && *agent != AgentSoftware::Acp);
-            self.launch_affinity.explicit_account_agent = account.agent.or(narrowed_to);
+            // A launch whose agent is named (`pinned_account_agent`) takes
+            // only that agent's accounts: a label of another agent is
+            // refused here, and a bare name is narrowed to that agent's
+            // accounts as a label is, so an account of another agent is never
+            // found for it (the account's agent would otherwise replace the
+            // launched one, `effective_agent_for_account`). The ACP client's
+            // bridged agent and a placed session's agent (a server's executor
+            // runs `self.agent`, and the projection reads the label's account)
+            // must be the label's too, checked before the Direct API dispatch
+            // builds its REST client.
+            let pinned = self.pinned_account_agent();
+            let account = if self.agent == AgentSoftware::Acp
+                || self.direct_remote_base_url().is_some()
+                || pinned.is_some()
+            {
+                account.for_agent(&given, self.credential_agent())?
+            } else {
+                account
+            };
+            self.launch_affinity.explicit_account_agent = account.agent.or(pinned);
             self.account = Some(account.name);
         }
         // FC10: what a re-made launch needs if the agent meets a usage limit at
@@ -14459,6 +14464,27 @@ impl AgentStartArgs {
             && self.account.is_none()
             && (self.sandbox
                 || !host_home_projection::has_host_home_carrier(self.credential_agent()))
+    }
+
+    /// The agent whose accounts `--account` is limited to, when the command
+    /// line named the agent (`LaunchAffinityState::agent_pinned`): the
+    /// launched agent, or the ACP client's bridged one. `None` when the
+    /// account may decide the agent (an `ah agent start` without `--agent`),
+    /// when an ACP client's bridged agent is unknown, and for a cloud
+    /// variant, which runs no local agent and takes its base agent's
+    /// accounts (the launcher checked a label against that agent).
+    pub(super) fn pinned_account_agent(&self) -> Option<AgentSoftware> {
+        Some(self.credential_agent()).filter(|agent| {
+            self.launch_affinity.agent_pinned
+                && !matches!(
+                    agent,
+                    AgentSoftware::Acp
+                        | AgentSoftware::CloudCodex
+                        | AgentSoftware::CloudCopilot
+                        | AgentSoftware::CloudCursor
+                        | AgentSoftware::CloudJules
+                )
+        })
     }
 
     /// The agent whose stored accounts this launch selects among: the
