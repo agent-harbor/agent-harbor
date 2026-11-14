@@ -7,8 +7,11 @@
 //! [`TaskExecutor::spawn_managed_agent`] is the only way `start_task_inner`
 //! starts an agent launcher. Before the process exists it
 //!
-//! 1. projects the launch to a secret-free capsule (argv with sensitive options
-//!    dropped and the prompt replaced by its digest, environment *names* only),
+//! 1. probes the agent binary or backend the launch will run and records the
+//!    capability the recovery registry selects from that probe (section 6,
+//!    SS-7), then projects the launch to a secret-free capsule (argv with
+//!    sensitive options dropped and the prompt replaced by its digest,
+//!    environment *names* only),
 //! 2. commits the obligation and capsule, and pins the runtime payload the
 //!    capsule names,
 //! 3. commits the allocation fence and the `allocated` phase,
@@ -28,9 +31,10 @@ use std::collections::BTreeMap;
 use ah_domain_types::AhrImportMode;
 use ah_recovery_capability::Backend;
 use ah_session_supervision::{
-    CanonicalLaunchIntent, CanonicalLaunchPolicyInputs, ManagedLaunchCoordinator,
-    PreparedLaunchAttestation, capability_revision, environment_key_allowlist, local_executor_id,
-    prompt_placeholder, redact_launch_arguments, resolve_managed_runtime_for_executable,
+    AdmissionCapability, CanonicalLaunchIntent, CanonicalLaunchPolicyInputs,
+    ManagedLaunchCoordinator, PreparedLaunchAttestation, admission_capability,
+    environment_key_allowlist, integration_kind, local_executor_id, prompt_placeholder,
+    redact_launch_arguments, resolve_managed_runtime_for_executable,
 };
 
 use super::*;
@@ -133,8 +137,10 @@ impl TaskExecutor {
             None => ManagedLaunchCoordinator::for_development(&obligations),
         };
 
+        let capability =
+            probe_admission_capability(&spawn).await.map_err(ManagedSpawnError::Refused)?;
         let admission = self
-            .launch_intent(&spawn, &command, &runtime)
+            .launch_intent(&spawn, &command, &runtime, &capability)
             .and_then(CanonicalLaunchIntent::build)
             .map_err(|error| {
                 ManagedSpawnError::Refused(error.context("build the launch capsule"))
@@ -250,15 +256,11 @@ impl TaskExecutor {
         spawn: &ManagedSpawn<'_>,
         command: &[String],
         runtime: &ah_session_supervision::ResolvedManagedRuntime,
+        capability: &AdmissionCapability,
     ) -> Result<CanonicalLaunchIntent> {
         let session = spawn.session;
         let software = session.agent.agent.software;
-        let acp = session.agent.acp_stdio_launch_command.is_some();
-        let backend = if acp {
-            Backend::AcpAdapter
-        } else {
-            Backend::NativeCli
-        };
+        let backend = launch_backend(session);
         let env_keys =
             environment_key_allowlist(spawn.env_vars.iter().map(|(name, _)| name.as_str()));
         let mut settings = BTreeMap::new();
@@ -267,6 +269,7 @@ impl TaskExecutor {
             format!("{:?}", spawn.working_copy_mode),
         );
         settings.insert("headless".to_string(), spawn.headless.to_string());
+        settings.extend(capability.policy_settings());
         let workspace_provider = match session.workspace.snapshot_provider.trim() {
             "" => "in-place".to_string(),
             provider => provider.to_string(),
@@ -278,9 +281,9 @@ impl TaskExecutor {
             owner_id: None,
             launch_surface_id: "rest-task".to_string(),
             agent_software: software,
-            integration_kind: if acp { "acp-client" } else { "native-cli" }.to_string(),
-            agent_version_constraint: session.agent.agent.version.clone(),
-            capability_revision: capability_revision(software, backend)?,
+            integration_kind: integration_kind(backend).to_string(),
+            agent_version_constraint: capability.agent_version_constraint.clone(),
+            capability_revision: capability.capability_revision.clone(),
             executable_identity: runtime.executable_identity().to_string(),
             working_directory: spawn.workspace.to_string_lossy().into_owned(),
             arguments: redact_launch_arguments(&command[1..]),
@@ -319,4 +322,63 @@ impl TaskExecutor {
             native_identities: ah_local_db::NativeSessionIdentities::default(),
         })
     }
+}
+
+/// The backend a REST launch runs its agent through: the ACP client when the
+/// session names an ACP adapter, the agent's native CLI otherwise.
+fn launch_backend(session: &Session) -> Backend {
+    if session.agent.acp_stdio_launch_command.is_some() {
+        Backend::AcpAdapter
+    } else {
+        Backend::NativeCli
+    }
+}
+
+/// Probe the agent binary or ACP adapter the launch will run, in the
+/// environment the launcher hands it, and decide what the obligation records
+/// (section 6, SS-7). Nothing is run for an entry that can never be selected
+/// (no probe or no tested range: `probe_plan`).
+///
+/// A refused selection is recorded (`capabilitySelection = refused:<why>`,
+/// the requested version, the classified revision) and the launch proceeds,
+/// as a launch of an entry that is not `Supported` already does: supervision
+/// is not promised, and recovery refuses to relaunch a record whose
+/// selection was refused. Whether a refused selection should instead refuse
+/// the first launch is an open decision of SS-7 (it would refuse every
+/// launch of an agent whose installed version is outside its tested range).
+/// A software/backend pair the registry does not classify is refused.
+async fn probe_admission_capability(spawn: &ManagedSpawn<'_>) -> Result<AdmissionCapability> {
+    let session = spawn.session;
+    let software = session.agent.agent.software;
+    let backend = launch_backend(session);
+    let environment = ah_agents::recovery_probe::LaunchEnvironment {
+        set: spawn.env_vars.clone(),
+        removed: spawn.env_remove.clone(),
+    };
+    let outcome = match ah_recovery_capability::registry().probe_plan(software, backend) {
+        Ok(spec) => Ok(ah_agents::recovery_probe::probe(
+            software,
+            backend,
+            spec,
+            &environment,
+            session.agent.acp_stdio_launch_command.as_ref(),
+        )
+        .await),
+        Err(refusal) => Err(refusal),
+    };
+    let decided = admission_capability(
+        software,
+        backend,
+        outcome.as_ref(),
+        &session.agent.agent.version,
+    )
+    .map_err(|refusal| anyhow::anyhow!("no recovery capability classification: {refusal}"))?;
+    if let Some(refusal) = &decided.refusal {
+        warn!(
+            session_id = %session.id,
+            "the recovery capability of this launch was not selected ({refusal}); \
+             supervision is not promised and recovery will refuse to relaunch it"
+        );
+    }
+    Ok(decided)
 }
