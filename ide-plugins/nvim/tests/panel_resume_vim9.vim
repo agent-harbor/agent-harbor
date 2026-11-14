@@ -5,15 +5,26 @@
 " action (operator decision 2026-11-12, specs/Session-Activity-States.md
 " § How an execution ends, decision 5).
 "
-" Run with:
+" Run it only through the isolating runner, which sets AH_VIM9_LOG:
 "
-"   AH_VIM9_LOG=/tmp/vim9-resume.log \
-"     vim -es -u NONE -S ide-plugins/nvim/tests/panel_resume_vim9.vim
+"   ide-plugins/nvim/tests/run-isolated.sh ide-plugins/nvim/tests/panel_resume_vim9.vim
 "
 " Results go to $AH_VIM9_LOG because `vim -es` discards `:echo`. The script
 " exits non-zero on failure. The fallback's REST client shells out to `curl`;
 " a stub `curl` first on $PATH records each request instead, so no daemon is
 " needed.
+
+" Refuse to run outside ide-plugins/nvim/tests/run-isolated.sh, before any
+" plugin code loads: HOME (and so ~/.vim, ~/.vimrc) must be inside the
+" runner's isolated root, AH_IDE_TEST_ISOLATED, and no vimrc may be in use.
+if empty($AH_IDE_TEST_ISOLATED) || stridx($HOME, $AH_IDE_TEST_ISOLATED . '/') != 0
+      \ || !empty($MYVIMRC) || !empty($VIMINIT)
+      \ || &runtimepath !~# '^' . escape($HOME, '\.~[]*^$')
+  call writefile(['refusing to run: HOME=' . $HOME . ' is not inside an isolated test root'
+        \ . ' (or a vimrc is in use); run this through ide-plugins/nvim/tests/run-isolated.sh'],
+        \ '/dev/stderr')
+  cquit 2
+endif
 
 set nocompatible
 let &runtimepath = 'ide-plugins/nvim,' . &runtimepath
