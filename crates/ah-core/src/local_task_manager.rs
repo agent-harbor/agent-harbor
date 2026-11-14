@@ -69,6 +69,7 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::RunnerReplacing(_) => "RunnerReplacing",
         TaskManagerMessage::UpgradePrepared(_) => "UpgradePrepared",
         TaskManagerMessage::RunnerReplacingAborted(_) => "RunnerReplacingAborted",
+        TaskManagerMessage::PtyExitSignal(_) => "PtyExitSignal",
     }
 }
 
@@ -3033,6 +3034,14 @@ impl GenericLocalTaskManager {
                     tracing::trace!(
                         session_id = %session_id,
                         "Ignoring an upgrade frame on local task manager socket"
+                    );
+                }
+                Ok(TaskManagerMessage::PtyExitSignal(_)) => {
+                    // Only the remote-session daemon's command-exec channel
+                    // carries it, to the recorder that reads that channel.
+                    tracing::trace!(
+                        session_id = %session_id,
+                        "Ignoring a PtyExitSignal frame on local task manager socket"
                     );
                 }
                 Ok(TaskManagerMessage::RegisterRecorderControl(_)) => {
