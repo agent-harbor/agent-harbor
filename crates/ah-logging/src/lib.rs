@@ -610,15 +610,65 @@ pub fn get_standard_log_path_for_component(component: &str) -> std::path::PathBu
 
     let base_path = get_standard_log_path();
     let parent = base_path.parent().unwrap_or(std::path::Path::new("/tmp"));
+    parent.join(component_log_file_name(
+        component,
+        std::env::var_os("AH_INSTANCE_NAME"),
+    ))
+}
 
-    // When running under a named instance (e.g. `ah tui --name dev`), the
-    // AH_INSTANCE_NAME env var is set. Append the instance name to the log
-    // filename so multiple dashboards don't clobber each other's logs.
-    let filename = match std::env::var("AH_INSTANCE_NAME") {
-        Ok(name) if !name.is_empty() => format!("{}-{}.log", component, name),
-        _ => format!("{}.log", component),
-    };
-    parent.join(filename)
+/// The file name of `component`'s log: `<component>.log`, or
+/// `<component>-<instance>.log` under a named instance.
+///
+/// When running under a named instance (e.g. `ah tui --name dev`), the
+/// `AH_INSTANCE_NAME` env var is set. The instance name is appended to the log
+/// filename so multiple dashboards don't clobber each other's logs.
+fn component_log_file_name(component: &str, instance: Option<std::ffi::OsString>) -> String {
+    match instance.as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some(name) if !name.is_empty() => format!("{component}-{name}.log"),
+        _ => format!("{component}.log"),
+    }
+}
+
+/// The log file of the per-user daemon an `ah` command auto-starts, and of a
+/// hot-upgrade successor that replaces it: the `--log-file` every spawner
+/// passes (`specs/Logging-Guidelines.md` § "Daemon log location").
+///
+/// - `AH_LOG_FILE`, when set, as for every component
+///   ([`get_standard_log_path_for_component`]);
+/// - else, when `AH_HOME` names a state root of its own, `daemon.log` in it,
+///   beside the daemon's `daemon.sqlite`, `server.pid` and `daemon.sock`
+///   (`ah_domain_types::ah_state_base_dir` and the paths derived from it). A
+///   daemon isolated by `AH_HOME` thus never writes the user's own
+///   `daemon.log`, which is what lets the test-harness guard
+///   (`ah_server::primary_state_guard`) accept a test daemon that has only
+///   been given an `AH_HOME`;
+/// - else the standard location ([`get_standard_log_path_for_component`]),
+///   in dev mode the worktree's namespace.
+pub fn daemon_log_path() -> PathBuf {
+    daemon_log_path_with(
+        |key| std::env::var_os(key),
+        || get_standard_log_path_for_component("daemon"),
+    )
+}
+
+/// [`daemon_log_path`] with an injected environment and standard location.
+///
+/// A relative `AH_HOME` is made absolute against the current directory: the
+/// spawner opens the file as the daemon's stderr and the daemon opens it again
+/// as its log, and the two must name the same file whatever the daemon's
+/// working directory.
+pub fn daemon_log_path_with(
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    standard: impl FnOnce() -> PathBuf,
+) -> PathBuf {
+    if env(AH_LOG_FILE_ENV).is_none() {
+        if let Some(ah_home) = env("AH_HOME").filter(|value| !value.is_empty()) {
+            let ah_home = PathBuf::from(ah_home);
+            let ah_home = std::path::absolute(&ah_home).unwrap_or(ah_home);
+            return ah_home.join(component_log_file_name("daemon", env("AH_INSTANCE_NAME")));
+        }
+    }
+    standard()
 }
 
 /// Get the standard log file path for the current OS
@@ -1639,6 +1689,58 @@ mod tests {
         if cfg!(any(target_os = "linux", target_os = "macos")) {
             assert_eq!(primary_log_dir_with(env(&[])), None);
         }
+    }
+
+    /// `issues/2026-10-25-the-daemon-log-ignores-the-daemons-isolated-state.org`:
+    /// a daemon isolated by `AH_HOME` logs inside it, not in the user's own
+    /// log directory; `AH_LOG_FILE` still wins, and without `AH_HOME` the
+    /// standard location is used.
+    #[test]
+    fn an_isolated_daemon_logs_inside_its_ah_home() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                pairs
+                    .iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| std::ffi::OsString::from(value))
+            }
+        };
+        let standard = || PathBuf::from("/u/.local/share/agent-harbor/daemon.log");
+        // `/t/ah-home` is absolute on Unix; on Windows it gains the current
+        // drive, as any rooted path the spawner hands over would.
+        let ah_home = std::path::absolute("/t/ah-home").expect("absolute");
+        assert_eq!(
+            daemon_log_path_with(env(&[("AH_HOME", "/t/ah-home")]), standard),
+            ah_home.join("daemon.log")
+        );
+        assert_eq!(
+            daemon_log_path_with(
+                env(&[("AH_HOME", "/t/ah-home"), ("AH_INSTANCE_NAME", "dev")]),
+                standard
+            ),
+            ah_home.join("daemon-dev.log")
+        );
+        assert_eq!(
+            daemon_log_path_with(
+                env(&[("AH_HOME", "/t/ah-home"), (AH_LOG_FILE_ENV, "/x/ah.log")]),
+                || PathBuf::from("/x/ah.log")
+            ),
+            PathBuf::from("/x/ah.log"),
+            "AH_LOG_FILE names the log of every component, the daemon's included"
+        );
+        assert_eq!(daemon_log_path_with(env(&[]), standard), standard());
+        assert_eq!(
+            daemon_log_path_with(env(&[("AH_HOME", "")]), standard),
+            standard(),
+            "an empty AH_HOME is no state root"
+        );
+        let relative = daemon_log_path_with(env(&[("AH_HOME", "rel/home")]), standard);
+        assert!(relative.is_absolute(), "{}", relative.display());
+        assert!(
+            relative.ends_with("rel/home/daemon.log"),
+            "{}",
+            relative.display()
+        );
     }
 
     /// An explicit `--log-file` is the log, whatever the mode.
