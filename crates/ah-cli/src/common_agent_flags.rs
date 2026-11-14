@@ -251,7 +251,9 @@ pub struct CommonAgentFlags {
     #[arg(long = "mcp-config", value_name = "PATH")]
     pub mcp_config: Option<PathBuf>,
 
-    /// Credential account to use for authentication
+    /// Credential account to use for authentication: its name, or the
+    /// `<agent>:<name>` label `ah accounts list` prints (an account of the
+    /// launched agent)
     #[arg(long, value_name = "NAME")]
     pub account: Option<String>,
 

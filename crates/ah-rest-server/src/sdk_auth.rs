@@ -936,13 +936,46 @@ fn authorize_unscoped_sdk_path(method: &Method, rest: &str) -> Option<Result<(),
         // an SDK caller to its own task's requests. The organization's
         // suppression list is a person's and stays out of reach.
         "/email/outbound" => Some(allow_method(method, &[Method::POST])),
+        // An agent lists the threads it owns and keeps their record: the
+        // handlers show it only its own threads (EML-AREQ3).
+        "/email/threads" => Some(allow_method(method, &[Method::GET])),
         _ => rest
             .strip_prefix("/approval-requests/")
             .map(|tail| authorize_approval_request_tail(method, tail))
             .or_else(|| {
                 rest.strip_prefix("/email/outbound/")
                     .map(|tail| authorize_first_email_tail(method, tail))
+            })
+            .or_else(|| {
+                rest.strip_prefix("/email/threads/")
+                    .map(|tail| authorize_email_thread_tail(method, tail))
             }),
+    }
+}
+
+/// The routes under `/email/threads/{id}` an SDK token reaches: reading the
+/// thread and setting what was asked, its follow-up, recording a reply and
+/// closing it. The id is one segment; the handlers show the agent only the
+/// threads it owns.
+fn authorize_email_thread_tail(method: &Method, tail: &str) -> Result<(), ServerError> {
+    let mut segments = tail.split('/');
+    let id = segments.next().unwrap_or_default();
+    if id.is_empty() {
+        return Err(sdk_forbidden());
+    }
+    match (
+        segments.next(),
+        segments.next(),
+        segments.next(),
+        segments.next(),
+    ) {
+        (None, ..) => allow_method(method, &[Method::GET, Method::PATCH]),
+        (Some("follow-up"), None, ..) => allow_method(method, &[Method::PUT, Method::DELETE]),
+        (Some("close"), None, ..) => allow_method(method, &[Method::POST]),
+        (Some("replies"), Some(message), Some("record"), None) if !message.is_empty() => {
+            allow_method(method, &[Method::POST])
+        }
+        _ => Err(sdk_forbidden()),
     }
 }
 
@@ -1273,6 +1306,27 @@ mod tests {
         assert!(allowed(Method::POST, "/email/outbound/7/deliver"));
         assert!(!allowed(Method::GET, "/email/outbound/7/deliver"));
         assert!(!allowed(Method::POST, "/email/outbound/"));
+        // The thread record: an agent reads and keeps its own threads.
+        assert!(allowed(Method::GET, "/email/threads"));
+        assert!(!allowed(Method::POST, "/email/threads"));
+        assert!(allowed(Method::GET, "/email/threads/t1@acme.test"));
+        assert!(allowed(Method::PATCH, "/email/threads/t1@acme.test"));
+        assert!(!allowed(Method::DELETE, "/email/threads/t1@acme.test"));
+        assert!(allowed(Method::PUT, "/email/threads/t1/follow-up"));
+        assert!(allowed(Method::DELETE, "/email/threads/t1/follow-up"));
+        assert!(!allowed(Method::GET, "/email/threads/t1/follow-up"));
+        assert!(allowed(Method::POST, "/email/threads/t1/close"));
+        assert!(allowed(
+            Method::POST,
+            "/email/threads/t1/replies/m1@x.test/record"
+        ));
+        assert!(!allowed(Method::POST, "/email/threads/t1/replies//record"));
+        assert!(!allowed(
+            Method::POST,
+            "/email/threads/t1/replies/m1/record/x"
+        ));
+        assert!(!allowed(Method::GET, "/email/threads/"));
+        assert!(!allowed(Method::POST, "/email/threads/t1/other"));
         assert!(!allowed(Method::POST, "/email/outbound/7/other"));
         assert!(!allowed(Method::GET, "/email/suppressions"));
         assert!(!allowed(

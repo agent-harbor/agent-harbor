@@ -105,7 +105,15 @@ COMMON OPTIONS
   --acp                   Launch the ACP (Agent Control Protocol) flavour.
                            Supported by: Codex, Claude, Opencode, Goose, Grok.
                            Errors for agents without ACP support.
-  --account <NAME>        Credential account for authentication. With
+  --account <NAME>        Credential account for authentication: its name,
+                           or the `<agent>:<name>` label `ah accounts list`
+                           prints, which names only that agent's account, so
+                           it must be the launched agent's (a held Codex or
+                           grok login serves OpenCode and Goose only through
+                           a remote LLM proxy, by its bare name). Another
+                           agent's label, a credential
+                           selector or an invalid name is refused before the
+                           launch does anything, saying why. With
                            `--home-isolation host` it is projected without
                            writing the caller's HOME. Without it, a host-home
                            launch picks an active stored account by the

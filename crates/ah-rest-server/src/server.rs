@@ -245,7 +245,16 @@ fn spawn_scheduled_tasks_runner(
     let system_task_handler: std::sync::Arc<
         dyn ah_scheduled_tasks_runtime::fire_dispatcher::SystemTaskHandler,
     > = std::sync::Arc::new(
-        crate::scheduled_task_system_handlers::AuditLogReapHandler::new(pool.clone()),
+        crate::scheduled_task_system_handlers::ChainedSystemTaskHandler::new(vec![
+            std::sync::Arc::new(
+                crate::scheduled_task_system_handlers::AuditLogReapHandler::new(pool.clone()),
+            ),
+            // A tracked email thread's follow-up prepares its reminder
+            // in process (EML-AREQ3).
+            std::sync::Arc::new(
+                crate::scheduled_task_system_handlers::EmailFollowUpHandler::new(state.clone()),
+            ),
+        ]),
     );
     // WA5: every target is dispatched in process — a `Task` target
     // through admission (the occurrence as its caller and
@@ -1507,6 +1516,30 @@ impl Server {
             .route(
                 "/email/outbound/:id/deliver",
                 post(handlers::email_outbound::deliver_first_email),
+            )
+            // The record of each thread an agent conducts: whose turn, the
+            // replies (new until recorded) and the follow-up (EML-AREQ3).
+            .route(
+                "/email/threads",
+                get(handlers::email_threads::list_email_threads),
+            )
+            .route(
+                "/email/threads/:id",
+                get(handlers::email_threads::get_email_thread)
+                    .patch(handlers::email_threads::update_email_thread),
+            )
+            .route(
+                "/email/threads/:id/follow-up",
+                put(handlers::email_threads::put_email_thread_follow_up)
+                    .delete(handlers::email_threads::delete_email_thread_follow_up),
+            )
+            .route(
+                "/email/threads/:id/replies/:message_id/record",
+                post(handlers::email_threads::record_email_thread_reply),
+            )
+            .route(
+                "/email/threads/:id/close",
+                post(handlers::email_threads::close_email_thread),
             )
             .route(
                 "/email/suppressions",

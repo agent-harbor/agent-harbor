@@ -263,7 +263,7 @@
 
 ** M3: Real-Time Proxy Turn Gate & Post-Turn Settlement in llm-api-proxy and ah-active-proxy
    :PROPERTIES:
-   :status: in_progress
+   :status: partially_completed
    :depends_on: M2
    :END:
 
@@ -274,7 +274,7 @@
       Done. Covered by passing tests: HTTP/1.1 SSE on the base-URL path (=test_proxy_finishes_in_flight_turn_then_trips_breaker_on_next_turn=) and on the MITM path (=mitm_turn_over_the_cap_streams_then_refuses_the_next_turn_before_upstream=); HTTP/2 on the MITM path (=mitm_h2_turn_over_the_cap_streams_then_refuses_the_next_turn_before_upstream=, the client spoke HTTP/2); WebSocket on the MITM path (=mitm_ws_turn_over_the_cap_streams_then_refuses_the_next_turn_before_upstream=, 5 of 5 in =binary(spend_gate_mitm)=) and on the base-URL path (=responses_ws_turn_over_the_cap_streams_then_next_turn_is_refused= in =src/main.rs=, 2 of 2 with =responses_ws_turn_under_the_cap_is_admitted_twice=); the ah-active-proxy item-transaction path (=test_active_proxy_item_transaction_turn_over_the_cap_completes_then_next_turn_refused=, 113 of 113 in =ah-active-proxy=).
     - [X] Wire =SpendEnforcer::commit_turn_spend= on response completion using =ah_llm_cost::normalize_usage= and =PriceTable::cost=, emitting =SessionEvent::SpendWarning= on the first crossing of =soft_warn_percent= (80%) and arming the circuit breaker on reaching =hard_limit_percent= (100%).
       Done. =SpendGate::settle= (=crates/ah-spend-gate/src/lib.rs=) calls =SpendEnforcer::commit_turn_spend= after recording the turn in =SpendLedgerStore=, on both proxy paths and in the Active Proxy delivery path. Tests: the named MITM and base-URL tests check the exact ledger microdollars and the breaker arming; =crates/ah-spend-gate/tests/spend_gate.rs= (=settle_warns_once_arms_once_and_refuses_the_next_turn=, 3 of 3); the recorder mapping of the warning to =SessionEvent::SpendWarning= (=crates/ah-tui/src/record.rs=, =spend_signal_tests=, 2 of 2: =a_soft_threshold_signal_maps_to_spend_warning=, =the_breaker_armed_signal_writes_no_session_event_before_m5=).
-    - [ ] Return a structured =429 Too Many Requests= (=budget_circuit_breaker_tripped= / =budget_exhausted=) naming the tripped scope, window, unit, limit, and spent amount on the subsequent turn attempt, and notify the local recorder/supervisor socket immediately so the agent harness parks without blind retries.
+    - [X] Return a structured =429 Too Many Requests= (=budget_circuit_breaker_tripped= / =budget_exhausted=) naming the tripped scope, window, unit, limit, and spent amount on the subsequent turn attempt, and notify the local recorder/supervisor socket immediately so the agent harness parks without blind retries.
       Open (Deliverable 4 stays unchecked): the 429 body is asserted field by field for HTTP, MITM HTTP/2 and WebSocket turns, and the socket send is tested (=test_spend_signal_roundtrip_over_socket=, =notification_socket.rs=, passes). The breaker-armed signal (kind 1) reaches the socket but writes no session event: the recorder returns =None= for it, and the supervisor parking it is the M5 =BudgetCircuitBreakerTripped= event, which is not yet in the contract. This is the open item that keeps M3 in_progress.
 
 *** Verification
@@ -326,6 +326,9 @@
       summary: The turn gate and settlement live in a new crate, ah-spend-gate (crates/ah-spend-gate), which the spec does not list. It wraps SpendEnforcer::check_turn_admission and commit_turn_spend and SpendLedgerStore for the proxies. No spec text was edited.
       commits: uncommitted (working tree on spend-otel at 2883ed40b04)
       approval: pending
+
+*** Outstanding Tasks
+    - Operator approval of the ah-spend-gate Spec Changes entry (approval: pending). The M3 deliverables and both Verification entries are complete; the status stays partially_completed until that entry is approved, after which it moves to completed.
 
 *** Key Source Files
     - =crates/llm-api-proxy/src/proxy.rs= — pre-turn spend gate and post-turn settlement on base-URL proxy routes

@@ -161,7 +161,17 @@ The production-grade path is transparent capture:
 1. The command-trace/interpose shim runs only inside the launched agent process
    tree.
 2. The shim redirects selected outbound `connect()` calls for provider socket
-   addresses to an Agent Harbor TLS MITM listener on loopback.
+   addresses to an Agent Harbor TLS MITM listener on loopback. A connect that
+   matches no redirect proceeds to its own destination, except under
+   `AH_CMDTRACE_CONNECT_REDIRECT_FAIL_CLOSED=1`: then the shim refuses every TCP
+   connect to a destination outside the host (not loopback, not the
+   unspecified address) that matches no redirect, with `ECONNREFUSED` and
+   without touching the socket. Only the shim's connect hooks decide
+   this: UDP, a Linux TCP Fast Open `sendto()` and direct system calls
+   do not pass through them. Production launches leave it off, since agents
+   legitimately reach hosts outside the capture; a hermetic test turns it on so
+   that a host the redirect does not cover fails the run instead of being
+   reached ([SSH-Remote-Sessions.md](SSH-Remote-Sessions.md) SRS-AREQ1).
 3. The agent trusts the MITM leaf certificate through process-scoped trust
    injection when supported by the runtime.
 4. The MITM terminates TLS, observes plaintext HTTP/1.1 or HTTP/2 traffic, and
@@ -1432,10 +1442,20 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   connection.
 - **Capture-session bounds.**
   - A session expires after `--capture-session-idle-ttl` seconds without use
-    (default one day) or `--capture-session-max-age` seconds after it was
-    issued (default seven days). Use means naming the session on a `CONNECT`
-    or base-URL request, or carrying a request inside a tunnel: every
-    HTTP/1.1 request, HTTP/2 stream and WebSocket upgrade.
+    (default one day). Use means naming the session on a `CONNECT` or
+    base-URL request, or carrying a request inside a tunnel: every HTTP/1.1
+    request, HTTP/2 stream and WebSocket upgrade.
+  - A session has **no maximum age** by default (operator decision
+    2026-11-14): a busy session never expires for being old. The idle TTL,
+    the per-device cap below, and a relay that opens a new session itself
+    when its session closes ([LRC-AREQ5](#lrc-areq5)) together bound the
+    table, so an age limit protects nothing and only ends sessions that are
+    working. `--capture-session-max-age` sets one when an operator wants it
+    ([Identity-Lifetimes.md](Identity-Lifetimes.md) §2 rule 1). Until
+    2026-11-14 it was seven days by default; on 2026-11-14 an agent session
+    on arch, launched with a relay that predates LRC-AREQ5, lost its session
+    exactly seven days after launch and failed every request with
+    `ERR_PROXY_TUNNEL` until it was relaunched.
   - A device holds at most `--capture-sessions-per-device` sessions (default
     64). Issuing one more first drops every expired session. It then evicts
     the device's least recently used sessions until the new one fits; ties
@@ -1975,7 +1995,10 @@ can be correlated with the AHR recording.
 #### LRC-AREQ5: A relay whose capture session was closed opens a new one and retries
 
 (Requested by the fleet's main-manager on 2026-11-07 after the incident
-below; not yet approved by a human.) When the remote proxy answers a
+below; approved by the operator on 2026-11-14, together with removing the
+default maximum age of a capture session: "the idle limit plus the automatic
+session renegotiation on the side of the client is enough of a resource
+protection".) When the remote proxy answers a
 provider `CONNECT` of a running relay `403` with
 `remote_proxy_capture_session_expired` (the session was closed: expired,
 evicted, or closed because the server answered that the token it was opened
