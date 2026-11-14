@@ -1331,6 +1331,7 @@ fn the_pin_of_a_rollback_runner_is_not_handed_on() {
             value: "/pinned/claude".into(),
             original: Some("/the/override".into()),
         }),
+        ledger_rebuild: None,
     });
     let context = HandoverContext::from_args(&args, (80, 24)).unwrap();
     assert!(context.rollback);
