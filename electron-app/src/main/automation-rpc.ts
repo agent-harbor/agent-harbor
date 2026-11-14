@@ -131,6 +131,11 @@ import {
   type SiteModeRefusal,
   type SitePolicy,
 } from './browser-automation/site-modes';
+import {
+  pageFetchScript,
+  validatePageFetchInit,
+  type PageFetchRequest,
+} from './browser-automation/page-fetch';
 
 // ============================================================================
 // JSON-RPC 2.0 Types
@@ -3171,20 +3176,24 @@ export class AutomationRpcServer {
           );
         }
       },
-      fetch: async (url: string, init?: RequestInit) => {
+      fetch: async (url: string, init?: unknown) => {
         const approvedUrl = validateAutomationFetchUrl(url);
-        assertSiteModePermits(instance.sitePolicy, approvedUrl, init?.method ?? 'GET');
-        const payload = JSON.stringify({ url: approvedUrl, init: init ?? {}, includeBody });
-        const responseBodySnippet = includeBody ? 'result.body = await response.text();' : '';
-        return runInPage<unknown>(
-          `fetch(${payload}.url, ${payload}.init).then(async response => {
-            const headers = {};
-            response.headers.forEach((value, key) => { headers[key] = value; });
-            const result = { status: response.status, headers };
-            ${responseBodySnippet}
-            return result;
-          })`,
-        );
+        // The site modes are checked against the very init the page sends: a
+        // validated, null-prototype copy, handed to the page as JSON data
+        // (`browser-automation/page-fetch.ts`).
+        let request: PageFetchRequest;
+        try {
+          request = validatePageFetchInit(init);
+        } catch (error) {
+          throw browserError(
+            'INVALID_ARGUMENT',
+            error instanceof Error ? error.message : String(error),
+          );
+        }
+        for (const method of request.methods) {
+          assertSiteModePermits(instance.sitePolicy, approvedUrl, method);
+        }
+        return runInPage<unknown>(pageFetchScript(approvedUrl, request, includeBody));
       },
       network: async () => instance.network.map(entry => ({ ...entry })),
       clearNetwork: () => {
