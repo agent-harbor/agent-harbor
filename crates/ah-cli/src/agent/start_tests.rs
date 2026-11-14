@@ -17488,6 +17488,32 @@ async fn a_resumed_conversation_keeps_its_id_in_the_monitor_bootstrap() {
     assert_eq!(launch.conversation_id.as_deref(), Some(resumed.as_str()));
 }
 
+/// Issue 2026-11-14 (an executor-launched session's browser network ignores
+/// the Extras clamp): a sandboxed launch whose sandbox gives the browser no
+/// network (an Extras clamp, an egress allowlist, no network at all) tells
+/// the daemon, which reads the stored request. AQ6 review: it does so
+/// whatever the launch asked for, since a launch whose `--allow-network`
+/// disagrees with the stored request (which says the network) would
+/// otherwise leave the browser with the public network its agent lacks.
+/// Only a launch whose sandbox has the public network, or whose browser
+/// session is the direct one it started with its own network, reports
+/// nothing.
+#[test]
+fn an_executor_launch_narrows_its_browser_network_when_its_sandbox_has_less() {
+    let clamped = direct_browser_session_network(false, &[]);
+    let allowlisted = direct_browser_session_network(true, &["mcp.example.invalid".to_string()]);
+    let full = direct_browser_session_network(true, &[]);
+    assert!(executor_session_must_narrow_browser_network(clamped, false));
+    assert!(executor_session_must_narrow_browser_network(
+        allowlisted,
+        false
+    ));
+    assert!(!executor_session_must_narrow_browser_network(full, false));
+    // The direct session this launch started already has its sandbox's
+    // network.
+    assert!(!executor_session_must_narrow_browser_network(clamped, true));
+}
+
 /// AQ6 review: a direct launch's browser gets the public network only when
 /// its sandbox reaches the public network; a sandbox without the network, or
 /// whose network an egress allowlist restricts, gives its browser none.

@@ -1472,6 +1472,9 @@ impl Server {
                 "/browser-instances/:profile",
                 delete(crate::browser_hosts::kill_instance),
             )
+            // A launch narrows its session's browser network below the
+            // stored request (`crate::browser_network`); never widens it.
+            .route("/browser-network", post(crate::browser_network::narrow))
             // The person opens a handoff's live page through the daemon,
             // behind their UI credential, from wherever they reach it
             // (`crate::handoff_view_proxy`).

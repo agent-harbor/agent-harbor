@@ -179,9 +179,14 @@ pub const SESSION_BROWSER_RUNS_PATH: &str = "/api/v1/browser-runs";
 /// inside a session; `crate::browser_hosts`).
 pub const SESSION_BROWSER_INSTANCES_PATH: &str = "/api/v1/browser-instances";
 
+/// A launch narrows its session's browser network below the stored request
+/// (`POST`, `crate::browser_network`).
+pub const SESSION_BROWSER_NETWORK_PATH: &str = "/api/v1/browser-network";
+
 /// Whether `path` is one of the session browser routes
 /// ([`SESSION_HANDOFFS_PATH`], [`SESSION_BROWSER_RUNS_PATH`],
-/// [`SESSION_BROWSER_INSTANCES_PATH`]) or under one. These routes take a
+/// [`SESSION_BROWSER_INSTANCES_PATH`], [`SESSION_BROWSER_NETWORK_PATH`]) or
+/// under one. These routes take a
 /// session capability token and nothing else: they are an agent session's
 /// way to use a browser through the daemon, never the person's (the person
 /// answers a handoff in the inbox, `/api/v1/notifications/{id}/respond`, and
@@ -191,6 +196,7 @@ pub fn is_session_browser_route(path: &str) -> bool {
         SESSION_HANDOFFS_PATH,
         SESSION_BROWSER_RUNS_PATH,
         SESSION_BROWSER_INSTANCES_PATH,
+        SESSION_BROWSER_NETWORK_PATH,
     ]
     .iter()
     .any(|prefix| {
