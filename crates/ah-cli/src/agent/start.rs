@@ -9965,7 +9965,7 @@ impl AgentStartArgs {
                         "Failed to remove the sandboxed launch's private temporary directory"
                     );
                 }
-                let code = crate::sandbox::stand_in_exit_code(status?);
+                let code = ah_proc_contain::forward_signals::stand_in_exit_code(status?);
                 std::process::exit(code);
             }
 

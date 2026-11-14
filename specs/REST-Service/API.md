@@ -1377,6 +1377,7 @@ Each session object includes:
 - `handle`: (optional) The session's handle, the name it is quoted by ([Session-Handles.md](../Session-Handles.md) SH-AREQ1, SH-AREQ6): `{ "scope", "qualifier", "name", "display" }`, where `scope` is `host`, `workspace`, `project` or `org`, `qualifier` names the scope's instance (the device name for `host`), and `display` is always the full form `<qualifier>:<name>` (`nixos-ci-bare-002:webui-term-links@agent-upgrades`). A client that shows sessions of one scope only may shorten it to `@<name>`. A child session (`<parent>.<suffix>`, such as an `ah review` reviewer, whose parent is a session of the store) has no handle of its own and is shown with its parent's followed by `.<suffix>`. A session that holds a handle of its own is shown with it, so a dotted id whose head names no session (an imported `foo.bar`) shows its own handle. `"superseded": true` is present when the session no longer holds the handle (it moved to another session with `--replace`, or was claimed after the session ended), which the session keeps in its record. Absent for a session written before handles existed. Inbox items carry the same `handle` on their `session`, and the inbox `label` names a session with a handle by it (`<display> · <title>`).
 - `withheld`: (optional) The fields this server does not know because the machine running the session withholds them — `workspace` (its path), `prompt`, `vcs` — for a session registered by another machine's daemon (`PUT /api/v1/sessions/{id}/direct`). A withheld field is empty or `null`, never a placeholder. Absent when nothing is withheld.
 - `failure_reason`: (optional) Why a `failed` session failed, or why an `interrupted` session's agent exited with a non-zero code no stop explains (operator decision, 2026-11-12: such an exit is `interrupted`, [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 2), in words for a person: what `ah session show` prints as `Failure:`. An `interrupted` session carries the same field whatever lost its execution: it is the first error that execution recorded, so one lost another way shows the exit its recorder reported when it reported one (`agent exited with status 143 (SIGTERM)` after a reboot's `SIGTERM`), and none when nothing was recorded (a daemon's startup mark). Absent for every other status, and cleared where a later execution starts or the session shows it recovered: a `queued`, `provisioning`, `resuming`, `running` or `paused` status, a `session_resumed` event or a local resume attempt (the one definition of an execution's start, [Session-Activity-States.md § How an execution ends](../Session-Activity-States.md#how-an-execution-ends-operator-decisions-2026-11-12), decision 2), so an earlier execution's reason never explains a later one's end. It is the first error the session recorded since then: a task refused before it started ([its Extensions](#create-task--session), for one), an error the agent reported (a turn its model rejected), or the agent's exit. A tool's output is never the reason, although the daemon logs a tool's stderr at error level: a log that names the tool execution it belongs to (`tool_execution_id`) is the tool's, not the session's. An agent whose recorder reports a non-zero exit status `N` gives its session the reason `agent exited with status N`, whether the session ends `interrupted` (a crash, as above) or `failed`. When `N` is `128 + S` for one of the standard signals `S` that end a process on the host running the agent (`SIGTERM`, `SIGKILL`, `SIGSEGV`, `SIGINT`, ...), the signal is named, as in `agent exited with status 143 (SIGTERM)`: that is the shell's report of a process the signal ended. It is a convention, not proof, because an agent can also exit with such a status itself, so the number is always kept. An agent whose recorder saw no exit status at all (its terminal closed first) reads `agent ended without reporting an exit status`. The exit is also logged as `[exit] status=N`. A recorder that reports no exit status (the passthrough recorder) records no such error; on a single-user server the session detail then reads the reason of a `failed` or `interrupted` session from the launch's stored report (`ah session report`), when it has one and that report was finished after the session's latest start (a resume does not rewrite the report, so a resumed session later interrupted with no error of its own does not show the earlier execution's failure). An earlier error stays the reason, because it is the more specific one.
+- `cost`: (optional; items of this list only, not `GET /api/v1/sessions/{id}`) the figure behind the compact cost chip of a task card or list row (the chip is approved by the operator on 2026-11-14; this field and its freshness are `[status:proposed]`, below): `{ "apiEquivalentMicroUsd", "realMicroUsd", "realApproximate" }`, the three fields of `cost` in [Session Usage Summary](#session-usage-summary) with their names, units and meaning (`ah_rest_api_contract::SessionListCost`), for the same usage records. It is present only when the summary's `usageSource` is `true` and the caller may read the session's usage records as [Session Usage Summary](#session-usage-summary) authorizes; otherwise it is absent and a client shows no chip. The server reads it from a per-session ledger it keeps up to date as usage records arrive, so a page of items costs no re-reading of a session's history. `[status:proposed]` It changes only when a record is counted, so it is as fresh as the list, which a client already reads again for the status of its cards, and it takes no stream and no request per card; the alternative is a coalesced `cost_updated` frame on a list-level, unpersisted SSE stream.
 - `recent_events`: Array of the last 3 events for active sessions (for SSR pre-population)
   - Only included for active sessions (`running`, `queued`, `provisioning`, `paused`)
   - Empty array `[]` for completed/failed/cancelled sessions
@@ -1892,7 +1893,7 @@ available only while the capture session lives.
 
 #### Session Usage Summary
 
-Proposed; awaiting the operator's approval
+Approved by the operator on 2026-11-14
 ([WebUI-PRD.md § Where the figures come from](../WebUI-PRD.md#webui-parity-data)).
 The figures of a session's status row for a client that holds no price table
 and no ledger rules, the WebUI: the session's cost
@@ -1900,8 +1901,10 @@ and no ledger rules, the WebUI: the session's cost
 spending rate and its context occupancy
 ([LRC-AREQ3](../LLM-Request-Capture.md#lrc-areq3)), computed by
 `ah_llm_cost` from the session's usage records
-([Usage records](#logs-and-events)). A normal request and response, not an
-event.
+([Usage records](#logs-and-events)). Two routes carry it: a one-shot read for
+the initial state, and a dedicated Server-Sent Events stream that pushes each
+change ([The usage-summary stream](#session-usage-summary-stream)). Neither is
+part of the session event stream.
 
 - `GET /api/v1/sessions/{id}/usage-summary` → `200` `SessionUsageSummary`
   (`ah_rest_api_contract::SessionUsageSummary`). Content type
@@ -2020,8 +2023,9 @@ event.
   agent's status line and is not in this answer. The `by*` rows are the
   popup's breakdowns, each row's `key` the model, role or account.
 - `rate` is `SessionCost::rate_per_hour` over the default window of 5 minutes
-  and `rate_history` in 1-minute buckets, oldest first, both at `asOfMs`; a
-  client that needs a later figure asks again.
+  and `rate_history` in 1-minute buckets, oldest first, both at `asOfMs`; the
+  stream pushes the later figures
+  ([The usage-summary stream](#session-usage-summary-stream)).
 - `context` is absent before the first measurable main request; its fields are
   `ContextOccupancy` and `compactions` (`compactions` is
   `ah_llm_cost::occupancy::compactions`; a `before` or `after` that does not
@@ -2030,6 +2034,85 @@ event.
 - **Errors** are Problem+JSON ([API Conventions](#api-conventions)): `401`,
   `404` as above, `503` `holder_unreachable` for a local-MITM session whose
   records only its own device's daemon holds when the caller reached the hub.
+
+<a id="session-usage-summary-stream"></a>
+
+##### The usage-summary stream
+
+- `GET /api/v1/sessions/{id}/usage-summary/stream` (SSE,
+  `text/event-stream`) → the session's `SessionUsageSummary`, pushed when a
+  figure changes. A page reads `GET /api/v1/sessions/{id}/usage-summary` for
+  the initial state if it needs it before the stream connects, and draws every
+  later change from the stream; nothing polls.
+
+**Not part of the session event stream, never persisted.** The session event
+stream is `GET /api/v1/sessions/{id}/events` (and, multiplexed,
+`GET /api/v1/tasks/{id}/events`): the server appends the events it carries,
+usage records included, to the session's `events.ahr` through the
+`AhrEventWriterRegistry` and replays them from there
+([Logs and Events](#logs-and-events)). This stream is a separate response
+with its own connection and its own frames. A summary is derived from the
+usage records at the moment it is sent; the server never publishes it on the
+session's event broadcaster or on the task's event stream, never passes it to
+the `AhrEventWriterRegistry` or to any other recording or history store, never
+returns it from `GET /api/v1/sessions/{id}/events` or its history routes, and
+keeps no backlog of frames. The `llm_usage` records stay the only persisted
+source of the figures, so nothing in `events.ahr`, in a session record or in
+an export changes because a stream is open.
+
+Frames:
+
+- `event: summary`, `data`: a complete `SessionUsageSummary`, the answer of
+  `GET /api/v1/sessions/{id}/usage-summary` at `asOfMs`. Each frame replaces
+  the client's whole state; none is a delta.
+- `event: end`, `data`: `{"reason": "session_ended"}`, sent once after the
+  final `summary` of a session in a terminal status; the server then closes the
+  response, and a client that gets it does not reconnect.
+- a `: keep-alive` comment every 15 s, so a quiet stream (an idle session whose
+  rate has fallen to zero) is told from a dead one.
+
+**Connect and reconnect.** The first frame is a `summary` sent at once, whatever
+the session is doing. Frames carry no `id`, a `Last-Event-ID` header is
+ignored, and a client that reconnects (a dropped connection, a restarted
+server) gets that first `summary` again, so it never has to reconcile missed
+frames: the latest summary is the whole state.
+
+**When a frame is sent (coalescing).** Per open stream:
+
+- A **change** is a difference, from the last frame sent on that stream, in any
+  field the summary carries other than `asOfMs`. The rate and its history
+  change with the passing of time as well as with records: a rate is the cost
+  of a trailing window divided by the window and falls to zero one window after
+  the last response
+  ([LRC-AREQ2](../LLM-Request-Capture.md#lrc-areq2), spending rate), and a
+  streaming response raises it while it runs. So the server recomputes the
+  summary when a usage record is counted (the one that replaces an estimated
+  record included) and, while either rate is not zero, every 2 seconds, and
+  sends a frame when it finds a change. Once both rates are zero it stops
+  recomputing until the next record; a new empty history bucket alone is not a
+  change. An idle session whose rate has reached zero therefore sends nothing
+  but the keep-alive.
+- At most **one `summary` per 2 seconds** per stream. A change found inside the
+  interval is sent when it ends, with the figures of that moment (the latest
+  wins; none is queued), so a burst of records is one frame and the last change
+  is never lost.
+- A frame whose figures all equal the last one sent is not sent.
+
+**Authorization and tenant.** Exactly those of
+`GET /api/v1/sessions/{id}/usage-summary`, checked when the stream opens: no
+credential is `401`; the session's launcher on record (or, for a session with no
+row, the user its records are bound to) reads it, and every other caller, a
+caller of another tenant and a session that does not exist get `404`; `503`
+`holder_unreachable` as there. The summary is computed per caller and request
+and is never shared between streams or tenants.
+
+**The list's compact cost** `[status:proposed]`. A task card or list row shows
+one cost figure
+([WebUI-PRD.md § Where the figures come from](../WebUI-PRD.md#webui-parity-data)),
+which comes from the session list and opens no stream: each item of
+`GET /api/v1/sessions` ([List Sessions](#list-sessions)) carries a `cost`
+field. The alternative is a coalesced `cost_updated` frame on a list-level,
+unpersisted SSE stream.
 
 #### Update Session
 
@@ -4149,9 +4232,20 @@ The API is **deliberately generic and abstract**. The daemon lists files by shor
 
 #### User Preferences
 
-Per-user preferences stored server-side. In local (single-user) mode, preferences
-are persisted to `~/.config/agent-harbor/preferences.json`. PUT requests use
-merge semantics: only the fields present in the request body are updated.
+Per-user preferences stored server-side. Per-user storage is the requirement
+(approved by the operator on 2026-11-14): in local (single-user) mode,
+preferences are persisted to `~/.config/agent-harbor/preferences.json`; in
+multi-tenant mode each user of an organization holds a preferences document of
+their own, keyed by the organization and the authenticated user (the JWT `sub`,
+or the `user_id` of a per-user API key; a caller with no user identity, such as
+the shared API key, is the deployment owner), and one user's `PUT` is never
+seen by another user of the organization. Current behaviour of the store: in
+multi-tenant mode the document is keyed by the organization alone, so the users
+of one organization share it; per-user storage is milestone M12e of
+[the status-row plan](../../milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org)
+([issue](../../issues/2026-11-14-multi-tenant-user-preferences-are-stored-per-organization-not-per-user.org)).
+PUT requests use merge semantics: only the fields present in the request body
+are updated.
 
 - `GET /api/v1/user/preferences` - Get current user preferences.
 
@@ -4170,10 +4264,12 @@ merge semantics: only the fields present in the request body are updated.
   - Fields that have never been set are omitted from the response.
   - `open_ide_preference`, when set, is one of `vscode`, `cursor`, or `windsurf`
     and is consumed by the client-side `agent-harbor://task/...` Open IDE flow.
-  - `show_real_cost` (boolean; proposed, awaiting the operator's approval), when
-    unset `true`, is the WebUI's **Show real cost** choice: the task details
-    page's cost and spending-rate chips show the real figure when it is `true`
-    and the API-equivalent one when it is `false`
+  - `show_real_cost` (boolean; approved by the operator on 2026-11-14;
+    `ah_rest_api_contract::UserPreferences.show_real_cost`, merged like the other
+    fields), when unset `true`, is the WebUI's **Show real cost** choice: the
+    cost and spending-rate chips of the task details page and the compact cost
+    chip of a task card or list row show the real figure when it is `true` and
+    the API-equivalent one when it is `false`
     ([WPAR-AREQ1](../WebUI-PRD.md#wpar-areq1)).
 
 - `PUT /api/v1/user/preferences` - Update user preferences (merge).
