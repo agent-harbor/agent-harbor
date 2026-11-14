@@ -5,6 +5,7 @@
   :next_steps: M1 OSS Hub appliance image, /var/lib/ah volume layout, and ah server bootstrap-token
   :last_updated: 2026-10-22
   :current_milestone: M1
+  :manager: @fm-mgr
   :executive_summary: Provide 1-click cloud marketplace launchers, pre-baked appliance images, and Terraform/IaC modules for deploying the self-hosted Agent Harbor OSS fleet hub across AWS, GCP, Azure, Hetzner Cloud, DigitalOcean, and Oracle Cloud, with automatic TLS provisioning, persistent /var/lib/ah block storage, and single-use bootstrap-token onboarding via ah login --server.
   :END:
 
