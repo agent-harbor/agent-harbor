@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Detached child-process spawn primitive (Unix `setsid()` + null stdio), and
-//! the [`DetachedChild`] handle that reaps the child when it is dropped.
+//! the [`DetachedChild`] handle that reaps the child when it is dropped; and
+//! [`spawn_in_user_unit`], which starts a child as a transient systemd user
+//! service of its own instead.
 
 use std::ffi::{OsStr, OsString};
+use std::path::Path;
 
 use anyhow::{Context, Result};
 
@@ -382,6 +385,470 @@ where
 #[cfg(any(unix, windows))]
 fn is_recorder_scoped_env_key(key: &OsStr) -> bool {
     ah_core::session_shim_environment::is_session_shim_variable(key)
+}
+
+/// Whether `name` is an environment name `systemd-run --setenv` accepts: ASCII
+/// letters, digits and underscores, not starting with a digit
+/// (<https://www.freedesktop.org/software/systemd/man/latest/environment.d.html>).
+#[must_use]
+pub fn is_valid_systemd_env_name(name: &OsString) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Write `env` as a systemd `EnvironmentFile`, readable only by this user.
+///
+/// A unit's environment goes through such a file, not onto the `systemd-run`
+/// command line: a command line is visible in `/proc/<pid>/cmdline` to every
+/// local user, and the unit's `Environment` property would then hold the
+/// values in plain view (`specs/Live-Upgrades.md` § Who starts the runner,
+/// rule 2).
+///
+/// Values are double-quoted with `\` and `"` escaped, which systemd's
+/// environment-file parser reads back exactly. A non-UTF-8 name or value, and a
+/// value with a line break, cannot be written this way and are left out, with a
+/// debug line each.
+///
+/// # Errors
+///
+/// The file cannot be created exclusively with mode `0600`, or written.
+pub fn write_systemd_environment_file(path: &Path, env: &[(OsString, OsString)]) -> Result<()> {
+    use std::io::Write;
+    let mut body = String::new();
+    for (name, value) in env {
+        if !is_valid_systemd_env_name(name) {
+            tracing::debug!(
+                component = "ah-server",
+                operation = "user-unit-spawn",
+                variable = %name.to_string_lossy(),
+                "not passing an environment variable systemd cannot set on a unit"
+            );
+            continue;
+        }
+        let (Some(name), Some(value)) = (name.to_str(), value.to_str()) else {
+            tracing::debug!(
+                component = "ah-server",
+                operation = "user-unit-spawn",
+                variable = %name.to_string_lossy(),
+                "not passing a non-UTF-8 environment variable to a unit"
+            );
+            continue;
+        };
+        // systemd keeps a `\n` in a quoted value as two characters, so a value
+        // with a line break cannot be written here and is left out.
+        if value.contains(['\n', '\r']) {
+            tracing::debug!(
+                component = "ah-server",
+                operation = "user-unit-spawn",
+                variable = %name,
+                "not passing an environment variable with a line break to a unit"
+            );
+            continue;
+        }
+        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+        body.push_str(&format!("{name}=\"{escaped}\"\n"));
+    }
+    // Remove any file a previous start left under the same name, so the mode
+    // below applies to the new one.
+    let _ = std::fs::remove_file(path);
+    let mut file = create_owner_only_file(path).with_context(|| {
+        format!(
+            "failed to create the runner's environment file {}",
+            path.display()
+        )
+    })?;
+    // A file written only in part still holds secrets: it goes on failure.
+    if let Err(error) = file.write_all(body.as_bytes()) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(error).with_context(|| {
+            format!(
+                "failed to write the runner's environment file {}",
+                path.display()
+            )
+        });
+    }
+    Ok(())
+}
+
+/// Create `path` exclusively (`O_EXCL`) with mode `0600`, so only this user can
+/// read the secrets a runner's environment carries (`specs/Live-Upgrades.md`
+/// § Who starts the runner, rule 2).
+#[cfg(unix)]
+fn create_owner_only_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
+}
+
+/// Off Unix the file is refused, never written with the directory's inherited
+/// ACL: nothing there would make it readable only by this user, and nothing
+/// reads it. Its only reader is a systemd runner unit, which is never started
+/// off Linux; the Windows runner is a track of its own
+/// (`specs/Live-Upgrades.md` § Windows, LU-W1).
+#[cfg(not(unix))]
+fn create_owner_only_file(_path: &Path) -> std::io::Result<std::fs::File> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "a runner environment file readable only by this user is written only on unix; \
+         the Windows runner is specified separately (specs/Live-Upgrades.md § Windows)",
+    ))
+}
+
+/// A child to start as a transient systemd user service ([`spawn_in_user_unit`]).
+#[derive(Debug, Clone)]
+pub struct UserUnitSpawn<'a> {
+    /// The unit's name, without `.service`.
+    pub unit: &'a str,
+    /// The program and its arguments.
+    pub args: Vec<OsString>,
+    /// The file its standard output and error are appended to.
+    pub log: &'a Path,
+    /// The directory it starts in.
+    pub working_dir: &'a Path,
+    /// Where its environment is written for the user manager to read. It is
+    /// deleted before [`spawn_in_user_unit`] returns.
+    pub env_file: &'a Path,
+}
+
+/// The variables the service manager sets for each unit it starts
+/// (<https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#Environment%20Variables%20Set%20or%20Propagated%20by%20the%20Service%20Manager>).
+///
+/// A process hosted in a unit holds its own unit's. Passed on in an
+/// `EnvironmentFile`, they would override the ones the manager sets for the new
+/// unit, which would then name the old unit's invocation, journal stream and
+/// notification socket.
+#[cfg(unix)]
+const SERVICE_MANAGER_UNIT_VARIABLES: &[&str] = &[
+    "INVOCATION_ID",
+    "JOURNAL_STREAM",
+    "SYSTEMD_EXEC_PID",
+    "MANAGERPID",
+    "NOTIFY_SOCKET",
+    "WATCHDOG_PID",
+    "WATCHDOG_USEC",
+    "LISTEN_PID",
+    "LISTEN_FDS",
+    "LISTEN_FDNAMES",
+    "MEMORY_PRESSURE_WATCH",
+    "MEMORY_PRESSURE_WRITE",
+];
+
+/// The environment a child started in a user unit gets from `inherited` (this
+/// process's): what a [`spawn_detached_with_output`] child gets, less the
+/// variables of the unit this process may be hosted in.
+#[cfg(unix)]
+fn user_unit_environment<I>(inherited: I) -> Vec<(OsString, OsString)>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
+    sanitized_detached_daemon_env(inherited, Vec::new())
+        .into_iter()
+        .filter(|(name, _)| {
+            !SERVICE_MANAGER_UNIT_VARIABLES.iter().any(|unit_variable| name == unit_variable)
+        })
+        .collect()
+}
+
+/// The `systemd-run` arguments that start `spawn`: a **service**, not a
+/// `--scope` (which would leave the child this process's child), collected
+/// once it ends whatever its status. `Type=exec` makes `systemd-run` return
+/// only once the program has been executed, so the environment file has been
+/// read by then
+/// (<https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#Type=>).
+#[cfg(unix)]
+fn user_unit_command(spawn: &UserUnitSpawn<'_>) -> Vec<OsString> {
+    let with = |option: &str, value: &OsStr| {
+        let mut argument = OsString::from(option);
+        argument.push(value);
+        argument
+    };
+    let mut args: Vec<OsString> = ["--user", "--quiet", "--collect"].map(OsString::from).into();
+    args.push(with("--unit=", OsStr::new(spawn.unit)));
+    args.push(OsString::from("--property=Type=exec"));
+    args.push(with("--working-directory=", spawn.working_dir.as_os_str()));
+    args.push(with(
+        "--property=StandardOutput=append:",
+        spawn.log.as_os_str(),
+    ));
+    args.push(with(
+        "--property=StandardError=append:",
+        spawn.log.as_os_str(),
+    ));
+    args.push(with(
+        "--property=EnvironmentFile=",
+        spawn.env_file.as_os_str(),
+    ));
+    args.push(OsString::from("--"));
+    args.extend(spawn.args.iter().cloned());
+    args
+}
+
+/// Start `spawn` as a transient user service and return its main pid.
+///
+/// The user manager, not this process, is the child's parent, and the child's
+/// cgroup is its unit's own. That is what a child of a process that is itself
+/// hosted in a unit needs to outlive it: a plain child stays in that unit's
+/// cgroup, and the manager stops everything in the cgroup when the unit's main
+/// process exits (`KillMode=control-group`, the default:
+/// <https://www.freedesktop.org/software/systemd/man/latest/systemd.kill.html>).
+/// `specs/Live-Upgrades.md` § Who starts the runner, rule 1.
+///
+/// The child gets [`user_unit_environment`] through an owner-only environment
+/// file ([`write_systemd_environment_file`]), deleted again before this
+/// returns.
+///
+/// # Errors
+///
+/// The environment file cannot be written, `systemd-run` cannot start the
+/// unit (its name is taken, no user manager answers), or the unit has no main
+/// process once started (it ended at once).
+#[cfg(unix)]
+pub fn spawn_in_user_unit(spawn: &UserUnitSpawn<'_>) -> Result<u32> {
+    write_systemd_environment_file(spawn.env_file, &user_unit_environment(std::env::vars_os()))?;
+    let started = start_user_unit_with(spawn, &UnitTools::default());
+    let _ = std::fs::remove_file(spawn.env_file);
+    started
+}
+
+/// Stop the user unit `unit` (`systemctl --user stop <unit>.service`). Best
+/// effort: a unit that already ended needs no stopping.
+#[cfg(unix)]
+pub fn stop_user_unit(unit: &str) {
+    stop_user_unit_with(OsStr::new("systemctl"), unit);
+}
+
+/// [`stop_user_unit`] through `systemctl`.
+#[cfg(unix)]
+fn stop_user_unit_with(systemctl: &OsStr, unit: &str) {
+    let _ = std::process::Command::new(systemctl)
+        .args(["--user", "stop", "--quiet"])
+        .arg(format!("{unit}.service"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+/// Off Unix no unit is ever started.
+#[cfg(not(unix))]
+pub fn stop_user_unit(_unit: &str) {}
+
+/// The programs [`spawn_in_user_unit`] runs, named so a test can stand in for
+/// them.
+#[cfg(unix)]
+struct UnitTools<'a> {
+    systemd_run: &'a OsStr,
+    systemctl: &'a OsStr,
+}
+
+#[cfg(unix)]
+impl Default for UnitTools<'_> {
+    fn default() -> Self {
+        Self {
+            systemd_run: OsStr::new("systemd-run"),
+            systemctl: OsStr::new("systemctl"),
+        }
+    }
+}
+
+/// Off Unix there is no systemd user manager to host a unit.
+#[cfg(not(unix))]
+pub fn spawn_in_user_unit(spawn: &UserUnitSpawn<'_>) -> Result<u32> {
+    anyhow::bail!(
+        "no systemd user manager can host the unit `{}` on this platform",
+        spawn.unit
+    )
+}
+
+/// [`spawn_in_user_unit`] once the environment file is written.
+#[cfg(unix)]
+fn start_user_unit_with(spawn: &UserUnitSpawn<'_>, tools: &UnitTools<'_>) -> Result<u32> {
+    use ah_process_output::ReliableOutput as _;
+    if let Some(parent) = spawn.log.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating the unit's log directory {}", parent.display()))?;
+    }
+    let output = std::process::Command::new(tools.systemd_run)
+        .args(user_unit_command(spawn))
+        .stdin(std::process::Stdio::null())
+        .reliable_output()
+        .context("failed to run systemd-run")?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "systemd-run could not start the unit `{}`: {}",
+            spawn.unit,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    // From here the unit is started. Unless its main process is known, it is
+    // stopped again before this fails: a caller that takes the failure for "no
+    // runner started" (and starts a rollback runner) must not leave one running.
+    let shown = std::process::Command::new(tools.systemctl)
+        .args(["--user", "show", "--property=MainPID", "--value"])
+        .arg(format!("{}.service", spawn.unit))
+        .stdin(std::process::Stdio::null())
+        .reliable_output();
+    let main_pid = match &shown {
+        Ok(shown) if shown.status.success() => String::from_utf8_lossy(&shown.stdout)
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|pid| *pid != 0),
+        _ => None,
+    };
+    match main_pid {
+        Some(pid) => Ok(pid),
+        None => {
+            stop_user_unit_with(tools.systemctl, spawn.unit);
+            let why = match shown {
+                Err(error) => format!("the user manager could not be asked for it: {error}"),
+                Ok(shown) if !shown.status.success() => format!(
+                    "`systemctl show` failed ({}): {}",
+                    shown.status,
+                    String::from_utf8_lossy(&shown.stderr).trim()
+                ),
+                Ok(_) => "it ended as it started".to_string(),
+            };
+            anyhow::bail!(
+                "the unit `{}` has no main process ({why}); it was stopped, and its output is in {}",
+                spawn.unit,
+                spawn.log.display()
+            )
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod user_unit_tests {
+    //! Stand-ins, and why each is allowed here: `systemd-run` and `systemctl`
+    //! are scripts a test writes that log their arguments, because the
+    //! failure under test (the user manager starts the unit and then cannot
+    //! name its main process) cannot be produced on demand with a real
+    //! manager, and a real unit would be started on the host.
+    use super::{
+        UnitTools, UserUnitSpawn, start_user_unit_with, user_unit_command, user_unit_environment,
+    };
+    use std::ffi::OsString;
+    use std::path::Path;
+
+    /// An executable shell script at `path`.
+    fn script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).expect("the script");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .expect("make it executable");
+    }
+
+    /// When the user manager started the unit but its main process cannot be
+    /// read (`systemctl show` fails, or names none), the unit is stopped before
+    /// the start fails, so no runner is left behind a failure the caller
+    /// answers by starting another.
+    #[test]
+    fn a_started_unit_whose_main_process_is_not_known_is_stopped() {
+        for show in ["echo 0", "exit 1"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let calls = dir.path().join("calls.log");
+            let systemd_run = dir.path().join("systemd-run");
+            let systemctl = dir.path().join("systemctl");
+            script(
+                &systemd_run,
+                &format!("echo \"run $*\" >> {}", calls.display()),
+            );
+            script(
+                &systemctl,
+                &format!(
+                    "echo \"ctl $*\" >> {}\ncase \"$*\" in *show*) {show};; esac",
+                    calls.display()
+                ),
+            );
+            let spawn = UserUnitSpawn {
+                unit: "ah-runner-sess-9-2",
+                args: vec![OsString::from("/bin/ah")],
+                log: &dir.path().join("r.log"),
+                working_dir: dir.path(),
+                env_file: &dir.path().join("r.env"),
+            };
+            let tools = UnitTools {
+                systemd_run: systemd_run.as_os_str(),
+                systemctl: systemctl.as_os_str(),
+            };
+            let error = start_user_unit_with(&spawn, &tools).expect_err("no main process");
+            assert!(
+                format!("{error:#}").contains("was stopped"),
+                "{show}: {error:#}"
+            );
+            let log = std::fs::read_to_string(&calls).expect("the calls");
+            assert!(
+                log.lines()
+                    .any(|line| line == "ctl --user stop --quiet ah-runner-sess-9-2.service"),
+                "{show}: the unit is stopped: {log}"
+            );
+        }
+    }
+
+    fn os_pair(key: &str, value: &str) -> (OsString, OsString) {
+        (OsString::from(key), OsString::from(value))
+    }
+
+    /// The child is a service of its own, collected when it ends, started only
+    /// once its program runs, with its environment from the file and nothing of
+    /// it on the command line.
+    #[test]
+    fn a_user_unit_is_a_service_whose_environment_comes_from_its_file() {
+        let spawn = UserUnitSpawn {
+            unit: "ah-runner-sess-9-2",
+            args: vec![OsString::from("/bin/ah"), OsString::from("agent")],
+            log: Path::new("/run/r.log"),
+            working_dir: Path::new("/w"),
+            env_file: Path::new("/run/r.env"),
+        };
+        let args: Vec<String> = user_unit_command(&spawn)
+            .into_iter()
+            .map(|argument| argument.into_string().unwrap())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "--user",
+                "--quiet",
+                "--collect",
+                "--unit=ah-runner-sess-9-2",
+                "--property=Type=exec",
+                "--working-directory=/w",
+                "--property=StandardOutput=append:/run/r.log",
+                "--property=StandardError=append:/run/r.log",
+                "--property=EnvironmentFile=/run/r.env",
+                "--",
+                "/bin/ah",
+                "agent",
+            ]
+        );
+    }
+
+    /// A child started from a process hosted in a unit gets none of that
+    /// unit's own variables (the manager sets the new unit's), and none of the
+    /// recorder-scoped ones a detached child is never given; the rest passes.
+    #[test]
+    fn a_user_unit_gets_none_of_the_hosting_units_variables() {
+        let env = user_unit_environment([
+            os_pair("PATH", "/bin"),
+            os_pair("ANTHROPIC_API_KEY", "k"),
+            os_pair("INVOCATION_ID", "old"),
+            os_pair("JOURNAL_STREAM", "8:9"),
+            os_pair("SYSTEMD_EXEC_PID", "12"),
+            os_pair("MANAGERPID", "3"),
+            os_pair("AH_RECORDER_IPC_SOCKET", "/s"),
+        ]);
+        let names: Vec<_> = env.iter().map(|(name, _)| name.to_str().unwrap()).collect();
+        assert_eq!(names, ["PATH", "ANTHROPIC_API_KEY"]);
+    }
 }
 
 #[cfg(test)]
