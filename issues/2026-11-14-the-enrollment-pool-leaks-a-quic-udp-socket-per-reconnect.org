@@ -111,6 +111,11 @@
     stabilises or the fix lands. 16,382 sockets in the roughly 18.6 h between the daemon's
     start and the first DNS failure is at least one leaked socket per 4 s on average
     (inferred, not measured).
+  - Later the same morning the successor did not grow: during VMP-M5's brain bench on m1-mini
+    (2026-11-14 11:14-11:43 EET), =lsof -nP -a -p 87846 -i UDP= sampled about every 26 s
+    gave 3 UDP sockets in every sample (the bench agent's =udp-load-series.txt=, not
+    committed). Whether the hub stopped dropping the connection in that window was not
+    checked, so this bounds the leak's rate then, not its cause.
   - =sample 10761 3= (taken while the ports were exhausted) shows nothing UDP-related on CPU.
     Its busiest application frames are the account-limits sync worker
     (=ah_rest_server::account_limits::sync::SyncWorker::run= ->
