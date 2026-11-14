@@ -16,7 +16,7 @@ use clap::Parser as _;
 use super::*;
 use crate::runner_upgrade::{
     ABORT_EMBEDDED_VIEWER, ABORT_HANDOFF_WRITE_FAILED, ABORT_PRIVATE_SOCKET, ABORT_QUIT_UNKNOWN,
-    ABORT_RESUME_UNSUPPORTED, ABORT_SANDBOX_NOT_ADOPTABLE, ABORT_UNIT_HOSTED, SavedNativeSession,
+    ABORT_RESUME_UNSUPPORTED, ABORT_SANDBOX_NOT_ADOPTABLE, SavedNativeSession,
 };
 
 /// The host's resume derivation, reduced to its contract: the prompt is the
@@ -169,16 +169,6 @@ fn every_reason_a_runner_cannot_be_replaced_is_named() {
             }
         ),
         Some(ABORT_PRIVATE_SOCKET)
-    );
-    assert_eq!(
-        reason(
-            &ok,
-            HostFacts {
-                unit_hosted: true,
-                ..HostFacts::default()
-            }
-        ),
-        Some(ABORT_UNIT_HOSTED)
     );
 }
 
@@ -728,6 +718,17 @@ fn a_runner_in_its_own_user_service_is_unit_hosted_and_a_session_scope_is_not() 
     assert!(!unit_hosted_from_cgroup(scope));
     assert!(!unit_hosted_from_cgroup(other));
     assert!(!unit_hosted_from_cgroup(""));
+}
+
+/// The successor of a unit-hosted runner is a unit of its own named for its
+/// generation, and is unit-hosted in turn: its own hand-over goes the same way.
+#[test]
+fn a_successor_unit_is_named_for_its_generation_and_is_unit_hosted() {
+    let unit = successor_unit_name("sess-9", 2);
+    assert_eq!(unit, "ah-runner-sess-9-2");
+    let cgroup =
+        format!("0::/user.slice/user-1000.slice/user@1000.service/app.slice/{unit}.service\n");
+    assert!(unit_hosted_from_cgroup(&cgroup));
 }
 
 fn confirmed_record() -> ActivityRecord {

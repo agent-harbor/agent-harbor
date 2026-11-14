@@ -625,24 +625,84 @@ pub(super) async fn run_passthrough_upgrade_driver(mut driver: PassthroughUpgrad
     }
 }
 
-/// Start the new runner of a hand-over: `ah agent record --adopt <file>`
-/// from `argv`, detached into a process group of its own (`setsid`) with its
-/// log in the run directory (`specs/Live-Upgrades.md` § Who starts the
-/// runner).
+/// A runner this one started: the new runner of a hand-over, or a rollback
+/// runner.
+pub(super) enum StartedRunner {
+    /// A `setsid` child of this runner.
+    Child(ah_server::spawn::DetachedChild),
+    /// The main process of a transient user service of its own, a child of the
+    /// user manager.
+    Unit(u32),
+}
+
+impl StartedRunner {
+    fn pid(&self) -> u32 {
+        match self {
+            Self::Child(child) => child.id(),
+            Self::Unit(pid) => *pid,
+        }
+    }
+
+    /// Whether it is still running.
+    fn running(&mut self) -> bool {
+        match self {
+            Self::Child(child) => matches!(child.try_wait(), Ok(None)),
+            // The user manager reaps its own child, so a pid that cannot be
+            // signalled any more has ended.
+            #[cfg(unix)]
+            Self::Unit(pid) => i32::try_from(*pid).is_ok_and(|pid| {
+                // SAFETY: signal 0 only checks that the process exists.
+                unsafe { libc::kill(pid, 0) == 0 }
+            }),
+            #[cfg(not(unix))]
+            Self::Unit(_) => false,
+        }
+    }
+}
+
+/// Start the runner of `generation` that takes the session over (the new
+/// runner of a hand-over, or a rollback runner): `ah agent record --adopt
+/// <file>` from `argv`, with its log in the run directory, in the parenting
+/// model of `specs/Live-Upgrades.md` § Who starts the runner (§ Stop and
+/// resume, step 4).
+///
+/// A runner hosted as its own transient user service starts it as a unit of
+/// its own, `ah-runner-<session id>-<generation>` (rule 1 there). A child of
+/// this runner would be in this runner's unit, and the user manager stops
+/// everything in a unit when its main process exits, which this runner does
+/// once the new one has resumed. Any other runner detaches it into a process
+/// group of its own (`setsid`).
 pub(super) fn spawn_successor(
     context: &crate::runner_handover::HandoverContext,
+    generation: u64,
     argv: Vec<std::ffi::OsString>,
-) -> Result<ah_server::spawn::DetachedChild> {
+) -> Result<StartedRunner> {
+    use anyhow::Context as _;
     let log = context.manifest_dir().join(format!(
         "{}.runner.log",
         ah_core::task_manager_wire::runner_manifest_file_name(&context.session_id)
             .trim_end_matches(".json")
     ));
+    if super::runner_is_unit_hosted() {
+        let unit = crate::runner_handover::successor_unit_name(&context.session_id, generation);
+        let working_dir = std::env::current_dir()
+            .context("could not read the directory the new runner starts in")?;
+        let env_file = context.manifest_dir().join(format!("{unit}.env"));
+        return ah_server::spawn::spawn_in_user_unit(&ah_server::spawn::UserUnitSpawn {
+            unit: &unit,
+            args: argv,
+            log: &log,
+            working_dir: &working_dir,
+            env_file: &env_file,
+        })
+        .map(StartedRunner::Unit);
+    }
     ah_server::spawn::spawn_detached_with_output(
         argv,
         Vec::new(),
         ah_server::spawn::DetachedOutput::SharedFile(log),
     )
+    .map(StartedRunner::Child)
 }
 
 /// How the new runner's start came out.
@@ -669,8 +729,9 @@ pub(super) async fn run_successor(
     use crate::runner_handover::{HandoverFailure, ResumeWait};
     let mut child = None;
     let successor = context.finish_with(plan, last_emitted, |argv| {
-        let started = spawn_successor(context, argv).map_err(std::io::Error::other)?;
-        let pid = started.id();
+        let started = spawn_successor(context, context.generation + 1, argv)
+            .map_err(std::io::Error::other)?;
+        let pid = started.pid();
         child = Some(started);
         Ok(pid)
     });
@@ -692,9 +753,8 @@ pub(super) async fn run_successor(
         generation: context.generation + 1,
         pid: successor.pid,
     };
-    let running = |child: &mut Option<ah_server::spawn::DetachedChild>| {
-        child.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(None)))
-    };
+    let running =
+        |child: &mut Option<StartedRunner>| child.as_mut().is_some_and(StartedRunner::running);
     // What descends from the new runner, kept while it is waited on: its agent
     // is in a session of its own, not in the runner's process group.
     let mut tree = crate::runner_handover::SuccessorTree::new(successor.pid);
@@ -828,8 +888,9 @@ pub(super) async fn roll_back(
     let rollback = context.plan_rollback(plan, failure, continue_after)?;
     let mut child = None;
     let started = context.start_rollback(&rollback, |argv| {
-        let spawned = spawn_successor(context, argv).map_err(std::io::Error::other)?;
-        let pid = spawned.id();
+        let spawned =
+            spawn_successor(context, rollback.generation, argv).map_err(std::io::Error::other)?;
+        let pid = spawned.pid();
         child = Some(spawned);
         Ok(pid)
     })?;
@@ -843,9 +904,8 @@ pub(super) async fn roll_back(
         generation: rollback.generation,
         pid: started.pid,
     };
-    let running = |child: &mut Option<ah_server::spawn::DetachedChild>| {
-        child.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(None)))
-    };
+    let running =
+        |child: &mut Option<StartedRunner>| child.as_mut().is_some_and(StartedRunner::running);
     let mut tree = crate::runner_handover::SuccessorTree::new(started.pid);
     let waited = crate::runner_handover::wait_resumed(
         &started.manifest,

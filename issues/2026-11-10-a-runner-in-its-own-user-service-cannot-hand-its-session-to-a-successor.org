@@ -1,7 +1,7 @@
 #+TITLE: A runner that is a transient user service cannot hand its session to a successor
 * Issue
   :PROPERTIES:
-  :status: filed (LU-M6 slice 2b part 2; known limitation, refused rather than left to fail)
+  :status: resolved (2026-11-14, branch lu-m6-unit-runners; the successor is a unit of its own)
   :recorded: 2026-11-10
   :observed_in: agent-harbor lu-m6, crates/ah-tui/src/runner_handover.rs
   :area: crates/ah-tui/src/runner_handover.rs, crates/ah-cli/src/detach.rs (launch_detached_run_in_user_unit)
@@ -33,3 +33,17 @@
   recorder. It needs to move down (or be handed to the recorder as a function,
   as =RecordArgs::resume_launch= is) and to be taught the generation in the
   unit name. The unit name there today carries no generation.
+
+* Resolution
+
+  The environment file and a user-unit spawn primitive moved down to
+  =ah_server::spawn= (=write_systemd_environment_file=,
+  =spawn_in_user_unit=), which =ah-cli='s first launch and the recorder both
+  use. A unit-hosted runner starts its successor (and a rollback runner) as
+  =ah-runner-<session>-<generation>= (=runner_handover::successor_unit_name=,
+  =record/upgrade_stop.rs= =spawn_successor=), and the =unit-hosted-runner=
+  refusal is gone. Covered by
+  =a_runner_hosted_as_its_own_unit_hands_over_to_a_unit_of_its_own=
+  (=crates/ah-cli/tests/runner_upgrade_resume_lu_m6.rs=), which needs a
+  systemd user manager and is skipped without one. Still open: the first
+  runner's unit (=ah-cli= =runner_unit_name=) carries no generation.

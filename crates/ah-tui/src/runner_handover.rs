@@ -51,8 +51,8 @@ use ah_agents::runner_handoff::{
 use crate::record::RecordArgs;
 use crate::runner_upgrade::{
     ABORT_EMBEDDED_VIEWER, ABORT_HANDOFF_WRITE_FAILED, ABORT_PRIVATE_SOCKET, ABORT_QUIT_UNKNOWN,
-    ABORT_RESUME_UNSUPPORTED, ABORT_SANDBOX_NOT_ADOPTABLE, ABORT_UNIT_HOSTED, DRAFT_DIR,
-    FencedUpgrade, StopRefusal, UPGRADE_FAILED_EVENT, upgrade_state_dir,
+    ABORT_RESUME_UNSUPPORTED, ABORT_SANDBOX_NOT_ADOPTABLE, DRAFT_DIR, FencedUpgrade, StopRefusal,
+    UPGRADE_FAILED_EVENT, upgrade_state_dir,
 };
 
 /// How long the agent has to end after its quit is typed
@@ -121,8 +121,6 @@ pub struct HostFacts {
     /// The recorder serves a session socket of its own, being nested in
     /// another recording.
     pub private_session_socket: bool,
-    /// The runner is a transient `ah-runner-*` user service.
-    pub unit_hosted: bool,
 }
 
 /// Everything the old runner hands over, fixed when the recorder starts.
@@ -287,12 +285,6 @@ impl HandoverContext {
             return refuse(
                 ABORT_PRIVATE_SOCKET,
                 "this recorder is nested in another and serves a session socket of its own",
-            );
-        }
-        if host.unit_hosted {
-            return refuse(
-                ABORT_UNIT_HOSTED,
-                "this runner is a transient user service, which would stop its successor with it",
             );
         }
         if declaration_for_software(&self.software)
@@ -1444,8 +1436,19 @@ pub fn settle_cleared_draft(
     }
 }
 
+/// The transient user service the runner of `generation` is started as by a
+/// runner that is hosted as one: `ah-runner-<session id>-<generation>`
+/// (`specs/Live-Upgrades.md` § Who starts the runner, rule 1). The generation
+/// is in the name because the old and the new runner of one session run side
+/// by side during the hand-over. [`unit_hosted_from_cgroup`] holds for it, so
+/// the next hand-over starts its successor the same way.
+pub fn successor_unit_name(session_id: &str, generation: u64) -> String {
+    format!("ah-runner-{session_id}-{generation}")
+}
+
 /// Whether a `/proc/self/cgroup` listing puts the process in a transient
-/// `ah-runner-*` user service.
+/// `ah-runner-*` user service, whose successor is then started as a unit of
+/// its own (see [`successor_unit_name`]).
 pub fn unit_hosted_from_cgroup(cgroup: &str) -> bool {
     cgroup.lines().any(|line| {
         let path = line.rsplit(':').next().unwrap_or_default();

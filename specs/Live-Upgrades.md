@@ -1532,11 +1532,13 @@ from, to }`. From this frame on, viewers draw the placeholder
      `resume-unsupported` (the runner's command is not an `ah <agent>
 --no-record` launch the resume argv can be derived from),
      `embedded-viewer` (the recorder draws its viewer in its own process: it
-     is the viewer, and a viewer is not replaced), `private-session-socket` (the
-     recorder is nested in another and serves a socket of its own) and
-     `unit-hosted-runner` (the runner is a transient `ah-runner-*` user
-     service, which would stop the successor with it: starting the successor
-     as a unit of its own is not built yet).
+     is the viewer, and a viewer is not replaced) and `private-session-socket` (the
+     recorder is nested in another and serves a socket of its own).
+     _Amendment (LU-M6 unit-hosted runners, proposed by the LU-M6 session;
+     awaiting approval):_ the reason `unit-hosted-runner` (the runner is a
+     transient `ah-runner-*` user service, which would stop a successor that
+     is its child) is withdrawn: such a runner starts its successor as a unit
+     of its own (step 4, "Where the program comes from"), so it is replaced.
      _Amendment (LU-M6 hand-off fields, proposed by the LU-M6 session;
      awaiting the operator):_ and `sandbox-not-adoptable` (the launch runs its
      agent in a sandbox, or whether it does cannot be told from the runner's
@@ -1638,6 +1640,21 @@ from, to }`. From this frame on, viewers draw the placeholder
      The successor is started with the detached-spawn primitive the daemon
      uses (`setsid`, no terminal, its log appended to the run directory), so it
      is in a process group of its own.
+     _Amendment (LU-M6 unit-hosted runners, proposed by the LU-M6 session;
+     awaiting approval):_ a runner that is itself a transient `ah-runner-*`
+     user service (§ Who starts the runner) starts its successor, and a
+     rollback runner, as a unit of its own instead, named for the new
+     runner's generation (`ah-runner-<session-id>-<runner_generation>`, rule
+     1 there), with its log appended to the same file. A child of the old
+     runner would be in the old runner's unit, and the user manager stops
+     everything in a unit when its main process exits
+     (`KillMode=control-group`), which the old runner does once the new one
+     has resumed. The unit is `Type=exec`, so `systemd-run` returns once the
+     new runner is executed; its environment is the old runner's, without
+     the variables a detached spawn drops and without those the user manager
+     sets for the old unit (`INVOCATION_ID`, `JOURNAL_STREAM`, …), through an
+     owner-only environment file (rule 2) that the old runner deletes once
+     `systemd-run` has returned.
    - **What is removed from the argv.** The launch is parsed with the `ah
 <agent>` command's own definition: its positional prompt and
      `--prompt-file <path>` are removed; every argument after `--` stays; the
