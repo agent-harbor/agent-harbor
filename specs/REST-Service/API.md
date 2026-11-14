@@ -2406,6 +2406,135 @@ about 60 seconds after the last heartbeat.
 - The hold lasts 60 s after the last heartbeat, and a surface sends one every
   20 s while the item is visible (operator decision, 2026-11-11).
 
+#### Proposals (write-gated connector tool calls)
+
+- `POST /api/v1/proposals`
+- `GET /api/v1/proposals`
+- `GET /api/v1/proposals/{id}`
+- `POST /api/v1/proposals/{id}/approve`
+- `POST /api/v1/proposals/{id}/reject`
+
+The Connector Tool Gateway's server half
+([Department-SaaS-Connectors.md](../Department-SaaS-Connectors.md#read-only-default-vs-write-gated-tool-policies)).
+A write-gated tool of a Department SaaS connector is never run by the agent that
+calls it: `POST /api/v1/proposals` holds the call, and `approve` runs it, once.
+The surface exists on single-operator servers only (a multi-tenant server
+answers `404`): the integration action an approval runs is the operator's own,
+with the operator's credentials, as for `integration` operations
+([Graph-Workflows.md](../Graph-Workflows.md)).
+
+`POST /api/v1/proposals` (the gateway):
+
+```json
+{
+  "extension": "stripe-finance",
+  "tool": "stripe.refunds.create",
+  "arguments": { "amount_usd": 150, "charge": "ch_123" },
+  "session_id": "01HVZ6K9T1N8S6M3V3Q3F0X5B7",
+  "supporting_documents": ["departments/finance/inbox/stripe/ch_123.json"]
+}
+```
+
+The request names the connector and the tool, never the tool's tier: the server
+loads the connector's `[connector_policy]` from its own Extension store and
+re-evaluates it, so a client cannot present a write-gated tool as another kind.
+The request names no workspace either: `session_id` is required and must name a
+live session the server knows in the caller's tenant, and the proposal is held in
+the workspace the server recorded for that session, routed by that workspace's
+org configuration (a `workspace_path` a caller sends is ignored). A blank
+`session_id` is `400`, an unknown or ended session `403`, and a session with no
+recorded workspace directory `422`; none of these answers names a path.
+Anything that is not a write-gated tool of that connector is `422`; an
+`amount_field` that yields no JSON number (missing, `null`, a string, negative)
+is `400`, because a spend that cannot be measured cannot be checked against an
+envelope. A workspace whose `[org]` configuration does not resolve is `422`; the
+configuration's error is logged by the server, not returned to the caller (the
+requesting agent). The answer is `201`, the structured result the agent receives in place
+of the tool's own:
+
+```json
+{
+  "status": "proposal_queued",
+  "proposal_id": "prop_01JD3Z5Q8R9T0V1W2X3Y4Z5A6B",
+  "artifact_path": "departments/finance/outbox/refunds/prop_01JD3Z5Q8R9T0V1W2X3Y4Z5A6B.md",
+  "approval_category": "spend.approve",
+  "proposal": { "...": "the Proposal below" }
+}
+```
+
+A `Proposal` (snake_case) carries `id`, `extension`, `department`, `tool`,
+`approval_category`, the exact `arguments` that run on approval, `amount_usd`,
+`session_id`, `artifact_path`, `summary`, `supporting_documents`, `created_at`,
+the approval `routing` (`category`, `amount_usd`, the escalation `chain` of
+roles, each `levels[]` entry with its `people`, the `covering` subset whose spend
+envelope covers the amount and `role_covers`, `notify_level`, and an `outcome` of
+`unrestricted`, `routed`, `envelope_exhausted` or `no_approver`), `status`
+(`pending`, `approved`, `rejected`), the `decision` (`subject`, `person`, `at`,
+`note`), `escalations[]`, and `execution`:
+
+| `execution.state` | Meaning                                                                                                   |
+| ----------------- | --------------------------------------------------------------------------------------------------------- |
+| `not_started`     | Not approved (or rejected): nothing was sent.                                                             |
+| `executing`       | An approval claimed the effect and has not recorded its outcome.                                          |
+| `executed`        | The receiver answered 2xx: the effect happened exactly once. `receipt` says how.                          |
+| `failed`          | The effect did not happen. `retryable` is true only when nothing was sent (approve again to retry).       |
+| `ambiguous`       | The call may have reached the receiver and no answer came back, and the registration gives no safe retry. |
+
+`GET /api/v1/proposals` lists proposals oldest first, filtered by `?department=`
+and `?status=`; `GET /api/v1/proposals/{id}` returns one (`400` for an id that is
+not `prop_` and a ULID, `404` for none).
+
+`POST /api/v1/proposals/{id}/approve` and `…/reject` take `{ "note": "…" }`; a
+rejection needs a non-empty note (`400`). Both answer the updated `Proposal`.
+
+- **Who may decide.** The authenticated principal is mapped to an organization
+  person through `ah_user_ids` in the proposal's workspace's merged `[org]`
+  configuration. A person in the category's `[escalation]` chain, or holding the
+  category's grant, may decide; anyone else gets `403`. Approving a proposal with
+  an amount also needs the person's own `[spend]` envelope to cover it. An
+  unauthenticated caller on the single-user default tenant is the local owner and
+  holds every grant ([Organizational-Context.md](../Organizational-Context.md))
+  **only when it sends the local approver credential** in the
+  `X-AH-Proposal-Approver` header (the `approver.token` file of the connector
+  proposal directory, which every sandbox hides); without it the decision is
+  `403` and nothing changes, so a sandboxed agent that reaches the API
+  unauthenticated cannot approve or reject its own proposal. The server only
+  reads the credential: it is created with the directory by its owner before any
+  session can launch (the daemon at startup), never by a request, and a request
+  against a directory that does not exist fails without creating it.
+- **Over the envelope is escalation, not approval.** Approving above the caller's
+  envelope is `403` and is recorded on the proposal (`escalations[]`); the next
+  chain level whose envelope covers the amount is sent a `DraftApproval`
+  notification. A proposal is routed past levels that cannot cover its amount
+  from the start, so the first notification already goes to a level that can
+  approve.
+- **Executed once.** Approval claims the effect and the decision in one
+  compare-and-swap transition in the server's proposal store, then sends the
+  held call to the integration action registered under the tool's name (`[operations.integration-actions."stripe.refunds.create"]`) as
+  an MCP `tools/call` JSON-RPC request, with the proposal id as its
+  idempotency key. An approval whose tool has no registered action is `422` and
+  claims nothing. A second approval, or a rejection, of a decided proposal is
+  `409`; so is an approval of one already executed. A lost answer is recovered
+  only as the registration allows (re-sent under the same key to an `idempotent`
+  receiver, or looked up through its `reconcile-url`); otherwise the effect is
+  `ambiguous` and **is not re-sent**, because that could do it twice. A `502`,
+  `503` or `504` answer is treated as a lost answer, not as a failure: a gateway
+  in front of the connector may have forwarded the call. Each claim of the
+  effect has a random token and a lease of at least the executor's worst-case
+  send time; an approval whose claim lapsed and was taken over cannot record its
+  outcome over the newer claim's, and answers `409`. Every claim and its outcome
+  is kept in the proposal's effect log.
+- **The artifact.** `departments/<dept>/outbox/…/prop_<ULID>.md` is the
+  human-readable view. The decision and the execution receipt are appended to
+  it after the effect has run and its outcome is in the proposal store, through
+  one handle that refuses a symlink, a FIFO and a multiply linked file; an append
+  that fails or stalls is logged and never delays or changes the effect. What
+  runs is the call recorded in the server's own database (the proposal store:
+  `connector_proposals` and its effect log `connector_proposal_effects`, on
+  SQLite and PostgreSQL alike), never the workspace file, which the requesting
+  agent can edit. A proposal the server cannot record is not held (`500`), and
+  its artifact is removed.
+
 #### Send Prompt to Existing Session
 
 - `POST /api/v1/sessions/{id}/prompt`

@@ -1055,11 +1055,18 @@ impl ReportedAgent {
 /// The Claude Code versions whose Bash tool was read to report a command it
 /// left running in the background as "… Output is being written to: <path>"
 /// — every way one gets there (`run_in_background`, the timeout's
-/// auto-backgrounding, Ctrl+B, a message arriving mid-command) — with the
-/// shell's standard output pointed at that file: the 2.1.272 bundle the dev
-/// shell pins, and the wording present in the 2.1.140 and 2.1.300 builds. A
-/// command reporting another version is not matched against such a report.
-const CLAUDE_CODE_BACKGROUND_REPORTS: (&str, &str) = ("2.1.140", "2.1.300");
+/// auto-backgrounding, Ctrl+B, a message arriving mid-command, and from
+/// 2.1.311 a background sub-agent's foreground-command cap, "… after running
+/// for <n>s. Output is being written to: <path>.") — with the shell's standard
+/// output pointed at that file: the 2.1.272 bundle, the wording present in the
+/// 2.1.140 and 2.1.300 builds, and every build 2.1.300..=2.1.312 (2.1.312 is
+/// the dev shell's pin since 2d43bf72). The real 2.1.300 and 2.1.312 binaries,
+/// run offline against the llm-api-proxy scenario server, were observed to
+/// report a `run_in_background` command and one auto-backgrounded at its
+/// timeout this way, each command's descriptor 1 being the reported file and
+/// its `AI_AGENT` tag `claude-code_<version>_agent`. A command reporting
+/// another version is not matched against such a report.
+const CLAUDE_CODE_BACKGROUND_REPORTS: (&str, &str) = ("2.1.140", "2.1.312");
 
 /// One of the Anti-Halting Monitor's currently open stall incidents, as
 /// anyone outside the monitor task sees it ([`OpenStallIncidents`]).
@@ -2509,9 +2516,10 @@ pub enum BackgroundLaunch {
     /// (the pid of the shell it spawned, the monitored command).
     Pid(u32),
     /// The file the command's standard output is written to — Claude Code
-    /// (2.1.140–2.1.300): "… Output is being written to: <path>" on every way
+    /// (2.1.140–2.1.312): "… Output is being written to: <path>" on every way
     /// a Bash command reaches the background (`run_in_background`, its timeout
-    /// auto-backgrounding, Ctrl+B, an interrupted turn). Claude Code points the
+    /// auto-backgrounding, Ctrl+B, an interrupted turn, and from 2.1.311 a
+    /// background sub-agent's foreground-command cap). Claude Code points the
     /// shell's standard output at that file itself, so the monitored command
     /// is the one whose descriptor 1 is it.
     OutputFile(PathBuf),
@@ -5253,6 +5261,12 @@ mod tests {
                  arrived while it was running can reach you; it was not interrupted. Output is \
                  being written to: {output}."
             ),
+            // 2.1.311 on: a background sub-agent's foreground command moved to
+            // the background at its cap.
+            format!(
+                "Command was moved to the background (ID: b8iywycgd) after running for 180s. \
+                 Output is being written to: {output}. You will be notified when it completes."
+            ),
             format!(
                 "Output is being written to {output}; use Read on that path for interim output."
             ),
@@ -5401,8 +5415,13 @@ mod tests {
             }
             .background_reports_verified()
         };
-        assert!(reports_at("2.1.140") && reports_at("2.1.272") && reports_at("2.1.300"));
-        assert!(!reports_at("2.1.139") && !reports_at("2.1.301") && !reports_at("2.x"));
+        assert!(
+            reports_at("2.1.140")
+                && reports_at("2.1.272")
+                && reports_at("2.1.300")
+                && reports_at("2.1.312")
+        );
+        assert!(!reports_at("2.1.139") && !reports_at("2.1.313") && !reports_at("2.x"));
         let verified = ReportedAgent {
             agent: "claude_code",
             version: "2.1.272".into(),

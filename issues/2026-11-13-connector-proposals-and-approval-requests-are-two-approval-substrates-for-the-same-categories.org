@@ -1,0 +1,92 @@
+#+TITLE: Connector proposals and approval requests are two approval substrates for the same categories
+
+* Issue
+  :PROPERTIES:
+  :status: open (needs a human decision on whether to unify; nothing is broken today)
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ acc499cd0
+  :area: specs/Department-SaaS-Connectors.md, specs/Interactive-Login-Requests.md, crates/ah-rest-server/src/handlers/proposals.rs, crates/ah-rest-server/src/handlers/approvals.rs
+  :END:
+
+* Observed
+
+  Merging =origin/agents= (a25cd9a76) into =saas-connectors= (acc499cd0, the
+  Department-SaaS-Connectors M3 branch) puts two independent approval flows
+  in one tree. Both hold an agent's irreversible outward step until a person
+  holding an Organizational-Context grant decides it, and both name the same
+  three categories (=spend.approve=, =publication.approve=, =legal.approve=).
+
+  | | Connector proposals (Department-SaaS-Connectors M3) | Approval requests (Agent-Driven-Acquisition-Gaps AQ2, 77022b7e9) |
+  |-
+  | Governs | A write-gated tool call of a SaaS connector (a Stripe refund, a CMS post, a DocuSign redline), held by the Tool Gateway | Any irreversible outward step an agent is about to take (message a counterparty, accept an offer or transfer, pay, sign, solve a captcha) |
+  | Spec | =Department-SaaS-Connectors.md= § Approval Proposals | =Interactive-Login-Requests.md= APR-AREQ1-APR-AREQ5 |
+  | Store | =connector_proposals= and =connector_proposal_effects= (migration =20261113000900_connector_proposals=) | =login_requests= rows with =kind = 'approval'= (migration =20261113000200_approval_requests=, columns =kind= and =approval=) |
+  | REST | =/api/v1/proposals=, =ah proposals= | =/api/v1/approval-requests=, =ah inbox= |
+  | Session during the wait | Not parked: the agent gets =proposal_queued= and may finish | Parked on =Session::await_approval=, resumed through =Session::deliver= |
+  | Who may decide | The category's escalation chain or grant holders, the spend envelope must cover an amount, the local owner only with the approver credential (=x-ah-proposal-approver=) | A person holding the category's grant; an SDK token or an =agent=-role JWT is refused |
+  | Execution | The server runs the recorded call once through the operation executor, with an effect log and claim leases | The agent performs the step itself after the decision, or the person does on a prepared surface (APR-AREQ3) |
+  | Bypass by grant | None: every write-gated call is held | Session capabilities (APR-AREQ4) with caps and a cancel window |
+  | Inbox | A =DraftApproval= notification through the notification router | =InboxItemKind::ApprovalRequest= |
+
+* Expected
+
+  Not specified. Neither spec mentions the other.
+  =Department-SaaS-Connectors.md= does not cite =Interactive-Login-Requests.md=,
+  and APR-AREQ1-APR-AREQ5 do not mention connector proposals.
+
+  Their wording overlaps, though. APR-AREQ1 covers every step "whose effect
+  outside Agent Harbor cannot be undone", which a connector refund or
+  publication is, and APR-AREQ2 is titled "One request substrate for logins,
+  purchases and approvals". Read literally, that would put connector writes
+  on the approval-request substrate too. =Department-SaaS-Connectors.md=
+  § Approval Proposals specifies its own store, routing, decision rules and
+  execution, approved 2026-11-08 (decisions A and B). Neither spec says
+  which one wins for a connector call.
+
+  Proposed: a human decides one of these:
+  1. Keep them separate, with each spec stating its scope: the gateway's
+     server-executed connector writes vs. steps the agent or a person
+     performs. Both specs then cite each other.
+  2. Make a connector proposal a kind of approval request, so there is one
+     inbox item kind, one decision route and one grant check, while the
+     proposal store stays the record of what runs.
+  3. Have the approval request substrate adopt the parts of the proposal
+     flow it lacks (server execution with an effect log, envelope routing,
+     the local approver credential).
+
+* Evidence
+
+  Read from the merged tree (index of the =saas-connectors= merge with
+  a25cd9a76): =specs/Interactive-Login-Requests.md= lines 478-560,
+  =specs/Department-SaaS-Connectors.md= § Approval Proposals (lines 686 on)
+  and § WebUI Surface item 2, =crates/ah-local-db/migrations/20261113000200_approval_requests.up.sql=,
+  =crates/ah-rest-server/src/handlers/approvals.rs= (module doc and
+  =caller_holds=), =crates/ah-rest-server/src/handlers/proposals.rs=
+  (module doc and =APPROVER_HEADER=). This is a design comparison, with no
+  runtime observation.
+
+  The risk is inferred, not observed: an operator would have two inboxes
+  and two decision routes for the same categories. A person granted
+  =spend.approve= would answer agent purchases in one place and connector
+  refunds in another, under different rules. A session capability granting
+  payments (APR-AREQ4) would have no effect on a connector's
+  =stripe.refunds.create=. And a fix to one flow's authorization (for example
+  the local-owner gap below) would not reach the other.
+
+* Suggested direction
+
+  Option 1 costs least and removes the ambiguity in the specs. Option 2
+  gives the operator one inbox. Since both flows are new and neither is on
+  =dev= yet, deciding before either one has released data costs less than
+  migrating stored records later.
+
+* Related
+
+  - =issues/2026-11-12-an-unauthenticated-local-server-cannot-tell-an-agent-from-the-person-on-the-approval-decision-route.org=:
+    the local-owner gap on the approval-request decision route. The proposal
+    route closes the same gap with the approver credential.
+  - =issues/2026-11-12-there-is-no-approval-request-for-irreversible-outward-steps-other-than-logins-and-llm-purchases.org=:
+    the gap AQ2 closed.
+  - =milestones/2026-10-22-Department-SaaS-Connectors.milestones.org= (M3),
+    =milestones/2026-11-12-Agent-Driven-Acquisition-Gaps.milestones.org= (AQ2).
+  - =specs/Organizational-Context.md=: the categories and grants both flows check.

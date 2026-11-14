@@ -126,7 +126,21 @@ impl World {
     }
 
     fn command(&self) -> Command {
-        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin("ah"));
+        self.command_under(None)
+    }
+
+    /// `ah`, run under the Seatbelt profile `profile` (`sandbox-exec -p`)
+    /// when one is given, with this world's environment.
+    fn command_under(&self, profile: Option<&str>) -> Command {
+        let ah = assert_cmd::cargo::cargo_bin("ah");
+        let mut cmd = match profile {
+            Some(profile) => {
+                let mut cmd = Command::new("/usr/bin/sandbox-exec");
+                cmd.arg("-p").arg(profile).arg(&ah);
+                cmd
+            }
+            None => Command::new(&ah),
+        };
         cmd.current_dir(repo_root())
             .env("AGENT_BROWSER_PROFILES_DIR", &self.profiles_dir)
             .env("AH_AUTOMATION_SESSIONS_DIR", &self.runtime_dir)
@@ -134,6 +148,10 @@ impl World {
             .env("TMPDIR", self.tmp.path())
             .env_remove("AH_TENANT_ID")
             .env_remove("AH_SESSION_ID")
+            // Outside a session unless a test makes this one: the runner's
+            // own session must not turn a store test into a daemon one.
+            .env_remove("AH_SESSION_TOKEN")
+            .env_remove("AH_DAEMON_SESSION_URL")
             .env_remove("AH_BROWSER_INSTANCE")
             .env_remove("AH_BROWSER_SCRIPT_BACKEND");
         cmd
@@ -151,7 +169,19 @@ impl World {
         stdin: &str,
         envs: &[(&str, &str)],
     ) -> Output {
-        let mut command = self.command();
+        self.run_under(label, None, args, stdin, envs)
+    }
+
+    /// [`Self::run_with_env`] under the Seatbelt profile `profile`, if any.
+    fn run_under(
+        &self,
+        label: &str,
+        profile: Option<&str>,
+        args: &[&str],
+        stdin: &str,
+        envs: &[(&str, &str)],
+    ) -> Output {
+        let mut command = self.command_under(profile);
         command.envs(envs.iter().copied());
         command
             .args(args)
@@ -181,8 +211,21 @@ impl World {
 
     /// `ah browser run-script` with `script`; returns the JSON envelope.
     fn run_script(&self, label: &str, script: &str) -> Value {
-        let output = self.run(
+        self.run_script_under(label, None, script, &[])
+    }
+
+    /// [`Self::run_script`] with `envs`, under the Seatbelt profile
+    /// `profile` when one is given.
+    fn run_script_under(
+        &self,
+        label: &str,
+        profile: Option<&str>,
+        script: &str,
+        envs: &[(&str, &str)],
+    ) -> Value {
+        let output = self.run_under(
             label,
+            profile,
             &[
                 "browser",
                 "run-script",
@@ -193,6 +236,7 @@ impl World {
                 "240",
             ],
             script,
+            envs,
         );
         let envelope: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
             self.fail(format!(
@@ -1510,4 +1554,574 @@ return {{ challenged, marker, lot }};
             "the durable instance did not keep its page after the handoff: {after}"
         ));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Inside an agent session: the handoff goes through the daemon
+// ---------------------------------------------------------------------------
+
+/// A real daemon (`Server::with_state` over `DefaultServerDependencies` and a
+/// real SQLite file) on loopback, with its token-only session listener, as an
+/// agent session reaches it (`AH_SESSION_TOKEN`, `AH_DAEMON_SESSION_URL`).
+struct Daemon {
+    base: String,
+    /// `AH_DAEMON_SESSION_URL`, as `SessionCapabilities` writes it.
+    session_url: String,
+    /// The main listener's port. Only the macOS Seatbelt test reads it.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    main_port: u16,
+    state: ah_rest_server::state::AppState,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl Daemon {
+    /// A daemon whose database is `database`.
+    fn start(database: &Path) -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        if let Some(parent) = database.parent() {
+            fs::create_dir_all(parent).expect("daemon dir");
+        }
+        let config = ah_rest_server::ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().expect("addr"),
+            database_path: database.to_string_lossy().to_string(),
+            recordings_dir: Some(database.with_file_name("recordings")),
+            ..ah_rest_server::ServerConfig::default()
+        };
+        let (base, session_url, main_port, state) = runtime.block_on(async {
+            let deps = ah_rest_server::dependencies::DefaultServerDependencies::new_read_only(
+                config.clone(),
+            )
+            .await
+            .expect("deps");
+            let (state, _aborts) = deps.into_state_with_abort_handles();
+            let cloned = state.clone();
+            let server = ah_rest_server::Server::with_state(config, state).await.expect("server");
+            let bound = server.bind().await.expect("bind");
+            let main_port = bound.local_addr().port();
+            let base = format!("http://{}", bound.local_addr());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listener");
+            let session_url = format!("http://{}/api/v1", listener.local_addr().expect("addr"));
+            let bound = bound.with_session_listener(listener);
+            tokio::spawn(async move {
+                let _ = bound.serve().await;
+            });
+            let http = reqwest::Client::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            while !http
+                .get(format!("{base}/api/v1/healthz"))
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success())
+            {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the daemon did not start"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            (base, session_url, main_port, cloned)
+        });
+        Self {
+            base,
+            session_url,
+            main_port,
+            state,
+            runtime,
+        }
+    }
+
+    /// A live session's id and capability token.
+    fn session(&self) -> (String, String) {
+        let id = self.runtime.block_on(async {
+            self.state
+                .session_store
+                .create_session(&task_request())
+                .await
+                .expect("session")
+                .pop()
+                .expect("id")
+        });
+        let token = self.state.sdk_tokens.mint_session_capability_token(&id, &[]).expect("token");
+        (id, token)
+    }
+
+    /// The person's UI credential (what the desktop app holds).
+    fn gui_token(&self) -> String {
+        self.state
+            .ui_auth
+            .mint(ah_rest_server::data_auth::UiCredentialKind::GuiToken)
+            .expect("mint")
+    }
+
+    /// Every handoff request in the daemon's inbox.
+    fn handoff_requests(&self) -> Vec<ah_notification_routing::Notification> {
+        let store = self.state.notification_routes.clone().expect("store");
+        self.runtime.block_on(async move {
+            store
+                .list_notifications(
+                    ORG,
+                    &ah_notification_routing::NotificationRecipient::Role {
+                        org_id: ORG.to_string(),
+                        role: "operator".to_string(),
+                    },
+                    &ah_notification_routing::ListNotificationsFilters::default(),
+                )
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|row| row.payload.extras.get("answer_by").is_some())
+                .collect()
+        })
+    }
+}
+
+fn task_request() -> ah_rest_api_contract::CreateTaskRequest {
+    use ah_rest_api_contract::{OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType};
+    ah_rest_api_contract::CreateTaskRequest {
+        execution_profile: None,
+        budget: None,
+        org_id: None,
+        project_id: None,
+        prompt: "browser handoff fixture task".to_string(),
+        repo: RepoConfig {
+            mode: RepoMode::Git,
+            url: None,
+            branch: Some("handoff-fixture".to_string()),
+            commit: None,
+        },
+        runtime: RuntimeConfig {
+            runtime_type: RuntimeType::Local,
+            devcontainer_path: None,
+            resources: None,
+        },
+        workspace: None,
+        workspace_path: None,
+        working_copy_mode: None,
+        sandbox: None,
+        secret_shielding: None,
+        sudo: None,
+        agents: vec![ah_domain_types::AgentChoice {
+            agent: ah_domain_types::AgentSoftwareBuild {
+                software: ah_domain_types::AgentSoftware::Claude,
+                version: "latest".to_string(),
+            },
+            model: "sonnet".to_string(),
+            count: 1,
+            settings: std::collections::HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+            tier: None,
+        }],
+        llm_provider: None,
+        statistics: None,
+        delivery: None,
+        output: OutputConfig::default(),
+        task_executor: None,
+        extras: None,
+        manager: None,
+        labels: std::collections::HashMap::new(),
+        webhooks: Vec::new(),
+        fleet: None,
+        from_snapshot: None,
+        context_files: None,
+        task_context_files: None,
+        with_desktop: None,
+        allow_desktop_sharing: false,
+        parent_session_id: None,
+        requires: Vec::new(),
+        origin: None,
+        sub_session_launch: None,
+        priority: None,
+        allowed_tools: None,
+    }
+}
+
+/// The person at the daemon's inbox: waits for the `n`th handoff request
+/// and reads it as the signed-in inbox does (`GET /api/v1/notifications/{id}`
+/// with the person's UI token, which alone sees the view URL).
+fn wait_for_daemon_request(
+    daemon: &Daemon,
+    person: &Person,
+    gui_token: &str,
+    n: usize,
+) -> (uuid::Uuid, String) {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let id = loop {
+        let mut rows = daemon.handoff_requests();
+        if rows.len() >= n {
+            rows.sort_by_key(|row| row.created_at);
+            break rows[n - 1].id;
+        }
+        if Instant::now() > deadline {
+            person.fail(format!(
+                "handoff request #{n} never reached the daemon's inbox"
+            ));
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    let read: Value = daemon.runtime.block_on(async {
+        reqwest::Client::new()
+            .get(format!("{}/api/v1/notifications/{id}", daemon.base))
+            .header("authorization", format!("AhUiToken {gui_token}"))
+            .send()
+            .await
+            .expect("inbox read")
+            .json()
+            .await
+            .expect("inbox read json")
+    });
+    let url = read["payload"]["extras"]["visual_handoff_url"].as_str().unwrap_or_default();
+    if !url.contains("/handoff/") {
+        person.fail(format!(
+            "the person's inbox read carries no view URL: {read}"
+        ));
+    }
+    (id, url.to_string())
+}
+
+/// The person answers in the signed-in inbox: `/respond` with their UI token.
+fn respond_in_daemon_inbox(daemon: &Daemon, gui_token: &str, id: uuid::Uuid, choice: &str) {
+    let status = daemon.runtime.block_on(async {
+        reqwest::Client::new()
+            .post(format!("{}/api/v1/notifications/{id}/respond", daemon.base))
+            .header("authorization", format!("AhUiToken {gui_token}"))
+            .json(&json!({ "kind": "selection", "choice_id": choice }))
+            .send()
+            .await
+            .expect("respond")
+            .status()
+    });
+    assert!(
+        status.is_success(),
+        "the person's inbox answer was refused: {status}"
+    );
+}
+
+/// The script both session tests run: the bot check is solved in the view
+/// (Done), the second handoff is declined from the inbox.
+fn session_handoff_script(base: &str) -> String {
+    format!(
+        r#"
+const BASE = {base:?};
+await browser.goto(BASE + '/item');
+const first = await ah.requestHumanAttention({{ kind: 'captcha', title: 'Bot check', expires_in_secs: 180 }});
+let second;
+try {{
+  await ah.requestHumanAttention({{ kind: 'attention', title: 'One more look', expires_in_secs: 180 }});
+  second = 'resolved';
+}} catch (e) {{
+  second = e.code;
+}}
+return {{ first: first ?? null, second, lot: await browser.evaluate('document.getElementById("lot") ? document.getElementById("lot").textContent : null') }};
+"#
+    )
+}
+
+/// The person of [`session_handoff_script`]: solves the check through the
+/// view and presses Done, then declines the second request in the inbox.
+fn session_person(
+    daemon: Arc<Daemon>,
+    person: Person,
+    gui_token: String,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let (_, view_url) = wait_for_daemon_request(&daemon, &person, &gui_token, 1);
+        let mut view = ViewSocket::open(&view_url);
+        view.wait_for_frame(&person);
+        view.click(VERIFY_BUTTON);
+        thread::sleep(Duration::from_millis(800));
+        view.send(json!({ "type": "done" }));
+        let (second, _) = wait_for_daemon_request(&daemon, &person, &gui_token, 2);
+        respond_in_daemon_inbox(&daemon, &gui_token, second, "decline");
+    })
+}
+
+/// What both session tests check after the run: the script resumed on the
+/// person's word each time, the requests were raised in the daemon by the
+/// session, were answered by the person (view, then inbox), carry their
+/// measurements, and no longer hold the view URL.
+fn check_session_handoffs(world: &World, daemon: &Daemon, session_id: &str, envelope: &Value) {
+    if envelope["status"] != "ok" {
+        world.fail(format!("run-script failed: {}", envelope["error"]));
+    }
+    let payload = &envelope["result"]["payload"];
+    if payload["second"] != "HANDOFF_DECLINED" || payload["lot"] != "LOT-7: 8x accelerator server" {
+        world.fail(format!(
+            "the script did not resume on the person's word: {payload}"
+        ));
+    }
+    let mut rows = daemon.handoff_requests();
+    rows.sort_by_key(|row| row.created_at);
+    world.log(format!(
+        "daemon rows={}",
+        serde_json::to_string_pretty(&rows).unwrap_or_default()
+    ));
+    if rows.len() != 2 {
+        world.fail(format!(
+            "expected two handoff requests in the daemon, got {}",
+            rows.len()
+        ));
+    }
+    for (row, (outcome, via, takeover)) in rows.iter().zip([
+        ("done", "remote_view", "remote_view"),
+        ("declined", "inbox", "response"),
+    ]) {
+        let extras = &row.payload.extras;
+        if row.state != ah_notification_routing::NotificationState::Completed
+            || extras["raised_by_session"] != session_id
+            || extras["person_answer"]["via"] != via
+            || extras["handoff"]["outcome"] != outcome
+            || extras["handoff"]["takeover_via"] != takeover
+            || extras.get("visual_handoff_url").is_some()
+        {
+            world.fail(format!(
+                "unexpected daemon request: {}",
+                serde_json::to_string(row).unwrap()
+            ));
+        }
+    }
+    let events = handoff_events(envelope);
+    if events.len() != 2 || events[0]["outcome"] != "done" || events[1]["outcome"] != "declined" {
+        world.fail(format!("unexpected handoff events: {events:?}"));
+    }
+}
+
+/// Inside an agent session (`AH_SESSION_TOKEN`, `AH_DAEMON_SESSION_URL`)
+/// `ah browser` raises and follows the handoff through the daemon and never
+/// opens the notification store: its `AH_DAEMON_DB_PATH` here names a path
+/// that cannot be a database (its parent is a regular file), so any attempt
+/// would fail the handoff. The person answers through the view (Done) and
+/// from the inbox (decline) of the real daemon, and `ah browser handoffs
+/// list` inside the session reads the session's handoffs from the daemon.
+#[test]
+fn browser_handoff_inside_a_session_goes_through_the_daemon() {
+    let world = World::new("browser_handoff_inside_a_session_goes_through_the_daemon");
+    require_automation_host(&world);
+    let site = challenge_site();
+    let base = format!("http://shop.localhost:{}", site.port);
+    let daemon = Arc::new(Daemon::start(
+        &world.tmp.path().join("daemon/daemon.sqlite"),
+    ));
+    let (session_id, token) = daemon.session();
+    let gui_token = daemon.gui_token();
+    let blocker = world.tmp.path().join("not-a-directory");
+    fs::write(&blocker, "a file, so nothing can be created beneath it").expect("blocker");
+    let unopenable = blocker.join("daemon.sqlite");
+    let unopenable = unopenable.to_string_lossy().to_string();
+    let envs = [
+        ("AH_SESSION_TOKEN", token.as_str()),
+        ("AH_DAEMON_SESSION_URL", daemon.session_url.as_str()),
+        ("AH_SESSION_ID", session_id.as_str()),
+        ("AH_DAEMON_DB_PATH", unopenable.as_str()),
+    ];
+
+    let person = session_person(daemon.clone(), world.person(), gui_token);
+    let envelope = world.run_script_under(
+        "session-handoff",
+        None,
+        &session_handoff_script(&base),
+        &envs,
+    );
+    person.join().unwrap_or_else(|_| world.fail("the person thread panicked"));
+    check_session_handoffs(&world, &daemon, &session_id, &envelope);
+    if !site.saw("POST", "/verify") {
+        world.fail("the person's click through the view never reached the site");
+    }
+
+    // `ah browser handoffs list` inside the session: the daemon's records.
+    let listed = world.run_with_env(
+        "handoffs-list-in-session",
+        &["browser", "handoffs", "list", "--json"],
+        "",
+        &envs,
+    );
+    let listed: Value = serde_json::from_slice(&listed.stdout)
+        .unwrap_or_else(|err| world.fail(format!("handoffs list is not JSON: {err}")));
+    if listed.as_array().map(Vec::len) != Some(2) {
+        world.fail(format!(
+            "the session should list its two handoffs: {listed}"
+        ));
+    }
+    // A token without a listener is not a reason to open the store.
+    let refused = world.run_with_env(
+        "handoffs-list-token-only",
+        &["browser", "handoffs", "list", "--json"],
+        "",
+        &[
+            ("AH_SESSION_TOKEN", token.as_str()),
+            ("AH_DAEMON_SESSION_URL", ""),
+        ],
+    );
+    if refused.status.success() {
+        world.fail("a session token without a listener must not fall back to the store");
+    }
+    if Path::new(&unopenable).exists() || !blocker.is_file() {
+        world.fail("ah browser touched the notification store inside the session");
+    }
+}
+
+/// The Seatbelt rules of `specs/Sandboxing/Local-Sandboxing-on-macOS.md`
+/// § 5.2 that matter to a handoff, applied by the kernel to the real `ah
+/// browser run-script` and its Electron host with `sandbox-exec`: Agent
+/// Harbor's hidden state (`agent_harbor_sensitive_paths_on_host`, the set
+/// every Agent Harbor profile denies, the daemon's database among it) is
+/// denied for reading and writing, and the daemon's main REST port is denied
+/// (the SDS5 carve-out); everything else is allowed, as with the network
+/// allowed.
+///
+/// Why not the full profile: `ah browser` cannot run under any Agent Harbor
+/// Seatbelt profile yet: their process-info hardening refuses its lifecycle
+/// host registration, and Chromium's own sandbox does not start inside a
+/// Seatbelt-confined process at all
+/// (`issues/2026-11-14-ah-browser-cannot-run-inside-the-macos-agent-sandbox.org`).
+/// So this cell also runs the Electron host with `ELECTRON_DISABLE_SANDBOX=1`:
+/// what it exercises is `ah browser`'s handoff path with the store hidden by
+/// the kernel, not Chromium's renderer sandbox (which
+/// `browser_script_sandbox` covers outside Seatbelt).
+///
+/// - Without a session token the handoff fails as the issue recorded:
+///   `HANDOFF_UNAVAILABLE`, because the store cannot be opened.
+/// - With the session's token and listener it goes through the daemon and
+///   the person answers it, as outside the sandbox.
+#[cfg(target_os = "macos")]
+#[test]
+fn browser_handoff_under_the_seatbelt_hidden_state_rules() {
+    let world = World::new("browser_handoff_under_the_seatbelt_hidden_state_rules");
+    require_automation_host(&world);
+    let site = challenge_site();
+    let base = format!("http://shop.localhost:{}", site.port);
+    let ah_home = world.tmp.path().join("ah-home");
+    let database = ah_home.join("daemon.sqlite");
+    let daemon = Arc::new(Daemon::start(&database));
+    let (session_id, token) = daemon.session();
+    let gui_token = daemon.gui_token();
+
+    let ah_home_str = ah_home.to_string_lossy().to_string();
+    let database_str = database.to_string_lossy().to_string();
+    let child_env = |key: &str| -> Option<std::ffi::OsString> {
+        match key {
+            "AH_HOME" => Some(ah_home_str.clone().into()),
+            "AH_DAEMON_DB_PATH" => Some(database_str.clone().into()),
+            other => std::env::var_os(other),
+        }
+    };
+    let hidden = ah_domain_types::agent_harbor_state::agent_harbor_sensitive_paths_on_host(
+        ah_domain_types::agent_harbor_state::StatePlatform::MacOs,
+        &child_env,
+    );
+    let quoted = |path: &Path| path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+    let mut profile = String::from("(version 1)\n(allow default)\n");
+    let mut hides_database = false;
+    for path in &hidden {
+        let mut spellings = vec![path.clone()];
+        if let Ok(resolved) = fs::canonicalize(path) {
+            spellings.push(resolved);
+        } else if let Some(parent) = path.parent().and_then(|p| fs::canonicalize(p).ok()) {
+            spellings.push(parent.join(path.file_name().unwrap_or_default()));
+        }
+        for spelling in spellings {
+            hides_database |= spelling.ends_with("daemon.sqlite");
+            profile.push_str(&format!(
+                "(deny file-read* file-write* (subpath \"{}\"))\n",
+                quoted(&spelling)
+            ));
+        }
+    }
+    profile.push_str(&format!(
+        "(deny network-outbound (remote ip \"localhost:{}\"))\n",
+        daemon.main_port
+    ));
+    world.log(format!("profile=\n{profile}"));
+    if !hides_database {
+        world.fail(format!(
+            "the hidden set does not name the daemon's database: {hidden:?}"
+        ));
+    }
+    // The profile hides the database from the sandboxed process.
+    let cat = Command::new("/usr/bin/sandbox-exec")
+        .args(["-p", &profile, "/bin/cat"])
+        .arg(&database)
+        .output()
+        .expect("sandbox-exec cat");
+    if cat.status.success() || !database.exists() {
+        world.fail("the profile must deny reading the daemon's database, which exists");
+    }
+    // ... and the daemon's main port, which answers outside the profile, so
+    // a handoff that went there instead of the session listener would fail.
+    let healthz = format!("http://127.0.0.1:{}/api/v1/healthz", daemon.main_port);
+    let curl = |sandboxed: bool| {
+        let mut command = if sandboxed {
+            let mut command = Command::new("/usr/bin/sandbox-exec");
+            command.args(["-p", &profile, "/usr/bin/curl"]);
+            command
+        } else {
+            Command::new("/usr/bin/curl")
+        };
+        command
+            .args(["--silent", "--fail", "--max-time", "5", "--noproxy", "*"])
+            .arg(&healthz)
+            .output()
+            .expect("curl")
+    };
+    if !curl(false).status.success() {
+        world.fail("the daemon's main port must answer outside the profile");
+    }
+    if curl(true).status.success() {
+        world.fail("the profile must deny the daemon's main port");
+    }
+
+    let envs_store = [
+        ("AH_HOME", ah_home_str.as_str()),
+        ("AH_DAEMON_DB_PATH", database_str.as_str()),
+        ("AH_SESSION_TOKEN", ""),
+        ("AH_DAEMON_SESSION_URL", ""),
+        ("ELECTRON_DISABLE_SANDBOX", "1"),
+    ];
+    // Reproduction: without the session's token `ah browser` reaches for the
+    // store, which the sandbox hides.
+    let refused = world.run_script_under(
+        "seatbelt-store",
+        Some(&profile),
+        &format!(
+            r#"
+await browser.goto({base:?} + '/item');
+try {{ await ah.requestHumanAttention({{ kind: 'captcha', title: 'Bot check', expires_in_secs: 30 }}); return 'resolved'; }}
+catch (e) {{ return {{ code: e.code, message: String(e.message) }}; }}
+"#
+        ),
+        &envs_store,
+    );
+    let outcome = &refused["result"]["payload"];
+    if outcome["code"] != "HANDOFF_UNAVAILABLE"
+        || !outcome["message"].as_str().unwrap_or_default().contains("notification store")
+    {
+        world.fail(format!(
+            "without the daemon the sandboxed handoff should fail on the hidden store: {refused}"
+        ));
+    }
+    if !daemon.handoff_requests().is_empty() {
+        world.fail("the sandboxed store attempt must not have published anything");
+    }
+
+    let envs = [
+        ("AH_HOME", ah_home_str.as_str()),
+        ("AH_DAEMON_DB_PATH", database_str.as_str()),
+        ("AH_SESSION_TOKEN", token.as_str()),
+        ("AH_DAEMON_SESSION_URL", daemon.session_url.as_str()),
+        ("AH_SESSION_ID", session_id.as_str()),
+        ("ELECTRON_DISABLE_SANDBOX", "1"),
+    ];
+    let person = session_person(daemon.clone(), world.person(), gui_token);
+    let envelope = world.run_script_under(
+        "seatbelt-session-handoff",
+        Some(&profile),
+        &session_handoff_script(&base),
+        &envs,
+    );
+    person.join().unwrap_or_else(|_| world.fail("the person thread panicked"));
+    check_session_handoffs(&world, &daemon, &session_id, &envelope);
 }

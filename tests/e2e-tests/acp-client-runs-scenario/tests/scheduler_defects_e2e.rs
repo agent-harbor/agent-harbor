@@ -842,6 +842,169 @@ fn scheduled_run_that_cannot_be_placed_is_classified_and_notified() {
     });
 }
 
+/// `specs/Scheduled-Tasks.md` § Run history and § Verification points →
+/// Failure surfaces, point 27 (operator decision of 2026-11-13): a crashed
+/// scheduled run still alerts. Two clauses, each a `notify_on_failure`
+/// schedule whose run must record `Failed` and publish one
+/// `ScheduledTaskFailed`:
+///
+/// - **a real crash**: the fired task's agent (`mock-agent` with no scenario
+///   file) starts and exits non-zero. On this path (an ACP agent under the
+///   server's executor) the session is recorded `failed` or `interrupted`
+///   (NI-M7's residuals: the ACP bridge reports a crash as a failure), and
+///   either must alert. Today it is `failed`, which alerted before the
+///   decision too, so this clause guards the path end to end and the next
+///   one is the regression check;
+/// - **an interrupted session**: the session of a still-running stand-in
+///   agent is recorded `interrupted`, as the daemon records a recorder's
+///   `interrupted` for a crash, a signal it did not send or a reboot. Before
+///   the decision this ended the run as the silent `Cancelled`.
+///
+/// Stand-in: the second clause writes `interrupted` to the session row
+/// directly instead of having a recorder report it. No agent this harness
+/// can launch through the server's executor reaches `interrupted` reliably
+/// (the ACP bridge reports `failed`; a recorded agent's `interrupted` races
+/// the executor's completion sweep), and the rule under test reads only the
+/// row, which is what the daemon's application of that event writes.
+#[test]
+fn test_ni_m7_a_crashed_scheduled_run_fails_and_notifies() {
+    let mut env = Environment::new("test_ni_m7_a_crashed_scheduled_run_fails_and_notifies");
+    runtime().block_on(async {
+        let mut daemon =
+            ScopedTestDaemonEnvironment::install(env.dir(), env.ah.clone()).expect("daemon scope");
+        let server = start_server(&env, false).await;
+        let schedules = Schedules { server: &server };
+
+        // Clause 1: a real crash.
+        let agents = env.crashing_agents();
+        let (id, run_id, task_id) = fire_once(&mut env, &schedules, "crashing", agents).await;
+        let ended = wait_run_end(&schedules, &id, &run_id).await;
+        let statuses = durable_session_statuses(&server, &task_id).await;
+        env.log.line(format!("crashed run: {ended:#}; sessions {statuses:?}"));
+        assert!(
+            statuses.len() == 1 && matches!(statuses[0].as_str(), "failed" | "interrupted"),
+            "vacuity: the crashing agent's session did not end as a crash: {statuses:?}"
+        );
+        assert_failed_and_notified(&server, &ended, &statuses[0]).await;
+        schedules.delete(&id).await;
+
+        // Clause 2: an interrupted session.
+        let agents = env.slow_agents("interrupted");
+        let (id, run_id, task_id) = fire_once(&mut env, &schedules, "interrupted", agents).await;
+        wait_until(
+            Duration::from_secs(90),
+            "the stand-in agent's session to run",
+            || async {
+                !durable_session_statuses(&server, &task_id).await.is_empty()
+                    && !env.pids("interrupted").is_empty()
+            },
+        )
+        .await;
+        sqlx::query("UPDATE sessions SET status = 'interrupted' WHERE task_id = ?")
+            .bind(&task_id)
+            .execute(server.state.db.pool())
+            .await
+            .expect("record the session interrupted");
+        let ended = wait_run_end(&schedules, &id, &run_id).await;
+        let statuses = durable_session_statuses(&server, &task_id).await;
+        env.log.line(format!("interrupted run: {ended:#}; sessions {statuses:?}"));
+        assert_eq!(statuses, vec!["interrupted".to_string()], "{ended:#}");
+        assert_failed_and_notified(&server, &ended, "interrupted").await;
+        // The stand-in agent this test launched would otherwise sleep on.
+        for pid in env.pids("interrupted") {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+        schedules.delete(&id).await;
+        drop(server);
+        daemon.cleanup().expect("daemon cleanup");
+    });
+}
+
+/// Create an every-minute `notify_on_failure` schedule named `name` running
+/// `agents`, fire it once and pause it so it fires no more; its id, the
+/// fired run's id and the run's task.
+async fn fire_once(
+    env: &mut Environment,
+    schedules: &Schedules<'_>,
+    name: &str,
+    agents: Value,
+) -> (String, String, String) {
+    let created = schedules
+        .create(&json!({
+            "name": name,
+            "schedule": every_minute(),
+            "target": { "kind": "task", "task_payload_json": env.task_request(name, agents) },
+            "notify_on_failure": true,
+        }))
+        .await;
+    let id = created["id"].as_str().expect("id").to_string();
+    env.set_clock(instant(&created["next_fire_at"], "next_fire_at"));
+    let run = schedules
+        .wait_run(&id, 90, "the fire to start its task", |r| {
+            r["target_task_id"].is_string()
+        })
+        .await;
+    let (status, _) = schedules.post(&id, "pause", &json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let task_id = assert_fired_run(&run, name);
+    (id, run["id"].as_str().expect("run id").to_string(), task_id)
+}
+
+/// The run `run_id` of schedule `id`, once it has left the in-flight states.
+async fn wait_run_end(schedules: &Schedules<'_>, id: &str, run_id: &str) -> Value {
+    schedules
+        .wait_run(id, 120, "the run to end", |r| {
+            r["id"] == json!(run_id)
+                && !matches!(
+                    r["state"].as_str(),
+                    Some("Pending" | "Provisioning" | "Running")
+                )
+        })
+        .await
+}
+
+/// `ended` is `Failed` with an error naming its session's `end`, and exactly
+/// one `ScheduledTaskFailed` names it.
+async fn assert_failed_and_notified(server: &RunningServer, ended: &Value, end: &str) {
+    assert_eq!(
+        ended["state"],
+        json!("Failed"),
+        "a crashed scheduled run is a failure, not a silent Cancelled: {ended:#}"
+    );
+    assert!(
+        ended["error"]
+            .as_str()
+            .is_some_and(|e| e.contains(&format!("session(s) {end}"))),
+        "the run's error names the {end} session: {ended:#}"
+    );
+    let run_id = ended["id"].as_str().expect("run id").to_string();
+    let published = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT CAST(payload AS TEXT) FROM notifications WHERE kind = 'ScheduledTaskFailed'",
+        )
+        .fetch_all(server.state.db.pool())
+        .await
+        .expect("notifications")
+        .into_iter()
+        .filter(|payload| payload.contains(&run_id))
+        .count()
+    };
+    wait_until(
+        Duration::from_secs(30),
+        "the ScheduledTaskFailed notification",
+        || async { published().await > 0 },
+    )
+    .await;
+    assert_eq!(
+        published().await,
+        1,
+        "one ScheduledTaskFailed per failed run"
+    );
+}
+
 /// The out-of-process [`ah_scheduled_tasks_runtime::RestFireDispatcher`]
 /// records the task the server created for a fire (`task_id` of
 /// `CreateTaskResponse`, issue

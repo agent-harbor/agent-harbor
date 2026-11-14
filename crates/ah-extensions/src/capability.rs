@@ -650,3 +650,230 @@ fn normalize_scope(
         )),
     }
 }
+
+// ---------------------------------------------------------------------------
+// Connector Tool Gateway: the three-tier tool policy (Department SaaS
+// Connectors M3)
+// ---------------------------------------------------------------------------
+//
+// `specs/Department-SaaS-Connectors.md` §"Read-Only Default vs. Write-Gated
+// Tool Policies" classifies every tool a Department SaaS connector exposes
+// into exactly one of three tiers (`[connector_policy]`, validated by
+// `ConnectorPolicy::validate`):
+//
+// - `read_only_tools`: run immediately;
+// - `write_gated_tools`: never run directly, held as an Approval Proposal;
+// - `forbidden_tools`: refused regardless of any grant.
+//
+// What follows is the PURE decision for one tool name
+// ([`evaluate_connector_tool`]). It performs no I/O. The production gateway
+// applies it in two places: the stdio interceptor (`ah extensions
+// connector-gateway`, `crates/ah-cli/src/extras/gateway.rs`) decides on it
+// whether a `tools/call` is forwarded to the connector, held or refused, and
+// the server's `POST /api/v1/proposals` re-evaluates it before holding a call
+// (`crate::proposal::hold_write_gated_call`). The proof that a refused or held
+// call never reaches the connector is the interceptor's own test,
+// `test_connector_gateway_allows_read_only_and_rejects_forbidden_tools`, which
+// drives that proxy against a recording connector.
+//
+// The decision FAILS CLOSED. A name that no tier lists is refused: the three
+// tiers are the consent boundary, so a tool the manifest does not mention has
+// no consent rule and must not run (a connector that is updated to expose a
+// new write tool is therefore blocked, not silently open, until its policy
+// classifies it).
+
+use crate::schema::{ConnectorPolicy, FORBID_ALL_TOOLS, WriteGatedToolRule};
+
+/// Why the gateway refuses a tool outright.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForbiddenReason {
+    /// The tool is named in `forbidden_tools`.
+    Listed,
+    /// The connector forbids every tool it does not list in `read_only_tools`
+    /// (`forbidden_tools = ["*"]`) and this tool is not read-only.
+    CatchAll,
+    /// No tier lists the tool. Fail closed: an unclassified tool has no
+    /// consent rule.
+    Unlisted,
+}
+
+impl ForbiddenReason {
+    /// A stable machine token, for error bodies and audit lines.
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Listed => "forbidden",
+            Self::CatchAll => "forbidden_catch_all",
+            Self::Unlisted => "unclassified",
+        }
+    }
+
+    /// The sentence an agent or operator reads.
+    pub fn describe(self, tool: &str) -> String {
+        match self {
+            Self::Listed => format!(
+                "tool '{tool}' is forbidden by the connector policy: it is refused regardless \
+                 of any role grant"
+            ),
+            Self::CatchAll => format!(
+                "tool '{tool}' is refused: the connector forbids every tool that is not \
+                 read-only"
+            ),
+            Self::Unlisted => format!(
+                "tool '{tool}' is refused: the connector policy does not classify it as \
+                 read-only, write-gated or forbidden, and an unclassified tool fails closed"
+            ),
+        }
+    }
+}
+
+/// The gateway's decision for one tool name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectorToolDecision<'p> {
+    /// Run immediately.
+    ReadOnly,
+    /// Hold as an Approval Proposal under this rule; never run directly.
+    WriteGated(&'p WriteGatedToolRule),
+    /// Refuse.
+    Forbidden(ForbiddenReason),
+}
+
+/// Classify `tool` under `policy`.
+///
+/// The tool name is compared whole (the manifest rule: "nothing is matched by
+/// prefix or glob"), so `stripe.refunds.create ` or `Stripe.refunds.create`
+/// match nothing and fail closed. An explicit `forbidden_tools` entry wins
+/// over every other tier (validation already makes the tiers disjoint; the
+/// order only matters for a policy that was not validated, and then it errs
+/// toward refusal), then the read-only and write-gated tiers, then the
+/// `"*"` catch-all, and finally the unclassified default.
+pub fn evaluate_connector_tool<'p>(
+    policy: &'p ConnectorPolicy,
+    tool: &str,
+) -> ConnectorToolDecision<'p> {
+    if policy
+        .forbidden_tools
+        .iter()
+        .any(|forbidden| forbidden != FORBID_ALL_TOOLS && forbidden == tool)
+    {
+        return ConnectorToolDecision::Forbidden(ForbiddenReason::Listed);
+    }
+    if policy.read_only_tools.iter().any(|allowed| allowed == tool) {
+        return ConnectorToolDecision::ReadOnly;
+    }
+    if let Some(rule) = policy.write_gated_tools.iter().find(|rule| rule.tool == tool) {
+        return ConnectorToolDecision::WriteGated(rule);
+    }
+    if policy.forbidden_tools.iter().any(|forbidden| forbidden == FORBID_ALL_TOOLS) {
+        return ConnectorToolDecision::Forbidden(ForbiddenReason::CatchAll);
+    }
+    ConnectorToolDecision::Forbidden(ForbiddenReason::Unlisted)
+}
+
+#[cfg(test)]
+mod connector_gateway_tests {
+    //! Tests for the Connector Tool Gateway's pure policy decision. That a
+    //! refused or held call never reaches the connector is the interceptor's
+    //! claim, tested where the interceptor lives
+    //! (`crates/ah-cli/src/extras/gateway.rs`). No test double is used here.
+
+    use super::*;
+    use crate::test_support::{
+        CMS_PUBLISHER_TOML, MERCURY_TREASURY_TOML, STRIPE_FINANCE_TOML, connector_policy,
+    };
+
+    /// Each tier decides as the manifest says, a write-gated tool carries its
+    /// rule, and anything a tier does not list by its exact name is refused.
+    #[test]
+    fn each_tool_name_is_decided_by_its_tier_and_unlisted_names_fail_closed() {
+        let stripe = connector_policy(STRIPE_FINANCE_TOML);
+        for tool in [
+            "stripe.balance.get",
+            "stripe.invoices.list",
+            "stripe.customers.get",
+        ] {
+            assert_eq!(
+                evaluate_connector_tool(&stripe, tool),
+                ConnectorToolDecision::ReadOnly,
+                "{tool}"
+            );
+        }
+        for tool in [
+            "stripe.payouts.create",
+            "stripe.transfers.create",
+            "stripe.accounts.delete",
+        ] {
+            assert_eq!(
+                evaluate_connector_tool(&stripe, tool),
+                ConnectorToolDecision::Forbidden(ForbiddenReason::Listed),
+                "{tool}"
+            );
+        }
+        for tool in [
+            "stripe.customers.delete",
+            "stripe.balance.get.extra",
+            "stripe.balance",
+            "Stripe.balance.get",
+            "stripe.balance.get ",
+            "stripe.*",
+            "*",
+            "",
+        ] {
+            assert_eq!(
+                evaluate_connector_tool(&stripe, tool),
+                ConnectorToolDecision::Forbidden(ForbiddenReason::Unlisted),
+                "{tool:?}"
+            );
+        }
+        match evaluate_connector_tool(&stripe, "stripe.refunds.create") {
+            ConnectorToolDecision::WriteGated(rule) => {
+                assert_eq!(rule.approval_category, "spend.approve");
+                assert_eq!(rule.amount_field.as_deref(), Some("$.amount_usd"));
+            }
+            other => panic!("stripe.refunds.create is write-gated, got {other:?}"),
+        }
+        let mercury = connector_policy(MERCURY_TREASURY_TOML);
+        assert_eq!(
+            evaluate_connector_tool(&mercury, "mercury.wires.create"),
+            ConnectorToolDecision::Forbidden(ForbiddenReason::CatchAll)
+        );
+        assert_eq!(
+            evaluate_connector_tool(&mercury, "mercury.accounts.list"),
+            ConnectorToolDecision::ReadOnly
+        );
+        let cms = connector_policy(CMS_PUBLISHER_TOML);
+        match evaluate_connector_tool(&cms, "cms.publish_post") {
+            ConnectorToolDecision::WriteGated(rule) => {
+                assert_eq!(rule.approval_category, "publication.approve");
+                assert_eq!(rule.amount_field, None);
+            }
+            other => panic!("cms.publish_post is write-gated, got {other:?}"),
+        }
+        assert_eq!(
+            evaluate_connector_tool(&cms, "cms.site.delete"),
+            ConnectorToolDecision::Forbidden(ForbiddenReason::Listed)
+        );
+    }
+
+    /// The decision is the same for an unvalidated policy that lists a tool in
+    /// two tiers: it errs toward refusal (forbidden wins), and a `"*"` entry
+    /// never makes the literal tool name `*` forbidden-listed.
+    #[test]
+    fn an_overlapping_policy_errs_toward_refusal() {
+        let mut policy = connector_policy(STRIPE_FINANCE_TOML);
+        policy.forbidden_tools.push("stripe.balance.get".to_string());
+        assert_eq!(
+            evaluate_connector_tool(&policy, "stripe.balance.get"),
+            ConnectorToolDecision::Forbidden(ForbiddenReason::Listed)
+        );
+        policy.forbidden_tools.push(FORBID_ALL_TOOLS.to_string());
+        assert_eq!(
+            evaluate_connector_tool(&policy, "stripe.invoices.list"),
+            ConnectorToolDecision::ReadOnly,
+            "the catch-all does not forbid a listed read-only tool"
+        );
+        assert_eq!(
+            evaluate_connector_tool(&policy, "stripe.customers.delete"),
+            ConnectorToolDecision::Forbidden(ForbiddenReason::CatchAll)
+        );
+    }
+}

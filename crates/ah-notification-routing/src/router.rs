@@ -286,6 +286,24 @@ impl BasicNotificationRouter {
     ) -> Result<Vec<(Arc<dyn Sink>, serde_json::Value)>, RouterError> {
         let routes = self.resolver.resolve(notif).await?;
         let mut chosen = self.apply_fanout(&routes).await;
+        // A request only the person answers (a browser handoff) always
+        // reaches the person's inbox, whatever the routes say: they are
+        // written without the person's credential on a single-user daemon,
+        // so a route may add a sink (which then gets the request with its
+        // secret redacted, `crate::person_answer::notification_for_sink`)
+        // but never take the inbox delivery away
+        // (`specs/Browser-Automation/Browser-Command.md` § "Who can answer").
+        if crate::person_answer::requires_person_answer(notif)
+            && !chosen.iter().any(|(sink, _)| sink.sink_id() == WEBUI_INBOX_SINK_ID)
+        {
+            if let Some(inbox) = self.registry.get(WEBUI_INBOX_SINK_ID) {
+                tracing::info!(
+                    notification_id = %notif.id,
+                    "a person-answered request is delivered to the inbox besides its routes",
+                );
+                chosen.insert(0, (inbox, serde_json::Value::Null));
+            }
+        }
         if chosen.is_empty() {
             // Last-resort fallback.  Keep the warning at info level —
             // operators may legitimately rely on this path when they're

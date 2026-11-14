@@ -18,7 +18,17 @@
 //!   or the WebUI session cookie on a same-origin request) completes it, and
 //!   the stored answer carries a proof the waiter verifies;
 //! - `GET` of the request hides the view URL from everyone but the person;
-//! - an ordinary notification is still answered without a credential.
+//! - an ordinary notification is still answered without a credential;
+//! - nothing but the person's credential takes a handoff out of the
+//!   person's inbox: a route (written without a credential on a single-user
+//!   daemon, as the spec's tenant-zero path allows) may add a sink, which gets
+//!   the request with the view URL redacted, but the inbox delivery stays;
+//!   `/acknowledge` (which closes a delivery) needs the person's credential;
+//! - the notification routes take the daemon's authentication layers like
+//!   every other route: a session capability token is refused on them, and an
+//!   SDK token is held to the SDK route allowlist, also on the token-only
+//!   session listener (they were merged after those layers, so an SDK token
+//!   on the session listener could write routes).
 //!
 //! Each test writes its full output to its own log file under
 //! `target/test-logs/notification-person-answer/` and prints the path only on
@@ -29,6 +39,11 @@ use ah_notification_routing::{
     NotificationRouter, NotificationState, RequestHumanAttentionOpts, Urgency,
     build_new_notification,
 };
+use ah_notification_routing::{
+    ContentFormat as SinkContentFormat, Delivery, DeliveryReceipt, Notification, SinkCapabilities,
+    SinkKind,
+};
+use ah_notification_routing::{Sink, SinkError};
 use ah_rest_server::Server;
 use ah_rest_server::config::ServerConfig;
 use ah_rest_server::data_auth::UiCredentialKind;
@@ -75,9 +90,56 @@ impl TestLog {
     }
 }
 
+/// A webhook-kind sink that records what it was handed, so a test sees
+/// whether a route reached it and with which payload.
+#[derive(Default)]
+struct RecordingWebhook {
+    seen: std::sync::Mutex<Vec<Notification>>,
+}
+
+const RECORDING_SINK_ID: &str = "recording_webhook";
+
+#[async_trait::async_trait]
+impl Sink for RecordingWebhook {
+    fn sink_id(&self) -> &str {
+        RECORDING_SINK_ID
+    }
+    fn sink_kind(&self) -> SinkKind {
+        SinkKind::Webhook
+    }
+    fn capabilities(&self) -> SinkCapabilities {
+        SinkCapabilities {
+            supports_rich_content: true,
+            supports_attachments: false,
+            supports_interactive_response: false,
+            supports_retraction: false,
+            max_payload_bytes: None,
+            content_formats: vec![SinkContentFormat::Text],
+        }
+    }
+    async fn deliver(
+        &self,
+        notification: &Notification,
+        _delivery: &Delivery,
+        _config: &Value,
+    ) -> Result<DeliveryReceipt, SinkError> {
+        self.seen.lock().unwrap().push(notification.clone());
+        Ok(DeliveryReceipt::default())
+    }
+    async fn retract(&self, _delivery: &Delivery) -> Result<(), SinkError> {
+        Ok(())
+    }
+    async fn is_available(&self) -> bool {
+        true
+    }
+}
+
 struct Booted {
     addr: String,
+    /// The token-only session listener (`with_session_listener`).
+    session_addr: String,
     state: ah_rest_server::state::AppState,
+    webhook: std::sync::Arc<RecordingWebhook>,
     _serve: tokio::task::JoinHandle<()>,
 }
 
@@ -94,16 +156,23 @@ async fn boot() -> Booted {
     let deps = DefaultServerDependencies::new(config.clone()).await.expect("deps");
     let state = deps.into_state();
     assert!(state.notification_routes.is_some(), "store must be wired");
+    let webhook = std::sync::Arc::new(RecordingWebhook::default());
+    state.notification_sinks.register(webhook.clone() as std::sync::Arc<dyn Sink>);
     let cloned = state.clone();
     let server = Server::with_state(config, state).await.expect("server");
     let bound = server.bind().await.expect("bind");
     let addr = bound.local_addr().to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("listener");
+    let session_addr = listener.local_addr().expect("listener addr").to_string();
+    let bound = bound.with_session_listener(listener);
     let serve = tokio::spawn(async move {
         let _ = bound.serve().await;
     });
     Booted {
         addr,
+        session_addr,
         state: cloned,
+        webhook,
         _serve: serve,
     }
 }
@@ -452,5 +521,333 @@ async fn only_the_person_reassigns_a_handoff() {
     log.check(
         status.is_success(),
         format!("an ordinary reassign was refused: {status}"),
+    );
+}
+
+/// The sink ids `id` was delivered to.
+async fn delivery_sinks(booted: &Booted, id: uuid::Uuid) -> Vec<String> {
+    booted
+        .state
+        .notification_routes
+        .as_ref()
+        .unwrap()
+        .list_deliveries(id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|delivery| delivery.sink_id)
+        .collect()
+}
+
+/// A route of `RECIPIENT` sending every captcha request to the webhook only,
+/// at the top priority: on an ordinary request it replaces the inbox.
+fn webhook_only_route() -> Value {
+    json!({
+        "owner_scope": "user",
+        "owner_id": RECIPIENT,
+        "match_filter": { "kind": { "kind": "any_of", "kinds": ["AutomationCaptcha"] } },
+        "sink_kind": { "kind": "webhook" },
+        "sink_config": {},
+        "priority": 1000,
+        "fanout": "first_available",
+        "enabled": true
+    })
+}
+
+/// A route is written without a credential on a single-user daemon
+/// (Sensitive-Data-Sources § Daemon authentication: only the data endpoints
+/// refuse the tenant-zero path), so a route must not be able to take a
+/// handoff out of the person's inbox: the request still reaches the inbox,
+/// and the route's own sink gets it with the view URL redacted.
+#[tokio::test]
+async fn a_route_cannot_take_a_handoff_out_of_the_inbox() {
+    let log = TestLog::new("a_route_cannot_take_a_handoff_out_of_the_inbox");
+    let booted = boot().await;
+    let http = reqwest::Client::new();
+    let created = http
+        .post(format!("http://{}/api/v1/notification-routes", booted.addr))
+        .json(&webhook_only_route())
+        .send()
+        .await
+        .unwrap();
+    let status = created.status();
+    let text = created.text().await.unwrap_or_default();
+    log.line(format!("route write without a credential: {status} {text}"));
+    log.check(
+        status == reqwest::StatusCode::CREATED,
+        format!("a loopback route write is the single-user daemon's model: {status} {text}"),
+    );
+
+    let ordinary = publish(&booted, false).await;
+    let ordinary_sinks = delivery_sinks(&booted, ordinary).await;
+    log.line(format!("ordinary request deliveries: {ordinary_sinks:?}"));
+    log.check(
+        ordinary_sinks == vec![RECORDING_SINK_ID.to_string()],
+        format!("the route must replace the inbox on an ordinary request: {ordinary_sinks:?}"),
+    );
+
+    let handoff = publish(&booted, true).await;
+    let handoff_sinks = delivery_sinks(&booted, handoff).await;
+    log.line(format!("handoff deliveries: {handoff_sinks:?}"));
+    log.check(
+        handoff_sinks
+            .iter()
+            .any(|sink| sink == ah_notification_routing::WEBUI_INBOX_SINK_ID),
+        format!("the handoff must still reach the person's inbox: {handoff_sinks:?}"),
+    );
+    let seen = booted.webhook.seen.lock().unwrap().clone();
+    let handed = seen.iter().find(|n| n.id == handoff).cloned();
+    log.line(format!("the webhook got: {handed:?}"));
+    log.check(
+        handed
+            .as_ref()
+            .is_some_and(|n| !serde_json::to_string(n).unwrap().contains("/handoff/")),
+        "the route's sink gets the handoff with its view URL redacted",
+    );
+    let row = booted
+        .state
+        .notification_routes
+        .as_ref()
+        .unwrap()
+        .get_notification(ah_local_db::DEFAULT_TENANT_ID, handoff)
+        .await
+        .unwrap()
+        .unwrap();
+    log.check(
+        row.state == NotificationState::AwaitingResponse,
+        format!("the handoff waits for the person: {:?}", row.state),
+    );
+}
+
+/// `/acknowledge` closes a delivery; on a handoff that would take it out of
+/// the person's inbox, so it needs the person's credential.
+#[tokio::test]
+async fn only_the_person_acknowledges_a_handoff() {
+    let log = TestLog::new("only_the_person_acknowledges_a_handoff");
+    let booted = boot().await;
+    let http = reqwest::Client::new();
+    let id = publish(&booted, true).await;
+    let acknowledge = format!(
+        "http://{}/api/v1/notifications/{id}/acknowledge",
+        booted.addr
+    );
+    let inbox_state = || async {
+        booted
+            .state
+            .notification_routes
+            .as_ref()
+            .unwrap()
+            .list_deliveries(id)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|d| d.sink_id == ah_notification_routing::WEBUI_INBOX_SINK_ID)
+            .map(|d| d.state)
+    };
+    let before = inbox_state().await;
+    for (what, header) in [
+        ("no credential", None),
+        (
+            "an invented UI token",
+            Some(format!("AhUiToken {}", "e".repeat(64))),
+        ),
+    ] {
+        let mut request = http.post(&acknowledge).json(&json!({}));
+        if let Some(value) = header {
+            request = request.header("authorization", value);
+        }
+        let response = request.send().await.unwrap();
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        log.line(format!("{what}: {status} {text}"));
+        log.check(
+            status == reqwest::StatusCode::FORBIDDEN,
+            format!("{what} must be refused, got {status}: {text}"),
+        );
+        log.check(
+            inbox_state().await == before,
+            format!("{what} must leave the inbox delivery as it was"),
+        );
+    }
+    let gui_token = booted.state.ui_auth.mint(UiCredentialKind::GuiToken).expect("mint");
+    let response = http
+        .post(&acknowledge)
+        .header("authorization", format!("AhUiToken {gui_token}"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    log.check(
+        response.status() == reqwest::StatusCode::NO_CONTENT,
+        format!(
+            "the person's acknowledgement was refused: {}",
+            response.status()
+        ),
+    );
+
+    // An ordinary request is acknowledged as before.
+    let ordinary = publish(&booted, false).await;
+    let response = http
+        .post(format!(
+            "http://{}/api/v1/notifications/{ordinary}/acknowledge",
+            booted.addr
+        ))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    log.check(
+        response.status() == reqwest::StatusCode::NO_CONTENT,
+        format!(
+            "an ordinary acknowledgement was refused: {}",
+            response.status()
+        ),
+    );
+}
+
+/// The notification routes are behind the daemon's authentication layers:
+/// a session capability token is refused on them, on the main port and on
+/// the session listener, and an SDK token on the session listener meets the
+/// SDK route allowlist (which names none of them) instead of reaching the
+/// handlers. Neither writes a route. The person's UI token and an
+/// unauthenticated loopback caller keep their access.
+#[tokio::test]
+async fn the_notification_routes_take_the_daemons_auth_layers() {
+    let log = TestLog::new("the_notification_routes_take_the_daemons_auth_layers");
+    let booted = boot().await;
+    let http = reqwest::Client::new();
+    let sdk = booted
+        .state
+        .sdk_tokens
+        .mint_manager_token("task-not-created")
+        .expect("mint sdk");
+    let session = booted
+        .state
+        .sdk_tokens
+        .mint_session_capability_token("session-not-created", &[])
+        .expect("mint session token");
+    let id = publish(&booted, true).await;
+    let attempts = [
+        (
+            "SDK token, session listener",
+            &booted.session_addr,
+            format!("AhSdkToken {sdk}"),
+        ),
+        (
+            "SDK token, main port",
+            &booted.addr,
+            format!("AhSdkToken {sdk}"),
+        ),
+        (
+            "session token, session listener",
+            &booted.session_addr,
+            format!("AhSessionToken {session}"),
+        ),
+        (
+            "session token, main port",
+            &booted.addr,
+            format!("AhSessionToken {session}"),
+        ),
+    ];
+    for (what, addr, authorization) in &attempts {
+        for (method, path, body) in [
+            (
+                "POST",
+                "/api/v1/notification-routes".to_string(),
+                webhook_only_route(),
+            ),
+            (
+                "GET",
+                "/api/v1/notification-routes".to_string(),
+                Value::Null,
+            ),
+            (
+                "POST",
+                format!("/api/v1/notifications/{id}/acknowledge"),
+                json!({}),
+            ),
+            (
+                "POST",
+                format!("/api/v1/notifications/{id}/respond"),
+                done(),
+            ),
+            (
+                "POST",
+                format!("/api/v1/notifications/{id}/reassign"),
+                json!({ "recipient": { "kind": "user", "id": "someone-else" } }),
+            ),
+        ] {
+            let url = format!("http://{addr}{path}");
+            let request = match method {
+                "GET" => http.get(&url),
+                _ => http.post(&url).json(&body),
+            };
+            let response = request.header("authorization", authorization).send().await.unwrap();
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            log.line(format!("{what}: {method} {path}: {status} {text}"));
+            log.check(
+                status == reqwest::StatusCode::FORBIDDEN
+                    || status == reqwest::StatusCode::UNAUTHORIZED,
+                format!("{what}: {method} {path} must be refused, got {status}: {text}"),
+            );
+        }
+    }
+    let routes = booted
+        .state
+        .notification_routes
+        .as_ref()
+        .unwrap()
+        .list_routes(ah_local_db::DEFAULT_TENANT_ID, &Default::default())
+        .await
+        .unwrap();
+    log.check(
+        routes.is_empty(),
+        format!("a refused caller wrote a route: {routes:?}"),
+    );
+    log.check(
+        delivery_sinks(&booted, id).await
+            == vec![ah_notification_routing::WEBUI_INBOX_SINK_ID.to_string()],
+        "the handoff is still delivered to the inbox only",
+    );
+
+    // The legitimate callers: the person's UI token, and on the main port the
+    // single-user daemon's unauthenticated loopback caller.
+    let gui_token = booted.state.ui_auth.mint(UiCredentialKind::GuiToken).expect("mint");
+    let listed = http
+        .get(format!("http://{}/api/v1/notification-routes", booted.addr))
+        .header("authorization", format!("AhUiToken {gui_token}"))
+        .send()
+        .await
+        .unwrap();
+    log.check(
+        listed.status().is_success(),
+        format!("the person's UI token lists routes: {}", listed.status()),
+    );
+    let created = http
+        .post(format!("http://{}/api/v1/notification-routes", booted.addr))
+        .json(&webhook_only_route())
+        .send()
+        .await
+        .unwrap();
+    log.check(
+        created.status() == reqwest::StatusCode::CREATED,
+        format!("a loopback route write is accepted: {}", created.status()),
+    );
+    // The session listener admits nothing of the kind.
+    let anonymous = http
+        .get(format!(
+            "http://{}/api/v1/notification-routes",
+            booted.session_addr
+        ))
+        .send()
+        .await
+        .unwrap();
+    log.check(
+        anonymous.status() == reqwest::StatusCode::UNAUTHORIZED,
+        format!(
+            "the session listener refuses an anonymous caller: {}",
+            anonymous.status()
+        ),
     );
 }

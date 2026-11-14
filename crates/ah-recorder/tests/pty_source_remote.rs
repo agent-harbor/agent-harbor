@@ -174,3 +174,104 @@ async fn pty_source_remote_loop_unit() {
         "remote .ahr must contain the emitted output bytes"
     );
 }
+
+/// Run a remote recorder against a mock command-exec service that exits
+/// with code 1 and then sends `after_exit` (nothing when `None`) before it
+/// closes the channel; the recorder's exit status and how long its run took.
+async fn remote_exit_with(
+    after_exit: Option<TaskManagerMessage>,
+) -> (
+    ah_recorder::passthrough_recorder::ExitStatus,
+    std::time::Duration,
+) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+    let (mut srv_reader, mut srv_writer) = tokio::io::split(server_side);
+    let service_task = tokio::spawn(async move {
+        SpawnRequest::read_from(&mut srv_reader).await.expect("read spawn request");
+        SpawnAck::ok(4242).write_to(&mut srv_writer).await.expect("write ack");
+        TaskManagerMessage::PtyExit(1)
+            .write_to(&mut srv_writer)
+            .await
+            .expect("write exit");
+        if let Some(frame) = after_exit {
+            frame.write_to(&mut srv_writer).await.expect("write the frame after the exit");
+        }
+        srv_writer.flush().await.expect("flush");
+        // Both halves drop here, so the channel closes, as the daemon's does
+        // once it has relayed the exit.
+    });
+    let config = PassthroughRecorderConfig {
+        command: "agent".to_string(),
+        session_socket_path: Some(tmp.path().join("session.sock")),
+        out_file: Some(tmp.path().join("remote.ahr")),
+        session_socket_grace_period_ms: 0,
+        ..Default::default()
+    };
+    let mut recorder = PassthroughRecorder::from_remote_command_exec(client_side, config)
+        .await
+        .expect("start remote recorder");
+    // Only the run: building the recorder (its socket, its writer) is not
+    // the wait after `PtyExit` this measures.
+    let started = std::time::Instant::now();
+    let result = recorder.run().await.expect("recorder run");
+    let took = started.elapsed();
+    service_task.await.expect("service task join");
+    (result.exit_status, took)
+}
+
+/// NI-M7 (4), `specs/Session-Activity-States.md` § How an execution ends,
+/// decision 4: the `PtyExitSignal` frame the remote-session daemon sends
+/// after `PtyExit` tells the recorder its remote child died by a signal, so
+/// the exit reads as a local signal death does (code `1`, `signaled`)
+/// instead of a crash. A daemon that predates the frame closes the channel
+/// after `PtyExit`, and the recorder reads the code alone without waiting
+/// out its bound; a frame of a version this build does not know, or another
+/// frame, reads the same.
+///
+/// @tag ah-recorder ssh-remote-sessions
+/// @spec specs/Session-Activity-States.md
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_ni_m7_4_a_remote_signal_death_reads_as_one() {
+    use ah_core::task_manager_wire::PtyExitSignalPayload;
+    let (signal_death, _) = remote_exit_with(Some(TaskManagerMessage::PtyExitSignal(
+        PtyExitSignalPayload::for_exit(true),
+    )))
+    .await;
+    assert_eq!(signal_death.code, Some(1));
+    assert!(
+        signal_death.signaled,
+        "the daemon's PtyExitSignal says the remote child died by a signal: {signal_death:?}"
+    );
+
+    let (crash, _) = remote_exit_with(Some(TaskManagerMessage::PtyExitSignal(
+        PtyExitSignalPayload::for_exit(false),
+    )))
+    .await;
+    assert_eq!((crash.code, crash.signaled), (Some(1), false), "{crash:?}");
+
+    let (old_daemon, took) = remote_exit_with(None).await;
+    assert_eq!(
+        (old_daemon.code, old_daemon.signaled),
+        (Some(1), false),
+        "{old_daemon:?}"
+    );
+    assert!(
+        took < std::time::Duration::from_millis(900),
+        "a daemon that closes the channel after PtyExit costs no wait: {took:?}"
+    );
+
+    let (unknown_version, _) = remote_exit_with(Some(TaskManagerMessage::PtyExitSignal(
+        PtyExitSignalPayload {
+            version: 2,
+            signaled: 1,
+            signal: 9,
+        },
+    )))
+    .await;
+    assert!(!unknown_version.signaled, "{unknown_version:?}");
+
+    let (other_frame, _) =
+        remote_exit_with(Some(TaskManagerMessage::PtyData(b"late".to_vec()))).await;
+    assert!(!other_frame.signaled, "{other_frame:?}");
+}
