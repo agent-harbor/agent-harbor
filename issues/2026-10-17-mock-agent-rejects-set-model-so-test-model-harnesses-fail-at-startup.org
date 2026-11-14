@@ -50,3 +50,16 @@
   launched with =model: "test-model"= ending =failed= with the message above;
   with the model left empty the same sessions complete. =grep= of the HEAD
   full-run log attributes the message to the suites listed.
+
+  2026-11-14, at =de6a602386=: the REST capture phase of
+  =tests/e2e-tests/acp-client-runs-scenario/tests/resume_from_ahr_matrix.rs=
+  (=record_ahr_session=, an =AgentSoftware::Acp= launch of =mock-agent= that
+  named =test-model=) ended =failed= on both attempts with the same
+  =ACP session/set_model rejected test-model: Method not found (JSON-RPC code
+  -32601)= error log, so every resume arm of that file failed before it
+  resumed anything. With the model left empty the capture completes and the
+  arms run. The same =model: "test-model".to_string()= capture request is in
+  =agent_session_capture_matrix.rs=, =interrupted_subagent_resume.rs=,
+  =cross_client_resume.rs=, =session_recording_e2e.rs=,
+  =session_resume_from_ahr.rs= and =m66_live_session_monitoring.rs= (not
+  run; inferred from the shared request shape).

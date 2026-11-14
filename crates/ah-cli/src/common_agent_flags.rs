@@ -251,7 +251,9 @@ pub struct CommonAgentFlags {
     #[arg(long = "mcp-config", value_name = "PATH")]
     pub mcp_config: Option<PathBuf>,
 
-    /// Credential account to use for authentication
+    /// Credential account to use for authentication: its name, or the
+    /// `<agent>:<name>` label `ah accounts list` prints (an account of the
+    /// launched agent)
     #[arg(long, value_name = "NAME")]
     pub account: Option<String>,
 
@@ -940,6 +942,14 @@ impl CommonAgentFlags {
     pub fn disables_native_sandbox(&self, agent: AgentSoftware, extra_args: &[String]) -> bool {
         self.native_bypass.any()
             || ah_agents::passthrough_args::disables_native_sandbox(agent, extra_args)
+    }
+
+    /// Whether this launch runs its agent in a sandbox: on unless
+    /// `--no-sandbox` or a native bypass flag turns it off, as
+    /// `AgentLaunch::run` and [`Self::into_agent_start_args`] decide it.
+    #[must_use]
+    pub fn launches_sandboxed(&self, agent: AgentSoftware, extra_args: &[String]) -> bool {
+        !self.no_sandbox && !self.disables_native_sandbox(agent, extra_args)
     }
 
     pub fn into_agent_start_args(self, agent: AgentSoftware) -> anyhow::Result<AgentStartArgs> {

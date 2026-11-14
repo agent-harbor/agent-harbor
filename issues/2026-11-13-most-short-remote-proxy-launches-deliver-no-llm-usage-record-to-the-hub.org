@@ -46,3 +46,21 @@
   - specs/3rd-Party-Agents/Prompt-Caching.md, the live Manager rows (the
     measurement used the agents' own usage because of this)
   - issues/2026-11-07-the-logs-do-not-tie-a-launch-to-the-account-the-remote-proxy-chose.org
+
+* Addendum (2026-11-14, ux-hunt11, m1, pin 21): long interactive sessions too
+
+  The gap is not limited to short =-p= launches. Launched with =ai
+  --ah-lite claude= (remote-relay mode, hub macbook-2012) and driven
+  interactively for about seven minutes and some twenty provider requests,
+  the session has no =llm_usage= event: =ah session timeline <id>= holds
+  none, =ah session traffic <id> --list= prints every request as
+  =in=- out=-= ("Logged by the remote LLM proxy (no bodies)"), and the
+  native live recorder's status row stays at =$0.00 • $0.00/h= and =0% ctx=
+  throughout, while the agent's own footer shows real usage. Codex
+  launched the same way shows the same row. The operator reads the status
+  row as "this session costs nothing and the context is empty".
+  The row cannot tell "no usage source delivered anything" from "zero":
+  SVSB-AREQ3 says the segment is shown whenever a usage source is
+  attached, and this reads as attached but silent. Whether the row should
+  say so (for example =-- ctx=) once a source has been silent past the first
+  request is a separate question for the status-row spec.

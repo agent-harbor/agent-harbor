@@ -51,8 +51,8 @@ use ah_agents::runner_handoff::{
 use crate::record::RecordArgs;
 use crate::runner_upgrade::{
     ABORT_EMBEDDED_VIEWER, ABORT_HANDOFF_WRITE_FAILED, ABORT_PRIVATE_SOCKET, ABORT_QUIT_UNKNOWN,
-    ABORT_RESUME_UNSUPPORTED, ABORT_UNIT_HOSTED, DRAFT_DIR, FencedUpgrade, StopRefusal,
-    UPGRADE_FAILED_EVENT, upgrade_state_dir,
+    ABORT_RESUME_UNSUPPORTED, ABORT_SANDBOX_NOT_ADOPTABLE, ABORT_UNIT_HOSTED, DRAFT_DIR,
+    FencedUpgrade, StopRefusal, UPGRADE_FAILED_EVENT, upgrade_state_dir,
 };
 
 /// How long the agent has to end after its quit is typed
@@ -77,6 +77,19 @@ pub const SEQUENCE_GAP_AFTER_KILL: u64 = 1_000_000;
 /// (`ah_cli::resume_launch::resume_args`, handed down because the `ah <agent>`
 /// definition lives above this crate).
 pub type ResumeLaunchFn = fn(&[String], &str) -> Result<Vec<String>, String>;
+
+/// The sandbox a launch runs its agent in: `Ok(Some(kind))` with the
+/// launch's sandbox type (`local`, `devcontainer`, `vm`), `Ok(None)` for a
+/// launch on the host, `Err` when the arguments cannot be read
+/// (`ah_cli::resume_launch::launch_sandbox`, handed down for the same reason
+/// as [`ResumeLaunchFn`]).
+///
+/// The sandbox is provisioned by the runner's command, the inner `ah <agent>`
+/// launch, and dies with it; the resume argv runs that launch again, which
+/// provisions a new one. Until a backend's sandbox can be adopted
+/// (`specs/Live-Upgrades.md` § Open questions, "Sandboxed sessions"), a
+/// sandboxed launch is not replaced.
+pub type LaunchSandboxFn = fn(&[String]) -> Result<Option<String>, String>;
 
 /// The native id the replacement check derives a resume with, before the
 /// agent's real one is known: it only asks whether this launch can be resumed.
@@ -134,6 +147,8 @@ pub struct HandoverContext {
     pub software: String,
     pub recorder: RecorderLaunch,
     pub resume_launch: Option<ResumeLaunchFn>,
+    /// Says whether the launch runs in a sandbox ([`LaunchSandboxFn`]).
+    pub launch_sandbox: Option<LaunchSandboxFn>,
     /// This executable, used when the request names no target runner.
     pub own_exe: Option<PathBuf>,
     /// This runner is the rollback of a failed upgrade: its predecessor is two
@@ -238,6 +253,7 @@ impl HandoverContext {
             software: args.agent_software.clone().unwrap_or_default(),
             recorder: recorder_launch(args),
             resume_launch: args.resume_launch,
+            launch_sandbox: args.launch_sandbox,
             own_exe: std::env::current_exe().ok(),
             rollback: args
                 .adoption
@@ -296,6 +312,35 @@ impl HandoverContext {
         };
         if let Err(why) = resume(&self.args, RESUME_PROBE_NATIVE_ID) {
             return refuse(ABORT_RESUME_UNSUPPORTED, &why);
+        }
+        // The sandbox is the inner launch's, and dies with the agent; the
+        // resume argv would provision a new one, so the hand-off could not
+        // name it for adoption (step 4). Refused until a backend's sandbox
+        // can be adopted, and when the launch's sandbox cannot be told.
+        match self.launch_sandbox.map(|sandbox| sandbox(&self.args)) {
+            None => {
+                return refuse(
+                    ABORT_SANDBOX_NOT_ADOPTABLE,
+                    "this recorder was given no way to tell whether its launch runs in a \
+                     sandbox",
+                );
+            }
+            Some(Err(why)) => {
+                return refuse(
+                    ABORT_SANDBOX_NOT_ADOPTABLE,
+                    &format!("whether the launch runs in a sandbox cannot be told: {why}"),
+                );
+            }
+            Some(Ok(Some(kind))) => {
+                return refuse(
+                    ABORT_SANDBOX_NOT_ADOPTABLE,
+                    &format!(
+                        "the launch runs in a {kind:?} sandbox, which the new runner's launch \
+                         would provision again instead of adopting"
+                    ),
+                );
+            }
+            Some(Ok(None)) => {}
         }
         None
     }

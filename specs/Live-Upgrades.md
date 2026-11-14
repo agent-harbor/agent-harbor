@@ -1537,6 +1537,19 @@ from, to }`. From this frame on, viewers draw the placeholder
      `unit-hosted-runner` (the runner is a transient `ah-runner-*` user
      service, which would stop the successor with it: starting the successor
      as a unit of its own is not built yet).
+     _Amendment (LU-M6 hand-off fields, proposed by the LU-M6 session;
+     awaiting the operator):_ and `sandbox-not-adoptable` (the launch runs its
+     agent in a sandbox, or whether it does cannot be told from the runner's
+     command). The sandbox and its mounts are provisioned by the runner's
+     command, the inner `ah <agent>` launch, and die with the agent, so the
+     resume argv of step 4 would provision a new sandbox rather than adopt
+     the old one, losing what only the old one held (an overlay's upper
+     layer). Until a backend's sandbox can be adopted (§ Open questions,
+     "Sandboxed sessions") the hand-over is refused for every sandboxed
+     launch, and the hand-off's sandbox and mount identities stay empty.
+     Agent launchers sandbox by default, so this leaves only `--no-sandbox`
+     launches (and those whose native bypass flag turns the sandbox off)
+     replaceable until then.
      _Amendment (LU-M6 slice 2b part 2 review fixes, approved by the manager agent-upgrades on 2026-11-11, under the operator's delegation):_
    - **The composer is emptied first.** The quit is a line typed at the idle
      prompt, so text already in the composer would become part of it
@@ -3292,3 +3305,7 @@ Recorded so that no milestone claims them silently:
   of § Stop and resume). Whether every sandbox backend can be adopted by a
   second process, and what happens when one cannot, needs a per-backend
   answer before LU-M6 enables `eager` for sandboxed sessions.
+  _Amendment (LU-M6 hand-off fields, proposed by the LU-M6 session;
+  awaiting the operator):_ until then a sandboxed session refuses the
+  hand-over with `sandbox-not-adoptable` (§ Stop and resume, "Runners that
+  cannot be replaced"): no backend is adopted yet.
