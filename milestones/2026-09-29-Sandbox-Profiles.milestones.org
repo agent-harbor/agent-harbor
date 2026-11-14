@@ -250,6 +250,15 @@
    :complexity: large
    :END:
 
+   *WA3 (2026-11-13).* WA3 lists this milestone as an external prerequisite, but
+   needs none of it: its only sandbox-backend decision, refusing
+   =selection_isolation = "enforced"= on a backend whose =filesystem= path-class
+   cell is unmeasured, reads the backend's =SandboxKind= (SBP-M1) and the matrix row,
+   which WA3 encodes as =ah_domain_types::sandbox::path_class_cell= mirroring
+   =specs/Sandboxing/Sandbox-Spec.md= § "Backend admission". Nothing of SBP-M3 was
+   implemented for WA3. When SBP-M4 measures =devcontainer= and =vm=, that function
+   changes with the matrix.
+
    Implements [[file:../specs/CLI/sandbox.md::*Planned Changes: Sandbox Profile Selection and Shared Flags][CLI/sandbox.md § Planned Changes]] and
    [[file:../specs/Sandboxing/Sandbox-Spec.md::*Crossing process boundaries][Sandbox-Spec § Crossing process boundaries]]. Serves SBP-AREQ4, SBP-AREQ5.
 

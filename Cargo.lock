@@ -4400,6 +4400,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-session-view"
+version = "0.6.17"
+dependencies = [
+ "ah-domain-types",
+ "ah-execution-profiles",
+ "ah-fs-snapshots-daemon",
+ "ah-process-output",
+ "ci-skip-tracker",
+ "nix 0.30.1",
+ "proptest",
+ "sandbox-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+]
+
+[[package]]
 name = "ah-snapshot-service"
 version = "0.6.17"
 dependencies = [
