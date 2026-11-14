@@ -478,6 +478,24 @@ The TUI and WebUI launch surfaces make step 1 and the strategy a choice in the [
 
 **Note**: The `--agent` flag is required to specify which agent type to use. The `--account` flag selects a specific account within that agent type.
 
+**Every mode selects (approved 2026-11-12 by Zahary Karadjov).** This
+selection is not a launcher step. It is orthogonal to the running mode: before
+Agent Harbor starts any third-party agent process, the TUI and CLI launchers,
+the ACP client, an ACP server and a REST or daemon task all run it, and record
+the choice on the session. In remote mode the proxy host chooses
+([Remote proxy accounts](#remote-proxy-accounts)); otherwise the local policy
+chooses as for a host-home launch without `--account`
+([Stored accounts with the host HOME](#stored-accounts-with-the-host-home))
+and the account is projected into the agent's environment. A launch path that
+starts an agent process without passing through this selection is a defect.
+For an ACP adapter the agent whose accounts are chosen among is the agent it
+bridges to: the ACP client (`--agent acp`) selects among its bridged agent's
+accounts. What an ACP server does, including keying its adapter processes by
+(agent, account) and where an access-point session's account is recorded, is
+[ACP.md § Credentials](ACP.md#credentials). A REST or daemon task reaches the
+selection because its executor starts the agent with `ah <agent>`, which runs
+it.
+
 ### Account Resolution
 
 ```rust
@@ -633,6 +651,13 @@ whose agent has active accounts in the registry uses one of them:
 - The chosen account is projected exactly like an explicit `--account`
   (below): nothing is written under the real HOME, and refreshes are
   re-imported.
+- The same choice is made, in every mode, for an agent process that is not a
+  launcher's (approved 2026-11-12 by Zahary Karadjov): an ACP server's adapter
+  is chosen for and projected exactly as a host-home, unsandboxed,
+  non-interactive launch of the agent the adapter bridges to
+  ([ACP.md § Credentials](ACP.md#credentials)). Claude's claude.ai login is
+  handed to an adapter as `ANTHROPIC_AUTH_TOKEN` (refreshed first when it has
+  expired), since an adapter does not read `AH_CLAUDE_CREDENTIALS_JSON_FILE`.
 
 When the agent has no active account in the registry, the agent keeps its own
 login, as it would run without Agent Harbor: its native files in the caller's
@@ -1808,7 +1833,10 @@ traces exist, on recorded metadata.
 
 - **`MAS-AREQ4` — No launch is stranded by selection**:
   - _Outcome_: Every launch request gets an account, or a bounded wait whose cause is explained,
-    and the operator can always start an interactive session. A named account, a session's
+    and the operator can always start an interactive session. A launch request is any start of a
+    third-party agent process, in every mode: a launcher, the ACP client, an ACP server's adapter
+    and a REST or daemon task (approved 2026-11-12 by Zahary Karadjov;
+    [ACP.md § Credentials](ACP.md#credentials)). A named account, a session's
     account affinity and the repository LLM policy (RAR-AREQ1..RAR-AREQ8) are never overridden by
     any of the above, and an automated launch is never silently dropped.
   - _Measure_: zero launches without an answer; waiting time never exceeds the operator-set bound
@@ -5770,6 +5798,17 @@ _Serves: `RAR-AREQ3`, `RAR-AREQ6`_
 >   persisted policy.
 > - **Migration (item 3).** See
 >   [Session-Leadership-Migration.md](Session-Leadership-Migration.md) step 6.
+> - **Passthrough continuation (items 1-2 in remote mode).** A launch whose
+>   operator arguments continue an agent conversation (`--resume <id>`, with
+>   or without `--fork-session`; `codex exec resume|fork <id>`) is a new AH
+>   session with no persisted account. It names the conversation to the
+>   remote proxy (`continues_native_session`), which binds it to the account
+>   that last served that conversation, read from the requests' own
+>   conversation headers
+>   ([Remote-LLM-Proxy-Account-Selection.md decision Q119](Remote-LLM-Proxy-Account-Selection.md#decisions)).
+>   A fork therefore starts on its parent's account, and a fork of a fork on
+>   the same one. A continuation that names no id (`--continue`, a bare
+>   `--resume`, `--last`) and a local-mode launch are not covered.
 
 A session's account association is persisted in:
 
@@ -5862,7 +5901,8 @@ As of 2026-05-22, credential selection has four runtime layers:
    coordinator). ☐ `AgentSoftware::credential_switching_capability()` below
    predates those measurements and has not been reconciled with them: it
    still classifies Claude Code as a re-reading agent
-   (`DynamicCredentialHelper`, the withdrawn `apiKeyHelper` path), which the
+   (`DynamicCredentialHelper`, the `apiKeyHelper` path that
+   [Why not `apiKeyHelper`](#why-not-apikeyhelper) rules out), which the
    2026-10-26 records contradict for a retryable error. It is still not
    reconciled after M1′ was approved (2026-10-28): M1′ runs in remote mode
    through the switch coordinator, which reads the strategy table and not
@@ -6515,7 +6555,7 @@ directory. Write an absolute path until the reader conforms
 default-credentials = "last-used" # other options are `always-ask` and `use-preferred-account`
 ```
 
-The account selector is the [account picker](#account-picker); it has no style option.
+The account selector is the [account picker](#account-picker).
 
 When `use-preferred-account` is selected, check whether the user has multiple credentials for the selected agent type. If there are multiple credentials, require that only one of them is marked with the property `preferred = true`.
 

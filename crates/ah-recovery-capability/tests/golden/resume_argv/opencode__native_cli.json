@@ -165,7 +165,7 @@
   },
   "key": "opencode/native_cli@1.19.4..=1.19.4",
   "program": "opencode",
-  "revision_id": "opencode/native_cli@1.19.4..=1.19.4#r1+sha256:cdf340094be136455169b03973d93d10da65e7cc4c9a297234935da651152894",
+  "revision_id": "opencode/native_cli@1.19.4..=1.19.4#r2+sha256:d87cbda5a7c87646fc9cb6d504f0c277c3003293eafb2a12f84a75d250006bd9",
   "version_boundaries": {
     "above_max": {
       "refused": {
@@ -176,11 +176,11 @@
       "version": "1.19.5"
     },
     "at_max": {
-      "selected": "opencode/native_cli@1.19.4..=1.19.4#r1+sha256:cdf340094be136455169b03973d93d10da65e7cc4c9a297234935da651152894",
+      "selected": "opencode/native_cli@1.19.4..=1.19.4#r2+sha256:d87cbda5a7c87646fc9cb6d504f0c277c3003293eafb2a12f84a75d250006bd9",
       "version": "1.19.4"
     },
     "at_min": {
-      "selected": "opencode/native_cli@1.19.4..=1.19.4#r1+sha256:cdf340094be136455169b03973d93d10da65e7cc4c9a297234935da651152894",
+      "selected": "opencode/native_cli@1.19.4..=1.19.4#r2+sha256:d87cbda5a7c87646fc9cb6d504f0c277c3003293eafb2a12f84a75d250006bd9",
       "version": "1.19.4"
     },
     "below_min": {

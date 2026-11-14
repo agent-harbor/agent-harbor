@@ -33,6 +33,9 @@ Every authoritative requirement in `specs/Manager-Agent.md` (`FM-AREQ1` through 
 - `FM10`: Observed Session Tree (`ah session tree --observed`), Multiplexer Capability Tiers (`MuxCapabilities`), 3-Group Session Views & Fleet Overview (`FM-AREQ11`, `FM-AREQ20`, `FM-AREQ21`, `FM-AREQ25`)
 - `FM11`: Variant Sweeps (`--shared-context-fork`), Multi-Agent Variant Execution, Day-1 Engineering Starter Packs & Issue-Tracker Work Intake (`FM-AREQ9`, `FM-AREQ10`, `FM-AREQ26`, `FM-AREQ27`, `FM-AREQ28`)
 - `FM12`: Repeatable Empirical Upstream Prompt-Cache Validation Suite (`just probe-prompt-cache-expectations`) (`FM-AREQ8`, `FM-AREQ9`, `FM-AREQ12`)
+- `FM13`: The Manager visualizer: every active spawned Manager session as a tab, tmux-style (`FM-AREQ4`, `FM-AREQ25`)
+
+The operator decision of 2026-11-13 (=specs/Manager-Agent.md= `FM-AREQ22`..`FM-AREQ28`) retires the long-lived canonical Manager session: each event spawns a Manager session seeded from the journal in a fixed, append-only order, and the zero-compaction rolling restart becomes the decision of when that seed starts over from a shifted journal baseline. The deliverables of `FM2`, `FM3`, `FM4`, `FM5` and `FM12` that build on the canonical session (file-group deltas delivered in-context, forks of `@fleet-manager` or `@<plan-slug>`, Fork-to-Distill, fork cache probes) are superseded where they say so, and are re-planned against the spawn model before they start. How a session is spawned with its seed is under evaluation separately (the Manager session mechanisms section of =specs/Manager-Agent.md=).
 
 Execution follows the operator's schedule below. The =:depends_on:= properties are authoritative for admission to each milestone. =fm-mgr= assigns executors after checking fleet capacity; the schedule makes no host allocations.
 
@@ -45,6 +48,7 @@ Execution follows the operator's schedule below. The =:depends_on:= properties a
 | Wave 5 | `FM5` ∥ `FM7` ∥ `FM9` | Distillation, session review/rewind, and inbox/navigation once each milestone's dependencies are complete. |
 | Wave 6 | `FM10` | Observed session trees and multiplexer views after `FM8` and `FM9`. |
 | Wave 7 | `FM12` | Empirical prompt-cache probes after `FM2`, `FM4`, `FM5`, and `FM11`. |
+| Wave 8 | `FM13` | The Manager visualizer, after the spawn model works (Inbox Prioritization `M6`, which carries the Manager's evaluation path). |
 
 Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-Org-Chart.milestones.org][Workspace Templates and Org Chart]], [[file:2026-10-22-Department-SaaS-Connectors.milestones.org][Department SaaS Connectors]], [[file:2026-10-22-Spend-Circuit-Breakers.milestones.org][Spend Circuit Breakers]], [[file:2026-10-22-OpenTelemetry-Observability-Export.milestones.org][OpenTelemetry Observability Export]], [[file:2026-10-22-Public-Telemetry-Badges.milestones.org][Public Telemetry Badges]], [[file:2026-10-22-One-Click-Cloud-Launchers.milestones.org][One-Click Cloud Launchers]], and [[file:2026-10-22-Login-First-Onboarding-and-Vault-Sync.milestones.org][Login-First Onboarding and Vault Sync]]. =fm-mgr= coordinates their allocation. The current implementation queue remains =FM1=, then =FM2=.
 
@@ -64,6 +68,7 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 - [ ] FM10: Observed Session Tree, Multiplexer Capability Tiers, 3-Group Session Views & Fleet Overview
 - [ ] FM11: Variant Sweeps (--shared-context-fork), Multi-Agent Variants, Starter Packs & Issue-Tracker Intake
 - [ ] FM12: Repeatable Empirical Upstream Prompt-Cache Validation Suite (just probe-prompt-cache-expectations)
+- [ ] FM13: The Manager Visualizer, a Multiplexer of Active Spawned Manager Sessions
 
 ** FM0: Specification and Prompt Alignment for Fleet & Campaign Manager
    :PROPERTIES:
@@ -304,6 +309,8 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
    :complexity: large
    :END:
 
+   /Superseded in part (operator decision, 2026-11-13; =specs/Manager-Agent.md= =FM-AREQ23=, =FM-AREQ25=): there is no long-lived Manager session to deliver file-group deltas into; a new entry or edit reaches the next spawn's seed (§ The seed). Re-plan against the spawn model before starting./
+
    Implement the Three-Part Manager Context file watchers and startup hash reconciliation (`manager_journal.entry`, `workspace_index.delta`, `manager_behavior.delta`), extend `ah agent monitor` with `--until-event` and `--scope <all|fleet|campaign:<slug>|repo:<name>>` across both SQLite and the sandbox drain socket, add turn-boundary re-arming in `llm-api-proxy`, and implement cross-agent `--seed-from <session-id|@alias>` context cloning (`FM-AREQ8`, `FM-AREQ12`).
 
 *** Spec Changes
@@ -378,6 +385,9 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
    :depends_on: FM2
    :complexity: large
    :END:
+
+   /Superseded in part (operator decision, 2026-11-13; =specs/Manager-Agent.md= =FM-AREQ23=, =FM-AREQ25=): the fleet and campaign managers are no long-lived sessions; each event spawns one from the journal, and what holds a role, its alias and its registry entry is open (=specs/Manager-Agent.md= § Manager Roles). Re-plan against the spawn model before starting./
+
 
    Implement the Two-Tier Persistent Manager hierarchy (`@fleet-manager` and `@<plan-slug>`), the 4-stage Initiative Pipeline (`Specify -> Approve -> Plan -> Assign`, `FM-AREQ1`), cross-campaign conflict/duplication detection (`FM-AREQ2`), proactive fleet operational problem solving (`FM-AREQ3`), milestone-bounded campaign autonomy and completion gates (`FM-AREQ4`), dynamic management reorganization (`ah manager assign|list|retire` and self-organization, `FM-AREQ5`, `FM-AREQ19`), sticky conversations (`FM-AREQ30`), and provenance-logged cross-session steering (`FM-AREQ31`). Supersedes `2026-10-06-Enabled-Practices.milestones.org#EP12`.
 
@@ -463,6 +473,8 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
    :complexity: large
    :END:
 
+   /Superseded in part (operator decision, 2026-11-13; =specs/Manager-Agent.md= =FM-AREQ23=, =FM-AREQ25=): `--loop smart` spawns a Manager session from the journal at each decision point instead of forking a canonical `@<plan-slug>` session; the Gate-Then-Nudge exit contract and pre-teardown preservation are unaffected. Re-plan against the spawn model before starting./
+
    Implement the Fork-from-Main-Manager execution model for `--loop smart` across both the native loop driver (`packages/loop-driver/src/strategies/smart-loop.ts`) and the `ah-lib` loop (`ah-lib/loops/implement.ts`), enforce the mandatory Manager Journal exit contract with Gate-Then-Nudge verification (`FM-AREQ12`), and implement pre-teardown experience preservation before any worker or sub-agent session is archived or deleted (`FM-AREQ13`).
 
 *** Spec Changes
@@ -521,6 +533,9 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
    :depends_on: FM4
    :complexity: large
    :END:
+
+   /Superseded in part (operator decision, 2026-11-13; =specs/Manager-Agent.md= =FM-AREQ23=, =FM-AREQ25=): the distillation step spawns a Manager session from the journal (`Spawn-to-Distill`) instead of forking the Manager's session; the review sidebar is unaffected. Re-plan against the spawn model before starting./
+
 
    Wire the `Fork-to-Distill` workflow (`ah-lib/agents/manager/Distill-Operator-Message.md`) into `ManagerSituation` and inbound operator message handling to capture durable operator statements into Project `AREQs`, Manager Behavior Files, or Host Memory (`FM-AREQ12`, `FM-AREQ13`), and build the Post-Hoc Review Sidebar (`ReviewRecord`, `Spec Changes` with 1-click Undo / Request Changes via index-free Git plumbing, `Wide-Blast-Radius Changes`, `Deliverables & Verification`, and `Reopen Milestone`) in REST and WebUI (`FM-AREQ7`, `FM-AREQ11`).
 
@@ -1010,6 +1025,8 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
    :complexity: medium
    :END:
 
+   /Superseded in part (operator decision, 2026-11-13; =specs/Manager-Agent.md= =FM-AREQ23=, =FM-AREQ25=): probes 2 and 3 assume forks of a warm canonical Manager and monitor deltas into it. Under the spawn model the simulator and scenario mode prove only the seed logic, on the captured requests and never on cache-read tokens; the provider's cache is proven by the real-mode probe and by the live per-spawn Manager cache-hit ratio from the proxy usage feed (§ Verifying the cached prefix). Re-plan against the spawn model before starting./
+
    Build a repeatable, dual-mode empirical prompt-cache validation harness (`scripts/probe_prompt_cache_expectations.py` and `just probe-prompt-cache-expectations`, following `scripts/probe_account_cache_affinity.py`) that runs deterministically against `llm-api-proxy`'s virtual-clock cache simulator in CI (`--mode simulator`) and can be re-run on demand or on a periodic schedule with real provider accounts (`--mode real --confirm-real-spend`) to verify that upstream LLM caching behaviors across all surfaces in `crates/ah-llm-cost/data/cache-surfaces.toml` still match our architectural expectations (`FM-AREQ8`, `FM-AREQ9`, `FM-AREQ12`).
 
 *** Spec Changes
@@ -1053,3 +1070,29 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
     - =tests/e2e-tests/acp-client-runs-scenario/tests/agent_fork.rs=
     - =specs/3rd-Party-Agents/Prompt-Caching.md=
     - =docs/research/Prompt-Cache-Lifetimes/README.md=
+
+** FM13: The Manager Visualizer, a Multiplexer of Active Spawned Manager Sessions
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :external_prereqs: 2026-10-14-Inbox-Prioritization.milestones.org#M6
+   :complexity: medium
+   :END:
+
+   A view that shows every currently active spawned Manager session of a workspace's Manager at once, one tab per session, with the real third-party TUI output of each as the session viewer shows it and a tab strip at the bottom like tmux (operator, 2026-11-13). Spec only for now: it is built after the spawn model works, by another session, and may be built on Agent Harbor's own multiplexer, =ah-mux-ah=.
+
+*** Spec Changes
+    - =specs/Manager-Agent.md= (`§The Manager visualizer`, `FM-AREQ4`, `FM-AREQ25`)
+
+*** Deliverables
+    - [ ] A tab per active spawned Manager session (evaluation, conversation, wake, distillation step), showing the session's real third-party TUI output as the session viewer does.
+    - [ ] A bottom tab strip naming each tab by the event that spawned it and its state; a session that ends drops its tab, and a new spawn adds one.
+    - [ ] A view only: it spawns, ends and answers nothing the session viewer could not.
+
+*** Verification
+    - test_name: e2e_manager_visualizer_tabs_follow_spawned_sessions
+      file: crates/ah-tui/tests/manager_visualizer.rs
+      description: Spawning two Manager sessions from scenario files adds two tabs showing their TUI output; ending one removes its tab.
+      status: pending
+      allowed_mocks: LLM API Proxy scenario mock for the LLM only
+      negative_control: A non-Manager session started meanwhile gets no tab

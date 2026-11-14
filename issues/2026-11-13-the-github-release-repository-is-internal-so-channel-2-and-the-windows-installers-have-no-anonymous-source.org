@@ -1,0 +1,79 @@
+#+TITLE: The GitHub release repository is internal, so channel 2 is unreadable and the Windows installers have no anonymous source
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-13
+  :observed_in: agent-harbor @ 5c54b713099 (agents); GitHub API and live URLs read anonymously and with the operator's =gh= login, 2026-11-13
+  :area: .github/workflows/release.yml (job =publish=, step "Upload release to public repository", =PUBLIC_RELEASE_REPO=); specs/Packaging.md (Public Release Channels row 2); apps/agent-harbor.com
+  :END:
+
+* Observed
+
+  =agent-harbor/agent-harbor-public= has visibility =INTERNAL= (=gh repo view
+  agent-harbor/agent-harbor-public --json visibility=); its description reads "Agent
+  Harbor - public mirror: docs, machine-readable REST API spec, @agent-harbor/rest-client
+  SDK, and the ah-lib standard library. Product is proprietary; integration surface is
+  Apache-2.0." Its =releases/latest= (v0.6.17, 34 assets including the Windows
+  installers, the DMG and every distro package) answers 404 to an anonymous request, so
+  the channel probe reports =github-release-repo= as informational (=INFO=; it reported
+  =UNREADABLE= until 2026-11-13, see the spec amendment below). The product repository
+  =agent-harbor/agent-harbor= is internal too. Of the organisation's repositories only
+  =homebrew-tap=, =nixpkgs= and a few editor plugins are public.
+
+  Consequences: (1) channel 2 of the Public Release Channels table cannot be read, or
+  used, by anyone outside the organisation; (2) the Windows installers
+  (=Agent.Harbor.Setup.<ver>.exe=, =.msi=) exist only in the two internal releases, so
+  there is no anonymous Windows download and the website cannot honestly offer one (the
+  site's old "Windows installer and distro packages" link went to the internal
+  repository; PRC2 removed that claim); (3) the distro package files are public only
+  through the repositories (channels 4 to 7), not as files.
+
+* Expected
+
+  specs/Packaging.md PKG-AREQ1 speaks of public channels. The table used to list the
+  repository as channel 2, a public one, which was a factual error. PRC2 (2026-11-13)
+  amended the spec: the repository is now "Not a public channel: the GitHub release
+  repository" (a note after the table; it returns to the table if the repository is
+  made public), the probe reports the row as =INFO= without affecting its exit status,
+  and the spec says plainly that there is currently no anonymous Windows download.
+  Whether the repository should be public, or the Windows installers published on
+  channel 3, is not specified and is not decided here. Proposed: the options below.
+
+* Evidence
+
+  =gh repo view agent-harbor/agent-harbor-public --json visibility,isPrivate,description=
+  prints INTERNAL; =gh release view v0.6.17 -R agent-harbor/agent-harbor-public --json
+  assets= lists the 34 assets; =curl -sIL
+  https://github.com/agent-harbor/agent-harbor-public/releases/latest= (no credential)
+  ends in HTTP 404.
+
+* Suggested direction
+
+  This needs a human decision; PRC2 did not make it.
+
+  1. *Make =agent-harbor-public= public.* Its description already says it is the public
+     mirror, and the content named there (docs, API spec, SDK, ah-lib) is meant to be
+     public. Then channel 2 becomes readable with no code change, and the website may
+     link =releases/latest= again for the Windows installer. Check first that no release
+     asset or file in the repository is private (the releases carry the full product
+     binaries and installers).
+  2. *Publish the Windows installers on channel 3* (=downloads.agent-harbor.com/windows/...=
+     with a =latest= alias, as macOS and Linux have) in =release.yml= and
+     =scripts/upload-*-cloudflare.sh=, add the aliases to the probe, and keep the
+     repository internal. The website can then offer Windows.
+  3. *Keep the repository internal and do neither.* This is what PRC2's spec amendment
+     describes (not a public channel, informational probe row, no anonymous Windows
+     download). It is the state until a human picks 1 or 2.
+
+  With the amendment the probe no longer fails on this row, so the PRC2 verification
+  can pass without a decision here. Resolve (delete this file) only when option 1 or 2
+  has been chosen and carried out, or the owner confirms in writing that Windows and the
+  release files are to stay internal.
+
+* Related
+
+  specs/Public/Packaging.md (PKG-AREQ1, PKG-AREQ2, Public Release Channels row 2).
+  The website's own download links, which used to point at this repository, were fixed and
+  verified live on 2026-11-13 (resolved; see specs/Public/Packaging.md).
+  Campaign milestones: public-release-channels PRC2.

@@ -21,10 +21,12 @@ The Manager Agent is the evolution of the Start-Up Agent defined in [Long-Horizo
 **fleet manager**, the operator's single point of contact, which turns requests into
 initiatives, keeps the fleet supplied and healthy, and watches every campaign for
 duplicated or conflicting work; and a **campaign manager**, which drives one
-milestones campaign to completion across the fleet's executors. Both run as
-long-lived, aliased sessions that the operator can see on the dashboard and talk to
-directly. Their durable state stays external, so either session can be compacted or
-rebuilt at any time.
+milestones campaign to completion across the fleet's executors. Their durable state
+stays external. Under the operator decision of 2026-11-13 neither runs as a long-lived
+session: each event spawns a Manager session seeded from the journal (FM-AREQ25),
+which the operator can see on the dashboard and talk to directly. _Superseded: "Both
+run as long-lived, aliased sessions … either session can be compacted or rebuilt at
+any time"; a Manager session is never compacted (FM-AREQ24)._
 
 ## Goals
 
@@ -185,9 +187,10 @@ others approximate. The multiplexer's declared capabilities decide which.
 
 ### FM-AREQ22: Unified three-part Manager context (Workspace Index, Manager Behavior Files, Manager Journal)
 
-Rather than maintaining separate `@spec-index` and `@coordinator` sessions, a Manager
-Agent holds both spec-index knowledge and a coordinator-like activity log directly in
-its own cached prefix across three file groups:
+Rather than maintaining separate `@spec-index` and `@coordinator` sessions, every
+Manager session is seeded with both spec-index knowledge and a coordinator-like
+activity log, as the cached prefix it shares with the Manager sessions spawned before
+it (FM-AREQ25), from three file groups:
 
 1. **The Workspace Index (`workspace-index-path`, default `.ah/workspace-index.md` in the workspace root repository)** —
    an overview of what each workspace project is about plus a dense spec index for
@@ -206,40 +209,73 @@ its own cached prefix across three file groups:
    Manager Journal entries, Workspace Index updates, and behavior distillations land on
    `latest` immediately across all workspaces.
 
-### FM-AREQ23: Live delta delivery via `ah agent monitor` with scoped routing
+The journal is the Manager's memory (operator decision, 2026-11-13): a spawned
+Manager session may write journal entries, and the next spawn's seed includes them.
+The seed is assembled in a **fixed order**, the most stable parts first and the
+journal last, and journal entries are **appended**, never rewritten in place, so each
+spawn shares the previous spawn's prefix byte for byte and pays only for the new
+suffix ([The seed](#the-seed-fixed-order-append-only)).
 
-The canonical Manager session runs an automatically started (and proxy-re-armed per
-`FM-AREQ14`) `ah agent monitor` command that delivers delta updates in-context as
-changes occur across all three file groups: newly written Manager Journal entry files
-and unified diff hunks for edits to the Workspace Index or Manager Behavior Files.
-Scoped routing filters allow focused campaign managers to subscribe only to Manager
-Journal entries relevant to their campaign or repositories instead of receiving a
-workspace-wide firehose.
+### FM-AREQ23: New journal entries reach the next spawn, scoped per manager
 
-### FM-AREQ24: Zero-compaction rolling session restart
+A new journal entry, or an edit to the Workspace Index or a Manager Behavior File,
+reaches the Manager in the seed of the next session spawned after it (FM-AREQ22,
+FM-AREQ25). Scoped seeds let focused campaign managers see only the Manager Journal
+entries relevant to their campaign or repositories instead of a workspace-wide
+firehose.
 
-When the canonical Manager session's context grows to its token budget, Agent Harbor
-never runs lossy LLM compaction (`/compact`). Instead, it restarts a fresh canonical
-Manager session loaded with the latest state of the three file groups on disk,
-trimming older timestamped Manager Journal files while retaining recent entries and
-standing state — paying only an occasional uncached input read rather than compaction
-summarization costs.
+_Superseded (operator decision, 2026-11-13): this requirement delivered the deltas
+live, by an `ah agent monitor` command in the canonical Manager session. There is no
+long-lived Manager session to deliver them to._
 
-### FM-AREQ25: Fork-from-Main-Manager execution for conversations, wakes, and proactive work (`--loop smart`)
+### FM-AREQ24: Zero-compaction rolling restart: when to start the cached prefix over
 
-New conversations with the Manager, wake-up evaluations in `--loop smart` (such as
-examining a stalled task, deciding whether a raised question can be resolved without
-involving the developer, or adjudicating a step transition), and proactive Manager
-investigations are always forked from the latest state of the canonical Manager session
-receiving `ah agent monitor` updates. In `--loop=smart`, the deterministic loop driver
-owns the phase sequence and forks the canonical Manager session at each decision point.
-When the Manager acts proactively to investigate or solve an issue, it forks its own
-session so intermediate tool calls never pollute the canonical session, and concludes
-by writing at most one or a few short entries to the Manager Journal.
+The rolling restart is **the decision of when to throw away the cached prefix and
+start over from a shifted starting point in the journal** (operator correction,
+2026-11-13). As journal entries accumulate, each spawn's seed grows. At the rolling
+restart the server moves the seed's baseline forward: older entries drop out of the
+seed, staying on disk and reachable through Agent Harbor's tools, and the next spawn
+starts a new cached prefix from the shifted point. It is a deliberate, rare cache
+reset; every spawn between two resets reuses the prefix. Agent Harbor never runs
+lossy LLM compaction (`/compact`) instead. The Manager cache-hit ratio dips once per
+reset and recovers on the next spawn
+([Zero-Compaction Rolling Session Restart](#zero-compaction-rolling-session-restart-fm-areq24)).
+
+_Superseded: until 2026-11-13 this restarted the long-lived canonical Manager session
+when its context reached its token budget._
+
+### FM-AREQ25: Each event spawns a Manager session from the journal (`--loop smart`)
+
+There is **no long-lived Manager session** (operator decision, 2026-11-13). Every
+event spawns a fresh Manager session seeded from the Manager context (FM-AREQ22):
+
+- an inbox item coming due for evaluation;
+- an operator message (FM-AREQ27 keeps a back-and-forth in one session);
+- a proactive wake, such as examining a stalled task, deciding whether a raised
+  question can be resolved without involving the developer, or adjudicating a step
+  transition;
+- a distillation step (FM-AREQ28).
+
+In `--loop=smart`, the deterministic loop driver owns the phase sequence and spawns a
+Manager session at each decision point. A spawned session does its investigation, its
+tool calls and its reading in its own history, which no later session inherits, and
+concludes by writing at most one or a few short entries to the Manager Journal. It
+ends when its work is done.
+
+The operator's reasoning: "I'm not even sure we need the long running session. An
+event comes in, we spawn a new manager session from the journal. It may choose to
+write entries in the journal, so the next spawned session will be spawned with the
+new entries. Our goal is just to ensure that when we spawn sessions, they get a
+cached prefix. We can confirm this empirically with controlled tests with scenario
+files and live metrics from the production fleet."
+
+_Superseded: until 2026-11-13 each of these forked the latest state of the canonical
+Manager session that received `ah agent monitor` updates (operator decision of
+2026-11-11, "one long-lived canonical session")._
 
 ### FM-AREQ26: Mandatory spec/log reading before deciding and pointer-rich Manager Journal entries
 
-Every time a Manager fork is woken to perform actual work, its prompt instructs it to
+Every time a Manager session is spawned to perform actual work, its prompt instructs it to
 read all relevant spec files discovered via the Workspace Index and all relevant
 files, commits, milestones, and issues referenced in the Manager Journal to build full
 context for the task at hand before deciding. Manager Journal authoring instructions
@@ -247,19 +283,24 @@ enforce short, coalesced entries (2–6 lines) that invite the reader to follow 
 file paths, commit SHAs, milestone IDs, issue paths, and session IDs rather than
 summarizing full contents inline.
 
-### FM-AREQ27: Resuming stale Manager conversations via fork-with-reference
+### FM-AREQ27: Sticky Manager conversations, restarted from the latest journal
 
-Active back-and-forth conversations remain sticky to their Manager fork within the
-stickiness window. When the developer resumes a Manager conversation they have not
-talked to in a while (after the stickiness window has elapsed or the canonical Manager
-has accumulated updates / rolled over), Agent Harbor forks the latest canonical
-Manager state with a reference and recent-turn excerpt from the old conversation so the
-resumed thread acts on up-to-date workspace state and a warm prompt cache.
+Active back-and-forth conversations remain sticky to their spawned Manager session
+within the stickiness window. After the window, or when the journal has moved on
+since that session was spawned, the developer's next message spawns a fresh Manager
+session from the latest journal baseline, and its restart prompt tells it which
+Agent Harbor commands retrieve the previous conversation's history, so the resumed
+thread acts on up-to-date workspace state and a warm prompt cache (operator decision,
+2026-11-13, replacing "fork the latest canonical Manager state with a reference").
 
-### FM-AREQ28: Evaluating every operator message for AREQs, Manager behavior, or host memory (`Fork-to-Distill`)
+<a id="fm-areq28-evaluating-every-operator-message-for-areqs-manager-behavior-or-host-memory-fork-to-distill"></a>
+
+### FM-AREQ28: Evaluating every operator message for AREQs, Manager behavior, or host memory (`Spawn-to-Distill`)
 
 Every developer/operator message is evaluated — via both guidance in the Manager's
-system prompt and a post-message fork of the Manager session (`Fork-to-Distill`) — to
+system prompt and a distillation step after the message, which spawns a Manager
+session from the journal like any other event (`Spawn-to-Distill`, formerly
+`Fork-to-Distill`; operator decision, 2026-11-13) — to
 check whether it contains durable statements that should be captured in:
 
 1. **Authoritative Requirements (`AREQs`)** of the involved projects
@@ -269,7 +310,8 @@ check whether it contains durable statements that should be captured in:
 3. **Host-specific memory files** (`.ah/host-memory/<hostname>.md` — the rarest case,
    used strictly for machine-specific facts about the current host and **never** for
    project- or workspace-specific information).
-   When the distillation fork makes updates, it notifies the Manager Agent's session.
+   When the distillation session makes updates, it records a journal entry, which
+   the next spawned Manager session reads.
 
 ### FM-AREQ29: At-a-glance review and post-hoc undo/refinement for AREQ and wide-blast-radius changes
 
@@ -297,7 +339,45 @@ the premise of an in-flight worker session, the Manager can halt the task or rew
 the session to a clean checkpoint (`ah session rewind`) and inject the updated
 context rather than letting the worker continue on a dead branch.
 
+\1 Refined the same day: "all the proxy has to do is launch a
+monitor following the journal changes and to react. This will result in the
+third-party agent processing the added journal entries and asking the proxy to
+act/think on them. The proxy then just has to stay put producing no action, so
+the resulting session contains only the journal and other notification events,
+ready to be forked at any time.\"
+
+Stated as an outcome: a running Manager baseline session is fed Manager Journal entries
+as turns that the LLM API proxy answers itself with fixed replies, so the baseline's
+conversation holds only the journal and those replies. Its forks' own turns are
+forwarded to the provider carrying that prefix. Local and remote proxy behave alike,
+and a fork's usage, cache reads and writes included, is recorded either way.
+Rationale: feeding then costs no tokens and no model reasoning moves the baseline, and
+every fork can read one provider cache. Observed (☐ not yet): the live runs of
+§ How a Manager Session Is Made report, per fork, the cache-read share of its first
+request, through a local and through the remote proxy.
+
+### FM-AREQ33: Manager forks can run in an agent's terminal UI
+
+Operator requirement (2026-11-13), verbatim: "I hope that we'll be able to drive the
+fork creation even in TUI mode (non-ACP) as I hope our multiplexer-like interface will
+visualize the TUI behind each fork."
+
+Stated as an outcome: where the Manager's baseline runs in its agent's TUI, a fork is a
+TUI of its own that the multiplexer shows, not only an ACP session. Observed (☐ not
+yet): per agent, a fork started from a TUI baseline appears as a multiplexer pane and
+its first request's prefix is recorded in the fork matrix
+([Persistent Agents → How a fork is made](Persistent-Agents.md#how-a-fork-is-made),
+item 3).
+
 ## Manager Roles
+
+☐ Open, for the operator (2026-11-13): this section gives a manager role to a
+**session**, which the registry lists and which monitors the sessions it launched. Under
+the spawn model (FM-AREQ25) the Manager is no long-lived session, so a role, its alias,
+its registry entry and its monitor need a holder that outlives each spawned session:
+the workspace's Manager as configured, with its journal, is the proposal of
+[Visible, attachable sessions](#visible-attachable-sessions) for the alias. Until the
+operator rules, the text below describes the earlier model.
 
 ☐ Proposed (2026-10-21). In field use, one manager spread over about forty sessions
 on fourteen hosts could not understand any campaign well enough to drive it, while
@@ -446,7 +526,9 @@ through the boundary gate. It:
 
 ### Visible, attachable sessions
 
-A manager is never a hidden sub-agent. Both roles run as long-lived sessions with an
+A manager is never a hidden sub-agent. _(The bullets below describe the long-lived
+sessions the operator decision of 2026-11-13 retired; the proposal after them says
+what applies to spawned sessions.)_ Both roles run as long-lived sessions with an
 alias and a description (`@fleet-manager`; a campaign manager is aliased after its
 plan, `@<plan-slug>`):
 
@@ -463,34 +545,65 @@ plan, `@<plan-slug>`):
   watch that expired or died (FM-AREQ14;
   [Agent-Notification-Channel.md → Keeping the monitor armed](Agent-Notification-Channel.md#-keeping-the-monitor-armed-proxy-re-arm-after-expiry)).
 
-A long-lived manager session is bounded by a **zero-compaction rolling restart** over
-its three external file groups (FM-AREQ22, FM-AREQ24; see
-[The Manager's Three-Part Context, Live Monitor Deltas, and Zero-Compaction Rollover](#the-managers-three-part-context-live-monitor-deltas-and-zero-compaction-rollover)
-below) rather than by client-side LLM `/compact`. Its canonical session stays warm via
-`ah agent monitor` deltas, and every conversation, wake evaluation, or proactive
-investigation **forks the canonical session** (FM-AREQ25) so intermediate tool calls
-never pollute the shared prefix. This **fork-the-main-manager-to-decide** execution
-model is what `--loop smart` runs at each decision point of its deterministic loop
-([Long-Horizon-Task-Execution.md → Axis A](Long-Horizon-Task-Execution.md#axis-a--the-rigiddynamic-spectrum-the-outer-loop));
-reconstructing a cold stateless session per decision ([Session Lifecycle](#session-lifecycle))
-is only the fallback when no canonical Manager session is running.
+☐ Proposed, for the operator: **what "long-lived" and the alias mean now that the
+Manager has no long-lived session** (operator decision, 2026-11-13; § Spawn-From-Journal
+Execution). Each event spawns a short-lived Manager session seeded from the journal
+(FM-AREQ25), and each spawned session is itself visible, attachable and recorded like
+any session. The alias `@fleet-manager` (or `@<plan-slug>`) names the manager's
+current conversation, the spawned session a message to it continues under the
+stickiness rules (FM-AREQ27); a message to an alias with no live conversation spawns
+one, which takes the alias. The bullets above about a session that lives across
+reboots and keeps a monitor armed describe the long-lived session this decision
+retired. The **Manager visualizer** (planned; [Fleet and Campaign Manager plan, FM13](../milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org))
+shows every active spawned session at once.
+
+_Superseded (operator decision, 2026-11-13): a long-lived manager session bounded by a
+rolling restart, whose canonical session stayed warm on `ah agent monitor` deltas and
+was forked by every conversation, wake evaluation and investigation, with a cold
+stateless session per decision only as the fallback. Spawning a session per decision
+from the journal is now the model itself, and `--loop smart` spawns one at each
+decision point of its deterministic loop
+([Long-Horizon-Task-Execution.md → Axis A](Long-Horizon-Task-Execution.md#axis-a--the-rigiddynamic-spectrum-the-outer-loop))._
+
+<a id="the-manager-visualizer"></a>
+
+#### ☐ The Manager visualizer (planned)
+
+Planned (operator, 2026-11-13; built after the spawn model works, as
+[Fleet and Campaign Manager plan, FM13](../milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org)).
+In the operator's words: "A visualizer for the manager that acts a bit like a
+multiplexer showing each currently active spawned [session]. It will show the real
+third-party TUI output like a normal session viewer UI, but it will have a tab strip at
+the bottom like tmux. It may be based on our own multiplexer work."
+
+- It shows **every currently active spawned Manager session** of the workspace's
+  Manager, one tab each: evaluations, conversations, wakes and distillation steps.
+- Each tab shows the session's **real third-party TUI output**, as the session viewer
+  shows any session.
+- A **tab strip at the bottom**, as tmux's status line, names each tab by the event
+  that spawned it and its state; a session that ends drops its tab.
+- It may be built on Agent Harbor's own multiplexer, `ah-mux-ah`
+  ([Repository-Layout.md](Repository-Layout.md)), and is a view only: it spawns,
+  ends and answers nothing the session viewer could not.
 
 <a id="the-managers-three-part-context-live-monitor-deltas-and-zero-compaction-rollover"></a>
 
-### The Manager's Three-Part Context, Live Monitor Deltas, and Zero-Compaction Rollover
+### The Manager's Three-Part Context, the Seed, and the Zero-Compaction Rolling Restart
 
 _Serves: `FM-AREQ22`, `FM-AREQ23`, `FM-AREQ24`_
+
+<a id="the-managers-three-part-context-the-seed-and-the-zero-compaction-rolling-restart"></a>
 
 ☐ In field evaluations of separate `@spec-index` and `@coordinator` persistent
 oracles, maintaining standalone oracle sessions consumed hundreds of update forks for
 only a handful of cross-session queries, while forcing managers to make extra RPC hops
 to discover specs or recent fleet activity. Unifying both capabilities directly inside
 the Manager Agent's own cached prefix eliminates the standalone oracle tax and gives
-every Manager fork immediate awareness of both governing specs and recent fleet
-events.
+every spawned Manager session immediate awareness of both governing specs and recent
+fleet events.
 
-The canonical Manager session's context consists of **three file groups** loaded at
-session start and kept live in-context via `ah agent monitor`:
+Every spawned Manager session is seeded with **three file groups**, in the fixed
+order of [The seed](#the-seed-fixed-order-append-only) below:
 
 1. **Group 1 — The Workspace Index (`workspace-index-path`, default `.ah/workspace-index.md`)**
    - Lives in the **workspace root repository** (which in multi-repo workspaces follows
@@ -499,8 +612,9 @@ session start and kept live in-context via `ah agent monitor`:
      about (purpose, architectural boundaries, tech stack, active tracks) with the
      dense 1-line-per-spec discovery index (`<repo>/specs/<file>.md — summary;
 Cross-refs; Keywords`), superseding the separate `@spec-index` session.
-   - Maintained incrementally by a background fork when commits touch `specs/**` or
-     workspace manifests, using line-range edits so updates arrive as small diff hunks.
+   - Maintained incrementally by a spawned Manager session when commits touch
+     `specs/**` or workspace manifests, using line-range edits so updates are small
+     diff hunks.
 2. **Group 2 — The Manager Behavior Files (`manager-behavior-paths`)**
    - The files in the workspace root repository that define how the Manager Agent and
      workspace operate: the shared role prompt (`ah-lib/agents/Manager-Agent.md`),
@@ -536,95 +650,186 @@ Cross-refs; Keywords`), superseding the separate `@spec-index` session.
      querying, mutation, and schema validation for Org-mode) in `ah lint`,
      `ah-notification-routing`, and agent shell workflows.
 
-#### Live Delta Delivery via `ah agent monitor` and Scoped Routing (`FM-AREQ23`)
+<a id="the-seed-fixed-order-append-only"></a>
 
-The canonical Manager session runs an automatically started (and proxy-re-armed per
-`FM-AREQ14`) `ah agent monitor` command that watches all three configured file groups and
-delivers **delta updates** into the Manager's context as changes appear:
+#### The seed: fixed order, append-only (`FM-AREQ22`)
 
-- **New Manager Journal entries**: delivered inline as `[MANAGER-JOURNAL-ENTRY]` turns as
-  soon as a fork or substrate event writes
-  `<manager-journal-dir>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org`.
-- **Workspace Index & Manager Behavior edits**: delivered as compact unified diff
-  hunks (`[WORKSPACE-INDEX-DELTA]`, `[MANAGER-BEHAVIOR-DELTA]`) whenever
-  `.ah/workspace-index.md`, `AGENTS.md`, `.ah/manager/*.md`, or `.ah/autonomy.md` is
-  edited, so the running Manager absorbs spec-index and behavior changes without a
-  restart.
-- **Scoped routing for focused managers**:
-  - `@fleet-manager` runs `ah agent monitor --scope all`, receiving all Manager Journal
-    entries and workspace-wide deltas.
-  - A focused campaign manager (`@<plan-slug>`) runs
-    `ah agent monitor --scope campaign:<plan-slug>,repo:<governed-repos>,fleet`,
-    receiving only Manager Journal entries matching its campaign, its governed
-    repositories, or fleet-wide operational announcements — never a firehose of
-    unrelated campaigns.
+The cached prefix is the requirement (operator decision, 2026-11-13): every spawned
+Manager session must reuse the previous spawn's prompt cache for everything but what
+is new since. A provider caches a prompt by its exact prefix, so the server assembles
+each spawn's seed in a **fixed order, the most stable parts first and the journal
+last**, and only ever appends to it between two rolling restarts.
+
+**The seed says what the prefix holds, not how a session gets it.** A spawned
+session may be a fresh session given the seed, a native fork of a session already
+holding it, a reconstructed session, one made through an agent's RPC, or one forked
+from a baseline the LLM proxy holds in memory. Which one is the
+`ManagerSessionHost`'s choice (`crates/ah-rest-server/src/manager_session.rs`), and
+the mechanisms are under evaluation, with their proofs of concept and live results,
+in [How a Manager Session Is Made: Candidates Under
+Evaluation](#how-a-manager-session-is-made-candidates-under-evaluation). The order and the append-only rule below hold for every mechanism:
+they define the prefix each must produce.
+
+☐ Proposed, for the operator: **the order.**
+
+1. The agent's own system prompt and tool definitions, which Agent Harbor does not
+   write. They must not change between spawns: the same agent version, the same
+   tools and MCP servers, the same launch configuration. Per-launch context an
+   agent injects ahead of the seed, such as the date or the repository's status,
+   would break the prefix; ☐ Open: how each supported agent's launch keeps it out or
+   fixed. An agent upgrade is a cache reset.
+2. The shared Manager role prompt (`ah-lib/agents/Manager-Agent.md`), which changes
+   only with an Agent Harbor release.
+3. The Manager Behavior Files, in the order of `manager-behavior-paths`, each
+   directory's files by path.
+4. The Workspace Index.
+5. The journal, from the baseline (§ Zero-Compaction Rolling Session Restart) on,
+   one entry after another in the order the entries were added to the workspace
+   root repository's history, then entries not yet committed, by file name. That
+   order is append-only on a direct-push `latest` branch and the same on every host
+   that shares it, where file-name order would put an entry pulled late from
+   another workspace in the middle. Each entry is copied verbatim with its path as
+   its heading.
+6. Edits to the Workspace Index or a Behavior File made since the baseline,
+   appended to the journal part as unified diff hunks in the order they were made
+   (`[WORKSPACE-INDEX-DELTA]`, `[MANAGER-BEHAVIOR-DELTA]`), rather than rewriting
+   parts 3 and 4 in place. The rolling restart folds them into parts 3 and 4.
+7. What changes on every spawn, after the seed and outside the shared prefix:
+   `standing-state.org`, which is rewritten in place, and the event's own prompt
+   (the evaluation prompt, the operator's message, the wake or the distillation
+   step).
+
+**Append-only.** An entry, once written, is never edited: a correction is a new
+entry that names the one it corrects. ☐ Proposed: `ah lint` refuses an edit to a
+committed entry.
+Nothing in parts 1 to 6 changes between two resets, so the seed of a spawn is the seed
+of the previous spawn plus the entries and deltas written since.
+
+**Scoped seeds** (`FM-AREQ23`). The fleet manager's seed holds every entry. A focused
+campaign manager's (`@<plan-slug>`) holds only the entries matching its campaign, its
+governed repositories, or fleet-wide announcements (`:SCOPE: fleet`), the filter that
+`ah agent monitor --scope campaign:<plan-slug>,repo:<governed-repos>,fleet` applied
+before. Spawns of the same scope share a prefix; spawns of different scopes do not.
+
+_Superseded (operator decision, 2026-11-13): live delta delivery into the canonical
+Manager session by an automatically started `ah agent monitor` command
+(`[MANAGER-JOURNAL-ENTRY]` turns, index and behavior diff hunks). The deltas now reach
+the next spawn's seed._
+
+#### Verifying the cached prefix (operator decision and correction, 2026-11-13)
+
+Two methods, split by what each can prove:
+
+1. **Scenario-file tests prove the spawn and seed logic, not the provider's cache.**
+   A scenario file replaces the upstream provider, so a test using one supplies the
+   caching signal itself, and an assertion on cache-read tokens there would prove
+   nothing. The tests capture the requests the scenario mock receives and compare
+   them:
+   - the seed prefix of the request a spawn sends is byte-identical across spawns;
+   - an appended journal entry changes only the suffix;
+   - the order is the fixed order above;
+   - a rolling restart shifts the baseline to the specified point;
+   - conversation stickiness and the restart with a reference to the previous
+     conversation behave as specified (FM-AREQ27).
+2. **Only live metrics prove the provider's cache.** The proxy's usage feed
+   ([LLM-Request-Capture.md](LLM-Request-Capture.md); Status Row and Cost Meter
+   plan, M2) reports the provider's real cache-read tokens per request on the
+   production fleet. From it the server derives a **Manager cache-hit ratio per
+   spawn**; ☐ Proposed: the cache-read share of the input tokens of the spawn's
+   first request, the one that carries the seed.
+   It dips at a rolling restart and recovers on the next spawn; a dip anywhere else
+   is a broken prefix. ☐ Proposed: each spawned session carries its seed's
+   generation (counted up at each reset) and the hash of its seed prefix as task
+   labels, so a dip can be told apart from a reset. A spawn that comes after the
+   provider's cache has expired reads nothing from it while the prefix is intact;
+   the ratio is read against the time since the previous spawn.
 
 #### Zero-Compaction Rolling Session Restart (`FM-AREQ24`)
 
-When the canonical Manager session's accumulated context reaches
-`context-token-budget`, Agent Harbor **never runs client-side LLM compaction
-(`/compact`)**. Instead, the server performs a **zero-compaction rolling restart**:
+The rolling restart is the server's decision to throw away the cached prefix and
+start the seed over from a shifted starting point in the journal (operator
+correction, 2026-11-13). Agent Harbor **never runs client-side LLM compaction
+(`/compact`)**. Between two restarts every spawn appends to the seed and reuses the
+prefix; at a restart the next spawn pays one uncached read of the new seed.
 
-1. It launches a replacement canonical Manager session seeded with:
-   - the latest **Workspace Index** (`workspace-index-path`),
-   - the latest **Manager Behavior Files** (`manager-behavior-paths` and `autonomy-doc-path`), and
-   - `<manager-journal-dir>/standing-state.org` plus the **most recent timestamped
-     Manager Journal `.org` entry files** (walked in reverse chronological order across
-     `<manager-journal-dir>/<YYYY>/<MM>/*.org`) that fit within
-     `manager-journal-window-tokens` (default `40000`), trimming older entry files from
-     the loaded prefix (older `.org` files remain in their `<YYYY>/<MM>/` directories on
-     disk and in the `*-pm` / workspace Git repo for on-demand `grep` or file reads).
-2. Once the replacement session completes its initial cache-warming turn, the server
-   atomically re-points the `@fleet-manager` or `@<plan-slug>` alias to the new
-   session and retires the old one. (Draft, awaiting operator approval, for
-   [Fleet-Monitoring.md](Fleet-Monitoring.md): the replacement is also recorded as the
-   **successor** of the retired session, so a selector on the alias expands to the
-   whole successor chain and the sessions the retired manager launched stay in the
-   replacement's `--launched-by` scope. The server records the successor on behalf of
-   the principal the retired session ran as, and a record made by any other principal
-   is ignored for that chain. Recording it, like the alias re-point, changes which
-   existing sessions a monitor's scope covers, so it bumps the visibility generation of
-   the scope of the sessions it moves.)
-3. No LLM summarization tokens are ever spent on compaction, no facts are distorted by
-   lossy summarization, and the system pays only an occasional uncached input read at
-   rollover boundaries.
+☐ Proposed, for the operator:
+
+1. **The trigger.** A spawn whose seed's journal part (parts 5 and 6 of [The seed](#the-seed-fixed-order-append-only))
+   would exceed `manager-journal-window-tokens` (default `40000`) restarts. Tokens are
+   estimated as the part's bytes divided by four, so every host computes the same
+   point. A change to parts 1 or 2 (an agent or Agent Harbor upgrade) breaks the
+   prefix too, a cache reset that moves no baseline: the next spawn pays one
+   uncached read of the same seed, and the restart point stays where the journal
+   puts it.
+2. **The new baseline.** The server re-reads the Workspace Index and the Behavior
+   Files from disk, folding their deltas in, and moves the baseline to the oldest
+   entry such that the entries from it on fit in `manager-journal-retain-tokens`
+   (default `20000`, half the window). The new seed is parts 1 to 4 as they are now,
+   then the journal from the new baseline, with no deltas yet.
+3. **How often.** Retaining half the window leaves the other half for new entries,
+   so a restart comes once per about 20000 tokens of new journal: with entries of
+   2 to 6 lines (FM-AREQ26), every 100 to 200 entries. Edits to the index or the
+   behavior files do not restart, being appended as deltas, but count toward the
+   window.
+4. **Its state.** The baseline is a function of the ordered entries and the two
+   settings, recomputed at each spawn, so no record is kept and a server restart
+   moves nothing. The server keeps only the seed's generation for the metric.
+5. **Entries that leave the seed** stay in their `<YYYY>/<MM>/` directories on disk
+   and in the workspace root repository. A spawned session reaches them with `oq`
+   queries over `<manager-journal-dir>` and plain file reads, and its prompt names
+   where the baseline begins.
+
+_Superseded: until 2026-11-13 the rolling restart replaced the long-lived canonical
+Manager session when its context reached `context-token-budget`, seeding the
+replacement with the journal entries that fit `manager-journal-window-tokens`, and
+re-pointed the manager's alias to it. The draft about recording the replacement as the
+retired session's successor ([Fleet-Monitoring.md](Fleet-Monitoring.md)) has no session
+to apply to under the new model._
 
 <a id="fork-from-main-manager-execution-manager-journal-discipline-and-stale-resumption"></a>
 
-### Fork-From-Main-Manager Execution, Manager Journal Discipline, and Stale Resumption
+<a id="spawn-from-journal-execution-manager-journal-discipline-and-stale-resumption"></a>
+
+### Spawn-From-Journal Execution, Manager Journal Discipline, and Stale Resumption
 
 _Serves: `FM-AREQ25`, `FM-AREQ26`, `FM-AREQ27`_
 
-The canonical Manager session acts as a **warm-cache receiver**: its own history holds
-only the initial load of the three file groups and the stream of `ah agent monitor`
-deltas. All interactive and autonomous work runs in **ephemeral forks** of that
-canonical session:
+Every piece of interactive and autonomous Manager work runs in a **short-lived
+session spawned from the journal** (operator decision, 2026-11-13). There is no
+canonical Manager session: the journal on disk is the Manager's memory, and the
+seed ([The seed](#the-seed-fixed-order-append-only)) gives every spawn the same cached
+prefix.
 
-1. **New conversations and wake-up evaluations (`FM-AREQ25`)**:
+1. **Conversations and wake-up evaluations (`FM-AREQ25`)**:
    - Every new conversation with the Manager and every event-driven wake (examining a
      stalled task, evaluating whether a worker's `awaiting-input` question can be
      answered without involving the developer, triaging an initiative or capacity
-     signal) **forks the latest state of the canonical Manager session** (`ah session
-prompt --btw` or native/reconstructed fork per
-     [Persistent-Agents.md → How a fork is made](Persistent-Agents.md#how-a-fork-is-made)).
-   - Because the fork reproduces the canonical Manager's prefix byte-for-byte, it
-     gets a **100% prompt-cache hit** on the Workspace Index, Manager Behavior Files,
-     and Manager Journal.
+     signal) **spawns a Manager session** seeded from the latest journal, with the
+     event's prompt after the seed.
+   - Because the seed reproduces the previous spawn's seed byte for byte, plus what
+     was appended since, the spawn reads the Workspace Index, Manager Behavior Files
+     and Manager Journal from the prompt cache and pays only for the new suffix.
 2. **Proactive Manager investigations and fixes (`FM-AREQ25`)**:
    - When the Manager needs to act proactively to solve an issue — inspecting a
      stalled session's transcript and diff, diagnosing a test failure, rewinding a
-     branch whose premise changed, or unblocking a fleet issue — it **forks its own
-     session** to perform the multi-step investigation.
+     branch whose premise changed, or unblocking a fleet issue — the server spawns a
+     Manager session to perform the multi-step investigation.
    - All intermediate tool calls (`ah session transcript`, `ah session diff`, file
-     reads, CLI commands) stay inside the disposable fork and are discarded when the
-     fork exits.
-   - Before exiting, the fork records its outcome by writing **only one or a few short
-     entry files into `.ah/manager-journal/`**, which `ah agent monitor` immediately
-     streams back into the canonical Manager session.
+     reads, CLI commands) stay in that session's history, which no later spawn
+     inherits.
+   - Before it ends, the session records its outcome by writing **only one or a few
+     short entry files into `.ah/manager-journal/`**, which the next spawn's seed
+     includes.
+
+_Superseded (operator decision, 2026-11-13): this section was "Fork-From-Main-Manager
+Execution". The canonical Manager session was a warm-cache receiver holding the three
+file groups and the `ah agent monitor` deltas, and each conversation, wake and
+investigation ran in an ephemeral fork of it._
+
 3. **Mandatory "Read Before Deciding" prompt discipline (`FM-AREQ26`)**:
-   - Every time a Manager fork is woken to do actual work (such as examining a stalled
-     task or deciding whether a raised question is already answered), its prompt
-     explicitly instructs it:
+   - Every time a Manager session is spawned to do actual work (such as examining a
+     stalled task or deciding whether a raised question is already answered), its
+     prompt explicitly instructs it:
      > _The Workspace Index and Manager Journal in your cached prefix are navigation
      > indexes and pointers, not substitutes for the underlying files. Before making a
      > decision or answering a worker's question, you MUST read all relevant spec
@@ -655,18 +860,25 @@ prompt --btw` or native/reconstructed fork per
        cross-campaign interventions, and resolved or newly discovered blockers; never
        log raw tool output or routine no-op checks.
 5. **Sticky conversations and resuming stale Manager threads (`FM-AREQ27`)**:
-   - While an operator is actively conversing with a Manager conversation fork (within
-     the conversation stickiness window, default 30 minutes, and while the canonical
-     Manager has not rolled over), follow-up messages continue in that fork so back-and-forth
-     chat feels immediate and preserves conversational flow.
-   - If the operator resumes a Manager conversation they have not talked to in a while
-     (past the stickiness window, or after the canonical Manager has received new
-     `ah agent monitor` deltas or completed a rolling restart), continuing inside the
-     old session would miss recent fleet/spec state and pay a cold cache write.
-   - Instead, Agent Harbor **forks the latest state of the canonical Manager session**
-     and injects a **prior-conversation reference block** (`prior_session_id`, path to
-     the full prior transcript, and the last $M$ turns inline), instructing the Manager
-     to consult the prior transcript file if earlier context is needed.
+   - While an operator is actively conversing with the Manager (within the
+     conversation stickiness window, default 30 minutes, and while the journal has
+     not moved on since the conversation's session was spawned), follow-up messages
+     continue in that spawned session, so back-and-forth chat feels immediate and
+     preserves conversational flow.
+   - After the window, or once an entry has been appended to the journal since the
+     session was spawned, continuing in it would miss recent fleet and spec state.
+     The next message **spawns a fresh Manager session from the latest journal
+     baseline** (operator decision, 2026-11-13, replacing "forks the latest state of
+     the canonical Manager session").
+   - Its restart prompt, after the seed, carries a **prior-conversation reference
+     block**: the previous session's id, its last $M$ turns inline, and the Agent
+     Harbor commands that retrieve the rest of its history,
+     `ah session transcript <prior-session-id>` (with `--turns` and `--since`) and
+     `ah session logs <prior-session-id>`
+     ([CLI/session.md → ah session transcript](CLI/session.md#ah-session-transcript)).
+   - ☐ Open, for the operator: whether an entry the conversation's own session wrote
+     counts as the journal moving on. Counted, a conversation that records a decision
+     would restart at its next message.
 
 <a id="capturing-operator-statements-areq-behavior-and-host-memory-distillation"></a>
 
@@ -689,25 +901,26 @@ Harbor solves this by evaluating **every developer/operator message** against a 
 #### Dual Mechanism: System Prompt Guidance + Post-Message `Fork-to-Distill` (`FM-AREQ28`)
 
 Agent Harbor supports capturing operator statements through two complementary mechanisms
-(configurable via `[manager_agent.distillation] mode = "fork" | "inline" | "both"`,
-default `"both"`):
+(configurable via `[manager_agent.distillation] mode = "spawn" | "inline" | "both"`,
+default `"both"`; `"spawn"` was `"fork"` until the operator decision of 2026-11-13):
 
 1. **In-prompt guidance in the Manager's system instructions**: The Manager Agent's
    shared system prompt defines the three-destination taxonomy above so that when the
    operator explicitly gives a standing rule during conversation, the Manager
    recognizes its proper home immediately.
-2. **Forking the Manager session after each operator message (`Fork-to-Distill`)**:
-   Immediately after an operator message turn completes, the server forks the
-   Manager's session (reusing 100% of its warm prompt cache) with the dedicated
-   `ah-lib/agents/manager/Distill-Operator-Message.md` prompt.
-   - If the operator message contains only transient tactical chat, the fork exits
-     immediately with `NO_DISTILLATION_NEEDED` (costing only a tiny cached read).
+2. **Spawning a Manager session after each operator message (`Spawn-to-Distill`,
+   formerly `Fork-to-Distill`)**: Immediately after an operator message turn
+   completes, the server spawns a Manager session from the journal, as for any event
+   (FM-AREQ25), whose prompt after the seed is the dedicated
+   `ah-lib/agents/manager/Distill-Operator-Message.md` prompt and the operator's
+   message. It reads the shared seed from the prompt cache.
+   - If the operator message contains only transient tactical chat, the session ends
+     at once with `NO_DISTILLATION_NEEDED` (costing only a cached read of the seed).
    - If the message states a durable requirement, behavior rule, or host constraint not
-     yet recorded, the fork edits the target `AREQ` spec section, Manager behavior
-     file, or `.ah/host-memory/<hostname>.md` file, records a 2-line Manager Journal
-     entry pointing to the diff, and **notifies the active Manager session** (while
-     `ah agent monitor` simultaneously streams the file delta into the canonical
-     Manager session).
+     yet recorded, the session edits the target `AREQ` spec section, Manager behavior
+     file, or `.ah/host-memory/<hostname>.md` file and records a 2-line Manager Journal
+     entry pointing to the diff. The next spawned Manager session's seed carries both
+     (a behavior-file edit as a delta; [The seed](#the-seed-fixed-order-append-only)).
 
 #### Post-Hoc Review, At-a-Glance Visibility, and 1-Click Undo (`FM-AREQ29`)
 
@@ -727,8 +940,8 @@ and the UI makes them effortless to inspect, undo, or refine after the fact:
   3. **1-Click Undo & Request Changes**: Every `AREQ` and wide-blast-radius change card
      provides an immediate **[Undo / Revert]** button (which cleanly reverts that hunk
      or commit in Git and posts a Manager Journal notice so the Manager knows the
-     operator rejected it) and a **[Request Changes]** button (which forks the Manager
-     with the operator's correction to refine the wording).
+     operator rejected it) and a **[Request Changes]** button (which spawns a Manager
+     session with the operator's correction to refine the wording).
 
 <a id="executive-ceo-scheduled-trajectory-reviews-and-premise-invalidation-rewind"></a>
 
@@ -748,8 +961,8 @@ or diverging from product goals).
      [Graph Workflow](Graph-Workflows.md) (e.g.,
      `.ah/workflows/ceo-trajectory-review.workflow.toml`), which can include arbitrary
      human, metric, or CI gates (`gate:human_approval`, `gate:metric_threshold`).
-   - When triggered (on schedule or by an external webhook batch), the workflow forks
-     the canonical `@fleet-manager` session with the
+   - When triggered (on schedule or by an external webhook batch), the workflow spawns
+     a fleet Manager session from the journal with the
      `ah-lib/agents/manager/Executive-Trajectory-Review.md` prompt.
    - Following Agent Harbor's **VCS-for-everything** strategy, all outputs of an
      executive review are persisted as auditable Git commits: new or re-prioritized
@@ -986,7 +1199,9 @@ this campaign do next.
 The needs of launched sessions arrive on the [fleet stream](Fleet-Monitoring.md) (draft, awaiting operator approval); the fallback timer is only a fallback to it, not the way to find out.
 
 Wakes are batched the way the [workspace feed](Workspace-Feed.md#delivery-to-a-long-lived-manager)
-batches them: unread routine events are delivered together, once per cache lifetime,
+batches them (☐ Open since the operator decision of 2026-11-13: a batch is delivered
+to a spawned Manager session, one spawn per batch, as there is no long-lived manager to
+deliver it to): unread routine events are delivered together, once per cache lifetime,
 and an event of a kind listed as immediate above is delivered at once together with
 every other unread event. A fallback wake with nothing unread and no outstanding
 decision is skipped rather than delivered.
@@ -1198,7 +1413,7 @@ hundred concurrent sessions across a fleet, or when they step away for hours, th
 need the Manager to act with high autonomy so the fleet does not grind to a halt.
 
 Agent Harbor makes Manager autonomy **self-adjusting** based on two live operator-bandwidth
-signals measured by the server and injected into every Manager decision fork:
+signals measured by the server and injected into every spawned Manager decision session:
 
 1. **Operator Response Time (`operator_response_latency` — primary signal)**:
    - The server tracks an exponentially weighted moving median of how quickly the
@@ -1233,10 +1448,10 @@ signals measured by the server and injected into every Manager decision fork:
 The developer can influence or override how the Manager calibrates its autonomy at any
 time by writing a short Markdown document in their workspace at **`.ah/autonomy.md`**.
 
-- **Part of Manager Behavior Files (Group 2)**: `.ah/autonomy.md` is loaded directly
-  into the canonical Manager session's cached prefix and watched by
-  `ah agent monitor`, so editing `.ah/autonomy.md` immediately adjusts the Manager's
-  behavior on its very next turn without restarting the session.
+- **Part of Manager Behavior Files (Group 2)**: `.ah/autonomy.md` is part of every
+  spawned Manager session's seed, and an edit reaches the next spawn as a delta
+  ([The seed](#the-seed-fixed-order-append-only)), so it adjusts the Manager's
+  behavior from the next event on.
 - **Natural-language rules + optional thresholds**: In `.ah/autonomy.md`, the developer
   can write plain-English guidance (for example: _"I am sprinting on the auth migration
   today — ask me before changing any database schema, but auto-resolve all UI and test
@@ -1316,7 +1531,7 @@ the REST server and the daemon (both run `ah-rest-server`). It keeps one timer
 per waiting item, and at the fire time that the item's timing mode computes it
 calls `DecisionFramework::decide` and carries out the decision. It does this for
 every session the server sees: sessions it launched, and the direct sessions that
-daemons register with it. The Manager's own sessions are the exception (§ The
+daemons register with it. The Manager's own questions are the exception (§ The
 Manager's own waits, below).
 
 Before this decision, the timing mode
@@ -1453,12 +1668,12 @@ was given, and so it does not schedule evaluations.
   evaluates such an item first; the global Manager — the fleet manager, the
   session the scheduler evaluates with — may always step in to unstick it:
 
-  | The waiting session                                          | Evaluated first by                                                                                                                                | The scheduler steps in                                                 |
-  | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
-  | A session of a `smart` campaign                              | the global Manager: `smart` forks the canonical Manager at each decision point, so the loop's decision and the scheduler's are the same Manager's | at the item's fire time, if the loop's decision point has not taken it |
-  | An inner session of an `agentic` or `program` campaign       | its campaign manager, the outer session that started it                                                                                           | at the item's fire time                                                |
-  | The outer Manager session of an `agentic` campaign           | the global Manager                                                                                                                                | at the item's fire time                                                |
-  | A `rigid` campaign's session, a direct or standalone session | the global Manager                                                                                                                                | at the item's fire time                                                |
+  | The waiting session                                          | Evaluated first by                                                                                                                                                                     | The scheduler steps in                                                 |
+  | ------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+  | A session of a `smart` campaign                              | the global Manager: `smart` spawns a Manager session from the journal at each decision point, as the scheduler does, so the loop's decision and the scheduler's are the same Manager's | at the item's fire time, if the loop's decision point has not taken it |
+  | An inner session of an `agentic` or `program` campaign       | its campaign manager, the outer session that started it                                                                                                                                | at the item's fire time                                                |
+  | The outer Manager session of an `agentic` campaign           | the global Manager                                                                                                                                                                     | at the item's fire time                                                |
+  | A `rigid` campaign's session, a direct or standalone session | the global Manager                                                                                                                                                                     | at the item's fire time                                                |
 
   The fire time is the item's own (its timing mode, its elapsed schedule), so
   a campaign manager that acts on its sessions sooner has acted before the
@@ -1491,11 +1706,12 @@ was given, and so it does not schedule evaluations.
   scheduler does not decide with an in-process LLM client. Its Manager is an
   ordinary agent session, launched through one of the supported third-party
   agents like any other session (visible, attachable, recorded; § Visible,
-  attachable sessions). At an evaluation the scheduler starts that session, or
-  continues it when it is already running, with the evaluation's prompt
-  (the item's question, the agent's recent messages, the autonomy bias and
-  any cache deadline: "What the Manager is shown" below) and reads the
-  decision from the session's reply. The decision is still clamped by
+  attachable sessions). At an evaluation the scheduler spawns that session
+  from the journal with the evaluation's prompt after the seed (the item's
+  question, the agent's recent messages, the autonomy bias and any cache
+  deadline: "What the Manager is shown" below) and reads the decision from
+  the session's reply (operator decision, 2026-11-13; it started or continued
+  one session before). The decision is still clamped by
   `DecisionFramework`'s consent boundary and carried out by the server
   (§ How a decision is delivered); the Manager session does not deliver it
   itself.
@@ -1532,91 +1748,166 @@ was given, and so it does not schedule evaluations.
     - it acts on other sessions only by the decisions it returns, which the
       server delivers (§ How a decision is delivered);
     - it edits no code.
-  - **Its lifetime: one canonical session, a fork per evaluation**
-    (operator decision, 2026-11-11). The scheduler follows the execution
-    model this spec already gives the Manager, and adds no lifecycle of its
-    own. There is one long-lived **canonical** Manager session (§ Visible,
-    attachable sessions; § Fork-From-Main-Manager Execution). Each
-    evaluation runs in a **short-lived fork** of it, as each conversation
-    with the operator does (FM-AREQ25): the scheduler forks the canonical
-    session at its latest state, gives the fork the evaluation's prompt,
-    reads the decision from the fork's reply and discards the fork, so
-    nothing the evaluation does enters the canonical session's history.
-    The fork is made by the agent's own mechanism
-    ([Persistent-Agents.md → How a fork is made](Persistent-Agents.md#how-a-fork-is-made)).
-    When no canonical session is running, the scheduler starts it first.
-    The canonical session is bounded by the zero-compaction rolling restart
-    (FM-AREQ24), not by the scheduler.
-    - **After a restart, a new canonical session** (operator decision,
-      2026-11-12; replaces the rule proposed in commit `9564de69c`, which
-      looked the Manager's handle up and resumed the session it named).
-      When the server or daemon restarts, the scheduler starts a **new**
-      canonical Manager session, seeded from the three file groups on disk
-      exactly as the rolling restart seeds its replacement (§ Zero-Compaction
-      Rolling Session Restart, step 1), and that session takes the Manager's
-      handle (`@fleet-manager`, in the workspace's scope;
-      [CLI/session.md → Session aliases](CLI/session.md#planned-changes-session-names-descriptions-and-questions)).
-      The handle moves as in the rolling restart's step 2: the old session,
-      if it still runs, is retired, and the successor record that step
-      drafts applies here too. A previous session is never resumed by looking its handle up. The
-      operator's reasoning: the Manager session is designed to be easy to
-      restart. The alternative to compaction is a new session initialized
-      from the journal, and a restart does the same thing.
+  - **Its lifetime: one spawned session per evaluation** (operator
+    decision, 2026-11-13). The scheduler follows the execution model this
+    spec gives the Manager (FM-AREQ25; § Spawn-From-Journal Execution), and
+    adds no lifecycle of its own. Each evaluation spawns a fresh Manager
+    session seeded from the journal ([The seed](#the-seed-fixed-order-append-only)),
+    gives it the evaluation's prompt after the seed, waits for its turn to
+    end, reads the decision from its reply and ends the session. Nothing an
+    evaluation does reaches a later evaluation except the journal entries it
+    writes. A spawn reuses the previous spawn's cached prefix; the rolling
+    restart (FM-AREQ24) decides when that prefix starts over.
+    - _Superseded: "one canonical session, a fork per evaluation"
+      (operator decision, 2026-11-11). There was one long-lived canonical
+      Manager session, each evaluation ran in a short-lived fork of it made
+      by the agent's own mechanism, and the scheduler started the canonical
+      session when none ran._
+    - _Superseded: "after a restart, a new canonical session" (operator
+      decision, 2026-11-12, which had replaced the rule proposed in commit
+      `9564de69c` of resuming the session the Manager's handle named). With
+      no long-lived session there is nothing to restart: a restarted server
+      or daemon spawns from the journal at the next event, as it would have
+      without the restart. The operator's reasoning for that rule carries
+      over: the alternative to compaction is a new session initialized from
+      the journal, and now every event does the same._
   - **One Manager per workspace** (operator decision, 2026-11-11). Each
-    workspace has its own Manager session, and an organization with several
-    workspaces has one per workspace. A server evaluates each waiting item
+    workspace has its own Manager, seeded from its own journal, and an
+    organization with several workspaces has one per workspace. A server evaluates each waiting item
     with the Manager of the workspace the item's session belongs to; on a
     hub, each workspace's items go to that workspace's Manager and to no
     other. "The global Manager" in the table above is that workspace's
     Manager.
-  - **The Manager's own waits** (operator decision, 2026-11-12). The
-    canonical Manager session and its forks park like any session, so their
-    questions and ended turns would become inbox items too. The rule that "the
-    scheduler skips no session" (above) does not reach them.
+  - **The Manager's own waits** (operator decision, 2026-11-12, rebased on
+    the spawn model of 2026-11-13). Spawned Manager sessions park like any
+    session, so their questions and their ended turns become inbox items
+    too. The rule that "the scheduler skips no session" (above) does not
+    reach their questions. The ruling spoke of a canonical session and its
+    forks. ☐ Proposed, for the operator: under the spawn model every Manager
+    session is a spawned one, and what the ruling said of forks applies to
+    each.
     - **Every item is evaluated from the baseline.** The baseline is the
-      canonical session. An evaluation always runs in a fork of the
-      baseline, never in the fork in which a question was raised.
-    - **The Manager's own questions go to the operator.** A question the
-      canonical session or one of its forks raises is shown in the
-      operator's inbox and is **not auto-answered** by default. The
-      scheduler does not evaluate it.
-    - ☐ Proposed, for the operator: **the Manager's ended turns make no
-      inbox item.** A fork ends its turn when it replies to an evaluation,
-      and the canonical session ends its turn after each monitor delta it
-      absorbs; neither waits on the operator, and evaluating them would loop
-      the scheduler on its own replies. A question a Manager session raises
-      is an item as above; its ended turns are not.
-    - **Opt-in experiment: the baseline answers a fork's question.** The
-      key `manager.self-answer` (default `false`;
+      latest journal (it was the canonical session). An evaluation always
+      runs in a session freshly spawned from it, never in the Manager
+      session in which a question was raised.
+    - **The Manager's own questions go to the operator.** A question a
+      spawned Manager session raises is shown in the operator's inbox and is
+      **not auto-answered** by default. The scheduler does not evaluate it.
+    - **A Manager session's ended turn is an inbox item like any other's**
+      (operator decision, 2026-11-12, rejecting inbox5's proposal that the
+      Manager's ended turns make no item). It is shown in the inbox and,
+      read as "like any other's", evaluated as any session's ended turn is.
+      - **An evaluation session's ended turn is one too** (the ruling
+        above, restated by the operator on 2026-11-13 after inbox5 had read
+        it as reaching only the Manager's other sessions, such as a
+        conversation with the operator). An evaluation session's turn ends
+        with its reply, which the evaluation reads before it ends the
+        session. For that while, the item is listed like any other. From the
+        spawn on, the evaluation holds every item of the session claimed as
+        the session, the turn end included before it exists, so the
+        scheduler passes it over as it passes over any item another Manager
+        holds ("No double decisions", below), however soon it would plan it. Ending the session
+        (`cancelled`: a stopped session can be resumed, so a stop would
+        leave the turn end waiting) ends the item and its claim. Unclaimed,
+        the item would be evaluated at once under a curve that acts at once,
+        in a new session whose turn end would again be an item, and so on
+        while each session outlives its reply.
+      - **An evaluation session that asks the operator is kept.** The
+        approved deferral (below) sends its questions to the operator's
+        inbox, and ending the session (`cancelled`) would withdraw them, so
+        the session is not ended: it stays parked on its wait (a question, a
+        permission prompt or a login), holding no claim, and the evaluation
+        ends as a deferral, which keeps the item's schedule rather than
+        being retried a minute later.
+      - ☐ Proposed, for the operator: **when a kept session ends.** Once
+        the last of its questions is answered it takes its turn and ends
+        it; its turn end is then an item like any other's. It is ended when
+        the original item is planned again (§ An evaluation that asks the
+        operator). Not built yet.
+      - _Settled by the 2026-11-13 decision: whether the canonical
+        session's ended turns are items was open. There is no canonical
+        session._
+    - **Opt-in experiment: the baseline answers a Manager session's
+      question.** The key `manager.self-answer` (default `false`;
       [Configuration.md → `[manager]` Section](Configuration.md#manager-section))
-      lets the baseline auto-answer a question raised by a Manager fork, as
-      it evaluates any other session's item. It never applies to a question
-      the canonical session raises itself, which has no baseline to answer
-      it. It is gated by how far the fork has diverged from the baseline; a
-      fork past the threshold has its question go to the operator as above.
-      - ☐ Proposed, for the operator: **the divergence measure** is the
-        context the fork has added since its fork point (its own turns and
-        tool output, in tokens), as a share of the baseline's context at
-        that point. The scheduler reads both from the sessions' token
-        counts, which every supported agent reports.
-      - ☐ Proposed, for the operator: **the threshold** is **10%**. A fork
-        at or below it may be answered by the baseline; above it the
-        question goes to the operator. An evaluation fork answers within
-        a turn or two, so a fork within 10% has done about one exchange;
-        one that has worked through several has context the baseline cannot
-        see, and its question is better put to the operator.
+      lets a session spawned from the latest journal auto-answer a question
+      raised by another spawned Manager session, as it evaluates any other
+      session's item. ☐ Proposed, for the operator: the 2026-11-12 ruling
+      excluded the canonical session's own questions, which had no baseline
+      to answer them; under the spawn model every Manager session has one,
+      so this reading lets the experiment answer any Manager session's
+      question. The alternative keeps it to the sessions the ruling called
+      forks, which the spawn model no longer tells apart. It is gated by the
+      number of journal entries written since the asking session was spawned
+      (the operator first described the gate as "how far the fork has
+      diverged from the baseline"); a question the gate does not admit goes
+      to the operator as above.
+      - **The divergence measure is a count of journal entries** (operator
+        decision, 2026-11-12, replacing inbox5's proposed share of tokens):
+        the number of
+        [Manager Journal](#fm-areq22-unified-three-part-manager-context-workspace-index-manager-behavior-files-manager-journal)
+        entries written since the asking session was spawned (it was "since
+        the fork was made"). The threshold is a
+        setting, `manager.self-answer-journal-entries`
+        ([Configuration.md → `[manager]` Section](Configuration.md#manager-section)).
+        The value `0` answers every such question, even when no entry has
+        been written since the spawn; it is the value of the operator's own
+        experiment, which the recorded task in the operator's dotfiles that
+        enables `manager.self-answer` also sets.
+        - ☐ Open, for the operator: **what a value above `0` means.** The
+          ruling fixes `0` as "always answer, even with no new entries",
+          which reads the threshold as a minimum: the baseline answers once
+          at least that many entries have been written since the spawn, and
+          a question asked before that goes to the operator. The opposite
+          reading, a maximum past which the session has drifted too far, would
+          need `0` to mean "no limit". The gate is not built until the
+          operator rules on this and on the self-answer's boundary and
+          timing (below).
+        - ☐ Open, for the operator: **whose entries count.** Every spawned
+          Manager session may write journal entries (FM-AREQ25), so "entries
+          written since the spawn" may count only other sessions', or every
+          writer's, the asking session's own included.
+        - ☐ Proposed, for the operator: the key's name, and the default
+          `0`, the one value
+          the operator has chosen. It matters only once
+          `manager.self-answer` is enabled.
       - **Every self-answer is recorded with its divergence measure**:
-        the question, the fork, the measure and the threshold in force, and
+        the question, the asking session, the measure and the threshold in force, and
         the answer delivered. The operator's reason: so that the policy's
         performance can be judged over real tasks.
-      - ☐ Proposed, for the operator: **the boundary and timing of a
-        self-answer.** A Manager fork has no stored `--auto-answer` set, so
-        under "Which boundary" below it could only be told to continue. A
-        self-answer is evaluated under the boundary `questions` (it may
-        answer the question, and nothing else: no permission gate, no
-        product decision) and is evaluated at once, under `earliest`
-        timing with no autonomy curve, since the fork waits within a
-        running evaluation.
+      - **The boundary and timing of a self-answer are open.** The operator
+        did not approve inbox5's proposal, that a self-answer may only
+        answer the question and runs at once (2026-11-12), and asked for
+        alternatives. Until the operator chooses, no self-answer is built.
+        A Manager session has no stored `--auto-answer` set, so under "Which
+        boundary" below it could only be told to continue.
+        - ☐ Open, for the operator: **what a self-answer may do.**
+          1. Act within the boundary of the item the asking session is
+             evaluating: the original session's stored `--auto-answer` set.
+             The asking session
+             asks while working on that item, so the baseline answers with
+             the authority the operator gave for it.
+          2. Do anything an evaluation may do, including reframing the
+             question for the operator or asking further questions
+             (§ An evaluation that asks the operator): the baseline treats
+             the asking session as it treats any session under `all`.
+          3. Act within a set of its own, `manager.self-answer-boundary`,
+             in the `--auto-answer` syntax.
+        - ☐ Open, for the operator: **when it runs.**
+          1. On the timing mode and acting point of the item the asking session is
+             evaluating.
+          2. On a timing mode of its own, `manager.self-answer-timing`.
+          3. When the question is raised.
+        - Two constraints apply to every choice. An evaluation session does
+          not wait for an answer: one that asks ends as a deferral, and the
+          answers resume the original item in a new session spawned from the baseline
+          (§ An evaluation that asks the operator). A self-answer to an
+          evaluation session's question therefore resumes the original item as
+          the operator's answer would, and any of the three timings works
+          for it. A session that is not evaluating an item, such as a draft
+          answer or a distillation, may instead wait in place, and has no
+          original item: options 1 of both lists need a fallback for it,
+          and an answer to it is useful only while that session still runs.
 - **What holds an item: viewer heartbeats** (operator decision, 2026-11-10).
   Every surface that shows an item to the operator sends the server a short-lived
   "viewing" heartbeat for the item's session while it shows it: the WebUI task
@@ -1643,10 +1934,37 @@ was given, and so it does not schedule evaluations.
 These points the decisions above leave to the implementation:
 
 - **What it decides with.** The scheduler runs only when the server has a
-  Manager: a Manager session it can start or continue (the configuration of
+  Manager: a Manager session it can spawn (the configuration of
   "The Manager is a regular session" above). Without one nothing can decide,
   so nothing is scheduled. A test may install an in-process stand-in for the
-  session (`ManagerEvaluationSlot`).
+  session (`ManagerEvaluationSlot`). Until the Manager session is wired, a
+  server whose `manager.agent` resolves has no Manager either, and reports
+  `manager_session_unavailable`
+  ([API.md → Manager Status](REST-Service/API.md#manager-status)).
+- **Evaluating in a spawned session** (`crates/ah-rest-server/src/manager_session.rs`).
+  The scheduler's Manager spawns a Manager session through the
+  `ManagerSessionHost`, whose mechanism (§ The seed) gives it the seed, with
+  the evaluation's prompt after it, waits until its turn ends, and takes its
+  reply from the session's own timeline: the text of its agent messages.
+  From the spawn until the session is ended, the evaluation holds every
+  item of the session with the session's id as claimant
+  (`InboxClaims::hold_session`), so its turn end, listed in the inbox like
+  any other's, is not evaluated in a new spawn (§ The Manager's own waits).
+  A session that parks on a question, a permission prompt or a login is
+  kept with its wait, its hold is released, and the evaluation ends as a
+  deferral (`ManagerLlmError::Deferred`); one that ends without parking has
+  not decided. Otherwise the session is ended (`cancelled`) and its hold
+  released, also when the evaluation is cancelled at the claim lifetime,
+  including while the session is still being spawned. It carries the task
+  label `ah.manager.role = evaluation`. The scheduler evaluates a Manager
+  session's ended turn, but no question, permission prompt or login of a
+  session with a Manager role, which go to the operator. No host that
+  spawns with the seed is built yet; until one is, no server installs this
+  Manager. The host to be built must also end, at the server's start, every
+  running session labelled `evaluation` that a previous run left (an
+  evaluation does not survive a restart), and retry an end that failed:
+  such a session would otherwise outlive its hold, and its turn end would
+  be continued like any other's.
 - **Which boundary.** A task's Manager settings (`CreateTaskRequest.manager`:
   its `--auto-answer` set and `--auto-answer-timing`) are stored with its
   session, so they apply after a restart too. A session with no stored set
@@ -1656,9 +1974,10 @@ These points the decisions above leave to the implementation:
   engine a session ran under. A session with no stored timing mode is
   evaluated as `elapsed`.
 - **What it does not evaluate.** A login request is never evaluated: the
-  Manager cannot log in for the operator. Nor is a wait of the Manager's own
-  sessions, except a fork's question under `manager.self-answer` (§ The
-  Manager's own waits). An item that turns out to be one
+  Manager cannot log in for the operator. Nor is a question of the Manager's
+  own sessions, except under `manager.self-answer` (§ The Manager's own
+  waits); a Manager session's ended turn is evaluated.
+  An item that turns out to be one
   (a wait refines in place, keeping its id) loses its timer.
 - **Delivering to the same wait.** Just before it delivers, the scheduler
   checks again that the operator has not opened the item, and that the
@@ -1675,27 +1994,29 @@ These points the decisions above leave to the implementation:
   released), unlike an evaluation that defers. An ended turn is shown to the
   Manager with no outstanding request: only a question is one.
 - **How long it waits for the Manager's reply** (operator decision,
-  2026-11-12). The scheduler waits for the fork's reply for exactly the claim
-  lifetime, `manager.claim-lifetime`. At expiry it cancels the fork and
+  2026-11-12). The scheduler waits for the spawned session's reply for exactly the claim
+  lifetime, `manager.claim-lifetime`. At expiry it ends the session and
   retries the item as an evaluation that does not decide (above), so a stalled
-  fork neither holds the item past its claim nor delivers a decision after
+  session neither holds the item past its claim nor delivers a decision after
   the claim lapsed.
-- ☐ Proposed, for the operator: **an evaluation that asks the operator.**
-  The evaluation prompt lets the Manager reframe the question for the
+- **An evaluation that asks the operator** (operator decision, 2026-11-12,
+  approving this proposal). The evaluation prompt lets the Manager reframe the question for the
   operator or ask further questions, and then answer the original session
   with the operator's input
   ([Manager-Agent-Invocations.md → The evaluation prompt](Manager-Agent-Invocations.md#the-evaluation-prompt)).
-  The fork does not wait for those answers: it raises its questions, which
+  The session does not wait for those answers: it raises its questions, which
   go to the operator's inbox as the Manager's own questions (§ The
   Manager's own waits), and ends the evaluation as one that defers. The
   original item stays in the inbox and keeps its schedule. When the operator
   answers the last of those questions, the original item is planned again
-  at once and evaluated in a new fork of the baseline, whose prompt carries
+  at once and evaluated in a new session spawned from the journal, whose prompt carries
   the operator's answers.
 - **Its claim.** The scheduler claims an item just before it evaluates it,
-  as `evaluation-scheduler` while its Manager is not a session with an id of
-  its own, and releases the claim when the evaluation ends, whatever its
-  outcome. An item another Manager holds is passed over as an evaluation
+  as `evaluation-scheduler`, and releases the claim when the evaluation ends, whatever its
+  outcome. The claim comes before the Manager session is spawned, so no
+  session id exists to claim as; the canonical session's id was to be the
+  claimant until the 2026-11-13 decision left no long-lived session. An item
+  another Manager holds is passed over as an evaluation
   that did not decide: it is retried a minute later. When the scheduler sees
   an item leave the inbox it ends the item's claim, whoever holds it.
 - **The hold.** The scheduler holds an item for as long as anything holds it
@@ -1725,7 +2046,7 @@ These points the decisions above leave to the implementation:
   injects no spec root. ☐ To be added with the evaluation prompt below: the
   number of the operator's concurrent sessions (`{{CONCURRENT_USER_SESSIONS}}`)
   and the time of the operator's last interaction with the item's session
-  (Inbox-Prioritization.md § The Operator's Memory of a Session). The fork
+  (Inbox-Prioritization.md § The Operator's Memory of a Session). The session
   reads the operator's profile from Agent Memory itself. What the evaluation prompt asks of the Manager (no
   stalling, further questions to the operator, what it weighs, the context it
   gives, and the feedback mechanisms it may use) is specified in
@@ -1812,21 +2133,21 @@ manager-behavior-paths = ["AGENTS.md", ".ah/manager"]
 enabled = false                         # the server starts @fleet-manager when true
 workspaces = ["*"]                      # workspaces whose feeds it consumes and whose campaigns it oversees
 manager-journal-dir = ".ah/manager-journal" # optional override
-context-token-budget = 200000           # zero-compaction rolling restart budget of the canonical session
-manager-journal-window-tokens = 40000   # max tokens of recent Manager Journal entries loaded on rolling restart
-conversation-stickiness-secs = 1800     # idle window before resuming a chat forks latest canonical Manager state
+manager-journal-window-tokens = 40000   # the seed's journal part past which a spawn makes a rolling restart (FM-AREQ24)
+manager-journal-retain-tokens = 20000   # the journal a rolling restart keeps in the new seed
+conversation-stickiness-secs = 1800     # idle window before a chat message spawns from the latest journal
 # agent and model: the Manager session's are manager.agent and manager.model
 # (Configuration.md → [manager] Section; operator decision, 2026-11-10)
 
-# ☐ Proposed: campaign managers' long-lived sessions
+# ☐ Proposed: campaign managers' spawned sessions (scoped seeds)
 [manager_agent.campaign]
-context-token-budget = 150000
 manager-journal-window-tokens = 30000
+manager-journal-retain-tokens = 15000
 conversation-stickiness-secs = 1800
 
 # ☐ Proposed: operator message distillation (FM-AREQ28, FM-AREQ29)
 [manager_agent.distillation]
-mode = "both"                           # "fork" | "inline" | "both" | "off"
+mode = "both"                           # "spawn" | "inline" | "both" | "off"
 approval = "post-hoc-review"            # "post-hoc-review" | "require-approval"
 
 # ☐ Proposed: self-adjusting autonomy signals (FM-AREQ30)
@@ -1835,6 +2156,394 @@ autonomy-doc-path = ".ah/autonomy.md"   # falls back to ah-lib/roles/default-aut
 track-operator-response-latency = true
 track-concurrent-sessions = true
 ```
+
+<a id="how-a-manager-session-is-made-candidates-under-evaluation"></a>
+
+## How a Manager Session Is Made: Candidates Under Evaluation
+
+☐ **Under evaluation; no option is chosen.** The operator decided on
+2026-11-13 that the Manager has no long-lived session. Every event spawns a
+session seeded from the Manager Journal, the seed has a fixed order and is
+only ever appended to, and the rolling restart moves the seed's baseline
+forward in the journal. The decision itself belongs to the sections on the
+Manager's session lifecycle; this section does not restate it. It lists the ways of making such a per-event session **cheap**: started
+quickly, and reading the provider's prompt cache for the seed instead of
+writing it again. The options are measured by the
+[Manager Fork Mechanisms milestone](../milestones/2026-10-14-Inbox-Prioritization.milestones.org)
+(M12), and the mechanism chosen goes behind the server's `ManagerSessionHost`
+seam (`crates/ah-rest-server/src/manager_session.rs`). Until the measurements
+are in, none of these options is a requirement.
+
+### What "cheap" means here
+
+A per-event session is cheap when two things hold:
+
+- **Its first request reproduces the seed's prefix byte for byte.** That means
+  the same tools, the same system prompt, and the same conversation items in
+  the same order, as in [Prompt Caching → Measured Fork
+  Matrix](3rd-Party-Agents/Prompt-Caching.md#measured-fork-matrix). Anything
+  in [What Breaks Prefix
+  Identity](3rd-Party-Agents/Prompt-Caching.md#what-breaks-prefix-identity)
+  that differs between spawns breaks it.
+- **The provider holds a cache entry at a point the request can reach.** On
+  the Anthropic Messages API, an entry exists only where an earlier request
+  placed a `cache_control` breakpoint. A lookup checks earlier block
+  boundaries only about 20 blocks back from the request's own breakpoints
+  ([Prompt Caching → Anthropic Messages
+  API](3rd-Party-Agents/Prompt-Caching.md#anthropic-messages-api)). A matching
+  prefix with no reachable entry is still a full cache write. OpenAI caches
+  any matching prefix of 1,024 tokens or more, with no breakpoints, so on
+  OpenAI only the first condition matters; `prompt_cache_key` is a routing
+  hint on earlier models and separates cache accounting on GPT-5.6 and later
+  ([Prompt Caching → OpenAI](3rd-Party-Agents/Prompt-Caching.md#openai)).
+
+Each option below says what it guarantees about the prefix, what it costs,
+what can go wrong, and which agents can do it. The costs are **start-up**
+(from the event until the session sends its first request) and **tokens**
+(cache writes, cache reads and uncached input per event).
+
+### A. Spawn per event from files
+
+A new agent process starts for every event. Its seed is built from the
+journal files in the fixed order the operator decided: the Workspace Index,
+the Manager Behavior Files, the standing state, then journal entries from the
+baseline point onwards, and finally the event.
+
+- **Prefix.** Only the seed's order is fixed. The agent's own loader and
+  start-up add content before and around the seed: Claude Code's environment
+  entry and **today's date**, Git status, CLAUDE.md or AGENTS.md, skills and
+  tool lists. A session run in a fixed directory without Git, under a pinned
+  agent version, model and tool configuration, keeps all of these fixed
+  except the date. The date changes the prefix at most once a day.
+- **Cache reach.** The seed reaches the agent as one prompt, so it becomes
+  one user message, and the agent places its breakpoint at that message's
+  end. The message grows with every journal entry, so the next spawn's message
+  differs from the previous one before its end, and the previous breakpoint is
+  not a prefix of it. The cache reached is then only the tools and the system
+  prompt. Only the provider can put a breakpoint at the baseline's end, and
+  the agent does not do it. A hybrid (F) where the proxy inserts that
+  breakpoint is how A would reach the journal.
+- **Costs.** The agent's full start-up on every event. Tokens: a write of
+  everything after the system prompt on every event, unless F applies.
+- **Risks.** Start-up time grows with every plugin and MCP server. A loader
+  change in a new agent version moves the prefix silently. Measurement must
+  catch that.
+- **Agents.** Any agent that takes a prompt non-interactively.
+
+### B. A native fork of a seed session
+
+A **seed session** is started once per baseline, from the same files as A,
+and holds the seed as a completed turn. Each event is a native fork of the
+seed session ([Persistent Agents → How a fork is
+made](Persistent-Agents.md#how-a-fork-is-made)):
+
+- **As a process.** Claude Code `--resume <seed> --fork-session
+--no-session-persistence -p`; Codex `codex exec fork --ephemeral <id>`.
+- **In process**, inside the seed's running agent. This is ACP
+  `session/fork` (claude-code-acp, goose, opencode), and the Codex
+  app-server's `thread/fork`.
+
+- **Prefix.** The fork replays the seed's own recorded history, so the
+  loader's additions are the seed's, not new ones. The measured matrix shows
+  which agents reproduce the prefix: Claude Code's process fork, goose,
+  claude-code-acp and opencode do. Codex's durable forks reproduce it but
+  send their own `prompt_cache_key`. Codex's ephemeral forks diverge at
+  `tools` on 0.154.0.
+- **Cache reach.** The seed's own turn wrote the cache at its last message,
+  so every fork reaches it.
+- **Costs.** A process fork pays the agent's start-up and resume on every
+  event. An in-process fork pays neither. Tokens: one write per baseline, then
+  a read of the seed and a write of the event per fork.
+- **Risks.** New journal entries do not reach a running seed session unless
+  they are added to it as turns. Each such turn is a real model turn, which
+  costs tokens and adds the model's own reply to the baseline. An in-process
+  fork lives only as long as its parent's agent process.
+- **Agents.** The matrix rows above.
+
+### C. Session-file reconstruction
+
+Agent Harbor writes the agent's native session file holding the seed, then
+resumes it (`session_forker.rs`; [Persistent Agents → How a fork is
+made](Persistent-Agents.md#how-a-fork-is-made)). The file can hold the
+journal as many turns with fixed replies, at no token cost.
+
+- **Prefix.** It is reproduced only if the written file replays exactly as
+  the agent's own file would. The matrix shows Claude Code 2.1.272 diverging
+  at `messages[0]`: the agent replays the environment attachments it recorded
+  in its own file, and a written file does not have them.
+- **Cache reach.** As in A, unless consecutive spawns resume the same file
+  and the file is appended to between them.
+- **Costs.** A process start-up per event. Tokens: a full write when the
+  prefix diverges.
+- **Risks.** It depends on private session-file formats that change between
+  versions.
+- **Agents.** Claude Code, Gemini CLI and Qwen Code (one session file per
+  session ID). Codex, goose and opencode are never reconstructed.
+
+### D. agy over its language-server RPC
+
+One Antigravity (`agy`) instance runs. Each event is handled by
+`ForkConversation` of the seed conversation, then `SendUserCascadeMessage`,
+then `DeleteCascadeTrajectory` once the answer is read. When the seed used
+sub-agents, `ForkConversation` is refused. The fallback is to ask the seed
+conversation itself and then roll it back with
+`RevertToCascadeStep(conversationOnly)`. An earlier prototype outside Agent
+Harbor used this RPC and recorded about 98% `cacheReadTokens`, in the rewind
+mode, which was its default.
+
+- **Prefix.** Not measured. A forked conversation is reported to bust the cache
+  because some session ID appears early in the request. The rewind fallback
+  keeps the same conversation, so it keeps any such ID.
+- **Costs.** No process start per event. Rewind serializes events on the one
+  conversation.
+- **Risks.** The RPC is private and undocumented
+  ([Antigravity Launcher](Antigravity-Launcher.md)), and it changes with the
+  app's self-updates.
+- **Agents.** agy only.
+
+### E. A proxy-driven baseline
+
+This is the operator's proposal. A **real agent instance stays running as the
+baseline**, and its LLM requests go through Agent Harbor's
+[LLM API Proxy](Active-Proxy.md).
+
+- **Feeding the journal.** The proxy starts `ah agent monitor` on the journal
+  in the baseline session. A new entry reaches the agent as a monitor
+  notification, the agent asks the model to act on it, and **the proxy answers
+  that request itself with a fixed reply that takes no action**, without
+  calling the provider. The baseline's in-memory conversation is thus only the
+  journal, the notification events and fixed replies. No model reasoning or
+  tool use ever enters it, and feeding costs no tokens. An agent without a
+  stream tool for `ah agent monitor` is fed each entry as a prompt instead
+  ([Active Proxy → Journal-feed turns](Active-Proxy.md#journal-feed-turns-manager-option-e)).
+- **Forking.** For an event, the running baseline is asked to fork **in
+  process**: ACP `session/fork`, the app-server's `thread/fork`, or agy's
+  `ForkConversation`. The fork is copied from memory and skips the agent's
+  loader for session files. Its requests are forwarded to the provider and
+  carry exactly the crafted prefix, so every fork of one baseline shares the
+  same cache.
+- **The rolling restart** starts a new baseline instance from a later point in
+  the journal, and feeds it again at no token cost.
+- **A process-fork variant.** For an agent with no in-process fork, such as
+  Claude Code's CLI, the baseline is fed the same way and persists its
+  session, and each event is a process fork of it, as in B.
+
+- **Prefix.** It is reproduced if the fork's first request carries the
+  scripted turns exactly as the baseline recorded them. That is open question
+  1 below.
+- **Cache reach.** Feed turns never reach the provider, so they write no
+  cache entry. The first fork after a baseline starts writes the whole
+  prefix. Later forks reach that entry only if the feed turns added since the
+  last fork stay within the Anthropic lookback: each fed entry adds at least
+  two blocks, so about ten fed entries without a fork leave the last entry
+  out of reach. A variant closes the gap. The proxy forwards a feed request to
+  the provider with `max_tokens: 1`, so that the provider writes the cache,
+  and discards the provider's output, so the baseline still gets the scripted
+  reply. This costs one cache write of the new entry, and no reasoning.
+- **Costs.** No start-up per event for an in-process fork. Tokens: one write
+  per baseline, then a read of the prefix and a write of the event per fork.
+- **Open questions.**
+  1. Does a fork's first real request reproduce the crafted prefix byte for
+     byte, including the scripted assistant turns? An agent may rewrite a
+     reply it did not get from a real model, for example by dropping or
+     adding thinking blocks, message IDs or usage.
+  2. Does every agent identify its sessions to the proxy well enough to tell
+     the baseline from its forks? The proxy answers only the baseline's
+     requests and tells them apart by session identity
+     ([Active Proxy → Journal-feed turns](Active-Proxy.md#journal-feed-turns-manager-option-e)),
+     since an in-process fork shares its parent's proxy credentials and
+     carries its notifications. Claude Code sends a session ID header; for
+     the other agents it is to be measured.
+  3. Does the instance stay stable across many fed turns and forks: memory,
+     the agent's own compaction, and its limit on concurrent sessions?
+- **Agents.** Those with an in-process fork: claude-code-acp, goose,
+  opencode, the Codex app-server, and agy if its ACP server or RPC forks.
+  With the process-fork variant, also Claude Code's CLI.
+
+### F. Hybrids
+
+The proxy checks or normalizes the prefix of A's or B's requests. Examples:
+
+- **The proxy places a breakpoint at the baseline's end.** This gives A the
+  cache reach it lacks. The agent's own breakpoints may already use all four
+  slots.
+- **The proxy checks the prefix.** It compares each Manager request's prefix
+  with the previous one and reports the first difference. That reduces a
+  silent cache bust to a recorded event, and turns the matrix's checks into a
+  production monitor.
+- **The proxy normalizes the prefix.** It rewrites known variable content,
+  such as the date entry, to the baseline's value. This changes what the
+  agent sent, so it needs the same care as any request rewrite.
+
+### Operator rulings for the evaluation (2026-11-13)
+
+The binding statements are `FM-AREQ32` and `FM-AREQ33`; this list says what they mean
+for the evaluation.
+
+- **The proxy's place does not matter.** A local proxy instance and the
+  remote one behave the same; they differ only in where the connection goes
+  ([Unified-Capture-Path.md, UCP-AREQ1](Unified-Capture-Path.md#ucp-areq1-local-and-remote-mode-capture-an-agents-provider-traffic-the-same-way),
+  planned, not yet implemented).
+  Option E's feed stage (answer a marked feed turn, forward every other
+  request) is therefore part of the proxy itself, available in every proxy
+  mode, and the live runs read each request's usage from the `llm_usage`
+  session events the proxy records in every mode
+  ([LLM Request Capture](LLM-Request-Capture.md)).
+- **Accounts are selected by Agent Harbor.** Live runs launch through the
+  normal launch path, which selects an account before every launch, ACP
+  included ([Credentials Management](Credentials-Management.md)). A run's
+  baseline and its forks stay on one account, since the cache is per account.
+- **Forks are wanted in TUI mode too.** The Manager's forks should be
+  drivable when the agent runs in its terminal UI, not only over ACP, so that
+  the multiplexer can show the TUI behind each fork
+  ([Persistent Agents → How a fork is made](Persistent-Agents.md#how-a-fork-is-made),
+  item 3). For each agent, the
+  evaluation records whether its TUI can make an in-process fork (a slash
+  command or the agent's own control surface) and whether the TUI's fork
+  reproduces the prefix as its ACP or process fork does.
+
+### What is measured
+
+Each option is measured in two ways:
+
+1. **Prefix correctness, against the scenario mock.** Real agent binaries, as
+   in the Measured Fork Matrix, extended with an agy row and with rows for
+   E's fork after proxy feeding. The mock proves only Agent Harbor's
+   mechanism, the prefix its requests carry. It supplies any cache signal
+   itself, so no test there asserts on cache tokens.
+2. **Real cache behaviour, through the live proxy.** The same small set of
+   Manager events is run with each viable option against the real provider.
+   Each spawn or fork records its latency (from spawn or fork to the first
+   token), its total input tokens, and its cache-read and cache-write tokens
+   from the proxy's usage feed.
+
+The report is a table per option and agent: whether it works, whether the
+prefix matches, the share of input read from cache, the latency, and why any
+failure happened. It ends with a recommended `ManagerSessionHost` mechanism
+per agent, for the operator to decide.
+
+### Results (2026-11-13)
+
+The mock results are the Manager fork rows in
+[Prompt-Caching.md](3rd-Party-Agents/Prompt-Caching.md#manager-fork-rows-2026-11-13).
+The live results below come from `scripts/measure_manager_fork_live.py` against
+the real provider.
+
+**Method, and how it departs from the plan above.**
+
+- **Workload.** One Manager journal for every option: 12 seed entries (about
+  4,500 tokens), then 4 events, with 2 new entries before each event after
+  the first. Each event asks one question about the journal.
+- **Agents.** Claude Code 2.1.322 on `claude-sonnet-5-5`; Codex 0.167.1 on its
+  default model.
+- **Paths.** A and B ran through the fleet proxy, as
+  `ah <agent> --home-isolation host --no-sandbox -- …`. A, B and E also ran on a locally run proxy
+  (`llm-api-proxy raw-tls-mitm-launch`) with Claude Code's own login. E
+  needs the test-only `manager-feed-poc` build of the proxy, which answers fed
+  turns itself and forwards everything else.
+- **Two departures from the plan:**
+  - Token figures are the agent's own per-request report of the provider's
+    usage (Claude Code's `usage.iterations`, Codex's `turn.completed`), not the
+    proxy's usage feed. The hub received an `llm_usage` record for only 5 of 44
+    fleet launches
+    (issues/2026-11-13-most-short-remote-proxy-launches-deliver-no-llm-usage-record-to-the-hub.org).
+    Where a record exists, it equals the agent's figure.
+  - Latency is each call's wall time, from process start to exit, not the time
+    to first token.
+- **Cost.** The input-token-equivalent column prices Claude's tokens at the
+  multipliers in
+  [Prompt-Caching.md](3rd-Party-Agents/Prompt-Caching.md): uncached input 1×,
+  1-hour cache write 2× (Claude Code writes `ephemeral_1h`), and read 0.05× on
+  Sonnet 5.5.
+- **Sample size.** Each cell is one run.
+
+**Claude Code 2.1.322.** Per run of 4 events: the forks' or spawns' tokens,
+the baseline's upkeep (seed, feeds and warm calls), and the total.
+
+| Option                             | Path  | Events: read / written | Read share | Upkeep: read / written        | Equivalent, events | Equivalent, total | Wall per event |
+| ---------------------------------- | ----- | ---------------------- | ---------- | ----------------------------- | ------------------ | ----------------- | -------------- |
+| A, spawn per event                 | fleet | 45,564 / 41,231        | 52%        | none                          | 84,748             | 84,748            | 9.7 s          |
+| A, spawn per event                 | local | 49,733 / 48,214        | 51%        | none                          | 98,923             | 98,923            | 3.8 s          |
+| B, native fork, account per launch | fleet | 45,564 / 42,129        | 52%        | 90,242 / 63,040               | 86,552             | 217,166           | 9.9 s          |
+| B, native fork, one account        | fleet | 80,936 / 4,432         | 95%        | 132,902 / 15,171              | 12,925             | 49,936            | 11.0 s         |
+| B, native fork                     | local | 90,534 / 7,590         | 92%        | 155,700 / 15,042              | 19,721             | 57,614            | 3.3 s          |
+| E, feeds answered by the proxy     | local | 83,707 / 16,787        | 83%        | none upstream                 | 37,773             | 37,773            | 3.0 s          |
+| E, with `max_tokens: 1` warming    | local | 93,289 / 8,878         | 91%        | 161,942 / 16,210 (warm calls) | 22,436             | 62,972            | 3.5 s          |
+
+What the rows show:
+
+- **A rewrites the journal on every event.** Each spawn reads only the
+  system prompt and tools, about 11,000 tokens that every session shares. It
+  writes the whole journal again, and that write grows with the journal. This
+  is hazard A of option A, measured.
+- **B works only on one account.** Without `--account`, the fleet proxy chose
+  an account per launch. Anthropic's cache is per account, so each launch read
+  only the system prompt, and B cost more than A, its feeds included. With one
+  account, a fork writes about 40 tokens.
+  The Manager host must keep the baseline and all its forks on one account.
+  Since decision Q119 of
+  [Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md#decisions)
+  (2026-11-13) the fleet proxy does that for a passthrough `--resume` and
+  `--fork-session`: each continuation lands on the account that served the
+  conversation it continues, whichever account the baseline got. A Manager
+  that must use one particular account names it with `--account` on every
+  launch. These rows were measured before Q119.
+- **The first fork of a baseline writes the seed again**: 3,600 tokens in
+  the fleet run and 7,400 locally. Claude Code 2.1.322 ends a session's first
+  request with a `system`-role `# Environment` message, which later requests
+  do not have, so they diverge from it once. This happens with B and with E.
+- **E costs nothing per feed upstream.** Each fork then writes what was fed
+  since the previous fork, about 1,200 tokens for two entries and their replies.
+  That makes E the cheapest in total at this cadence: 37,773 against B's
+  49,936.
+- **Warming makes forks cheaper but costs more in total.** Each warm call
+  reads the whole prefix and writes its entry once. At two feeds per event,
+  that costs more than it saves. Its use is to keep a fork within Anthropic's
+  20-block lookback when many feeds pass between forks (hazard E). It is not
+  worth running on every feed.
+- **Latency.** An `ah` launch through the fleet adds about 7 seconds per call
+  (9.7–11.0 s against 3.0–3.8 s locally). The provider call itself takes
+  2–3 s. Locally, E's feeds return in 1.0–1.5 s, the agent's own start-up,
+  against 2.4–2.7 s for B's real feed turns.
+
+**Codex 0.167.1, through the fleet.** Codex reports a resumed or forked
+thread's usage cumulatively. The figures are each call's own share. OpenAI
+charges no cache write.
+
+| Option                                   | Events: cached / uncached input | Read share | Upkeep: cached / uncached | Wall per event |
+| ---------------------------------------- | ------------------------------- | ---------- | ------------------------- | -------------- |
+| A, spawn per event (`exec --ephemeral`)  | 49,152 / 18,169                 | 73%        | none                      | 13.0 s         |
+| B, native fork (`exec fork --ephemeral`) | 62,592 / 9,679                  | 87%        | 113,664 / 6,702           | 13.2 s         |
+
+- Forks 0 to 2 read 94% of their prompt from cache. Codex 0.167.1 keeps the
+  parent's cache key on an ephemeral fork, which 0.154.0 did not.
+- Fork 3 read only the 12,288-token system prefix. This matches the account
+  rotation seen with Claude Code, but its account was not recorded.
+- E was not run for Codex. The test stage answers only the Anthropic Messages
+  wire.
+
+**Not measured live.**
+
+- **agy, option D.** agy 1.5.5 on this host has no login, and agy is a
+  direct (unserved) agent of the fleet proxy. The mock shows that a fork's
+  system instruction names the fork's own conversation, so no fork can read
+  the parent's cache. The live run waits for an agy login.
+- **The ACP agents.** goose (not installed), opencode and claude-code-acp
+  have mock rows only.
+- **Option C** (session-file reconstruction) was not run live.
+
+**Recommended `ManagerSessionHost` mechanism per agent, for the operator to
+decide.**
+
+| Agent                            | Recommendation                                                                                                                                                                                      | Fallback                                                                                                                                |
+| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| Claude Code                      | **E**: a baseline whose feeds the proxy answers, forked with `--resume --fork-session`, on one account. Warm a feed only when the feeds since the last fork approach Anthropic's 20-block lookback. | **B** on one account, if the proxy stage is not built. Never A as the steady state: its events cost 5–7× B's and grow with the journal. |
+| Codex                            | **B**: `exec fork --ephemeral` from a fed baseline, on one account.                                                                                                                                 | A. E's extra saving over B is only the feed calls, since OpenAI charges no cache write.                                                 |
+| agy                              | **A** until a live run measures D's rewind mode (`RevertToCascadeStep`). A `ForkConversation` fork cannot read the parent's cache.                                                                  | —                                                                                                                                       |
+| goose, opencode, claude-code-acp | B over ACP `session/fork` (prefix verified on the mock), pending a live run.                                                                                                                        | A                                                                                                                                       |
+
+Every mechanism that reuses a cache needs the account to stay fixed across the
+baseline and its forks.
 
 ## Comparison with OpenClaw
 

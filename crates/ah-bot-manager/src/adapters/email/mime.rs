@@ -40,6 +40,57 @@ pub struct ParsedEmail {
     pub html_body: Option<String>,
     /// `Date:` header verbatim.  Empty when absent.
     pub date: String,
+    /// The machine-readable parts of a `multipart/report` (RFC 6522,
+    /// <https://www.rfc-editor.org/rfc/rfc6522>) that [`Self::text_body`]
+    /// leaves out, concatenated: a `message/delivery-status` part (RFC 3464,
+    /// <https://www.rfc-editor.org/rfc/rfc3464>), a `message/feedback-report`
+    /// part (RFC 5965, <https://www.rfc-editor.org/rfc/rfc5965>) and the
+    /// returned original's headers (`text/rfc822-headers`, or the
+    /// `Message-ID` of an attached `message/rfc822`).  Empty for any other
+    /// message.  The bounce parser reads these fields: a real DSN carries
+    /// `Action`, `Status` and `Final-Recipient` only here.
+    pub report_text: String,
+}
+
+/// The longest report text kept (bytes): a report is a few hundred bytes, and
+/// a hostile one must not grow the parsed message.
+const MAX_REPORT_TEXT_BYTES: usize = 16 * 1024;
+
+/// The report parts of `message` (see [`ParsedEmail::report_text`]).
+fn report_text_of(message: &mail_parser::Message<'_>) -> String {
+    use mail_parser::MimeHeaders;
+    let mut out = String::new();
+    for part in &message.parts {
+        let (ctype, subtype) = part
+            .content_type()
+            .map(|ct| {
+                (
+                    ct.ctype().to_ascii_lowercase(),
+                    ct.subtype().unwrap_or_default().to_ascii_lowercase(),
+                )
+            })
+            .unwrap_or_default();
+        let chunk = match (ctype.as_str(), subtype.as_str()) {
+            ("message", "delivery-status" | "feedback-report") | ("text", "rfc822-headers") => {
+                String::from_utf8_lossy(part.contents()).into_owned()
+            }
+            ("message", "rfc822" | "global") => part
+                .message()
+                .and_then(|original| original.message_id())
+                .map(|id| format!("Message-ID: <{id}>"))
+                .unwrap_or_default(),
+            _ => continue,
+        };
+        if chunk.is_empty() {
+            continue;
+        }
+        if out.len() + chunk.len() > MAX_REPORT_TEXT_BYTES {
+            break;
+        }
+        out.push_str(&chunk);
+        out.push('\n');
+    }
+    out
 }
 
 impl ParsedEmail {
@@ -84,6 +135,7 @@ impl ParsedEmail {
             text_body,
             html_body,
             date,
+            report_text: report_text_of(&message),
         })
     }
 

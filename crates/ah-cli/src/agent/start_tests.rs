@@ -8973,6 +8973,59 @@ fn test_the_tree_signal_sender_is_scrubbed_before_the_agent_starts() {
         None,
         "the supervisor's pid does not reach the agent"
     );
+    assert_eq!(
+        launch_tree_signal_sender(),
+        Some(4242),
+        "the launch still knows it after the scrub: its stand-in and its wait read it then"
+    );
+}
+
+/// The supervisor a launch runs under is named to the request-capture
+/// wrapper it starts, which forwards stops to the agent and must tell the
+/// supervisor's tree-wide stop apart too; never to the agent itself, whose
+/// own launches run under no such supervisor; and to nothing when the launch
+/// runs under none.
+///
+/// @tag unit
+/// @spec specs/LLM-Request-Capture.md#when-capture-runs-the-default-and-the-opt-outs
+#[cfg(unix)]
+#[test]
+fn test_the_tree_signal_sender_is_named_to_the_capture_wrapper_only() {
+    let named = |command: &std::process::Command| {
+        command
+            .get_envs()
+            .find(|(key, _)| {
+                *key == std::ffi::OsStr::new(ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV)
+            })
+            .and_then(|(_, value)| value.map(|value| value.to_string_lossy().into_owned()))
+    };
+    let mut wrapper = std::process::Command::new("/opt/ah/bin/llm-api-proxy");
+    wrapper.args([
+        "raw-tls-mitm-launch",
+        "--inherit-child-stdio",
+        "--",
+        "claude",
+    ]);
+    name_tree_signal_sender_to_capture_wrapper(&mut wrapper, Some(4242));
+    assert_eq!(
+        named(&wrapper).as_deref(),
+        Some("4242"),
+        "the wrapper is named it"
+    );
+
+    let mut agent = std::process::Command::new("claude");
+    agent.args(["--print", "hi"]);
+    name_tree_signal_sender_to_capture_wrapper(&mut agent, Some(4242));
+    assert_eq!(named(&agent), None, "the agent is not");
+
+    let mut unsupervised = std::process::Command::new("/opt/ah/bin/llm-api-proxy");
+    unsupervised.args(["raw-tls-mitm-launch", "--", "claude"]);
+    name_tree_signal_sender_to_capture_wrapper(&mut unsupervised, None);
+    assert_eq!(
+        named(&unsupervised),
+        None,
+        "nothing is named without a supervisor"
+    );
 }
 
 /// DS-159: `run()` scrubs AH-internal environment variables so they don't
@@ -13532,8 +13585,10 @@ fn a_nested_launch_binds_its_notification_readers_to_its_own_session() {
 async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_agent() {
     use ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE;
     let ah = Some(PathBuf::from("/opt/ah/bin/ah"));
-    let binding = notification_hook_binding(Some("ses_m9"), Ok(fixture_daemon_database()), "org_a")
-        .expect("bindable");
+    let scratch = tempfile::tempdir().expect("scratch");
+    let database = daemon_database_holding(scratch.path(), "ses_m9", "org_a").await;
+    let binding =
+        notification_hook_binding(Some("ses_m9"), Ok(database.clone()), "org_a").expect("bindable");
     let claude = VersionProbeAgent::new(VersionProbeBehaviour::Reports("2.1.272"));
 
     for (agent, proxied) in [(AgentSoftware::Claude, false), (AgentSoftware::Codex, true)] {
@@ -13592,7 +13647,7 @@ async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_ag
     assert_eq!(launch.command, spec.command);
     assert_eq!(launch.permission_tool.as_deref(), Some("Bash"));
     assert_eq!(spec.tool.name, "Monitor");
-    assert_eq!(spec.database, Some(fixture_daemon_database()));
+    assert_eq!(spec.database, Some(database));
     assert!(
         spec.command.contains("--session=ses_m9")
             && spec.command.contains(&format!("--database={}", binding.database().display()))
@@ -13658,6 +13713,118 @@ async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_ag
             .await
             .is_none(),
         "without a session binding the command could not name its session"
+    );
+}
+
+/// A migrated daemon database at `dir/daemon.sqlite` holding the session
+/// `session` in organization `org`, for the monitor bootstrap's session check
+/// ([`bootstrapped_monitor_cannot_resolve`]).
+async fn daemon_database_holding(dir: &Path, session: &str, org: &str) -> PathBuf {
+    let database = dir.join("daemon.sqlite");
+    let db = ah_local_db::Database::open_sqlite_path(&database, &Default::default())
+        .await
+        .expect("migrate the daemon database");
+    sqlx::query(
+        "INSERT INTO sessions (id, status, started_at, org_id) \
+         VALUES (?, 'running', '2026-11-13T00:00:00.000Z', ?)",
+    )
+    .bind(session)
+    .bind(org)
+    .execute(db.pool())
+    .await
+    .expect("record the session");
+    database
+}
+
+/// The monitor bootstrap is armed only for a session its bound `ah agent
+/// monitor` can read: one with a record in the binding's database inside the
+/// binding's organization (`specs/Agent-Notification-Channel.md` § "Proxy
+/// first-response monitor bootstrap", "The session resolves"). The live
+/// failure behind it: a recorded launch that registered no session row was
+/// bootstrapped, and its monitor failed at once with "no session … in this
+/// organization", which the agent reported and re-armed (issue
+/// `2026-10-22-on-macos-a-default-sandboxed-ah-claude-fails-with-eperm-and-the-event-monitor-cannot-read-its-session`).
+///
+/// Declined: no database at all; a database with no such session; the session
+/// recorded in another organization (the monitor reads inside the binding's).
+/// Armed: the session in the binding's organization; and a database this
+/// process cannot read as a file (an enclosing sandbox's `/dev/null` over it,
+/// here a directory), which proves nothing. Fails if the check is removed
+/// (the declined cases get a bootstrap) or made stricter than the monitor's
+/// own lookup (an armed case loses it).
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn the_monitor_bootstrap_is_armed_only_for_a_session_its_monitor_can_read() {
+    let ah = Some(PathBuf::from("/opt/ah/bin/ah"));
+    let claude = VersionProbeAgent::new(VersionProbeBehaviour::Reports("2.1.272"));
+    let scratch = tempfile::tempdir().expect("scratch");
+    let database = daemon_database_holding(scratch.path(), "ses_registered", "org_a").await;
+    let hidden = scratch.path().join("hidden.sqlite");
+    std::fs::create_dir(&hidden).expect("a database path that is not a file here");
+    let missing = scratch.path().join("missing.sqlite");
+
+    for (session, database, org, armed, case) in [
+        (
+            "ses_registered",
+            &database,
+            "org_a",
+            true,
+            "the session, in its organization",
+        ),
+        (
+            "ses_unregistered",
+            &database,
+            "org_a",
+            false,
+            "no such session",
+        ),
+        (
+            "ses_registered",
+            &database,
+            "org_b",
+            false,
+            "the session, in another organization",
+        ),
+        (
+            "ses_registered",
+            &missing,
+            "org_a",
+            false,
+            "no daemon database",
+        ),
+        (
+            "ses_registered",
+            &hidden,
+            "org_a",
+            true,
+            "a database hidden here",
+        ),
+    ] {
+        let binding =
+            notification_hook_binding(Some(session), Ok(database.clone()), org).expect("bindable");
+        assert_eq!(
+            bootstrapped_monitor_cannot_resolve(&binding).await.is_none(),
+            armed,
+            "{case}: the session check"
+        );
+        let bootstrap = monitor_bootstrap_for_launch(
+            AgentSoftware::Claude,
+            &claude,
+            ah.clone(),
+            Some(&binding),
+            true,
+            Some(Some("2.1.272".to_string())),
+            None,
+        )
+        .await;
+        assert_eq!(bootstrap.is_some(), armed, "{case}: the bootstrap");
+    }
+    let unregistered = notification_hook_binding(Some("ses_unregistered"), Ok(database), "org_a")
+        .expect("bindable");
+    let reason = bootstrapped_monitor_cannot_resolve(&unregistered).await.expect("declined");
+    assert!(
+        reason.contains("ses_unregistered") && reason.contains("org_a"),
+        "the log names the session and the organization: {reason}"
     );
 }
 
@@ -13846,7 +14013,7 @@ fn the_notification_hook_binding_names_the_session_and_an_absolute_database() {
 /// @tag notifications
 /// @tag agent-notification-channel
 /// @tag unit
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 #[serial_test::parallel(env)]
 async fn a_sandboxed_launch_binds_the_hook_to_a_session_scoped_drain_endpoint() {
@@ -13894,7 +14061,7 @@ async fn a_sandboxed_launch_binds_the_hook_to_a_session_scoped_drain_endpoint() 
 /// @tag notifications
 /// @tag agent-notification-channel
 /// @tag unit
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 #[serial_test::parallel(env)]
 async fn a_sandboxed_proxy_note_is_bound_to_its_own_drain_endpoint() {
@@ -13950,7 +14117,7 @@ async fn a_sandboxed_proxy_note_is_bound_to_its_own_drain_endpoint() {
 /// @tag notifications
 /// @tag agent-notification-channel
 /// @tag unit
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
 #[serial_test::parallel(env)]
 async fn a_sandboxed_sessions_monitor_is_bound_to_its_own_endpoint() {
@@ -16598,6 +16765,128 @@ async fn host_home_projection_reimports_refreshes_and_reclaims_abandoned_homes()
     assert!(!home.exists(), "an abandoned home is removed");
 }
 
+/// The ACP client selects an account like every other mode (`specs/ACP.md`
+/// § "Credentials", approved 2026-11-12 by Zahary Karadjov). `--agent acp`
+/// bridged to Claude's adapter chooses among Claude's stored accounts without
+/// a prompt (host HOME) or as `ah claude` does (isolated HOME), stays the ACP
+/// client, and its bridged adapter gets the account's access token in
+/// `ANTHROPIC_AUTH_TOKEN`: the caller's exported key and every other spelling
+/// are blanked, the projected credential file is not named, and the refresh
+/// token is nowhere in the environment. A bridged command that names no agent
+/// Agent Harbor knows keeps its own login.
+///
+/// Fixtures, not mocks: the registry, the projection and the launch
+/// configuration are the real ones, in a temporary HOME and `AH_HOME`; the
+/// one stored account is invented and its token never expires, so nothing is
+/// refreshed over the network.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn the_acp_client_selects_an_account_of_its_bridged_agent() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    use super::super::account_resolution::ResolvedCredentials;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+
+    let _log = create_test_log("acp-client-bridged-account");
+    let accounts = hl5_accounts()
+        .into_iter()
+        .filter(|(name, _, _)| *name == "hl5-claude-oauth")
+        .collect();
+    let fixture = Hl5Fixture::with_accounts(accounts, &[]).await;
+    let _ambient = EnvVarGuard::set("ANTHROPIC_API_KEY", HL5_AMBIENT);
+    let _bridge = EnvVarGuard::remove("AH_ACP_AGENT_CMD");
+    let parse = |bridged: &str, isolation: &str| {
+        Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "acp",
+            "--acp-agent-cmd",
+            bridged,
+            "--home-isolation",
+            isolation,
+            "--working-copy",
+            "in-place",
+            "--cwd",
+            fixture.work.path().to_str().expect("utf-8 cwd"),
+            "--prompt",
+            "hello",
+        ])
+    };
+
+    for isolation in ["host", "isolated"] {
+        let wrapper = parse("/opt/adapters/claude-agent-acp", isolation);
+        assert_eq!(wrapper.args.credential_agent(), AgentSoftware::Claude);
+        let resolved =
+            wrapper.args.resolve_credentials(None).await.unwrap_or_else(|error| {
+                panic!("{isolation}: resolves without a prompt: {error:#}")
+            });
+        let ResolvedCredentials::Account(chosen) = &resolved else {
+            panic!("{isolation}: the ACP client chooses its bridged agent's stored account");
+        };
+        assert_eq!(chosen.name, "hl5-claude-oauth", "{isolation}");
+        let (config, projected) = wrapper
+            .args
+            .build_agent_config_projecting(AgentSoftware::Acp, &resolved)
+            .await
+            .unwrap_or_else(|error| panic!("{isolation}: the account is projected: {error:#}"));
+        assert_eq!(
+            projected.as_deref(),
+            Some("hl5-claude-oauth"),
+            "{isolation}"
+        );
+        let config = wrapper
+            .args
+            .hand_selected_account_to_bridged_adapter(config)
+            .await
+            .unwrap_or_else(|error| panic!("{isolation}: the adapter gets the account: {error:#}"));
+        let env: HashMap<&str, &str> = config
+            .env_vars
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect();
+        assert_eq!(
+            env.get("ANTHROPIC_AUTH_TOKEN"),
+            Some(&HL5_CLAUDE_OAUTH_TOKEN),
+            "{isolation}: the bridged adapter carries the selected account's token: {env:?}"
+        );
+        for blanked in [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_API_KEY_FILE",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ] {
+            assert_eq!(
+                env.get(blanked),
+                Some(&""),
+                "{isolation}: {blanked} is blanked so the caller's cannot displace the account"
+            );
+        }
+        assert!(
+            !env.contains_key("AH_CLAUDE_CREDENTIALS_JSON_FILE"),
+            "{isolation}: the adapter is not pointed at a credential file it does not read"
+        );
+        assert!(
+            config.env_vars.iter().all(|(_, value)| !value.contains("hl5-account-refresh")),
+            "{isolation}: the refresh token never reaches the adapter"
+        );
+        AgentStartArgs::release_host_home_projections_of_this_process().await;
+    }
+
+    // A bridged command that names no agent: nothing to choose among, and the
+    // bridged agent keeps its own login, as before.
+    let wrapper = parse("/opt/adapters/mystery-acp", "host");
+    assert_eq!(wrapper.args.credential_agent(), AgentSoftware::Acp);
+    let resolved = wrapper.args.resolve_credentials(None).await.expect("resolves");
+    assert!(
+        matches!(resolved, ResolvedCredentials::EnvironmentFallback),
+        "an unknown bridged agent keeps its own login"
+    );
+    drop(fixture);
+}
+
 /// HL5 (operator decision): a host-home launch without `--account` that has
 /// active stored accounts for the agent picks one by the Multi-Account
 /// Selection Policy without prompting (even when interactive), projects it
@@ -17179,8 +17468,10 @@ async fn only_a_named_provider_hands_any_agent_a_snapshot_command() {
 #[serial_test::parallel(env)]
 async fn a_resumed_conversation_keeps_its_id_in_the_monitor_bootstrap() {
     let ah = Some(PathBuf::from("/opt/ah/bin/ah"));
-    let binding = notification_hook_binding(Some("ses_m9"), Ok(fixture_daemon_database()), "org_a")
-        .expect("bindable");
+    let scratch = tempfile::tempdir().expect("scratch");
+    let database = daemon_database_holding(scratch.path(), "ses_m9", "org_a").await;
+    let binding =
+        notification_hook_binding(Some("ses_m9"), Ok(database), "org_a").expect("bindable");
     let claude = VersionProbeAgent::new(VersionProbeBehaviour::Reports("2.1.272"));
     let resumed = "4b8d6c3e-2f1a-4c5d-9e7f-0a1b2c3d4e5f".to_string();
     let (_, launch) = monitor_bootstrap_for_launch(

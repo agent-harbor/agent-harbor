@@ -826,7 +826,8 @@ pub(crate) mod tests {
         assert!(!bodies.windows(b"ghp_ahcanary".len()).any(|w| w == b"ghp_ahcanary"));
         assert!(bodies.windows(b"[REDACTED]".len()).any(|w| w == b"[REDACTED]"));
         let names: Vec<_> = receiver.spans().into_iter().map(|s| s.name).collect();
-        for name in ["ah.campaign", "ah.session", "chat claude-sonnet-4-5"] {
+        let llm_span = format!("chat {}", ah_otel::self_test::SYNTHETIC_MODEL);
+        for name in ["ah.campaign", "ah.session", llm_span.as_str()] {
             assert!(names.iter().any(|n| n == name), "{name} missing: {names:?}");
         }
 

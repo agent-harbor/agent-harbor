@@ -59,21 +59,19 @@ pub struct MintTokenArgs {
 /// Deliberately not `Debug`: `bootstrap_token` is a live, single-use
 /// enrollment capability and must never reach a log line by accident.
 #[derive(Deserialize)]
-pub(crate) struct MintResponse {
-    pub(crate) executor_id: String,
-    pub(crate) bootstrap_token: String,
-    pub(crate) expires_at_unix: i64,
-    pub(crate) fleet_url: String,
+struct MintResponse {
+    executor_id: String,
+    bootstrap_token: String,
+    expires_at_unix: i64,
+    fleet_url: String,
 }
 
 /// `POST /api/v1/executors/bootstrap-token` on `target` for `executor_id`.
 ///
-/// Shared by `ah executors mint-token` and `ah login --api-key-file`
-/// (Self-Hosted-Fleet.md §3.2). The response is decoded in two steps so that a
-/// body of an unexpected shape fails with the decoder's message alone: the
-/// generic REST helper quotes the whole body on a decode failure, and this
-/// body carries the minted token.
-pub(crate) async fn mint_bootstrap_token(
+/// The response is decoded in two steps so that a body of an unexpected shape
+/// fails with the decoder's message alone: the generic REST helper quotes the
+/// whole body on a decode failure, and this body carries the minted token.
+async fn mint_bootstrap_token(
     target: &RestTarget,
     executor_id: &str,
     expires_in_seconds: Option<u64>,
@@ -139,7 +137,7 @@ impl MintTokenArgs {
 
 /// This host's hostname as a default executor id, falling back to a random id
 /// when the hostname is unreadable or not a legal id.
-pub(crate) fn default_executor_id() -> String {
+fn default_executor_id() -> String {
     let host = gethostname::gethostname().to_string_lossy().trim().to_string();
     let legal = !host.is_empty()
         && host.len() <= 96

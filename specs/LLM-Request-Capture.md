@@ -819,7 +819,10 @@ for that case:
   session's.
 - A capture wrapper built for the Linux local sandbox binds its own
   notification socket in the sandbox's private temporary directory (nothing
-  outside can reach it) and passes the proxy `--notification-sink <path>`. The
+  outside can reach it) and passes the proxy `--notification-sink <path>`.
+  One built for the macOS default sandbox binds no socket at all and passes
+  only `--notification-sink <path>`, because Seatbelt refuses a sandboxed
+  `bind(2)` ([LRC-AREQ6](#lrc-areq6)). The
   proxy connects to the sink **before it starts the agent** and sends over
   that connection exactly the stream an accepted client of its own socket
   receives (length-prefixed SSZ `ExpectedEventRequest` frames), drained at
@@ -851,9 +854,18 @@ nobody has seen yet, records the captured profile when the capture attaches.
 
 <!-- cspell:ignore MACSB -->
 
-☐ Not implemented yet. Operator decision of 2026-11-11, settling item 3 of
-"Decision needed (2026-11-08)" in
+✓ Implemented for the notification channel. Operator decision of
+2026-11-11, settling item 3 of "Decision needed (2026-11-08)" in
 `issues/2026-10-22-on-macos-a-default-sandboxed-ah-claude-fails-with-eperm-and-the-event-monitor-cannot-read-its-session.org`.
+The wrapper's loopback TCP MITM listener, which this requirement does not
+cover, is admitted by MACSB-AREQ2 of
+[Local-Sandboxing-on-macOS.md](Sandboxing/Local-Sandboxing-on-macOS.md)
+(decided 2026-11-12): the launch binds the listener on `127.0.0.1` outside
+the profile and hands it to the wrapper (`raw-tls-mitm-launch --listen-fd`),
+because Seatbelt cannot confine a sandboxed bind to loopback; the profile
+admits the agent's connection to exactly that port; and the wrapper reaches
+its routes' upstreams directly on loopback or through the host-side model
+egress relay.
 
 A capture wrapper (`llm-api-proxy raw-tls-mitm-launch`) that the macOS
 default sandbox runs delivers its notifications only through the recorder's
@@ -877,10 +889,28 @@ connects, which [Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Li
 §5.4.1 forbids; a wrapper that only connects out needs no bind allowance at
 all. The profile must still let the wrapper `connect(2)` to the sink, which
 depends on the Unix-socket allowances not being overridden by the later
-network deny
-(`issues/2026-10-26-seatbelt-unix-socket-allowances-are-overridden-by-the-later-network-deny.org`).
+network deny. They are not: an exact-path rule wins over the unfiltered deny
+in either order (measured on macOS 26 and pinned by `ah-sandbox-macos`'s
+`an_exact_unix_socket_allowance_holds_under_the_network_deny`; issue
+`2026-10-26-seatbelt-unix-socket-allowances-are-overridden-by-the-later-network-deny`,
+closed).
 This requirement covers the notification channel only, not the wrapper's
-loopback TCP listener for the agent's provider traffic.
+loopback TCP listener for the agent's provider traffic (MACSB-AREQ2 does).
+
+As implemented: `ah agent start`'s macOS sandbox arm builds the wrapper with
+`WrapperSandbox::MacosSeatbelt`
+(`ah_cli::agent_launchers::request_capture_notification_endpoint`), which
+hands it `--notification-sink $AH_NOTIFICATION_SINK_SOCKET` when the recorder
+offers a sink and no `--notification-socket` in any case; with no sink the
+wrapper has no notification endpoint and still captures. The proxy, given
+`--notification-sink` without `--notification-socket`, makes a notification
+server with no listener (`NotificationSocketServer::sink_only`) and attaches
+it to the sink before it starts the agent. The launch adds the sink's path
+(as given and canonical) to the profile's AF_UNIX connect allowances
+(`(allow network-outbound (remote unix-socket (path …)))`); measured on
+macOS 26, such a rule lets the connect through whether it precedes or
+follows `(deny network*)`, while a profile without it refuses the connect,
+so the ordering the 2026-10-26 issue suspected does not decide this case.
 
 Observed when it holds: a default sandboxed, captured `ah claude` launch on
 macOS starts the agent; the kernel's sandbox log has no `network-bind` denial
@@ -1949,8 +1979,7 @@ below; not yet approved by a human.) When the remote proxy answers a
 provider `CONNECT` of a running relay `403` with
 `remote_proxy_capture_session_expired` (the session was closed: expired,
 evicted, or closed because the server answered that the token it was opened
-with is no longer active; before decision Q117 also because the proxy could
-not reach the server to revalidate it) or `remote_proxy_capture_session_rejected` (the proxy does not
+with is no longer active) or `remote_proxy_capture_session_rejected` (the proxy does not
 know the session, for example after its state was lost), the relay opens a
 new capture session itself and repeats that `CONNECT` once under it, before
 it answers the agent. The agent sees an opened tunnel, not
@@ -2057,10 +2086,9 @@ after that was refused `403` `remote_proxy_capture_session_expired`
 session sat idle after `ERR_PROXY_TUNNEL` until it was relaunched. The
 relays whose sessions were only on disk at the time (not used since the
 proxy's last start) were not closed, which is why the failure looked
-intermittent across a device's sessions. This section already said that
-the device opens a new session, but no relay did. (Decision Q117 has since
-removed that cause: an unanswered revalidation no longer closes a session,
-[§ Hub outages](#device-token-hub-outages).) _Observed_:
+intermittent across a device's sessions. (An unanswered revalidation does not
+close a session, [§ Hub outages](#device-token-hub-outages), decision Q117;
+the relay reopens a session closed for any other reason.) _Observed_:
 `device_relay_reopens_a_capture_session_the_proxy_closed_mid_session`
 (`crates/llm-api-proxy/tests/device_relay.rs`): the proxy evicts a running
 relay's session, and the agent's next two requests are both served, under

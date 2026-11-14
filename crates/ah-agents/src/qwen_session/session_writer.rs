@@ -9,6 +9,7 @@
 //! `qwen -r <sessionId>` — qwen has diverged from gemini's `--session-file`
 //! auto-session.
 
+use crate::session_writer_registry::WriterLoss;
 use ah_core::{
     AgentSessionWriter, AgentType, ObservedEventKind, ObservedEventTimeline, Result as AhResult,
     SessionFileContent, SessionMetadata,
@@ -84,6 +85,19 @@ struct QwenMessage {
 pub struct QwenSessionWriter {}
 
 impl QwenSessionWriter {
+    /// What this writer loses of the history the model receives
+    /// ([`crate::session_writer_registry::production_writer_fidelity`]): it skips thinking and
+    /// the observed side effects that map to no message, and merges a turn's assistant text
+    /// into one model message ahead of its tool calls.
+    pub const HISTORY_LOSSES: &'static [WriterLoss] = &[
+        WriterLoss::Thinking,
+        WriterLoss::FileModification,
+        WriterLoss::TerminalCommand,
+        WriterLoss::SubAgentBoundary,
+        WriterLoss::LlmRequest,
+        WriterLoss::TextAfterToolResult,
+    ];
+
     /// Create a new Qwen session writer.
     pub fn new() -> Self {
         Self {}

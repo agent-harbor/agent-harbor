@@ -182,6 +182,33 @@ jobs:
       - name: Verify Windows installer collection needs only pwsh
         run: just test-collect-windows-artifacts
 
+      - name: Verify repository packages are the release, never a Nix bundle
+        run: just test-release-linux-repo-packages
+
+      - name: Verify the install script refuses an Intel Mac
+        run: just test-install-script-intel-macos
+
+      - name: Verify the Homebrew cask is staged for Apple Silicon
+        run: just test-stage-homebrew-cask
+
+      - name: Verify the public channel probe
+        run: just test-check-public-channels
+
+      - name: Verify the release gate retries and names a lagging channel
+        run: just test-public-channels-gate
+
+      - name: Verify the daily channel issue handling
+        run: just test-sync-public-channels-issue
+
+      - name: Verify the nixpkgs fork package bump
+        run: just test-bump-nixpkgs-package
+
+      - name: Verify the fork package aarch64-darwin verification workflow
+        run: just test-verify-fork-package-darwin-contract
+
+      - name: Verify the release gate and daily check workflow structure
+        run: just test-public-channels-workflow-contract
+
       - name: Verify CI collects Nix garbage only when short of space
         run: just test-ci-reclaim-nix-store
 

@@ -52,6 +52,7 @@ function harness(bodies: unknown[]) {
 test.describe('inbox notifications', () => {
   test('questions, permission gates, login requests and ended turns notify', () => {
     expect([...AWAITING_INPUT_KINDS].sort()).toEqual([
+      'approval_request',
       'blocked_question',
       'ended_turn',
       'login_request',
@@ -64,9 +65,10 @@ test.describe('inbox notifications', () => {
         item('c', 'async_feedback'),
         item('d', 'permission_gate'),
         item('e', 'login_request'),
+        item('f', 'approval_request'),
       ],
     });
-    expect(parsed.map(entry => entry.id)).toEqual(['a', 'b', 'd', 'e']);
+    expect(parsed.map(entry => entry.id)).toEqual(['a', 'b', 'd', 'e', 'f']);
   });
 
   test('malformed items and bodies are skipped', () => {
@@ -94,6 +96,11 @@ test.describe('inbox notifications', () => {
     expect(shown.body.endsWith(' (on macbook-2012)')).toBe(true);
     expect(shown.body).not.toContain('\n');
     expect(inboxItemRoute(entry)).toBe('/tasks/s%2F1');
+  });
+
+  test('an approval request says a session needs approval', () => {
+    const [entry] = parseAwaitingInputItems({ items: [item('a', 'approval_request')] });
+    expect(inboxNotification(entry).title).toBe('A session needs your approval');
   });
 
   test('items waiting at start are the baseline; each later one notifies once', async () => {

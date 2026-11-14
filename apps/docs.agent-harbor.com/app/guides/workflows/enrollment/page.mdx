@@ -51,7 +51,7 @@ sudo ah login --server https://agent-harbor.com --fleet-url <fleet-url> \
   --bootstrap-token-file /run/secrets/ah-bootstrap-token --enrollment build-linux-01
 ```
 
-A host whose secrets arrive later than a 15-minute token lasts can hold a revocable API key instead: `--api-key-file <PATH>` in place of the token option mints a fresh token when the host enrolls. Add `--unless-enrolled` to run the same command at every boot: once the host holds an identity, later runs leave it untouched.
+Add `--unless-enrolled` to run the same command at every boot: once the host holds an identity, later runs leave it untouched.
 
 Manage the host's enrollments with `ah login list`, `ah login status`, `ah login pause <name>`, `ah login resume <name>` and `ah login set-default <name>`. `ah logout --enrollment <name>` removes one and wipes its identity.
 

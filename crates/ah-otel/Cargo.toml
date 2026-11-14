@@ -17,6 +17,7 @@ test-support = ["dep:axum", "dep:tokio-stream", "tonic/router", "tonic/server"]
 
 [dependencies]
 ah-config-types = { workspace = true }
+ah-domain-types = { workspace = true }
 aho-corasick = "1.1"
 axum = { version = "0.8", optional = true }
 base64 = { workspace = true }

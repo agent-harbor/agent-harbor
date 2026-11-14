@@ -252,7 +252,43 @@ fetch_to() {
 # Platform detection
 # ============================================================================
 
-# Detect platform in nix format: x86_64-linux, aarch64-linux, etc.
+# Agent Harbor for macOS is Apple Silicon (arm64) only: releases have carried
+# no Intel macOS artifact since v0.4.0 (the `ort` crate has no
+# x86_64-apple-darwin ONNX Runtime prebuilt), so no DMG, CLI tarball, Nix store
+# path or cask exists for an Intel Mac (specs/Packaging.md, PKG-AREQ4).
+INTEL_MACOS_MESSAGE="Agent Harbor for macOS supports Apple Silicon (arm64) only. This Mac is Intel (x86_64), and no Intel macOS build is published. Nothing was installed."
+
+# The CPU of a macOS host, as `arm64`, `x86_64` or the raw `uname -m` value.
+# A shell started under Rosetta 2 on an Apple Silicon Mac reports `x86_64` from
+# `uname -m`, but the machine is arm64 and the arm64 build runs natively, so
+# `hw.optional.arm64` (1 on Apple Silicon, absent on Intel) decides
+# (https://developer.apple.com/documentation/apple-silicon/about-the-rosetta-translation-environment).
+detect_macos_arch() {
+  local machine
+  machine="$(uname -m)"
+  case "$machine" in
+  arm64 | aarch64) echo "arm64" ;;
+  x86_64 | amd64)
+    if [[ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" == "1" ]]; then
+      echo "arm64"
+    else
+      echo "x86_64"
+    fi
+    ;;
+  *) echo "$machine" ;;
+  esac
+}
+
+# Stop, before any download or Nix step, on an Intel Mac.
+require_apple_silicon_on_macos() {
+  [[ "$(uname -s)" == "Darwin" ]] || return 0
+  if [[ "$(detect_macos_arch)" == "x86_64" ]]; then
+    die "$INTEL_MACOS_MESSAGE"
+  fi
+  return 0
+}
+
+# Detect platform in nix format: x86_64-linux, aarch64-linux, aarch64-darwin.
 detect_platform() {
   local arch os
   arch=$(uname -m)
@@ -267,9 +303,9 @@ detect_platform() {
     esac
     ;;
   darwin)
-    case "$arch" in
-    x86_64 | amd64) echo "x86_64-darwin" ;;
-    aarch64 | arm64) echo "aarch64-darwin" ;;
+    case "$(detect_macos_arch)" in
+    x86_64) die "$INTEL_MACOS_MESSAGE" ;;
+    arm64) echo "aarch64-darwin" ;;
     *) die "Unsupported macOS architecture: $arch" ;;
     esac
     ;;

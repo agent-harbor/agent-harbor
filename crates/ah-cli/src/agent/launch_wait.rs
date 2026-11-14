@@ -302,26 +302,24 @@ impl WaitedAgent {
 }
 
 /// How a run nobody told to stop ended, for its session row: `completed` for
-/// a successful status, `interrupted` for a death by a signal (one this launch
-/// did not send: the OOM killer's `SIGKILL`, a `SIGSEGV`), and `failed` for
-/// any other exit code. The recorder reads the same death the same way
-/// (`ah_tui::record`'s `terminal_status_for_exit`;
-/// `specs/Session-Activity-States.md` § A stop or a lost execution does not
-/// end a session, NI-OD5). Windows has no signal death, so there every
-/// unsuccessful status is `failed`.
+/// a successful status, and otherwise `interrupted`, a lost execution that
+/// stays resumable: a death by a signal this launch did not send (the OOM
+/// killer's `SIGKILL`, a `SIGSEGV`; `specs/Session-Activity-States.md` § A stop
+/// or a lost execution does not end a session, NI-OD5) and a non-zero exit
+/// code alike. Such a code is a crash, not the `failed` outcome: the code
+/// alone cannot tell a crash from a deliberate error exit, and an outcome
+/// would end the session's turn-end wait (§ How an execution ends,
+/// decision 2). The recorder reads the same ends the same way
+/// (`ah_tui::record`'s `terminal_status_for_exit`). A failure the launch
+/// observes itself (its run returns an error before or instead of an agent's
+/// exit) is settled `failed` elsewhere (`AdoptedSessionRow::settle`).
 fn unstopped_run_end(status: ExitStatus) -> crate::session_priority::AdoptedRunEnd {
     use crate::session_priority::AdoptedRunEnd;
     if status.success() {
-        return AdoptedRunEnd::Succeeded;
+        AdoptedRunEnd::Succeeded
+    } else {
+        AdoptedRunEnd::Interrupted
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt as _;
-        if status.signal().is_some() {
-            return AdoptedRunEnd::Interrupted;
-        }
-    }
-    AdoptedRunEnd::Failed
 }
 
 /// The exit code `status` stands for (see [`WaitedAgent::exit_code`]).
@@ -1255,7 +1253,10 @@ impl StopSignalListener {
         let (writer, mut reader) = record_channel()?;
         let writer = std::sync::Arc::new(writer);
         let launcher = std::process::id() as libc::pid_t;
-        let tree_sender = ah_proc_contain::walk::tree_signal_sender().unwrap_or(0);
+        // Read through the launch, which keeps it past the scrub of its
+        // environment (`AH_TREE_SIGNAL_SENDER` is gone by the time a launch
+        // with an adopted row prepares its wait).
+        let tree_sender = crate::agent::start::launch_tree_signal_sender().unwrap_or(0);
         let mut actions = Vec::with_capacity(STOP_SIGNALS.len());
         let unregister = |actions: Vec<signal_hook_registry::SigId>| {
             for id in actions {

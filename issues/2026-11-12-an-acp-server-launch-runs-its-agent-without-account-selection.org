@@ -119,3 +119,40 @@
   - issues/2026-11-12-the-daemons-acp-socket-closes-every-connection-without-a-remote-server.org
     (the other ACP server path, which launches nothing at all without a hub)
   - specs/ACP.md, specs/Credentials-Management.md, specs/Remote-LLM-Proxy-Launch.md
+
+* Resolution (2026-11-13, partial)
+
+  The spec change was approved on 2026-11-12 by Zahary Karadjov and is in
+  =specs/ACP.md= § "Credentials", =specs/Credentials-Management.md=
+  § "Account Selection in =ah agent start=" (and § "Stored accounts with the
+  host HOME", =MAS-AREQ4=), =specs/Remote-LLM-Proxy-Launch.md= § "Client side"
+  and =specs/REST-Service/API.md= § "Create Task / Session: the account of a
+  launch".
+
+  Fixed:
+
+  - *The ACP server (access-point loop).* It selects before it starts an
+    adapter: =AgentStartArgs::select_launch_account= is the selection =run=
+    makes, and =crates/ah-cli/src/agent/launch_credentials.rs= makes it for an
+    adapter, as a host-home, unsandboxed, non-interactive launch of the agent
+    the adapter bridges to; =AgentProcessPool= keys adapters by (agent,
+    account). =crates/ah-cli/tests/access_point_account_selection.rs= covers
+    local mode, and remote mode up to the proxy (decided remote, no local
+    fallback, no adapter started when the proxy fails).
+  - *The ACP client in local mode.* =ah acp client= and =ah agent start
+    --agent acp= (which a REST task of agent type =acp= runs) select among the
+    bridged agent's accounts (=AgentStartArgs::credential_agent=) and hand
+    the bridged adapter the account
+    (=AgentStartArgs::hand_selected_account_to_bridged_adapter=).
+
+  Still open:
+
+  - *Remote mode for an adapter* is implemented (the adapter is wrapped in the
+    device relay as the ACP client's bridged agent is) but no test runs a
+    wrapped adapter: that needs a proxy host, a hub and a CA, which only the
+    Linux-only =remote_llm_proxy_e2e.rs= stands up, and it was not extended.
+  - *The startup model probe* of an ACP server runs its adapter without an
+    account. Settled: =specs/ACP.md= § "Credentials" admits it as the one
+    exception, approved 2026-11-13 by Zahary Karadjov.
+  - *An ACP server's session has no session row*, so its account is recorded
+    in the server's log only.

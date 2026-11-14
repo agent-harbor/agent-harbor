@@ -440,16 +440,19 @@ fn e2e_cli_recorder_wrapped_agent_start_stores_configured_priority() {
 /// Twin, first in the same fixture: the same failing launch on its own exits
 /// non-zero, which gives the code the agent's failure produces. Under the
 /// recorder that code is the recorder's own exit status, and the row the launch
-/// registered reads `failed` (with its level) straight from the daemon
-/// database — not after a daemon restart, whose startup sweep would answer
-/// `stopped` for a row nobody settled.
+/// registered reads `interrupted` (with its level: a non-zero exit nobody
+/// stopped is a crash, `specs/Session-Activity-States.md` § How an execution
+/// ends, decision 2) straight from the daemon database — not after a daemon
+/// restart, whose startup sweep would answer `interrupted` for a row nobody
+/// settled.
 ///
 /// @tag inbox-prioritization
 /// @tag e2e
 /// @spec specs/Inbox-Prioritization.md#lifecycle
 #[test]
-fn e2e_cli_recorder_wrapped_agent_start_failing_agent_settles_failed() {
-    let fixture = Fixture::new("e2e_cli_recorder_wrapped_agent_start_failing_agent_settles_failed");
+fn e2e_cli_recorder_wrapped_agent_start_failing_agent_settles_interrupted() {
+    let fixture =
+        Fixture::new("e2e_cli_recorder_wrapped_agent_start_failing_agent_settles_interrupted");
     fixture.configure_default_priority("high");
     let missing = fixture.root.path().join("no-such-scenario.yaml");
     let failing_agent = format!(
@@ -478,8 +481,8 @@ fn e2e_cli_recorder_wrapped_agent_start_failing_agent_settles_failed() {
     );
     assert_eq!(
         fixture.terminal_row(&session_id),
-        ("high".to_string(), "failed".to_string()),
-        "the row of a launch whose agent failed is settled failed, at its level"
+        ("high".to_string(), "interrupted".to_string()),
+        "the row of a launch whose agent exited non-zero is settled interrupted, at its level"
     );
 }
 
@@ -927,7 +930,8 @@ fn e2e_cli_recorder_wrapped_sandboxed_agent_start_settles_completed() {
 /// [`e2e_cli_recorder_wrapped_sandboxed_agent_start_settles_completed`] with
 /// an agent that fails (mock-agent given a scenario file that does not
 /// exist): the recorder reports the launch's failure, and the row reads
-/// `failed`, at its level, straight from the daemon database.
+/// `interrupted` (a non-zero exit nobody stopped, NI-M7 (2)), at its level,
+/// straight from the daemon database.
 ///
 /// @tag inbox-prioritization
 /// @tag e2e
@@ -935,9 +939,10 @@ fn e2e_cli_recorder_wrapped_sandboxed_agent_start_settles_completed() {
 /// @spec specs/Inbox-Prioritization.md#lifecycle
 #[cfg(target_os = "linux")]
 #[test]
-fn e2e_cli_recorder_wrapped_sandboxed_agent_start_failing_agent_settles_failed() {
-    let fixture =
-        Fixture::new("e2e_cli_recorder_wrapped_sandboxed_agent_start_failing_agent_settles_failed");
+fn e2e_cli_recorder_wrapped_sandboxed_agent_start_failing_agent_settles_interrupted() {
+    let fixture = Fixture::new(
+        "e2e_cli_recorder_wrapped_sandboxed_agent_start_failing_agent_settles_interrupted",
+    );
     fixture.configure_default_priority("high");
     let missing = fixture.root.path().join("no-such-scenario.yaml");
     let failing_agent = format!(
@@ -961,8 +966,9 @@ fn e2e_cli_recorder_wrapped_sandboxed_agent_start_failing_agent_settles_failed()
     );
     assert_eq!(
         fixture.terminal_row(&session_id),
-        ("high".to_string(), "failed".to_string()),
-        "the row of a sandboxed launch whose agent failed is settled failed, at its level"
+        ("high".to_string(), "interrupted".to_string()),
+        "the row of a sandboxed launch whose agent exited non-zero is settled interrupted, at \
+         its level"
     );
 }
 
@@ -1703,7 +1709,7 @@ impl Drop for LlmProxy {
 // ---------------------------------------------------------------------------
 
 /// The statuses a session ends in (`ah session list`'s `status`).
-const TERMINAL_STATUSES: &[&str] = &["completed", "failed", "cancelled", "stopped"];
+const TERMINAL_STATUSES: &[&str] = &["completed", "failed", "cancelled", "stopped", "interrupted"];
 
 /// One session as `ah --json session list` reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]

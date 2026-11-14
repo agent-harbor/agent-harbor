@@ -60,6 +60,7 @@ import { HistorySearch } from '../../components/task-details/HistorySearch';
 import { SudoApprovalCard } from '../../components/task-details/cards/SudoApprovalCard';
 import { DomainApprovalCard } from '../../components/task-details/cards/DomainApprovalCard';
 import { SuggestionCard } from '../../components/task-details/cards/SuggestionCard';
+import { ApprovalRequestCard } from '../../components/task-details/cards/ApprovalRequestCard';
 import { LoginRequiredCard } from '../../components/task-details/cards/LoginRequiredCard';
 import { promptDisplayTitle } from '../../viewmodel/session-card-vm';
 import { Markdown } from '../../components/markdown/Markdown';
@@ -377,6 +378,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     historyStepUp,
     initialActivityEvents,
     initialActivityEventsOwnerSessionId,
+    approvalRequests,
     loginRequests,
     managerFollowup,
     milestoneData,
@@ -1217,6 +1219,15 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       revision={loginRequests.requests}
                       onCancelled={() => loginRequests.sync()}
                       onResolved={() => loginRequests.sync()}
+                    />
+                  </div>
+                </Show>
+                <Show when={approvalRequests.hasPending()}>
+                  <div class="border-t border-bdr px-3 py-2" data-testid="approval-request-host">
+                    <ApprovalRequestCard
+                      vm={approvalRequests.vm}
+                      revision={approvalRequests.requests}
+                      onResolved={() => approvalRequests.sync()}
                     />
                   </div>
                 </Show>

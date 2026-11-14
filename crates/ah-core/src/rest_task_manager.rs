@@ -689,6 +689,20 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
             tool_execution_id: None,
             ts: datetime_ts,
         },
+        // An approval-required park (APR-AREQ1) is bridged to an informational
+        // log, as a login park is; the inbox card is built from the event by the
+        // server's inbox fold, not from this projection.
+        ah_rest_api_contract::SessionEvent::ApprovalRequired(event) => SessionEvent::Log {
+            level: LogLevel::Info,
+            message: format!(
+                "approval required ({}): {} (request {})",
+                String::from_utf8_lossy(&event.category),
+                String::from_utf8_lossy(&event.summary),
+                String::from_utf8_lossy(&event.request)
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
         // Click-to-open link spans are a client-side source map (M4); the core
         // task-manager model has no visible card for them. Represent them as a
         // trace-level log so hydration stays lossless without cluttering the
@@ -825,6 +839,7 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
         | ah_rest_api_contract::SessionEvent::SessionPullRequestAttributed(_)
         | ah_rest_api_contract::SessionEvent::SessionRepoInventorySample(_)
         | ah_rest_api_contract::SessionEvent::SessionGitCommitPatchId(_)
+        | ah_rest_api_contract::SessionEvent::SessionGitCommitMessageDigest(_)
         | ah_rest_api_contract::SessionEvent::SessionDeepResearchCompleted(_) => {
             SessionEvent::Log {
                 level: LogLevel::Debug,

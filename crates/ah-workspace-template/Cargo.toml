@@ -17,6 +17,7 @@ ah-extensions = { workspace = true }
 ah-org-context = { workspace = true }
 ah-vault = { workspace = true }
 anyhow = { workspace = true }
+cap-std = { workspace = true }
 config-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

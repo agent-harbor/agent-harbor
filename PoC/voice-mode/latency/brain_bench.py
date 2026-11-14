@@ -147,6 +147,7 @@ def start_brain(facts, log_path, port_file, args):
             "--cwd", str(args.workspace)]
     if facts:
         argv.append("--prefetch-facts")
+    argv += brain_agent_argv(args)
     started = time.time()
     log = open(log_path, "w")
     proc = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
@@ -156,6 +157,75 @@ def start_brain(facts, log_path, port_file, args):
             raise RuntimeError(f"the brain did not start (exit {proc.poll()}); log: {log_path}")
         time.sleep(0.2)
     return proc, f"http://127.0.0.1:{port_file.read_text().strip()}", time.time() - started
+
+
+def brain_agent_argv(args):
+    """How the brain reaches its agent, passed through to brain/run.sh: nothing
+    by default (brain.py runs its --agent's ACP adapter itself);
+    --brain-ah-acp-server runs it through Agent Harbor's foreground ACP
+    server, which selects the account before starting the adapter
+    (agent-harbor specs/ACP.md, "Credentials"); --brain-agent-command names
+    another ACP agent command (brain.py --agent-command)."""
+    argv = []
+    if getattr(args, "brain_ah_acp_server", False):
+        argv.append("--ah-acp-server")
+    command = getattr(args, "brain_agent_command", None)
+    if command:
+        argv += ["--agent-command", command]
+    return argv
+
+
+# The brain's route (brain_route) when it runs through Agent Harbor's ACP server.
+AH_ACP_ROUTE = "ah-acp-server"
+
+
+def ah_build(env=None):
+    """The Agent Harbor build brain/run.sh --ah-acp-server runs: its `ah`
+    (AH_BIN, else `ah` on PATH, as run.sh picks it), that binary's
+    `ah --version` (None when it cannot be run), the commit it was built from
+    when the bench is told (AH_COMMIT; None otherwise), and the adapter the
+    server runs (AH_ACP_ADAPTER, run.sh's default claude-code-acp)."""
+    env = os.environ if env is None else env
+    ah = env.get("AH_BIN") or "ah"
+    try:
+        done = subprocess.run([ah, "--version"], capture_output=True, text=True, timeout=60, env=dict(env))
+        version = done.stdout.strip() if done.returncode == 0 and done.stdout.strip() else None
+    except (OSError, subprocess.TimeoutExpired):
+        version = None
+    return {"bin": ah, "version": version, "commit": env.get("AH_COMMIT") or None,
+            "adapter": env.get("AH_ACP_ADAPTER") or "claude-code-acp"}
+
+
+def brain_route(args, env=None):
+    """How the brain reached its agent, for the export: `brain_route`
+    (AH_ACP_ROUTE through Agent Harbor's ACP server, which selected the
+    session's account; "agent-command" for --brain-agent-command; "adapter"
+    when brain.py ran its --agent's adapter itself), `brain_agent_argv` (what
+    brain_agent_argv gave brain/run.sh) and, on AH_ACP_ROUTE, `ah_build`
+    (ah_build). check_brain_results.py requires them on AH_ACP_ROUTE, so the
+    results can state that the bench ran through ah's account selection."""
+    argv = brain_agent_argv(args)
+    if getattr(args, "brain_ah_acp_server", False):
+        route = AH_ACP_ROUTE
+    elif getattr(args, "brain_agent_command", None):
+        route = "agent-command"
+    else:
+        route = "adapter"
+    return {"brain_route": route, "brain_agent_argv": argv,
+            "ah_build": ah_build(env) if route == AH_ACP_ROUTE else None}
+
+
+def route_line(body):
+    """The markdown's line naming the brain's route (check_brain_results.py
+    requires it on AH_ACP_ROUTE)."""
+    route = body.get("brain_route")
+    if route == AH_ACP_ROUTE:
+        build = body.get("ah_build") or {}
+        return (f"- Brain route: {AH_ACP_ROUTE}: the brain ran through Agent Harbor's ACP server "
+                f"(`{' '.join(body.get('brain_agent_argv') or [])}`), which selected each session's account "
+                f"before starting its adapter ({build.get('adapter')}); ah build `{build.get('version')}`, "
+                f"commit {build.get('commit') or 'not given'}.")
+    return f"- Brain route: {route} (`{' '.join(body.get('brain_agent_argv') or []) or 'no extra arguments'}`)."
 
 
 def stop_brain(proc):
@@ -225,7 +295,7 @@ def run_one(name, variant, utt, k, args, env, threshold, ready):
     before, server_before, health_before = ready
     record = {"name": name, "variant": variant, "utt": utt, "repeat": k, "load_before": before,
               "server_before": server_before, "talker_health_before": health_before, "rc": None,
-              "expected": expected_answer(utt, args.workspace)}
+              "expected": expected_answer(utt, args.workspace), "brain_agent_argv": brain_agent_argv(args)}
     trace = []
     warm_limit = None
     try:
@@ -514,7 +584,7 @@ def run_line(name, data):
             "feed_lag_max": data.get("meta", {}).get("feed_lag_max"), "rc": b["rc"],
             "brain_start_secs": b.get("brain_start_secs"), "expected": b["expected"],
             "brain_trace": data.get("brain_trace", []), "brain_requests": data.get("brain_requests", []),
-            "utterance": (data.get("utterances") or [None])[0],
+            "utterance": (data.get("utterances") or [None])[0], "brain_agent_argv": b.get("brain_agent_argv"),
             "measured": measure(data, data.get("brain_trace", []), b["expected"])}
 
 
@@ -540,7 +610,8 @@ def export(args, stem):
                                                     for v, (e, f) in VARIANTS.items()},
             "partials_secs": PARTIALS, "repeat": args.repeat, "threshold": threshold_of(args).as_dict(),
             "host_mode": bench.host_mode_of(threshold_of(args)),
-            "load_control": control, "runs": runs, "rejected": rejected, "summary": summary(runs)}
+            "load_control": control, **brain_route(args), "runs": runs, "rejected": rejected,
+            "summary": summary(runs)}
     stem = Path(stem)
     stem.parent.mkdir(parents=True, exist_ok=True)
     stem.with_suffix(".json").write_text(json.dumps(body, indent=1, default=str) + "\n")
@@ -627,6 +698,8 @@ def markdown(body):
                   f"- Accepted runs: {len(body['runs'])}; rejected attempts: {len(body['rejected'])}. m4 load of the "
                   f"accepted runs (before and after): {fmt(min(loads) if loads else None)}–"
                   f"{fmt(max(loads) if loads else None)}."]
+    if body.get("brain_route"):
+        lines.append(route_line(body))
     if body.get("load_control"):
         c = body["load_control"]
         lines.append(f"- Load control: {c.get('decision')} ({c.get('summary', '')}). Criterion, fixed before "
@@ -693,6 +766,11 @@ def main():
     ap.add_argument("--workspace", type=Path, default=WORKSPACE, help="the brain's --cwd (read-only)")
     ap.add_argument("--max-wait", type=float, default=120, help="conductor --max-wait (default %(default)s)")
     ap.add_argument("--brain-start-wait", type=float, default=240)
+    ap.add_argument("--brain-ah-acp-server", action="store_true",
+                    help="run the brain's agent through Agent Harbor's foreground ACP server (brain/run.sh "
+                         "--ah-acp-server), so the session's account is selected by Agent Harbor")
+    ap.add_argument("--brain-agent-command", metavar="CMD",
+                    help="the brain's ACP agent command (brain/run.sh --agent-command; default: its --agent's)")
     ap.add_argument("--idle-wait", type=float, default=900)
     ap.add_argument("--attempts", type=int, default=3)
     ap.add_argument("--talker-ssh")

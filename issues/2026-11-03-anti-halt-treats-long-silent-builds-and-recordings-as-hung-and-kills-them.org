@@ -30,6 +30,31 @@
   (=initial_timeout = "15m"=, =interactive_background timeout = "4h"=), which is the
   workaround, not the fix.
 
+** Observed again, as a deadlock (2026-11-13)
+
+  agent-harbor-cli 0.6.17, Claude Code session on nixos-ci-bare-001, foreground Bash command
+  =nix develop -c bash -c "cargo build -p llm-api-proxy --bins > build.log; just
+  test-rust-package-focused ... > unit.log; ..."= (all output redirected to files, so the
+  PTY was silent). The command was taken over with =[AH-ANTI-HALT] Process moved to
+  background=, =CLASSIFICATION: deadlock=, synthetic exit 130.
+
+  At the time, the tree was =zsh -> bash -> just -> bash -> bash -> cargo-nextest -> cargo=
+  with eight =rustc= children compiling (CARGO_BUILD_JOBS=8), plus the relay and nix
+  processes: more than the 16 processes L0 classifies. =unit.log= was written seconds before
+  the check. The build finished normally, 8 min later.
+
+  Likely cause, not verified in code: =cargo='s worker threads park in =futex= waits for
+  the compilers it started, so =cargo= alone reads as =DeadlockOrContention=, the most
+  confident reading in the tree, and becomes the focus. The busy =rustc= leaves may not be
+  among the 16 classified processes.
+
+  The spec now states the expected behaviour (operator decision, 2026-11-13):
+  specs/Agent-Anti-Halting.md, "A parent waiting on working descendants is never the hang"
+  (progress over the whole tree, working leaves classified first, a deadlock only in a
+  quiescent tree), and "Interrupt only as a last resort" (a stall goes to =ah agent monitor=
+  when the session has one, and the agent's own foreground timeout is awaited before any
+  takeover).
+
 * Expected
 
   Two things, in the order of importance:

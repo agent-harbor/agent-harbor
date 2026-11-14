@@ -37,15 +37,24 @@ this file says what the proxy host feeds it and what it does with the answer.
 ([LLM-Request-Capture.md](LLM-Request-Capture.md#remote-proxy-service-llm-api-proxy-serve-remote))
 takes, besides `ah_session_id` and `agent`:
 
-| Field                | Meaning                                                                                                                                          |
-| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `account`            | `--account`: an account of the proxy host's registry. Optional                                                                                   |
-| `associated_account` | The session's persisted `associated_account` on the device (a fork child's inherited one, a resumed or migrated session's). Optional, a hint     |
-| `llm_policy`         | The session's effective repository LLM policy in portable form ([§ The portable policy](#the-portable-policy)). Optional: absent means no policy |
+| Field                      | Meaning                                                                                                                                                                                                                                                                                                        |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `account`                  | `--account`: an account of the proxy host's registry. Optional                                                                                                                                                                                                                                                 |
+| `associated_account`       | The session's persisted `associated_account` on the device (a fork child's inherited one, a resumed or migrated session's). Optional, a hint                                                                                                                                                                   |
+| `llm_policy`               | The session's effective repository LLM policy in portable form ([§ The portable policy](#the-portable-policy)). Optional: absent means no policy                                                                                                                                                               |
+| `continues_native_session` | The agent's own conversation id that the launch continues, read from the operator's passthrough arguments: Claude Code's `--resume <id>` (with or without `--fork-session`), Codex's `resume <id>` / `fork <id>` (also under `exec`). Optional; a UUID, else the request is refused as invalid (decision Q119) |
 
 The `201` answer names the bound `account` (always set now) and its
-`selection_reason`: `named`, `session_affinity`, `associated_account`,
-`only_account`, `policy` or `load_fallback`. The body limit is 64 KiB.
+`selection_reason`: `named`, `session_affinity`, `native_session_affinity`,
+`associated_account`, `only_account`, `policy` or `load_fallback`. The body
+limit is 64 KiB.
+
+A proxy host older than decision Q119 refuses `continues_native_session` as
+an unknown field (`400 remote_proxy_invalid_capture_session_request`). The
+device then opens the session once more without it, logs that the proxy
+cannot keep the conversation's account, and launches on the account that
+opening selects: an older proxy costs the continuation its prompt cache, not
+its launch.
 
 🚧 Proposed, with the reserve and admission stages of step 4 below: the request gains the optional
 `model` (a model id), `launch_class` (`interactive`, the default, or a scheduled or automated
@@ -95,6 +104,10 @@ In order; the first that applies wins:
    holds as limited while another permitted account is not (decision Q98:
    affinity is a preference, never a reason to start on a spent account;
    such an account then ranks with the limited ones after step 4).
+   After it, for a request that names `continues_native_session`, **the
+   proxy's conversation record** for `(agent, conversation id)`
+   ([§ Affinity](#affinity), decision Q119), under the same conditions
+   (`native_session_affinity`).
 3. **The device's `associated_account` hint**, under the same conditions.
 4. **Scored selection** over the proxy host's accounts of the agent:
    - candidates are the `active`, unencrypted accounts, filtered by the
@@ -281,6 +294,32 @@ re-binds it. The binding is durable on the proxy host:
   sessions and devices. A relay that opens a new capture session after its
   old one expired, a crash-restored session and a `switch-os` continuation
   carry the same AH session id, so they land on the same account (step 2).
+- `native-session-affinity/<sha256("<agent>:<conversation id>")>.json`
+  (`0600`) records, per agent conversation, the account the capture session
+  was bound to when it last received a request naming the conversation
+  (decision Q119). The proxy reads the id from the request's own
+  conversation header: Claude Code's `X-Claude-Code-Session-Id`, Codex's
+  `thread-id` (its `session-id` when it sends no `thread-id`), on HTTP/1.1,
+  HTTP/2 and the Responses WebSocket handshake alike, as a canonical
+  lowercase UUID; a request that names none, or names something else,
+  records nothing. It is written when a capture session first receives the
+  conversation and again on its next request after the session's account
+  changed, so it follows runtime switches (a request detoured or replayed on
+  another account moves it only with the binding). The header is the
+  agent's, so the record is bounded: a capture session records at most 64
+  conversations, and a record not written for 24 hours (longer than any
+  provider prompt cache lives) is removed when the proxy opens its state
+  and at most hourly when a new record is written. Two live capture sessions
+  of one conversation on different accounts leave the record on whichever
+  wrote last. A launch whose passthrough arguments continue a
+  conversation (`--resume U`, `--resume U --fork-session`, `codex exec resume
+U`, `codex exec fork U`) is a new AH session that no AH-session record or
+  device hint names; it sends `continues_native_session: U` and lands on the
+  account that served `U` (step 2). A fork's requests name its own new
+  conversation id, so a fork of the fork follows the same account. This is
+  how a Manager host keeps a baseline and every fork of it on one account
+  without naming it: the forks follow whatever account the baseline got; a
+  launch that must use one account regardless names it with `--account`.
 - A fork child has a new session id. Its device row inherits the parent's
   `associated_account` (RAR4), which the device sends as the hint (step 3).
 - `capture-sessions/<id>/events.jsonl` (`0600`) logs `account_selected`,
@@ -782,6 +821,15 @@ It is attributed to no capture session and to no device. Its outcome:
   the next check runs at the next interval. A check never refreshes the
   stored login beyond what a request on it would.
 
+The proxy looks for checks that fall due every 30 seconds, so a check starts
+at most that late; it goes to the host the proxy routes `api.anthropic.com`
+to, follows no redirect, and ends as `inconclusive` (`timeout`) after 30
+seconds. The refusal is Anthropic's, so the check is its Messages API
+request; an account of another provider that carries the mark has no check
+and is `inconclusive` (`unsupported_provider`). The interval in effect when a
+check is scheduled sets its time: a changed key applies from the next check
+on.
+
 Rationale for ending the mark on a re-check: unlike the profile and usage
 endpoints, an inference answer is the very thing the refusal withheld, so
 it is first-hand evidence that the access is back. The operator decided
@@ -798,12 +846,26 @@ and it applies only to accounts the provider is refusing.
 ([§ Evidence](#evidence-and-ah-credentials-status)) gains `rechecks`
 (count), `last_recheck_at_ms`, `last_recheck_outcome` (`refused`,
 `restored`, `inconclusive`) and `last_recheck_detail` (the provider's error
-code or the HTTP status, never a body); an ended refusal episode gains
-`recovered.cause` `recheck` or `verified`. The record of an ended refusal
-episode is kept **30 days** after it ended (other ended episodes: a day), so
-the operator can see when and how it was resolved. A build that predates
-these fields keeps reading the file (unknown fields are kept, as for an
-unknown cause).
+code or the HTTP status, or why the proxy could not make the check, such as
+`timeout`; never a body); an ended refusal episode gains `recovered.cause`
+`recheck` or `verified`. Two more fields keep the schedule apart from the
+mark: `refused_since_ms`, when the organization first refused the account in
+this episode (the mark's own time, `unhealthy_at_ms`, moves with every later
+refusal, because a verification must postdate the latest one), and
+`next_recheck_at_ms`, when the next re-check is due. The proxy sets the
+second at the mark (one interval later) and after each check (one interval
+after it), so the schedule survives a restart and `ah credentials status`
+shows it without knowing the proxy's configuration; a record without it is
+due one interval after `refused_since_ms`. The record of an ended refusal
+episode is kept **30 days** after it ended (other ended episodes: a day; the
+retention applies when the proxy starts and whenever it reads the records, so
+the status and the metrics never show an expired one), so the operator can
+see when and how it was resolved. A build from before these fields cannot
+read a file holding a `recovered.cause` `recheck` (its `ah credentials
+status` then shows no health at all, as it does for the `organization_refused`
+cause above); builds from this one on read a cause or an outcome they do not
+know, and keep the fields they do not know (on a record and at the top of the
+file) when they rewrite it.
 
 **The operator's note.** `ah credentials note <account> <text>` (on the
 proxy host; `--clear` removes it) stores a short free-text note on the
@@ -819,21 +881,35 @@ metric label.
 - `ah credentials status`: AVAILABLE reads `refused by its organization
 since <time>`; the single-account view adds the re-checks (count, the
   last one's time and outcome, the next one's time) and the note; an
-  episode resolved within 30 days reads `refusal resolved <time> by
-<recheck|verification> after <duration>`.
-- The proxy's `accounts` status document carries the same fields.
+  episode resolved within 30 days keeps its block, which reads `refusal
+resolved <time> by <recheck|verification> after <duration>`.
+- The proxy's `accounts` status document carries the same fields for each
+  account: `health_cause`, `refused_since_ms`, `rechecks`,
+  `last_recheck_at_ms`, `last_recheck_outcome`, `last_recheck_detail`,
+  `next_recheck_at_ms`, `resolved_at_ms`, `resolved_by` and the per-outcome
+  counts of the metric as `recheck_outcomes`; absent while they say nothing.
 - Metrics ([Remote-LLM-Proxy.md § Metrics](Remote-LLM-Proxy.md#metrics)):
   `account_health_cause{agent,account,cause}` (1 for the current unhealthy
   cause), `account_refused_since_timestamp_seconds{agent,account}`,
-  `account_refusal_last_recheck_timestamp_seconds{agent,account}`,
+  `account_refusal_last_recheck_timestamp_seconds{agent,account,outcome}`
+  (the outcome of the latest re-check, one series per refused account),
   `account_refusal_rechecks_total{agent,account,outcome}` and
   `account_refusal_resolved_timestamp_seconds{agent,account,cause}` (for
   the 30 days the ended record is kept).
 - Grafana (infra, `services/monitoring/dashboards/agent-harbor-control-plane.json`):
-  a table of refused accounts (account, since, how long, last re-check and
-  outcome) and of refusals resolved in the last 30 days; an alert rule that
-  fires when an account is refused, so the operator learns of it without
-  looking.
+  the tables "Accounts refused by their organization" (account, since, how
+  long, last re-check and its outcome) and "Accounts whose organization
+  refusal ended in the last 30 days" (account, resolved at, by what), both
+  built from the series above with no account named in the dashboard; and
+  the alert `MclAgentHarborLlmProxyAccountOrgRefused`
+  (`infra/services/monitoring/rules/mcl-agent-harbor-org-refusal.yml`,
+  warning, `for: 5m`), which fires for each account whose
+  `account_health_cause{cause="organization_refused"}` is `1` and names
+  it, so the operator learns of it without looking, and resolves when the
+  mark ends. The table's last re-check time and its outcome come from the
+  one series `account_refusal_last_recheck_timestamp_seconds{outcome}`
+  (value: when, label: the outcome), restricted to the accounts currently
+  refused and reduced to one row per account (the latest re-check).
 
 ### Local mode
 
@@ -1124,7 +1200,8 @@ The index of every decision is in
   `associated_account` hint, then selection. Rationale: the AH session id is
   what crash restore and `switch-os` preserve (RAR4), and the proxy's record
   follows its own switches while the device row does not; a fork has a new
-  id, which only the hint carries.
+  id, which only the hint carries. Amended by Q119: the conversation record
+  comes after the AH-session record and before the hint.
 - **Q35. The policy travels in portable form.** _Resolved:_ per governed
   repository its providers and account-token sets, plus preferred tokens,
   evaluated by the proxy host against its own accounts with the local
@@ -1279,3 +1356,30 @@ hi claude` started on an account `ah credentials status` showed at 100 %
   re-registration covers relays already deployed, guest relays, held-login
   sessions (whose relay would refuse a new session bound to a login of
   another shape) and the in-tunnel and auth-host paths the relay cannot see.
+- **Q119. A launch that continues a native conversation keeps its
+  account.** _Resolved (2026-11-13, for RAR-AREQ6; from the issue
+  `issues/2026-11-13-a-launch-that-resumes-a-native-agent-session-gets-a-fresh-account-and-loses-its-prompt-cache.org`,
+  resolved by the change that implements this decision and kept in git
+  history):_ the proxy keys a second affinity record on the agent's
+  own conversation id, read from each request's conversation header, and a
+  capture-session request that names `continues_native_session` is bound to
+  that record's account after the AH-session record and before the device's
+  hint (step 2). The device reads the id from the operator's passthrough
+  arguments; it sends nothing for a continuation that names no id
+  (`--continue`, `--resume` without an id, `--last`). A continuation the
+  proxy binds otherwise (no record yet, or the record's account limited or
+  no longer permitted) is logged by the device at `warn`, naming the
+  conversation, the account and the `selection_reason`. Rationale: a
+  passthrough `--resume` or `--fork-session` starts a new AH session, so
+  neither earlier key exists for it, and the device's own registry does not
+  hold the remote account or the conversation id of a fleet launch (on the
+  2026-11-13 fleet host none of 75 remote-mode rows had an
+  `associated_account`). The proxy host chooses every remote-mode account
+  and sees every request, so it is the one place that can tie the
+  conversation to its account across devices. The conversation record
+  outranks the device's hint because it follows the proxy's switches; a
+  device-side `associated_account` lookup by conversation id is not used.
+  The id is only a key: the record names an account the proxy host already
+  holds, re-checked against the policy and the limit book like every other
+  affinity step, so a forged or guessed id can at most choose among the
+  accounts the device token could already name.

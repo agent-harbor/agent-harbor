@@ -1265,23 +1265,15 @@ fn agent_reported_model_event(
 // any tool/thought/message RecAgentEvents.
 
 /// Map the recorder's `--agent-software` value onto the [`AgentType`] used by the
-/// native session-file watchers. Returns `None` for agents without a watcher.
+/// native session-file watchers: the canonical conversion
+/// (`AgentType::from_software`), for the agents that have a watcher. Muse and
+/// the Cursor store have none yet, so they get no watcher.
 fn agent_software_to_watcher_agent_type(
     software: AgentSoftware,
 ) -> Option<ah_core::observed_events::AgentType> {
     use ah_core::observed_events::AgentType;
-    Some(match software {
-        AgentSoftware::Claude => AgentType::ClaudeCode,
-        AgentSoftware::Codex => AgentType::Codex,
-        AgentSoftware::Goose => AgentType::Goose,
-        AgentSoftware::Opencode => AgentType::OpenCode,
-        AgentSoftware::Grok => AgentType::Grok,
-        AgentSoftware::Gemini => AgentType::Gemini,
-        AgentSoftware::Qwen => AgentType::Qwen,
-        AgentSoftware::Copilot => AgentType::Copilot,
-        AgentSoftware::AntiGravity => AgentType::AntiGravity,
-        _ => return None,
-    })
+    AgentType::from_software(software)
+        .filter(|agent_type| !matches!(agent_type, AgentType::Muse | AgentType::Cursor))
 }
 
 fn remote_command_exec_socket() -> Option<std::ffi::OsString> {
@@ -20739,14 +20731,22 @@ mod native_session_lease_tests {
         )]
     }
 
-    /// Two concurrent recorders on one agent home and one workspace: the first
-    /// takes the lease, the second runs WITHOUT native ingestion.
+    /// Two concurrent recorders on one agent home and one workspace never fail
+    /// the second launch.
     ///
     /// `ah implement --loop rigid` fans its reviewers out concurrently into the
     /// same in-place workspace with the same agent, so this is its normal shape,
     /// not an edge case. Failing the second launch failed the whole campaign.
+    ///
+    /// What the second gets depends on the agent's session map
+    /// (`specs/AHR-Event-Fusion.md` § "Native Session Ownership Invariant",
+    /// rule 3; NI-M8, operator decision 2026-11-12): Claude Code declares one,
+    /// so its second recorder joins the first and ingests its own sessions,
+    /// and every recording runs its own ledger; an agent without one (Gemini
+    /// CLI) cannot tell the two recordings' sessions apart, so its second
+    /// recorder declines to ingest rather than mis-attribute.
     #[test]
-    fn a_contended_lease_runs_without_ingestion_rather_than_failing_the_launch() {
+    fn a_contended_lease_never_fails_the_launch() {
         let temp = tempfile::TempDir::new().expect("create lease fixture");
         let workspace = temp.path().join("workspace");
         let home = temp.path().join("claude-home");
@@ -20758,22 +20758,42 @@ mod native_session_lease_tests {
             prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace, None, None)
                 .expect("the first recorder takes the lease");
         assert!(first.is_some(), "the first recorder must ingest natively");
-
         let second =
             prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace, None, None)
                 .expect("a contended lease must not fail the launch");
         assert!(
-            second.is_none(),
-            "the second recorder must decline to ingest rather than mis-attribute"
+            second.is_some(),
+            "Claude Code's second recorder joins the first and ingests its own sessions"
+        );
+
+        let gemini_home = temp.path().join("gemini-home");
+        std::fs::create_dir_all(&gemini_home).expect("create the Gemini home");
+        let gemini_env = vec![(
+            "HOME".to_string(),
+            gemini_home.to_string_lossy().into_owned(),
+        )];
+        let gemini_first =
+            prepare_native_session_lease(&AgentType::Gemini, &gemini_env, &workspace, None, None)
+                .expect("the first recorder takes the lease");
+        assert!(
+            gemini_first.is_some(),
+            "the first recorder must ingest natively"
+        );
+        let gemini_second =
+            prepare_native_session_lease(&AgentType::Gemini, &gemini_env, &workspace, None, None)
+                .expect("a contended lease must not fail the launch");
+        assert!(
+            gemini_second.is_none(),
+            "an agent without a session map declines to ingest rather than mis-attribute"
         );
 
         // Releasing the first lease lets the next recorder ingest again, so the
         // degradation is per-launch and not sticky.
-        drop(first);
-        let third =
-            prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace, None, None)
+        drop(gemini_first);
+        let gemini_third =
+            prepare_native_session_lease(&AgentType::Gemini, &gemini_env, &workspace, None, None)
                 .expect("an uncontended lease is still taken");
-        assert!(third.is_some());
+        assert!(gemini_third.is_some());
     }
 
     /// A different workspace is a different lease, so the common case — two

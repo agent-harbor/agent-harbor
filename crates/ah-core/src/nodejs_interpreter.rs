@@ -19,6 +19,13 @@
 //! 2. If not found, try to find `node` in the system PATH
 //! 3. If neither is available, return a helpful error message
 //!
+//! A runtime that is found is used only if it is *adequate*: it can `require()`
+//! an ES module (see [`probe_runtime`]). The ah-lib loop driver compiles to
+//! CommonJS and loads the ESM-only `@agent-harbor/sdk`, `workflow-sdk` and
+//! `milestones-file` packages with `require()`, which fails with
+//! `ERR_REQUIRE_ESM` on an older runtime before any agent starts. An inadequate
+//! runtime is skipped and the next one is tried.
+//!
 //! # Platform-Specific Electron Locations
 //!
 //! - **macOS**: `/Applications/Agent Harbor.app/Contents/MacOS/Agent Harbor`
@@ -44,6 +51,8 @@
 //! ```
 
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use ah_domain_types::NodejsInterpreter;
 use thiserror::Error;
@@ -170,7 +179,8 @@ impl NodejsCommand {
 /// This is the main entry point for interpreter resolution. It handles all three
 /// interpreter modes:
 ///
-/// - `Auto`: Try Electron first, then system node, then error
+/// - `Auto`: Try Electron first, then system node, then error; a runtime that
+///   cannot load the loop driver ([`probe_runtime`]) is skipped
 /// - `Electron`: Locate the Electron binary from the GUI installation
 /// - `Path`: Validate and use the specified path
 ///
@@ -211,27 +221,52 @@ pub fn find_nodejs_interpreter(interpreter: &NodejsInterpreter) -> Result<Nodejs
     }
 }
 
+/// [`find_nodejs_interpreter`] for async code: the lookup runs on Tokio's
+/// blocking pool, never on the calling worker.
+///
+/// The `Auto` mode starts each runtime it finds to probe it
+/// ([`probe_runtime`]). That takes tens of milliseconds, but a runtime that
+/// hangs is waited for up to [`RUNTIME_PROBE_TIMEOUT`], and an async server
+/// that called the blocking lookup directly would hold a runtime worker (and
+/// every task queued on it) for that long.
+///
+/// Must be called inside a Tokio runtime.
+pub async fn find_nodejs_interpreter_async(
+    interpreter: &NodejsInterpreter,
+) -> Result<NodejsCommand> {
+    let interpreter = interpreter.clone();
+    match tokio::task::spawn_blocking(move || find_nodejs_interpreter(&interpreter)).await {
+        Ok(result) => result,
+        // A panic in the lookup is the caller's panic, as it would be had the
+        // lookup run on its own thread.
+        Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+        Err(err) => Err(NodejsInterpreterError::Io(std::io::Error::other(format!(
+            "the Node.js interpreter lookup did not complete: {err}"
+        )))),
+    }
+}
+
 /// Auto-detect the best available Node.js interpreter.
 ///
 /// Implements the fallback chain:
 /// 1. Try to find Electron binary
-/// 2. If not found, try to find system `node` in PATH
-/// 3. If neither found, return helpful error message
+/// 2. If not found, or it is not adequate, try to find system `node` in PATH
+/// 3. If no adequate runtime is found, return a helpful error message
 fn find_auto_interpreter() -> Result<NodejsCommand> {
-    // First, try Electron (preferred for GUI installations)
+    let mut candidates = Vec::new();
+    // First, Electron (preferred for GUI installations: no separate Node.js
+    // installation is needed)
     if let Ok(electron_path) = find_electron_binary() {
         tracing::debug!("Auto mode: found Electron at {}", electron_path.display());
-        return Ok(NodejsCommand::from_electron(electron_path));
+        candidates.push(NodejsCommand::from_electron(electron_path));
     }
-
-    // Second, try system node
+    // Second, system node
     if let Ok(node_path) = find_system_node() {
         tracing::debug!("Auto mode: found system node at {}", node_path.display());
-        return Ok(NodejsCommand::new(node_path));
+        candidates.push(NodejsCommand::new(node_path));
     }
 
-    // Neither found - return helpful error
-    Err(NodejsInterpreterError::NotFound {
+    select_adequate_runtime(candidates).map_err(|rejected| NodejsInterpreterError::NotFound {
         message: format!(
             "The agent-harbor task executor requires Node.js to run the TypeScript loop driver. \
              Please either:\n\
@@ -240,11 +275,175 @@ fn find_auto_interpreter() -> Result<NodejsCommand> {
              2. Install Node.js and ensure it's in your PATH\n\
              3. Use --nodejs-interpreter <path> to specify an explicit path\n\
              \n\
+             {}\
              Expected Electron locations:\n\
              {}",
+            rejected_runtimes_help(&rejected),
             expected_electron_paths_help()
         ),
     })
+}
+
+/// The first of `candidates`, in order, that [`probe_runtime`] finds
+/// adequate. Candidates after it are not probed.
+///
+/// On failure, returns every candidate with the reason it was rejected (empty
+/// when there were no candidates at all), for the caller's error message.
+fn select_adequate_runtime(
+    candidates: Vec<NodejsCommand>,
+) -> std::result::Result<NodejsCommand, Vec<(NodejsCommand, String)>> {
+    let mut rejected = Vec::new();
+    for candidate in candidates {
+        match probe_runtime(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(reason) => {
+                tracing::warn!(
+                    "Skipping Node.js runtime {}: {reason}",
+                    candidate.path.display()
+                );
+                rejected.push((candidate, reason));
+            }
+        }
+    }
+    Err(rejected)
+}
+
+/// The lines of the "no interpreter" error that say why each runtime found
+/// was skipped; empty when none was found.
+fn rejected_runtimes_help(rejected: &[(NodejsCommand, String)]) -> String {
+    if rejected.is_empty() {
+        return String::new();
+    }
+    let mut help = String::from(
+        "Found, but cannot load the loop driver (it needs a runtime that can require() an \
+         ES module: Node.js 20.19, 22.12, 23 or newer):\n",
+    );
+    for (candidate, reason) in rejected {
+        help.push_str(&format!("  - {}: {reason}\n", candidate.path.display()));
+    }
+    help.push('\n');
+    help
+}
+
+/// The script [`probe_runtime`] runs. It prints the runtime's version and
+/// whether it can `require()` an ES module.
+///
+/// `process.features.require_module` is Node.js's own report of that
+/// capability: true where `require(esm)` is enabled (unflagged from 20.19.0,
+/// 22.12.0 and 23.0.0; behind `--experimental-require-module` in 22.10 and
+/// 22.11, where it reflects the flag) and absent before it existed, as in the
+/// Node.js 20.18 that Electron 33 embeds.
+/// <https://nodejs.org/api/process.html#processfeaturesrequire_module>
+/// <https://nodejs.org/api/modules.html#loading-ecmascript-modules-using-require>
+const REQUIRE_ESM_PROBE: &str =
+    "process.stdout.write(process.version + ' ' + (process.features.require_module === true))";
+
+/// How long [`probe_runtime`] waits for the runtime to answer. Generous,
+/// because the first start of a freshly installed app can be slowed by the
+/// platform's code-signature checks.
+const RUNTIME_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// The most of the capability probe's output [`probe_runtime`] reads. The
+/// answer ([`REQUIRE_ESM_PROBE`]) is a version and a boolean.
+const PROBE_OUTPUT_LIMIT: u64 = 4096;
+
+/// Check that `runtime` can run the loop driver: it starts, and it can
+/// `require()` an ES module ([`REQUIRE_ESM_PROBE`]).
+///
+/// The probe runs the runtime in the environment the loop driver will inherit:
+/// the command's environment variables (`ELECTRON_RUN_AS_NODE=1` for
+/// Electron) over the inherited environment, so an inherited `NODE_OPTIONS`
+/// such as `--experimental-require-module` counts for the probe as it will for
+/// the real run. (Per-task variables the executor adds later are not known
+/// here and are not applied.) An Electron whose `RunAsNode` fuse is off fails the probe
+/// too, because it does not run the script.
+///
+/// Returns why the runtime is not adequate.
+fn probe_runtime(runtime: &NodejsCommand) -> std::result::Result<(), String> {
+    probe_runtime_within(runtime, RUNTIME_PROBE_TIMEOUT)
+}
+
+/// [`probe_runtime`] with a deadline of `timeout` for the runtime's answer.
+fn probe_runtime_within(
+    runtime: &NodejsCommand,
+    timeout: Duration,
+) -> std::result::Result<(), String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    // The answer goes to an anonymous temporary file, not a pipe. A pipe
+    // reaches end-of-file only when every process holding its write end has
+    // closed it, not when the runtime exits: a process the runtime started
+    // that inherited its stdout (a launcher stub's helper, say) would hold the
+    // read open for as long as it lives, and a reader thread bounded by the
+    // deadline would still be left behind, blocked, for that long. A file is
+    // complete when the runtime exits, whoever else still holds it, and needs
+    // no thread. The file is unlinked from the start (on Windows, deleted
+    // when its last handle closes), so nothing is left behind either way.
+    let mut output = tempfile::tempfile()
+        .map_err(|err| format!("capability probe output file could not be created: {err}"))?;
+    let child_stdout = output
+        .try_clone()
+        .map_err(|err| format!("capability probe output file could not be shared: {err}"))?;
+
+    let mut command = Command::new(&runtime.path);
+    command
+        .arg("-e")
+        .arg(REQUIRE_ESM_PROBE)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(child_stdout))
+        .stderr(Stdio::null());
+    for (key, value) in &runtime.env_vars {
+        command.env(key, value);
+    }
+    let deadline = Instant::now() + timeout;
+    let mut child = command.spawn().map_err(|err| format!("could not be started: {err}"))?;
+    // `command` keeps the parent's copy of the child's stdout handle open
+    // until it is dropped; nothing below needs it.
+    drop(command);
+
+    // Poll rather than block, so a runtime that hangs (a GUI that ignored
+    // ELECTRON_RUN_AS_NODE, say) cannot stall the caller. On every early
+    // return the runtime is killed and reaped.
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "did not answer the capability probe within {}s",
+                    timeout.as_secs_f32()
+                ));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("could not be waited for: {err}"));
+            }
+        }
+    };
+
+    // The answer is a few bytes. Read at most a little more than that, so a
+    // process the runtime left behind that keeps writing cannot make this
+    // read large.
+    let mut answer = Vec::new();
+    output
+        .seek(SeekFrom::Start(0))
+        .and_then(|_| (&mut output).take(PROBE_OUTPUT_LIMIT).read_to_end(&mut answer))
+        .map_err(|err| format!("capability probe output could not be read: {err}"))?;
+    if !status.success() {
+        return Err(format!("capability probe failed ({status})"));
+    }
+    let stdout = String::from_utf8_lossy(&answer);
+    match stdout.trim().split_once(' ') {
+        Some((_, "true")) => Ok(()),
+        Some((version, "false")) => Err(format!("Node.js {version} cannot require() an ES module")),
+        _ => Err(format!(
+            "capability probe printed {:?}, not a version and true/false",
+            stdout.trim()
+        )),
+    }
 }
 
 // =============================================================================
@@ -1318,6 +1517,317 @@ mod tests {
 
             let candidates = [windows_installed_electron_binary(program_files.path())];
             assert!(find_electron_binary_in(&candidates).is_err());
+        }
+    }
+
+    /// Runtime adequacy (`select_adequate_runtime` / `probe_runtime`).
+    ///
+    /// The runtimes here are fake: shell scripts that answer the capability
+    /// probe the way a given Node.js or Electron would. That is justified
+    /// because the subject is the selection (which runtime is probed, in what
+    /// order, with which environment, and what is done with the answer), and
+    /// reproducing it with real runtimes would need a Node.js 20.18 and a
+    /// newer one installed side by side on every test host. Each fake checks
+    /// that it was handed the real probe script, so the protocol between the
+    /// probe and a runtime is still exercised. What the probe expression
+    /// prints on a real Node.js is checked separately against the `node` the
+    /// dev shell provides. Unix only: the fakes are `#!/bin/sh` scripts.
+    #[cfg(unix)]
+    mod runtime_adequacy {
+        use super::*;
+
+        /// A fake runtime at `dir/name` that prints `answer` to the probe.
+        /// It exits 9 without answering unless it was given `-e` and the probe
+        /// script (and, when `needs_run_as_node`, `ELECTRON_RUN_AS_NODE=1`,
+        /// without which Electron would start its GUI instead). If `marker` is
+        /// given, it also creates that file, recording that it was probed.
+        fn fake_runtime(
+            dir: &Path,
+            name: &str,
+            answer: &str,
+            needs_run_as_node: bool,
+            marker: Option<&Path>,
+        ) -> PathBuf {
+            let path = dir.join(name);
+            let run_as_node_check = if needs_run_as_node {
+                "[ \"$ELECTRON_RUN_AS_NODE\" = 1 ] || exit 9\n"
+            } else {
+                ""
+            };
+            let touch = marker.map(|m| format!("touch '{}'\n", m.display())).unwrap_or_default();
+            let script = format!(
+                "#!/bin/sh\n{touch}{run_as_node_check}\
+                 [ \"$1\" = -e ] || exit 9\n\
+                 case \"$2\" in *process.features.require_module*) ;; *) exit 9 ;; esac\n\
+                 printf '%s' '{answer}'\n"
+            );
+            fs::write(&path, script).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        }
+
+        /// The installed app's Electron 33 embeds Node.js 20.18, which cannot
+        /// `require()` the ESM-only SDK: it is skipped, and system node runs
+        /// the loop driver.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn a_too_old_electron_is_skipped_for_an_adequate_system_node() {
+            let dir = TempDir::new().unwrap();
+            let electron = fake_runtime(dir.path(), "Agent Harbor", "v20.18.3 false", true, None);
+            let node = fake_runtime(dir.path(), "node", "v24.14.1 true", false, None);
+
+            let selected = select_adequate_runtime(vec![
+                NodejsCommand::from_electron(electron),
+                NodejsCommand::new(node.clone()),
+            ])
+            .expect("system node is adequate");
+
+            assert_eq!(selected, NodejsCommand::new(node));
+        }
+
+        /// An adequate bundled runtime is still preferred, and the runtimes
+        /// after it are not even started.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn an_adequate_electron_is_kept_and_system_node_is_not_probed() {
+            let dir = TempDir::new().unwrap();
+            let marker = dir.path().join("node-was-probed");
+            let electron = fake_runtime(dir.path(), "Agent Harbor", "v22.14.0 true", true, None);
+            let node = fake_runtime(dir.path(), "node", "v24.14.1 true", false, Some(&marker));
+
+            let selected = select_adequate_runtime(vec![
+                NodejsCommand::from_electron(electron.clone()),
+                NodejsCommand::new(node),
+            ])
+            .expect("Electron is adequate");
+
+            assert_eq!(selected, NodejsCommand::from_electron(electron));
+            assert!(!marker.exists(), "system node must not be probed");
+        }
+
+        /// The probe runs Electron with `ELECTRON_RUN_AS_NODE=1`: without it
+        /// the fake refuses to answer, so it would be rejected.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn electron_is_probed_as_node() {
+            let dir = TempDir::new().unwrap();
+            let electron = fake_runtime(dir.path(), "Agent Harbor", "v22.14.0 true", true, None);
+
+            assert_eq!(
+                probe_runtime(&NodejsCommand::from_electron(electron.clone())),
+                Ok(())
+            );
+            let without_run_as_node = probe_runtime(&NodejsCommand::new(electron));
+            assert!(
+                matches!(&without_run_as_node, Err(reason) if reason.contains("probe failed")),
+                "{without_run_as_node:?}"
+            );
+        }
+
+        /// With no adequate runtime, every one found is reported with the
+        /// reason it was skipped, and the error says what is needed.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn no_adequate_runtime_reports_each_one_skipped() {
+            let dir = TempDir::new().unwrap();
+            let electron = fake_runtime(dir.path(), "Agent Harbor", "v20.18.3 false", true, None);
+            let garbled = fake_runtime(dir.path(), "node", "Welcome", false, None);
+            let missing = dir.path().join("no-such-node");
+
+            let rejected = select_adequate_runtime(vec![
+                NodejsCommand::from_electron(electron.clone()),
+                NodejsCommand::new(garbled.clone()),
+                NodejsCommand::new(missing.clone()),
+            ])
+            .expect_err("no runtime is adequate");
+
+            let reasons: Vec<(&Path, &str)> = rejected
+                .iter()
+                .map(|(cmd, reason)| (cmd.path.as_path(), reason.as_str()))
+                .collect();
+            assert_eq!(reasons.len(), 3, "{reasons:?}");
+            assert_eq!(reasons[0].0, electron.as_path());
+            assert_eq!(
+                reasons[0].1,
+                "Node.js v20.18.3 cannot require() an ES module"
+            );
+            assert_eq!(reasons[1].0, garbled.as_path());
+            assert!(reasons[1].1.contains("\"Welcome\""), "{}", reasons[1].1);
+            assert_eq!(reasons[2].0, missing.as_path());
+            assert!(
+                reasons[2].1.starts_with("could not be started"),
+                "{}",
+                reasons[2].1
+            );
+
+            let help = rejected_runtimes_help(&rejected);
+            assert!(help.contains("require() an ES module"), "{help}");
+            assert!(help.contains(&electron.display().to_string()), "{help}");
+            assert_eq!(rejected_runtimes_help(&[]), "");
+        }
+
+        /// A fake runtime at `dir/name` running the shell `body`.
+        fn script_runtime(dir: &Path, name: &str, body: &str) -> PathBuf {
+            let path = dir.join(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        }
+
+        /// Comfortably longer than the deadlines below, and short enough that a
+        /// `sleep` they leave behind ends soon after the test.
+        const OUTLIVES_THE_DEADLINE: &str = "6";
+        const DEADLINE: Duration = Duration::from_millis(700);
+        /// Well under [`OUTLIVES_THE_DEADLINE`]: a probe that took this long
+        /// waited for the `sleep` rather than for its deadline.
+        const BOUND: Duration = Duration::from_secs(4);
+
+        /// A runtime that answers and exits while a process it started keeps
+        /// its stdout open is judged by its answer as soon as it exits. Before,
+        /// the read of its output waited for that process to end, holding the
+        /// caller for as long as it lived.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn a_runtime_whose_child_holds_its_output_open_is_judged_when_it_exits() {
+            let dir = TempDir::new().unwrap();
+            let runtime = script_runtime(
+                dir.path(),
+                "node",
+                &format!("sleep {OUTLIVES_THE_DEADLINE} &\nprintf '%s' 'v24.14.1 true'\nexit 0\n"),
+            );
+
+            let started = Instant::now();
+            let verdict = probe_runtime_within(&NodejsCommand::new(runtime), BOUND);
+            let elapsed = started.elapsed();
+
+            assert_eq!(verdict, Ok(()));
+            assert!(elapsed < BOUND, "the probe took {elapsed:?}");
+        }
+
+        /// Only the start of a runtime's output is read: a runtime that floods
+        /// stdout is rejected for its answer, not read to the end.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn only_the_start_of_a_runtimes_output_is_read() {
+            let dir = TempDir::new().unwrap();
+            let runtime = script_runtime(
+                dir.path(),
+                "node",
+                "head -c 1048576 /dev/zero | tr '\\0' x\n",
+            );
+
+            let verdict = probe_runtime_within(&NodejsCommand::new(runtime), BOUND);
+
+            let Err(reason) = verdict else {
+                panic!("a runtime that printed no answer must be rejected");
+            };
+            assert!(reason.starts_with("capability probe printed"), "{reason}");
+            assert!(
+                reason.len() < 2 * PROBE_OUTPUT_LIMIT as usize,
+                "{}",
+                reason.len()
+            );
+        }
+
+        /// A runtime that never answers is killed and skipped at the deadline.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn a_runtime_that_hangs_is_skipped_at_the_deadline() {
+            let dir = TempDir::new().unwrap();
+            let runtime = script_runtime(
+                dir.path(),
+                "node",
+                &format!("exec sleep {OUTLIVES_THE_DEADLINE}\n"),
+            );
+
+            let started = Instant::now();
+            let verdict = probe_runtime_within(&NodejsCommand::new(runtime), DEADLINE);
+            let elapsed = started.elapsed();
+
+            assert!(
+                matches!(&verdict, Err(reason) if reason.starts_with("did not answer the capability probe within")),
+                "{verdict:?}"
+            );
+            assert!(elapsed >= DEADLINE, "the probe gave up after {elapsed:?}");
+            assert!(elapsed < BOUND, "the probe took {elapsed:?}");
+        }
+
+        /// The async lookup gives the blocking lookup's answer, from inside a
+        /// current-thread runtime (where a lookup on the calling worker would
+        /// stall every other task).
+        #[test]
+        #[serial_test::parallel(env)]
+        fn the_async_lookup_answers_as_the_blocking_one() {
+            let dir = TempDir::new().unwrap();
+            let node = script_runtime(dir.path(), "node", "printf '%s' 'v24.14.1 true'\n");
+            let interpreter = NodejsInterpreter::Path(node);
+            let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            assert_eq!(
+                runtime.block_on(find_nodejs_interpreter_async(&interpreter)).unwrap(),
+                find_nodejs_interpreter(&interpreter).unwrap()
+            );
+        }
+
+        /// The probe expression, run by the dev shell's real `node`, reports
+        /// that runtime's version and capability in the expected form. The dev
+        /// shell's Node.js is 24, which has `require(esm)` unflagged.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn the_probe_reads_a_real_node() {
+            use ah_process_output::ReliableOutput;
+
+            let Ok(node) = find_system_node() else {
+                panic!("the dev shell provides node on PATH");
+            };
+            let output =
+                Command::new(&node).arg("-e").arg(REQUIRE_ESM_PROBE).reliable_output().unwrap();
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let (version, capable) = stdout.split_once(' ').expect(&stdout);
+            assert!(version.starts_with('v'), "{stdout}");
+            assert_eq!(capable, "true", "{stdout}");
+            assert_eq!(probe_runtime(&NodejsCommand::new(node)), Ok(()));
+        }
+
+        /// A real `node` that cannot `require()` an ES module is rejected,
+        /// both when it reports `require_module: false` and when it does not
+        /// report the feature at all, as Node.js 20.18 (Electron 33) does not.
+        /// The second is made with a preload that hides the property, so the
+        /// probe's `=== true` (absent means not adequate) is checked against
+        /// a real runtime rather than a fake's canned answer.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn a_real_node_without_require_esm_is_rejected() {
+            let Ok(node) = find_system_node() else {
+                panic!("the dev shell provides node on PATH");
+            };
+            let with_options = |node_options: String| NodejsCommand {
+                path: node.clone(),
+                env_vars: vec![("NODE_OPTIONS".to_string(), node_options)],
+                is_electron: false,
+            };
+
+            let disabled = probe_runtime(&with_options(
+                "--no-experimental-require-module".to_string(),
+            ));
+            assert!(
+                matches!(&disabled, Err(reason) if reason.ends_with("cannot require() an ES module")),
+                "{disabled:?}"
+            );
+
+            let dir = TempDir::new().unwrap();
+            let hide = dir.path().join("hide-require-module.cjs");
+            fs::write(
+                &hide,
+                "Object.defineProperty(process.features, 'require_module', { value: undefined });\n",
+            )
+            .unwrap();
+            let absent = probe_runtime(&with_options(format!("--require {}", hide.display())));
+            assert!(
+                matches!(&absent, Err(reason) if reason.ends_with("cannot require() an ES module")),
+                "{absent:?}"
+            );
         }
     }
 

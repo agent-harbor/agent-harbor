@@ -78,6 +78,10 @@ on:
         description: 'Dry run (build artifacts but do not publish)'
         type: boolean
         default: true
+      republish_tag:
+        description: 'Republish ONLY the APT/YUM/Alpine/Arch repositories and the Homebrew tap staging of this existing release (for example v0.6.17), from the files of its GitHub release. Skips every build and publish job; set dry_run to false. Dispatch it on the branch whose scripts you want to use.'
+        type: string
+        default: ''
 
 # Only one release pipeline should run at a time for a given tag.
 # Do not cancel in-progress runs — a half-published release is worse than waiting.
@@ -109,6 +113,11 @@ jobs:
   # --------------------------------------------------------------------------
   release-ref-check:
     name: Check release ref ancestry
+    # `republish_tag` runs only the repository and Homebrew staging jobs, from
+    # the files of an existing release. Skipping this job skips every build job (each needs it)
+    # and, through their explicit success checks, `publish` and the Homebrew
+    # staging, so a republish can not build or release anything.
+    if: ${{ inputs.republish_tag == '' }}
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 15
     permissions:
@@ -424,11 +433,18 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: linux-repo-packages
+          # The Nix bundler packages (`*-nix[_-]*`, see
+          # scripts/collect-linux-artifacts.sh) are multi-gigabyte closure
+          # bundles at a placeholder version. They are release assets, never
+          # repository input: published to APT and YUM they outranked every
+          # real release (specs/Packaging.md, PKG-AREQ1).
           path: |
             dist/*.deb
             dist/*.rpm
             dist/*.apk
             dist/*.pkg.tar.zst
+            !dist/*-nix_*
+            !dist/*-nix-*
           retention-days: 7
 
       # Upload portable binaries as a separate artifact to keep them distinct
@@ -2115,8 +2131,11 @@ jobs:
           # against the exact `ah` that ships in the cli/portable artifacts.
           # If verify-{deb,rpm}-install.sh is ever pointed at an ah-bearing
           # package, it now strictly fails on a missing embed.
-          DEB_FILE=$(find dist/ \( -name 'agent-harbor-fs_*.deb' -o -name 'agent-harbor-fs-*.deb' \) -type f | sort | head -1)
-          RPM_FILE=$(find dist/ \( -name 'agent-harbor-fs-*.rpm' -o -name 'agent-harbor-fs_*.rpm' \) -type f | sort | head -1)
+          # `-not -name '*-nix[_-]*'`: the Nix bundler variants carry `-nix`
+          # (scripts/collect-linux-artifacts.sh) and sort before the lightweight
+          # package, which is the one this job verifies.
+          DEB_FILE=$(find dist/ \( -name 'agent-harbor-fs_*.deb' -o -name 'agent-harbor-fs-*.deb' \) -not -name '*-nix[_-]*' -type f | sort | head -1)
+          RPM_FILE=$(find dist/ \( -name 'agent-harbor-fs-*.rpm' -o -name 'agent-harbor-fs_*.rpm' \) -not -name '*-nix[_-]*' -type f | sort | head -1)
           APPIMAGE_FILE=$(find dist/ \( -name '*.AppImage' -o -name '*.appimage' \) -type f | sort | head -1)
 
           echo "deb_file=${DEB_FILE}" >> $GITHUB_OUTPUT
@@ -2168,13 +2187,21 @@ jobs:
     needs:
       [build-linux, build-electron-linux-x64, build-electron-linux-arm64, verify-electron-linux]
     # The arm64 Electron packages are best-effort (see the publish job): build
-    # the repositories from whatever architectures built.
+    # the repositories from whatever architectures built. With
+    # `republish_tag` every build job is skipped and the packages come
+    # from the release's own files instead.
     if: >-
       ${{ always() && !inputs.dry_run
-      && needs.build-linux.result == 'success'
+      && (inputs.republish_tag != ''
+      || (needs.build-linux.result == 'success'
       && needs.build-electron-linux-x64.result == 'success'
-      && needs.verify-electron-linux.result == 'success' }}
+      && needs.verify-electron-linux.result == 'success')) }}
     runs-on: [self-hosted, linux, x64]
+    # Read-only: the job only downloads artifacts or, on a republish, the
+    # release's package files. It never writes to this repository.
+    permissions:
+      contents: read
+      actions: read
     # 120, not 60: the v0.6.8 release run (38148718163, attempt 2) spent 33
     # minutes downloading the Linux packages artifact on a slow runner and 10
     # setting up Nix, so the APT/YUM installation checks (which install
@@ -2183,6 +2210,29 @@ jobs:
     timeout-minutes: 120
 
     steps:
+      # The release this job publishes repositories for. Inputs reach the
+      # script through `env:` only (no `${{ }}` inside `run:`), and a tag that
+      # is not v<major>.<minor>.<patch> stops the job.
+      - name: Resolve the release version
+        id: release
+        env:
+          REPUBLISH_TAG: ${{ inputs.republish_tag }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${REPUBLISH_TAG}" ]]; then
+            if [[ ! "${REPUBLISH_TAG}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "::error::republish_tag must look like v1.2.3"
+              exit 1
+            fi
+            tag="${REPUBLISH_TAG}"
+          else
+            tag="${GITHUB_REF_NAME}"
+          fi
+          {
+            echo "tag=${tag}"
+            echo "version=${tag#v}"
+          } >>"${GITHUB_OUTPUT}"
+
       - uses: actions/checkout@v5
 
       - name: Setup Nix
@@ -2203,26 +2253,53 @@ jobs:
           df -h / /nix 2>/dev/null || df -h . || true
 
       - name: Download Linux CLI packages
+        if: inputs.republish_tag == ''
         uses: actions/download-artifact@v4
         with:
           name: linux-repo-packages
           path: dist/packages/
 
       - name: Download Electron Linux x64 packages
+        if: inputs.republish_tag == ''
         uses: actions/download-artifact@v4
         with:
           name: electron-linux-x64
           path: dist/packages/
 
       - name: Download Electron Linux arm64 packages
-        if: needs.build-electron-linux-arm64.result == 'success'
+        if: inputs.republish_tag == '' && needs.build-electron-linux-arm64.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: electron-linux-arm64
           path: dist/packages/
 
+      # Republish: take the repository input from the release itself, only the
+      # files named for this version, so a bundle or test package attached to
+      # the release can not become repository content.
+      - name: Download the release's package files
+        if: inputs.republish_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/packages
+          gh release download "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --dir dist/packages \
+            --pattern "*_${RELEASE_VERSION}-*_*.deb" --pattern "*_${RELEASE_VERSION}_*.deb" \
+            --pattern "*-${RELEASE_VERSION}-*.rpm" --pattern "*-${RELEASE_VERSION}.*.rpm" \
+            --pattern "*_${RELEASE_VERSION}-r*.apk" \
+            --pattern "*-${RELEASE_VERSION}-*.pkg.tar.zst"
+
       - name: List downloaded packages
         run: ls -la dist/packages/
+
+      # Every package file must be this release: `rclone sync` below makes the
+      # buckets match what is built here, so a stray file is published.
+      - name: Check that every package is the release
+        env:
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        run: ./scripts/check-repo-package-versions.sh dist/packages "${RELEASE_VERSION}"
 
       - name: Import GPG signing key
         env:
@@ -2311,13 +2388,15 @@ jobs:
       # Generate index.html landing pages for each repository domain.
       # These provide setup instructions when users visit the repo URL in a browser.
       - name: Generate repository index pages
+        env:
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
         run: |
           ./scripts/generate-repo-index.sh \
             --apt-repo dist/apt-repo \
             --yum-repo dist/yum-repo \
             --apk-repo dist/apk-repo \
             --arch-repo dist/arch-repo \
-            --version "${GITHUB_REF_NAME#v}"
+            --version "${RELEASE_VERSION}"
 
       - name: Upload repositories to Cloudflare R2
         env:
@@ -2348,31 +2427,78 @@ jobs:
   stage-homebrew-tap-release-assets:
     name: Stage macOS CLI tarballs and cask in Homebrew tap
     needs: [build-macos]
-    if: ${{ !inputs.dry_run && startsWith(github.ref, 'refs/tags/v') && needs.build-macos.result == 'success' }}
+    # `republish_tag` stages an existing release again, from its own files:
+    # the build jobs are skipped then, so this job must not wait on them.
+    if: >-
+      ${{ always() && !inputs.dry_run
+      && (inputs.republish_tag != ''
+      || (startsWith(github.ref, 'refs/tags/v') && needs.build-macos.result == 'success')) }}
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
+    # Read-only for the same reason as build-and-upload-repos; the tap is
+    # written through its own SSH key, not the job token.
+    permissions:
+      contents: read
+      actions: read
 
     steps:
+      # See build-and-upload-repos: inputs reach scripts through `env:` only.
+      - name: Resolve the release version
+        id: release
+        env:
+          REPUBLISH_TAG: ${{ inputs.republish_tag }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${REPUBLISH_TAG}" ]]; then
+            if [[ ! "${REPUBLISH_TAG}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "::error::republish_tag must look like v1.2.3"
+              exit 1
+            fi
+            tag="${REPUBLISH_TAG}"
+          else
+            tag="${GITHUB_REF_NAME}"
+          fi
+          {
+            echo "tag=${tag}"
+            echo "version=${tag#v}"
+          } >>"${GITHUB_OUTPUT}"
+
       - uses: actions/checkout@v5
 
       - name: Download macOS CLI tarball
+        if: inputs.republish_tag == ''
         uses: actions/download-artifact@v4
         with:
           name: macos-cli-tarball
           path: dist/
 
       - name: Download macOS DMG
+        if: inputs.republish_tag == ''
         uses: actions/download-artifact@v4
         with:
           name: macos-dmg
           path: dist/
 
+      # Republish: the same two files, from the release they were published to.
+      - name: Download the release's macOS files
+        if: inputs.republish_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          gh release download "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --dir dist \
+            --pattern "ah-macos-arm64.tar.gz" --pattern "AgentHarbor-${RELEASE_VERSION}-arm64.dmg"
+
       - name: Stage macOS CLI tarballs and cask in homebrew-tap
         env:
           HOMEBREW_TAP_SSH_KEY: ${{ secrets.HOMEBREW_TAP_SSH_KEY }}
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
         run: |
           ./scripts/stage-homebrew-tap-release-assets.sh \
-            --version "${GITHUB_REF_NAME#v}" \
+            --version "${RELEASE_VERSION}" \
             --tarball-dir dist \
             --dmg-dir dist
 
@@ -2484,6 +2610,11 @@ jobs:
         build-and-upload-repos,
         generate-install-script,
       ]
+    # `republish_tag` never reaches this job: it is the one that creates the
+    # GitHub release and mirrors it to the public repository, and a republish
+    # must not create or change a release. (The needs checks below would skip it
+    # anyway, because every build job is skipped; this makes it explicit.)
+    #
     # Use always() so this job evaluates its explicit success checks regardless of
     # individual job conclusions. Linux x64, macOS (incl. its Homebrew staging)
     # and Windows x64 are required.
@@ -2499,6 +2630,7 @@ jobs:
     if: >-
       always()
       && !inputs.dry_run
+      && inputs.republish_tag == ''
       && startsWith(github.ref, 'refs/tags/v')
       && needs.build-linux.result == 'success'
       && needs.build-electron-linux-x64.result == 'success'
@@ -2705,6 +2837,83 @@ jobs:
             ./scripts/upload-macos-cloudflare.sh \
             --version "${GITHUB_REF_NAME#v}" \
             --artifact-dir dist
+
+  # --------------------------------------------------------------------------
+  # Nixpkgs fork package (PKG-AREQ1, channel 10 of specs/Packaging.md)
+  #
+  # Once `publish` has put the tarballs on downloads.agent-harbor.com, a pull
+  # request in agent-harbor/nixpkgs bumps the package's `version` and hashes
+  # (hashed from the published files), its checks are awaited and it is merged.
+  # The work is the reusable workflow nixpkgs-package-bump.yml, which owns the
+  # job's runner, timeout, the narrowed CI Token Provider App token and the
+  # idempotent script; this job holds only a read-only token.
+  #
+  # `republish_tag` runs it too, deliberately: the bump needs nothing but the
+  # published files, and a republish is the way to repair a bump that failed
+  # (a release cannot be tagged twice). It creates no tag and no release, only
+  # a pull request in the fork, and the script refuses to move the package to
+  # an older version, so republishing an old tag cannot roll the package back.
+  # `!cancelled()` as in the gate: a failed `publish` leaves nothing to bump
+  # (the condition then requires its success), a cancelled run stays cancelled.
+  # --------------------------------------------------------------------------
+  nixpkgs-package-bump:
+    name: Nixpkgs fork package follows the release
+    needs: [publish]
+    if: >-
+      ${{ !cancelled() && !inputs.dry_run
+      && (inputs.republish_tag != ''
+      || (startsWith(github.ref, 'refs/tags/v') && needs.publish.result == 'success')) }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/nixpkgs-package-bump.yml
+    with:
+      tag: ${{ inputs.republish_tag || github.ref_name }}
+    secrets: inherit
+
+  # --------------------------------------------------------------------------
+  # Public channels gate (PKG-AREQ3, specs/Packaging.md, "Release gate and
+  # daily check")
+  #
+  # The last job: the release is not finished until every public channel
+  # serves it. It probes the channels (scripts/check-public-channels.sh)
+  # until they do, for about 25 to 30 minutes at most, and fails the run
+  # naming the channel that does not. The work is the reusable workflow
+  # public-channels-gate.yml, which owns the job's runner and its
+  # `timeout-minutes` (a job that calls a reusable workflow cannot set one
+  # here) and declares no concurrency group.
+  #
+  # Adding a publishing job: put it in `needs` below, so the gate waits for it
+  # and a channel that job should have updated is judged only afterwards (the
+  # nixpkgs bump job is one: nixpkgs-package-bump). The pinning test is
+  # tests/public-channels-workflow-contract-test.
+  #
+  # `!cancelled()` and not `always()`: the gate runs when a publishing job
+  # failed or was skipped, because a channel left behind by it must fail the
+  # run and be named; but a cancelled run stays cancelled, the gate never
+  # runs after a cancellation (so it cannot be what keeps a cancelled release
+  # alive). It is skipped for a dry run, which publishes nothing. With
+  # `republish_tag` it runs for that tag: the republish refreshes channels and
+  # this checks them; it creates no tag and no release.
+  # --------------------------------------------------------------------------
+  public-channels-gate:
+    name: Public channels serve the release
+    needs:
+      [
+        publish,
+        build-and-upload-repos,
+        stage-homebrew-tap-release-assets,
+        generate-install-script,
+        create-docker-manifest,
+        nixpkgs-package-bump,
+      ]
+    if: >-
+      ${{ !cancelled() && !inputs.dry_run
+      && (inputs.republish_tag != '' || startsWith(github.ref, 'refs/tags/v')) }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/public-channels-gate.yml
+    with:
+      tag: ${{ inputs.republish_tag || github.ref_name }}
 
   # --------------------------------------------------------------------------
   # Dry-Run Summary (M5)

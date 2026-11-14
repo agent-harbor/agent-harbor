@@ -66,6 +66,7 @@ use tokio_stream::StreamExt;
 use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
 use tracing::{debug, error, info, warn};
 
+use crate::agent::access_point_session_ids::AdapterSessionIds;
 use crate::agent::workspace::WorkspaceCleanupArgs;
 use crate::sandbox::prepare_workspace_with_fallback;
 use crate::tui::FsSnapshotsType;
@@ -82,6 +83,11 @@ struct AgentProcess {
 
     /// Shared agent process (handles stdin/stdout, session tracking, etc.)
     shared_process: Arc<SharedAgentProcess>,
+
+    /// The client-facing id of each session this adapter serves, mapped to
+    /// the adapter's own id, both ways (`specs/ACP.md` § "Session ids").
+    /// A `std` lock: it is never held across an `.await`.
+    session_ids: std::sync::Mutex<AdapterSessionIds>,
 }
 
 impl AgentProcess {
@@ -90,7 +96,50 @@ impl AgentProcess {
         Self {
             agent,
             shared_process,
+            session_ids: std::sync::Mutex::new(AdapterSessionIds::default()),
         }
+    }
+
+    /// The adapter's session ids, recovered when a holder panicked: the map
+    /// is consistent after each of its own methods returns.
+    fn session_ids(&self) -> std::sync::MutexGuard<'_, AdapterSessionIds> {
+        self.session_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Expect the adapter's answer to the `session/new` forwarded with
+    /// `request_id`, for the client-facing session `client_id`: the router
+    /// learns the adapter's id from it ([`Self::learn_session_id`]).
+    fn expect_session_new(&self, request_id: &str, client_id: &str) {
+        self.session_ids().expect_session_new(request_id, client_id);
+    }
+
+    /// Record the adapter's own session id from `line`, when it answers a
+    /// `session/new` this adapter expects. Runs in the adapter's message
+    /// router before the next line is read, so a notification sent right
+    /// after the answer is routed to its session.
+    fn learn_session_id(&self, line: &str) {
+        let Ok(response) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        if let Some((client_id, adapter_id)) =
+            self.session_ids().record_session_new_response(&response)
+        {
+            if client_id != adapter_id {
+                info!(
+                    prefix = %self.agent.prefix,
+                    session_id = %client_id,
+                    adapter_session_id = %adapter_id,
+                    "the adapter chose its own session id; translating between the two"
+                );
+            }
+        }
+    }
+
+    /// The client-facing session id of the adapter's id or client-facing id
+    /// `session_id`: the adapter's messages carry its own, and a response
+    /// routed by its request id carries the client-facing one.
+    fn client_session_id(&self, session_id: &str) -> String {
+        self.session_ids().to_client(session_id).unwrap_or(session_id).to_string()
     }
 
     /// Register a pending request that expects a response
@@ -133,6 +182,7 @@ impl AgentProcess {
 
     async fn remove_session(&self, session_id: &str) {
         self.shared_process.remove_session(session_id).await;
+        self.session_ids().forget(session_id);
     }
 
     #[allow(dead_code)]
@@ -150,19 +200,30 @@ impl AgentProcess {
     }
 }
 
+/// The key of a pooled adapter process: the agent (its prefix) and the account
+/// it carries. Sessions on different accounts never share one adapter
+/// (`specs/ACP.md` § "Credentials").
+type AdapterPoolKey = (String, crate::agent::launch_credentials::AccountKey);
+
 /// Pool of shared agent processes
 ///
 /// Manages agent process instances, allowing multiple sessions to share
-/// the same agent process. Each agent binary (e.g., opencode, goose) has
-/// at most one running process at a time.
+/// the same agent process. Each (agent binary, account) pair has at most one
+/// running process at a time (`specs/ACP.md` § "Credentials").
 ///
 /// Note: Access Point stores AgentProcess (AgentDescriptor + SharedAgentProcess)
 /// whereas ACP Pool stores only SharedAgentProcess. Both use similar pooling logic
 /// but with different value types, so we maintain separate implementations.
 #[derive(Clone)]
 struct AgentProcessPool {
-    /// Map of agent prefix to agent process (descriptor + shared process)
-    processes: Arc<RwLock<HashMap<String, Arc<AgentProcess>>>>,
+    /// Map of (agent prefix, account) to agent process (descriptor + shared process)
+    processes: Arc<RwLock<HashMap<AdapterPoolKey, Arc<AgentProcess>>>>,
+
+    /// Held while a session selects its account and finds or starts the
+    /// adapter for it, so two sessions selecting the same account start one
+    /// adapter, and an account's login is prepared (a claude.ai token
+    /// refreshed) by one start at a time.
+    spawn_lock: Arc<tokio::sync::Mutex<()>>,
 
     /// Idle timeout for agent processes with no active sessions
     ///
@@ -175,37 +236,76 @@ impl AgentProcessPool {
     fn new(idle_timeout: Duration) -> Self {
         Self {
             processes: Arc::new(RwLock::new(HashMap::new())),
+            spawn_lock: Arc::new(tokio::sync::Mutex::new(())),
             idle_timeout,
         }
     }
 
-    /// Get or spawn an agent process for the given agent descriptor
+    /// Get or spawn the agent process that serves a new session.
     ///
-    /// This method ensures only one process per agent binary is running.
-    /// The session_registry is used for message routing.
+    /// The session's account is selected first, in every case
+    /// ([`crate::agent::launch_credentials::select_for_adapter`]): an adapter
+    /// already carrying that account is reused; otherwise a new one is
+    /// started with that account's credentials. A selection that fails fails
+    /// the session and starts nothing. The session_registry is used for
+    /// message routing.
     async fn get_or_spawn(
         &self,
         agent: &AgentDescriptor,
         init_params: &Value,
         session_registry: &SessionRegistry,
+        cwd: Option<&Path>,
+        session_id: &str,
     ) -> Result<Arc<AgentProcess>> {
         let prefix = &agent.prefix;
+        let _spawning = self.spawn_lock.lock().await;
 
-        // Check if agent already exists in pool
+        let selection = crate::agent::launch_credentials::select_for_adapter(
+            crate::agent::launch_credentials::AdapterSelectionRequest {
+                adapter: &agent.cmd,
+                cwd,
+                session_id,
+            },
+        )
+        .await?;
+        let key: AdapterPoolKey = (prefix.clone(), selection.pool_key().clone());
+
+        // Check if an adapter of this account already exists in the pool
         {
             let processes = self.processes.read().await;
-            if let Some(agent_proc) = processes.get(prefix) {
-                debug!(prefix = %prefix, "reusing existing agent process from pool");
+            if let Some(agent_proc) = processes.get(&key) {
+                // The session's account, recorded where an access-point
+                // session is recorded: it has no session row
+                // (`specs/ACP.md` § "Credentials").
+                info!(
+                    session_id = %session_id,
+                    prefix = %prefix,
+                    account = %key.1,
+                    "access-point session joins the adapter of its account"
+                );
                 return Ok(agent_proc.clone());
             }
         }
 
         // Spawn new agent process using shared initialization logic
-        info!(prefix = %prefix, "spawning new agent process");
+        info!(prefix = %prefix, account = %key.1, "spawning new agent process");
 
-        let init_config = AgentInitConfig::new().client_capabilities(init_params.clone());
+        let launch = selection.prepare_launch().await?;
+        info!(
+            session_id = %session_id,
+            prefix = %prefix,
+            mode = %key.1.mode.as_str(),
+            selected = %key.1,
+            account = %launch.account.as_deref().unwrap_or("<agent's own login>"),
+            "access-point session starts an adapter on its account"
+        );
 
-        let init_result = spawn_and_initialize(&agent.cmd, &init_config)
+        let init_config = AgentInitConfig::new()
+            .client_capabilities(init_params.clone())
+            .env_vars(launch.env_vars)
+            .env_remove(launch.env_remove);
+
+        let init_result = spawn_and_initialize(&launch.command, &init_config)
             .await
             .context("spawn and initialize agent")?;
 
@@ -229,19 +329,19 @@ impl AgentProcessPool {
             session_registry.clone(),
         );
 
-        // Register in pool so subsequent sessions can reuse this agent
+        // Register in pool so subsequent sessions on this account reuse this agent
         {
             let mut processes = self.processes.write().await;
-            processes.insert(prefix.clone(), agent_process.clone());
+            processes.insert(key, agent_process.clone());
         }
 
         Ok(agent_process)
     }
 
+    /// The number of adapter processes the pool holds.
     #[allow(dead_code)]
-    async fn remove(&self, prefix: &str) -> Option<Arc<AgentProcess>> {
-        let mut processes = self.processes.write().await;
-        processes.remove(prefix)
+    async fn len(&self) -> usize {
+        self.processes.read().await.len()
     }
 }
 
@@ -269,6 +369,9 @@ impl MessageRoutingContext for AccessPointRoutingContext {
     }
 
     async fn try_complete_pending_request(&self, response_id: &Value, line: String) -> bool {
+        // A `session/new` answer names the adapter's own session id; record it
+        // before the router reads the adapter's next line.
+        self.agent_process.learn_session_id(&line);
         self.agent_process.try_complete_pending_request(response_id, line).await
     }
 
@@ -277,35 +380,29 @@ impl MessageRoutingContext for AccessPointRoutingContext {
     }
 
     async fn route_to_session(&self, session_id: &str, line: String) -> Result<()> {
-        // Look up session in registry
-        // First try with the sessionId as-is
-        let mut session_entry = self.session_registry.get(session_id).await;
-
-        // If not found, the agent might be using its original sessionId
-        // Search ONLY this agent's sessions for one with matching agent_session_id
-        if session_entry.is_none() {
-            let active_sessions = self.agent_process.shared_process.active_sessions.read().await;
-            for our_session_id in active_sessions.iter() {
-                if let Some(potential_session) = self.session_registry.get(our_session_id).await {
-                    if let Some(ref agent_sid) = potential_session.get_agent_session_id().await {
-                        if *agent_sid == session_id {
-                            session_entry = Some(potential_session);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        let session_entry = match session_entry {
-            Some(entry) => entry,
-            None => {
-                anyhow::bail!("Session not found: {}", session_id);
-            }
+        // The adapter's messages carry its own session id, which may differ
+        // from the client-facing one the registry is keyed by
+        // (`specs/ACP.md` § "Session ids"). Only this adapter's map is
+        // consulted to translate it.
+        let session_id = self.agent_process.client_session_id(session_id);
+        let session_id = session_id.as_str();
+        // The registry holds every adapter's sessions. A session another
+        // adapter serves (another agent, or another account) is unknown to
+        // this one: an adapter that names its id, by accident or not, must
+        // not reach that session's client.
+        let Some(session_entry) = self
+            .session_registry
+            .get(session_id)
+            .await
+            .filter(|entry| Arc::ptr_eq(&entry.agent_process, &self.agent_process))
+        else {
+            anyhow::bail!("Session not found: {}", session_id);
         };
 
         // Parse message for access_point-specific processing
-        let val: Value = serde_json::from_str(&line).context("parse message for processing")?;
+        let mut val: Value = serde_json::from_str(&line).context("parse message for processing")?;
+        // Present the session to the client under the id the client knows.
+        let session_id_rewritten = self.agent_process.session_ids().rewrite_to_client(&mut val);
 
         // Track state changes based on message content
         let method = val.get("method").and_then(|m| m.as_str()).map(|s| s.to_string());
@@ -401,7 +498,7 @@ impl MessageRoutingContext for AccessPointRoutingContext {
 
         // Handle bidirectional request ID rewriting and sessionId rewriting using MessageRewriter
         let mut broadcast_line = line.clone();
-        let mut needs_serialization = terminal_create_rewritten;
+        let mut needs_serialization = terminal_create_rewritten || session_id_rewritten;
 
         // Use MessageRewriter to handle agent->client message rewriting
         // This handles both sessionId rewriting and request ID translation
@@ -732,12 +829,6 @@ impl SessionEntry {
 
     async fn get_state(&self) -> SessionState {
         self.entry.state().await
-    }
-
-    /// Check if the agent is using a different sessionId than ours
-    /// Returns the agent's session ID if it differs from our session ID
-    async fn get_agent_session_id(&self) -> Option<String> {
-        self.entry.get_agent_session_id().await
     }
 
     async fn set_state(&self, new_state: SessionState) -> Result<()> {
@@ -2398,7 +2489,12 @@ impl AccessPointArgs {
             result
         } else {
             // ACP-only mode (backward compatible)
-            self.run_acp_loop(listener, agents, idx, registry, agent_pool).await
+            let result = self.run_acp_loop(listener, agents, idx, registry, agent_pool).await;
+            // Re-import what the adapters refreshed and remove the
+            // projection homes made for them (`specs/ACP.md`
+            // § "Credentials"); a home left behind is reclaimed later.
+            crate::agent::launch_credentials::release_adapter_projections().await;
+            result
         }
     }
 
@@ -6211,6 +6307,12 @@ async fn create_new_session(
     // chain fails would silently discard the requested isolation boundary.
     let mut workspace_dir: Option<PathBuf> = None;
     let mut workspace_cleanup: Option<WorkspaceCleanupArgs> = None;
+    // The directory the client named, whose governed repositories' LLM
+    // policy narrows the session's account (`specs/ACP.md` § "Credentials").
+    let requested_cwd = session_params_readonly
+        .and_then(|p| p.get("cwd"))
+        .and_then(|v| v.as_str())
+        .map(PathBuf::from);
     if let Some(cwd) = session_params_readonly.and_then(|p| p.get("cwd")).and_then(|v| v.as_str()) {
         let cwd_path = PathBuf::from(cwd);
         let prepared = require_access_point_workspace(
@@ -6236,12 +6338,15 @@ async fn create_new_session(
         }
     }
 
-    // Generate a unique session ID to prevent collisions with pooled agents
-    // Some agents (like mock-agent with fixed scenarios) may return the same sessionId,
-    // so we inject a unique one via meta. The agent should use this sessionId for routing.
+    // The client-facing session id: unique across every pooled adapter, which
+    // the adapter's own ids need not be (`mock-agent` with a fixed scenario
+    // returns the same one every time).
     let generated_session_id = uuid::Uuid::new_v4().to_string();
 
-    // Inject sessionId into session/new _meta field (required by multi-session agents)
+    // Offer the adapter that id in `_meta.sessionId`. An adapter may adopt it
+    // (`mock-agent` does) or choose its own, as ACP lets it
+    // (`claude-agent-acp` does); either way the access point maps the
+    // adapter's id to this one (`specs/ACP.md` § "Session ids").
     // Note: The schema uses "_meta" as the JSON field name (serde rename from "meta")
     if let Some(params_obj) = session_msg.get_mut("params").and_then(|v| v.as_object_mut()) {
         // Add _meta with sessionId if not present
@@ -6251,14 +6356,32 @@ async fn create_new_session(
         }
     }
 
-    // Get or spawn agent from pool
+    // Select the session's account, then get or spawn the adapter of that
+    // account from the pool (`specs/ACP.md` § "Credentials").
     let agent_process = match agent_pool
-        .get_or_spawn(chosen_agent, &init_params, &registry)
+        .get_or_spawn(
+            chosen_agent,
+            &init_params,
+            &registry,
+            requested_cwd.as_deref(),
+            &generated_session_id,
+        )
         .await
         .context("get or spawn agent from pool")
     {
         Ok(agent_process) => agent_process,
         Err(error) => {
+            // The client is told why its session was not created; no adapter
+            // was started for it.
+            if let Err(send_error) = send_session_failure(
+                &mut client_writer,
+                session_msg.get("id").cloned(),
+                &format!("{error:#}"),
+            )
+            .await
+            {
+                warn!(error = %send_error, "could not report a failed session/new to the client");
+            }
             let cleanup = cleanup_access_point_workspace(workspace_cleanup.take()).await;
             return combine_access_point_failure_and_cleanup(error, cleanup);
         }
@@ -6270,15 +6393,15 @@ async fn create_new_session(
     // IMPORTANT: Register the session entry BEFORE sending session/new to the agent.
     // The agent may send notifications (historical updates) during new_session processing,
     // so the session must be registered before those notifications arrive.
-    // We set agent_session_id to None initially; it will typically remain None since
-    // we inject our sessionId into the request meta and the agent should use it.
+    // The adapter's own session id is not known until it answers; the
+    // adapter's map (`AgentProcess::session_ids`), not the entry, holds it.
     let session_entry = SessionEntry::new(
         new_session_id.clone(),
         agent_process.clone(),
         chosen_agent.clone(),
         workspace_dir.clone(),
         workspace_cleanup.take(),
-        None, // agent_session_id - will be None since we inject sessionId via meta
+        None, // the adapter's id lives in the adapter's map
     );
 
     registry.insert(new_session_id.clone(), session_entry).await;
@@ -6299,6 +6422,8 @@ async fn create_new_session(
     // This prevents collisions when multiple connections send requests with the same ID
     let internal_request_id =
         agent_process.register_pending_request(session_id.clone(), response_tx).await;
+    // The router learns the adapter's own id from this request's answer.
+    agent_process.expect_session_new(&internal_request_id, &new_session_id);
 
     debug!(
         session_id = %new_session_id,
@@ -6369,7 +6494,8 @@ async fn create_new_session(
 
     // Apply model prefix rewriting and workspace metadata to the response
     if let Some(result) = response_val.get_mut("result") {
-        // Ensure the sessionId in the response matches what we're using
+        // The client knows the session by the access point's id, whatever
+        // id the adapter chose.
         if let Some(obj) = result.as_object_mut() {
             obj.insert("sessionId".to_string(), json!(new_session_id));
         }
@@ -6399,49 +6525,8 @@ async fn create_new_session(
     }
 
     // Bridge client messages to agent
-    let client_to_agent = async {
-        let agent_process = session_entry.agent_process.clone();
-        let session_entry = session_entry.clone();
-        let session_id_for_routing = new_session_id.clone();
-        let mut reader = client_reader;
-        while let Some(line) = reader.next().await {
-            let line = line?;
-            session_entry.update_activity().await;
-
-            // Parse message and handle bidirectional request ID rewriting using MessageRewriter
-            let mut rewritten_line = line.clone();
-            if let Ok(mut val) = serde_json::from_str::<Value>(&line) {
-                let rewriter_arc = session_entry.entry.rewriter();
-                let mut rewriter = rewriter_arc.lock().await;
-
-                // Check if this is a client request that needs ID rewriting
-                if let Some(uuid) = rewriter.rewrite_client_request(&mut val) {
-                    // Also register in agent process for response routing (responses may not have sessionId)
-                    agent_process
-                        .register_request_session(uuid, session_id_for_routing.clone())
-                        .await;
-                    rewritten_line = serde_json::to_string(&val).unwrap_or(line.clone());
-                } else if val.get("id").is_some() && val.get("method").is_none() {
-                    // This is a RESPONSE from client to agent (e.g., permission response)
-                    // Restore original request ID that the agent sent
-                    if let Some(response_id) = val.get("id") {
-                        let original_id = rewriter.try_restore_request_id(response_id);
-                        if original_id != *response_id {
-                            // ID was a UUID that we generated for agent's request, restore it
-                            if let Some(obj) = val.as_object_mut() {
-                                obj.insert("id".to_string(), original_id);
-                                rewritten_line =
-                                    serde_json::to_string(&val).unwrap_or(line.clone());
-                            }
-                        }
-                    }
-                }
-            }
-
-            agent_process.send_message(rewritten_line).await?;
-        }
-        Result::<(), anyhow::Error>::Ok(())
-    };
+    let client_to_agent =
+        forward_client_messages(client_reader, session_entry.clone(), new_session_id.clone());
 
     // Bridge agent messages to client
     let agent_to_client = async {
@@ -6454,6 +6539,61 @@ async fn create_new_session(
 
     let _ = try_join(client_to_agent, agent_to_client).await;
     debug!(session_id = %new_session_id, "client disconnected from session");
+    Ok(())
+}
+
+/// Forward a client's messages on the session `session_id` to its adapter
+/// until the client disconnects.
+///
+/// Each message is rewritten for the shared adapter: a request's id becomes an
+/// internal one (registered so its answer routes back to this session), an
+/// answer to an adapter's request gets back the id the adapter sent, and a
+/// `params.sessionId` names the adapter's own id of the session
+/// (`specs/ACP.md` § "Session ids") — on `session/prompt`, `session/cancel`,
+/// `session/set_mode`, `session/set_model`, `session/set_config_option` and
+/// any other session-scoped method, whichever the client sends.
+async fn forward_client_messages(
+    mut reader: FramedRead<ReadHalf<BoxedIpcStream>, LinesCodec>,
+    session_entry: Arc<SessionEntry>,
+    session_id: String,
+) -> Result<()> {
+    let agent_process = session_entry.agent_process.clone();
+    while let Some(line) = reader.next().await {
+        let line = line?;
+        session_entry.update_activity().await;
+
+        let mut rewritten_line = line.clone();
+        if let Ok(mut val) = serde_json::from_str::<Value>(&line) {
+            let mut changed = agent_process.session_ids().rewrite_to_adapter(&mut val);
+
+            let rewriter_arc = session_entry.entry.rewriter();
+            let mut rewriter = rewriter_arc.lock().await;
+            // Check if this is a client request that needs ID rewriting
+            if let Some(uuid) = rewriter.rewrite_client_request(&mut val) {
+                // Also register in agent process for response routing (responses may not have sessionId)
+                agent_process.register_request_session(uuid, session_id.clone()).await;
+                changed = true;
+            } else if val.get("method").is_none() {
+                // This is a RESPONSE from client to agent (e.g., permission response)
+                // Restore original request ID that the agent sent
+                if let Some(response_id) = val.get("id") {
+                    let original_id = rewriter.try_restore_request_id(response_id);
+                    if original_id != *response_id {
+                        // ID was a UUID that we generated for agent's request, restore it
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("id".to_string(), original_id);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if changed {
+                rewritten_line = serde_json::to_string(&val).unwrap_or(line);
+            }
+        }
+
+        agent_process.send_message(rewritten_line).await?;
+    }
     Ok(())
 }
 
@@ -6551,49 +6691,11 @@ async fn join_existing_session(
     let mut agent_rx = session_entry.agent_broadcast.subscribe();
 
     // Bridge client messages to agent
-    let client_to_agent = async {
-        let agent_process = session_entry.agent_process.clone();
-        let session_entry = session_entry.clone();
-        let session_id_for_routing = target_session_id.to_string();
-        let mut reader = client_reader;
-        while let Some(line) = reader.next().await {
-            let line = line?;
-            session_entry.update_activity().await;
-
-            // Parse message and handle bidirectional request ID rewriting using MessageRewriter
-            let mut rewritten_line = line.clone();
-            if let Ok(mut val) = serde_json::from_str::<Value>(&line) {
-                let rewriter_arc = session_entry.entry.rewriter();
-                let mut rewriter = rewriter_arc.lock().await;
-
-                // Check if this is a client request that needs ID rewriting
-                if let Some(uuid) = rewriter.rewrite_client_request(&mut val) {
-                    // Also register in agent process for response routing (responses may not have sessionId)
-                    agent_process
-                        .register_request_session(uuid, session_id_for_routing.clone())
-                        .await;
-                    rewritten_line = serde_json::to_string(&val).unwrap_or(line.clone());
-                } else if val.get("id").is_some() && val.get("method").is_none() {
-                    // This is a RESPONSE from client to agent (e.g., permission response)
-                    // Restore original request ID that the agent sent
-                    if let Some(response_id) = val.get("id") {
-                        let original_id = rewriter.try_restore_request_id(response_id);
-                        if original_id != *response_id {
-                            // ID was a UUID that we generated for agent's request, restore it
-                            if let Some(obj) = val.as_object_mut() {
-                                obj.insert("id".to_string(), original_id);
-                                rewritten_line =
-                                    serde_json::to_string(&val).unwrap_or(line.clone());
-                            }
-                        }
-                    }
-                }
-            }
-
-            agent_process.send_message(rewritten_line).await?;
-        }
-        Result::<(), anyhow::Error>::Ok(())
-    };
+    let client_to_agent = forward_client_messages(
+        client_reader,
+        session_entry.clone(),
+        target_session_id.to_string(),
+    );
 
     // Bridge agent messages to client (will terminate when session ends)
     let agent_to_client = async {
@@ -6778,6 +6880,26 @@ async fn send_parse_error(
         "error": {
             "code": -32700,
             "message": format!("parse error: {message}"),
+        }
+    });
+    client_writer.send(err.to_string()).await?;
+    Ok(())
+}
+
+/// Answer a `session/new` that could not be served (its account could not be
+/// selected, or its adapter could not be started) with a JSON-RPC internal
+/// error naming why (`specs/ACP.md` § "Credentials", "Selection failure").
+async fn send_session_failure(
+    client_writer: &mut FramedWrite<WriteHalf<BoxedIpcStream>, LinesCodec>,
+    id: Option<Value>,
+    message: &str,
+) -> Result<()> {
+    let err = json!({
+        "jsonrpc": "2.0",
+        "id": id.unwrap_or(json!(null)),
+        "error": {
+            "code": -32603,
+            "message": message,
         }
     });
     client_writer.send(err.to_string()).await?;

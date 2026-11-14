@@ -1,0 +1,321 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# cspell:words rclone splitlines lstrip
+
+# Regression test for the v0.6.17 APT and YUM defect: both repositories carried
+# `agent-harbor` and `agent-harbor-fs` at version 1.0, which outranks every
+# 0.x release, so `apt install agent-harbor` installed a 2 GB Nix closure
+# bundle instead of the release (specs/Packaging.md, PKG-AREQ1, channels 4 and
+# 5; the bundler's placeholder-version 1.0 packages used to outrank the release).
+#
+# Cause, from release run 42434308640 (job "Build and upload package
+# repositories"): NixOS/bundlers names its packages `<name>_1.0_amd64.deb` and
+# `<name>-1.0-1.x86_64.rpm`; scripts/collect-linux-artifacts.sh copied them into
+# dist/ under those names, the `linux-repo-packages` artifact took every
+# `dist/*.deb` and `dist/*.rpm`, and `rclone sync` published the result.
+#
+# What this proves, by running the real scripts and reading the real workflow:
+#   1. collect-linux-artifacts.sh gives every bundler output a `-nix` name, so it
+#      can no longer collide with a lightweight package;
+#   2. check-repo-package-versions.sh rejects every observed stray package and
+#      accepts exactly the release's files;
+#   3. release.yml keeps the bundle out of the repository artifact, runs the
+#      version gate before any repository is built, and its republish mode runs
+#      only the repository job.
+#
+# Mock justification: the bundler outputs are empty fixture files named as the
+# real bundler named them in run 42434308640, because the real ones need a
+# multi-hour Nix build. The scripts under test run unchanged, and the workflow
+# is the real file.
+
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log_file="$(mktemp "${log_dir}/release-linux-repo-packages.XXXXXX.log")"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+checks=0
+fail() {
+  printf 'release-linux-repo-packages regression failed: %s; log: %s (%s bytes)\n' \
+    "$1" "$log_file" "$(wc -c <"$log_file")" >&2
+  exit 1
+}
+pass() { checks=$((checks + 1)); }
+
+collect="${root}/scripts/collect-linux-artifacts.sh"
+gate="${root}/scripts/check-repo-package-versions.sh"
+workflow="${root}/.github/workflows/release.yml"
+
+# --- 1. collect-linux-artifacts.sh ----------------------------------------
+tree="${work}/tree"
+mkdir -p "${tree}/dist" \
+  "${tree}/result-deb-nix" "${tree}/result-rpm-nix" \
+  "${tree}/result-deb-agent-harbor-fs-nix" "${tree}/result-rpm-agent-harbor-fs-nix"
+# The lightweight packages build-linux already put in dist/.
+for f in agent-harbor_0.6.17-1_amd64.deb agent-harbor-0.6.17-1.x86_64.rpm \
+  agent-harbor-fs_0.6.17-1_amd64.deb agent-harbor-fs-0.6.17-1.x86_64.rpm; do
+  : >"${tree}/dist/${f}"
+done
+# The bundler outputs, named as in run 42434308640.
+: >"${tree}/result-deb-nix/agent-harbor_1.0_amd64.deb"
+: >"${tree}/result-rpm-nix/agent-harbor-1.0-1.x86_64.rpm"
+: >"${tree}/result-deb-agent-harbor-fs-nix/agent-harbor-fs_1.0_amd64.deb"
+: >"${tree}/result-rpm-agent-harbor-fs-nix/agent-harbor-fs-1.0-1.x86_64.rpm"
+
+listing() { (cd "$1" && find . -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort | tr '\n' ' '); }
+
+if ! (cd "$tree" && bash "$collect") >"$log_file" 2>&1; then
+  fail "collect-linux-artifacts.sh failed on the observed bundler outputs"
+fi
+want="agent-harbor-0.6.17-1.x86_64.rpm agent-harbor-fs-0.6.17-1.x86_64.rpm agent-harbor-fs-nix-1.0-1.x86_64.rpm agent-harbor-fs-nix_1.0_amd64.deb agent-harbor-fs_0.6.17-1_amd64.deb agent-harbor-nix-1.0-1.x86_64.rpm agent-harbor-nix_1.0_amd64.deb agent-harbor_0.6.17-1_amd64.deb "
+got="$(listing "${tree}/dist")"
+if [ "$got" != "$want" ]; then
+  fail "collect produced: ${got} (wanted: ${want})"
+fi
+pass
+
+# A second run is a no-op on the names (the step can be re-run on a runner).
+if ! (cd "$tree" && bash "$collect") >"$log_file" 2>&1; then
+  fail "a second collect run failed"
+fi
+[ "$(listing "${tree}/dist")" = "$want" ] || fail "a second collect run changed the names"
+pass
+
+# A bundler name this script does not understand must fail, not pass through without a -nix name.
+mkdir -p "${work}/odd/result-deb-nix" "${work}/odd/dist"
+: >"${work}/odd/result-deb-nix/surprise.deb"
+if (cd "${work}/odd" && bash "$collect") >"$log_file" 2>&1; then
+  fail "an unparseable bundler name was accepted"
+fi
+grep -q "cannot derive a -nix name" "$log_file" || fail "the unparseable-name error did not name the file"
+pass
+
+# --- 2. check-repo-package-versions.sh ------------------------------------
+release_set() {
+  local d="$1"
+  mkdir -p "$d"
+  for f in agent-harbor_0.6.17-1_amd64.deb agent-harbor-cli_0.6.17-1_amd64.deb \
+    agent-harbor-ai-tools_0.6.17-1_amd64.deb agent-harbor-fs_0.6.17-1_amd64.deb \
+    agent-harbor-gui_0.6.17_amd64.deb \
+    agent-harbor-0.6.17-1.x86_64.rpm agent-harbor-fs-0.6.17-1.x86_64.rpm \
+    agent-harbor-gui-0.6.17.x86_64.rpm \
+    agent-harbor_0.6.17-r1_x86_64.apk agent-harbor-fs_0.6.17-r1_x86_64.apk \
+    agent-harbor-0.6.17-1-x86_64.pkg.tar.zst agent-harbor-cli-0.6.17-1-x86_64.pkg.tar.zst; do
+    : >"${d}/${f}"
+  done
+}
+
+release_set "${work}/good"
+: >"${work}/good/latest-linux.yml" # not a package: reported and ignored
+if ! bash "$gate" "${work}/good" 0.6.17 >"$log_file" 2>&1; then
+  fail "the gate rejected the real 0.6.17 package set"
+fi
+pass
+
+# Each stray package seen in run 42434308640, plus one per format, is refused
+# and named.
+for stray in agent-harbor_1.0_amd64.deb agent-harbor-fs_1.0_amd64.deb \
+  agent-harbor-1.0-1.x86_64.rpm agent-harbor-fs-1.0-1.x86_64.rpm \
+  agent-harbor-nix_1.0_amd64.deb agent-harbor-cli_0.6.16-1_amd64.deb \
+  agent-harbor_0.6.16-r1_x86_64.apk agent-harbor-0.6.16-1-x86_64.pkg.tar.zst \
+  agent-harbor-cli_0.6.170-1_amd64.deb agent-harbor-cli_10.6.17-1_amd64.deb; do
+  release_set "${work}/stray"
+  : >"${work}/stray/${stray}"
+  if bash "$gate" "${work}/stray" 0.6.17 >"$log_file" 2>&1; then
+    fail "the gate accepted the stray package ${stray}"
+  fi
+  grep -q "error: ${stray}: not version 0.6.17" "$log_file" || fail "the gate did not name ${stray}"
+  rm -r "${work}/stray"
+  pass
+done
+
+# Usage and edge cases.
+mkdir "${work}/empty"
+if bash "$gate" "${work}/empty" 0.6.17 >"$log_file" 2>&1; then fail "an empty directory passed"; fi
+pass
+status=0
+bash "$gate" "${work}/good" v0.6.17 >"$log_file" 2>&1 || status=$?
+[ "$status" -eq 2 ] || fail "a v-prefixed version must be a usage error (2), got ${status}"
+pass
+status=0
+bash "$gate" "${work}/nonexistent" 0.6.17 >"$log_file" 2>&1 || status=$?
+[ "$status" -eq 2 ] || fail "a missing directory must be a usage error (2), got ${status}"
+pass
+status=0
+bash "$gate" >"$log_file" 2>&1 || status=$?
+[ "$status" -eq 2 ] || fail "no arguments must be a usage error (2), got ${status}"
+pass
+
+# End to end: the dist/ that collect produced is NOT repository input as is
+# (the gate refuses it), and is once the `*-nix` files are excluded exactly
+# as the workflow's artifact glob excludes them.
+if bash "$gate" "${tree}/dist" 0.6.17 >"$log_file" 2>&1; then
+  fail "the gate accepted dist/ with the Nix bundler packages in it"
+fi
+pass
+mkdir "${work}/repo-input"
+(cd "${tree}/dist" && for f in *.deb *.rpm; do
+  case "$f" in
+  *-nix_* | *-nix-*) ;;
+  *) cp "$f" "${work}/repo-input/" ;;
+  esac
+done)
+bash "$gate" "${work}/repo-input" 0.6.17 >"$log_file" 2>&1 || fail "the gate refused dist/ without the bundle packages"
+pass
+
+# --- 3. release.yml --------------------------------------------------------
+python3 - "$workflow" >"$log_file" 2>&1 <<'PY' || fail "release.yml no longer keeps the bundle out of the repositories"
+import re
+import sys
+
+text = open(sys.argv[1], encoding="utf-8").read()
+
+
+def block(start_pattern, end_pattern):
+    """Text from the first line matching start_pattern to the next end_pattern."""
+    m = re.search(start_pattern, text, re.M)
+    assert m, f"missing: {start_pattern}"
+    rest = text[m.start():]
+    e = re.search(end_pattern, rest[1:], re.M)
+    return rest if not e else rest[: e.start() + 1]
+
+
+# The repository artifact excludes the bundler packages.
+upload = block(r"^      - name: Upload Linux repository packages$", r"^      # |^      - name:")
+assert "name: linux-repo-packages" in upload, upload
+for excluded in ("!dist/*-nix_*", "!dist/*-nix-*"):
+    assert excluded in upload, f"linux-repo-packages must exclude {excluded}"
+
+# The repository job: version gate runs before any repository is built.
+job = block(r"^  build-and-upload-repos:$", r"^  [a-z0-9-]+:$")
+gate = job.find("scripts/check-repo-package-versions.sh dist/packages")
+first_build = job.find("just build-apt-repo")
+assert gate != -1, "build-and-upload-repos does not run the version gate"
+assert first_build != -1 and gate < first_build, "the version gate must run before the APT repository is built"
+assert '"${RELEASE_VERSION}"' in job[gate:gate + 200], "the gate must be given the resolved release version"
+# The index pages and the gate use the resolved version, not the ref name.
+assert "GITHUB_REF_NAME#v" not in job, "the job must use the resolved release version in every step"
+
+# Republish mode: the repository job runs without the build jobs, and the
+# build jobs (which all need release-ref-check) do not run.
+check = block(r"^  release-ref-check:$", r"^  [a-z0-9-]+:$")
+assert "if: ${{ inputs.republish_tag == '' }}" in check, "release-ref-check must be skipped when republishing"
+assert "republish_tag != ''" in job.split("steps:")[0], "the repository job must run when republishing"
+assert "gh release download" in job and "--pattern" in job, "republish must download the release's package files"
+# Each artifact download is skipped when republishing.
+for artifact in ("linux-repo-packages", "electron-linux-x64", "electron-linux-arm64"):
+    m = re.search(r"      - name: [^\n]*\n((?:        [^\n]*\n)*?)        uses: actions/download-artifact@v4\n        with:\n          name: " + artifact, job)
+    assert m, f"no download step for {artifact}"
+    assert "inputs.republish_tag == ''" in m.group(1), f"{artifact} download must be skipped when republishing"
+# The publishing job can never run on a republish: it needs a tag ref and the
+# build jobs' success.
+publish = block(r"^  publish:$", r"^  [a-z0-9-]+:$")
+assert "startsWith(github.ref, 'refs/tags/v')" in publish and "needs.build-linux.result == 'success'" in publish
+# ... and says so itself, so a tag ref (dispatching on a tag) can not matter.
+assert "inputs.republish_tag == ''" in publish.split("runs-on:")[0], "publish must name republish_tag in its if"
+
+# --- the whole job graph under republish_tag --------------------------------
+# GitHub skips a job whose `needs` were skipped unless its `if` has a status
+# function (always()), and an always() job then runs whatever its own
+# conditions allow. So: derive, for every job, whether it is skipped in a
+# republish run, and require that exactly the repository job, the Homebrew
+# staging job, the nixpkgs package bump and the public-channels gate run (the
+# gate, added by PRC3, checks the channels the republish refreshed: it is
+# read-only and creates nothing; the bump, added by PRC4, is how a failed bump
+# is repaired and creates only a pull request in the nixpkgs fork, never a tag
+# or release; see tests/public-channels-workflow-contract-test). A new job
+# added later without a guard fails here.
+jobs_text = text[re.search(r"^jobs:$", text, re.M).end():]
+names = re.findall(r"^  ([a-z0-9-]+):$", jobs_text, re.M)
+assert len(names) >= 15, names
+
+
+def header(name):
+    """The job's keys before `steps:`, as text."""
+    b = block(r"^  " + re.escape(name) + r":$", r"^  [a-z0-9-]+:$")
+    return b.split("\n    steps:")[0]
+
+
+def key(h, k):
+    """Value text of a job-level key (inline or a continued block), or ''."""
+    m = re.search(r"^    " + k + r":(.*?)(?=^    [a-z-]+:|\Z)", h, re.M | re.S)
+    return m.group(1) if m else ""
+
+
+info = {}
+for n in names:
+    h = header(n)
+    info[n] = (re.findall(r"[a-z0-9-]+", key(h, "needs")), key(h, "if"))
+
+skipped = {}
+
+
+def is_skipped(n):
+    if n in skipped:
+        return skipped[n]
+    needs, cond = info[n]
+    if "inputs.republish_tag == ''" in cond:
+        r = True  # explicitly guarded
+    elif "always()" in cond or "!cancelled()" in cond:
+        # (!cancelled() is the gate's status function: it too runs after a
+        # skipped or failed dependency.) Runs unless a success it requires is of a skipped job
+        required = re.findall(r"needs\.([a-z0-9-]+)\.result == 'success'", cond)
+        r = any(is_skipped(x) for x in required)
+        if "inputs.republish_tag != ''" in cond:
+            r = False  # the job's own republish branch lets it run
+    else:
+        # implicit success(): skipped when any needed job is skipped
+        r = bool(needs) and any(is_skipped(x) for x in needs)
+    skipped[n] = r
+    return r
+
+
+running = sorted(n for n in names if not is_skipped(n))
+assert running == ["build-and-upload-repos", "nixpkgs-package-bump", "public-channels-gate", "stage-homebrew-tap-release-assets"], (
+    f"a republish run would run exactly these jobs: {running}"
+)
+
+# The jobs that do run can not create or change a release, a tag or a
+# GitHub-side object of THIS repository: read-only token, and no release or tag
+# command. (The bump job's only write, a pull request in the nixpkgs fork, is
+# made by its reusable workflow with a separate App token; that workflow is
+# pinned in tests/public-channels-workflow-contract-test.)
+for n in running:
+    j = block(r"^  " + re.escape(n) + r":$", r"^  [a-z0-9-]+:$")
+    code = "\n".join(l for l in j.splitlines() if not l.lstrip().startswith("#"))
+    assert re.search(r"^    permissions:\n      contents: read\n", j, re.M), f"{n}: contents: read only"
+    head_code = "\n".join(l for l in j.split("\n    steps:")[0].splitlines() if not l.lstrip().startswith("#"))
+    assert "write" not in head_code, f"{n}: no write permission"
+    for forbidden in ("gh release create", "gh release upload", "gh release delete", "action-gh-release",
+                      "git tag", "gh api", "create-github-app-token", "gh workflow"):
+        assert forbidden not in code, f"{n} must not use {forbidden}"
+    # The only `gh` call is the read-only release download.
+    for call in re.findall(r"\bgh [a-z]+ [a-z]+", code):
+        assert call == "gh release download", f"{n}: unexpected {call}"
+
+# The Homebrew staging job can be rerun for an existing release too (the cask
+# was never staged for v0.6.17), from the release's own files, and must not
+# wait for the skipped build jobs.
+stage = block(r"^  stage-homebrew-tap-release-assets:$", r"^  [a-z0-9-]+:$")
+stage_if = stage.split("runs-on:")[0]
+assert "always()" in stage_if and "inputs.republish_tag != ''" in stage_if, "the Homebrew staging job must run on a republish"
+assert "startsWith(github.ref, 'refs/tags/v') && needs.build-macos.result == 'success'" in stage_if, "a normal release must still need the macOS build"
+assert "!inputs.dry_run" in stage_if
+assert "gh release download" in stage and "AgentHarbor-${RELEASE_VERSION}-arm64.dmg" in stage, "republish must download the release's arm64 DMG"
+assert "GITHUB_REF_NAME#v" not in stage, "staging must use the resolved release version"
+for artifact in ("macos-cli-tarball", "macos-dmg"):
+    m = re.search(r"      - name: [^\n]*\n((?:        [^\n]*\n)*?)        uses: actions/download-artifact@v4\n        with:\n          name: " + artifact, stage)
+    assert m and "inputs.republish_tag == ''" in m.group(1), f"{artifact} download must be skipped when republishing"
+
+# verify-linux-packages must not pick the bundler variants.
+verify = block(r"^  verify-linux-packages:$", r"^  [a-z0-9-]+:$")
+code = [l for l in verify.splitlines() if not l.lstrip().startswith("#")]
+assert sum("-not -name '*-nix[_-]*'" in l for l in code) == 2, "the deb and rpm selection must skip the bundler variants"
+PY
+pass
+
+printf 'ok: %s checks: Nix bundler packages are renamed and kept out of the APT/YUM input, the version gate refuses every stray package, and republish runs only the repository and Homebrew staging jobs\n' "$checks"

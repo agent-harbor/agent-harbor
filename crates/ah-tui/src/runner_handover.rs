@@ -78,6 +78,14 @@ pub const SEQUENCE_GAP_AFTER_KILL: u64 = 1_000_000;
 /// definition lives above this crate).
 pub type ResumeLaunchFn = fn(&[String], &str) -> Result<Vec<String>, String>;
 
+/// The native id the replacement check derives a resume with, before the
+/// agent's real one is known: it only asks whether this launch can be resumed.
+/// The resume recipes check an id's format before it reaches argv, so this is
+/// a hyphenated UUID, which every format accepts (a UUID, and an opaque id that
+/// is neither a reserved word nor all digits); a word such as `probe` is not,
+/// and made every Claude Code runner refuse to be replaced.
+pub const RESUME_PROBE_NATIVE_ID: &str = "00000000-0000-4000-8000-000000000000";
+
 /// The exit status of a runner whose hand-over did not complete
 /// (`EX_TEMPFAIL`, sysexits.h).
 pub const EX_TEMPFAIL: i32 = 75;
@@ -286,7 +294,7 @@ impl HandoverContext {
                 "this recorder was given no resume derivation",
             );
         };
-        if let Err(why) = resume(&self.args, "probe") {
+        if let Err(why) = resume(&self.args, RESUME_PROBE_NATIVE_ID) {
             return refuse(ABORT_RESUME_UNSUPPORTED, &why);
         }
         None

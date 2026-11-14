@@ -8,11 +8,13 @@
 //! the mock server, production server, and REST client implementations.
 
 pub mod account_limits;
+pub mod approvals;
 pub mod bindings;
 pub mod channels;
 pub mod cross_agent_messaging;
 pub mod direct_sessions;
 pub mod domain;
+pub mod email_outbound;
 pub mod endpoint;
 pub mod error;
 pub mod execution_profiles;
@@ -46,11 +48,13 @@ pub use account_limits::*;
 pub use ah_domain_types::{
     AcpLaunchCommand, AgentCatalog, AgentChoice, AgentMetadata, LogLevel, SessionPriority,
 };
+pub use approvals::*;
 pub use bindings::*;
 pub use channels::*;
 pub use cross_agent_messaging::*;
 pub use direct_sessions::*;
 pub use domain::*;
+pub use email_outbound::*;
 pub use endpoint::*;
 pub use error::*;
 pub use execution_profiles::*;
@@ -190,6 +194,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionAwaitingInputKindEvent,
             SessionActivityObservationEvent,
             SessionGitCommitAttributedEvent, SessionGitCommitPatchIdEvent,
+            SessionGitCommitMessageDigestEvent,
             SessionPullRequestAttributedEvent,
             SessionRepoInventorySampleEvent,
             SessionDeepResearchCompletedEvent,
@@ -212,6 +217,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             PermissionOptionKind,
             SessionAgentQuestionEvent,
             SessionLoginRequiredEvent,
+            SessionApprovalRequiredEvent,
             SessionPriorityChangedEvent,
             SessionLlmTrafficEvent,
             SessionLlmTrafficCapReachedEvent,
@@ -445,6 +451,51 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             org::OrgChartLiveSources,
             org::OrgAutonomyMode,
             suggestions::BatchFailure,
+            // Approval requests and standing approvals (APR-AREQ1-APR-AREQ4)
+            ApprovalStepKind,
+            ApprovalDetail,
+            ApprovalStep,
+            ApprovalEvidence,
+            ApprovalActorKind,
+            ApprovalAuditEvent,
+            ApprovalAuditEntry,
+            ApprovalOutcome,
+            ApprovalDecisionRecord,
+            ApprovalDocument,
+            ApprovalRequestLinks,
+            ApprovalRequest,
+            CreateApprovalRequest,
+            ApprovalVerdict,
+            ApprovalDecisionRequest,
+            WithdrawApprovalRequest,
+            ApprovalRequestList,
+            ApprovalListQuery,
+            PendingGrant,
+            Capability,
+            PeriodCap,
+            CapabilityLimits,
+            GrantSpec,
+            CeilingEntry,
+            PolicyScope,
+            CapabilityPolicyBody,
+            MessageTemplate,
+            CapabilityPolicy,
+            CapabilityPolicyDocument,
+            GrantUse,
+            CapabilityGrantDocument,
+            CapabilityGrantLinks,
+            CapabilityGrant,
+            CreateCapabilityGrants,
+            CapabilityGrantList,
+            CapabilityGrantQuery,
+            RevokeCapabilityGrant,
+            // First messages from agent mailboxes (EML-AREQ2)
+            SendFirstEmailRequest,
+            FirstEmailState,
+            SentEmailIds,
+            FirstEmailStatus,
+            EmailSuppressionView,
+            EmailSuppressionList,
             // Interactive login request types
             LoginStatus,
             CreateLoginRequest,
