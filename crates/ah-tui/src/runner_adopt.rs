@@ -83,7 +83,8 @@ pub enum LedgerRebuild {
     /// time the recorder applied its line.
     Read(Vec<(serde_json::Value, u64)>),
     /// The projections could not all be read: why. The ledger's classes stay
-    /// unobservable for this runner's lifetime.
+    /// unobservable until the followed transcript reaches a quiescent turn
+    /// end (Session-Activity-States.md T10).
     Unreadable(String),
 }
 
@@ -285,7 +286,7 @@ pub fn apply(args: &mut RecordArgs) -> Result<()> {
         tracing::warn!(
             %why,
             "the task ledger's projections could not all be read from the recording; its \
-             classes stay unobservable for this runner"
+             classes stay unobservable until the followed transcript reaches a quiescent turn end"
         );
     }
     args.adoption.adopted = Some(Adopted {
