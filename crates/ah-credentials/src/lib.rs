@@ -160,7 +160,7 @@ pub use rotation::{RotationState, advance_and_save, load_rotation_state, save_ro
 pub use selection::{
     AccountAssignment, AccountCandidate, ConcentrateDecision, ConcentrateInputs, DemandForecast,
     LiveSessionCounts, NoPermittedAccountError, PolicyFilteredCandidates, PolicyWeights,
-    ResetSpendPlan, candidates_with_live_counts, filter_candidates_by_repo_policy,
+    ResetSpendPlan, candidates_with_live_counts, filter_candidates_by_repo_policy, overdue_boost,
     plan_concentrate_to_unlock, plan_reset_spend, reset_spend_priority, score_account,
     select_assignments, select_assignments_with_plan, select_assignments_with_repo_policy,
     select_assignments_with_tiers, select_permitted_fallback,
