@@ -44,6 +44,20 @@ pub trait RemoteUsageSource: Send + Sync {
     /// them, reconnecting as needed, until the stream is dropped. Records it
     /// repeats after a reconnect are counted once by the feed.
     fn records(&self, session_id: String) -> BoxStream<'static, SessionLlmUsageEvent>;
+
+    /// Where the viewer asks the hub for `session_id`'s context breakdown
+    /// (`specs/LLM-Request-Capture.md` LRC-AREQ4: the remote proxy holds the
+    /// plaintext, and the hub forwards the ask to it): `GET
+    /// /api/v1/sessions/{id}/context-breakdown` with the same hub address and
+    /// credential this feed reads with. `None` when this source cannot ask
+    /// (the viewer then draws no breakdown beyond the usage rows).
+    fn context_source(
+        &self,
+        _session_id: String,
+    ) -> Option<std::sync::Arc<dyn crate::view_model::context_endpoint::ContextBreakdownSource>>
+    {
+        None
+    }
 }
 
 /// A [`RemoteUsageSource`] the launcher hands the recorder

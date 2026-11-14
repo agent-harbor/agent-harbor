@@ -1731,8 +1731,9 @@ event stream.
 - **Where it runs.** On the hub, for a session a remote proxy serves: the hub
   queues the ask for that proxy (below) and waits for its answer for at most
   60 seconds. On the daemon, for a local-MITM session: the daemon asks the
-  recorder that holds the capture, over a channel only the session's own user
-  can open. A session in local-MITM mode is answered only by its own device's
+  capture wrapper (the `llm-api-proxy` process that runs the MITM and holds the
+  capture), over a channel only the session's own user can open. A wrapper
+  that has ended answers `body_unavailable` (`session_ended`). A session in local-MITM mode is answered only by its own device's
   daemon; the hub has no route to it (`503` `holder_unreachable`). The hub
   and the daemon hold no answer: not in a store, a cache or a log.
 - **Latency.** It may take seconds (a large request is tokenized locally, and
@@ -1819,10 +1820,9 @@ event stream.
   exactly; a request that offers no tools has a `tools` part of `0`. `estimated`
   on a part, tool set, file or item is `false` only under `tiktoken` with the
   fragment counted.
-- `counting.method` is `tiktoken` (OpenAI models), `sentencepiece-gemma`
-  (Gemini models, only once the license question of LRC-AREQ4 is settled),
-  `claude-legacy-bpe` (Claude models) or `estimated` (every fragment,
-  characters divided by 4 rounded up). Counting is offline: no provider
+- `counting.method` is `tiktoken` (OpenAI models), `claude-legacy-bpe` (Claude
+  models) or `estimated` (every fragment, characters divided by 4 rounded up;
+  Gemini models use it too). Counting is offline: no provider
   endpoint is called. `counting.estimated` is `true` for every method but
   `tiktoken`, and `counting.reason` says why: `proportional` (the tokenizer is
   not the model's own, so each part is a proportional share of the provider's
@@ -2862,7 +2862,7 @@ session made, whichever proxy served it, with no request or response body
   from the hub: records may have been lost on the way to this reader. It carries
   no `requestId` and no `usage`, counts no request, and marks the figures partial.
 - `estimated`: the response stream was cut before its final usage.
-- `contextWindowTokens` (optional; M4): the context window the request ran with, as
+- `contextWindowTokens` (optional): the context window the request ran with, as
   the holder of the request decided it (1,000,000 when the request asked for the
   1M window, else the model's catalog window, absent when unknown). A reader
   measures occupancy against it when present

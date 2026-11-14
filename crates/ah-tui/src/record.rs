@@ -4029,6 +4029,8 @@ fn usage_event_from_llm_api_call(
             started_at_ns: data.request_started_at_ns,
             completed_at_ns: data.received_at_ns,
             first_usage_at_ns: data.usage_facts.first_usage_at_ns,
+            // The SSZ call carries no window (LRC-AREQ1 is JSON-only): the price table stands in.
+            context_window_tokens: None,
         },
         ah_llm_usage::UsageSource::LocalProxy,
     ))
@@ -12828,6 +12830,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         let facts = recorded_status_row_facts(&args);
         switchable.set_status_row_agent(facts.agent_software);
         switchable.set_fs_snapshot_mode(facts.fs_snapshot_mode);
+        if let Some(source) = crate::local_context_source::breakdown_source_for_recording(
+            args.session_id.as_deref(),
+            args.remote_usage.as_ref(),
+        ) {
+            switchable.set_context_source(source);
+        }
 
         Some((switchable, viewer_config, terminal))
     } else {
@@ -15338,6 +15346,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 live_agent_mouse_tracking(&recording_terminal_state, exited),
             );
         }
+
+        // A context breakdown answer arrived (LRC-AREQ4): redraw what shows it.
+        needs_redraw |=
+            viewer_setup.as_ref().is_some_and(|(s, _, _)| s.context_breakdown_changed());
 
         if needs_redraw {
             if let Some((switchable, viewer_config, terminal)) = &mut viewer_setup {

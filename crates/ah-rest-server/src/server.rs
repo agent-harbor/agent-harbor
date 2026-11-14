@@ -1997,6 +1997,12 @@ impl Server {
                 "/sessions/:id/events/history",
                 get(handlers::sessions::get_session_events_history),
             )
+            // LRC-AREQ4: the context breakdown of the session's last main
+            // request, computed on demand where its plaintext is.
+            .route(
+                "/sessions/:id/context-breakdown",
+                get(handlers::context_breakdown::get_context_breakdown),
+            )
             // Session-Sharing M6 — capability-grant mint/list/revoke + resolve.
             .route(
                 "/sessions/:id/shares",
@@ -4564,6 +4570,20 @@ fn llm_proxy_routes() -> Router<AppState> {
         // LRC-AREQ1: the remote proxy's usage records, forwarded on the
         // sessions' event streams.
         .route("/llm-proxy/usage", post(handlers::llm_proxy::post_usage))
+        // LRC-AREQ4: how the hub reaches the proxy that holds a session's
+        // request bodies. The proxy polls for asks and answers them.
+        .route(
+            "/llm-proxy/context-requests",
+            get(handlers::context_breakdown::get_context_requests),
+        )
+        .route(
+            "/llm-proxy/context-requests/:id",
+            post(handlers::context_breakdown::post_context_answer)
+                // An answer is at most 256 KiB (plus its envelope).
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    ah_rest_api_contract::CONTEXT_BREAKDOWN_BYTES_MAX + 4096,
+                )),
+        )
 }
 
 /// The account limits dashboard's routes, relative to `/api/v1`

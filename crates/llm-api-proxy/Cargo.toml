@@ -35,12 +35,15 @@ ah-cmdtrace-allowlist = { workspace = true }
 ah-command-trace-proto = { workspace = true }
 ah-command-trace-server = { workspace = true }
 ah-config-types = { workspace = true }
+ah-context-channel = { workspace = true }
 ah-core = { workspace = true }
 ah-credentials = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-ipc = { workspace = true }
 # EP14: the shared usage normaliser, cache directives and prefix fingerprints.
-ah-llm-cost = { workspace = true }
+# `tokenizer-data` embeds the vendored legacy Claude BPE vocabulary the
+# on-demand context breakdown counts Claude requests with (LRC-AREQ4).
+ah-llm-cost = { workspace = true, features = ["tokenizer-data"] }
 # The live usage records (LRC-AREQ1): built, read and de-duplicated.
 ah-llm-usage = { workspace = true }
 # M9 (Agent Notification Channel): the default tenant the first-response
@@ -89,6 +92,15 @@ bytes = "1"
 # SSZ encoding for binary protocol
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.0", features = ["derive"] }
+
+# Offline token counting for the on-demand context breakdown (LRC-AREQ4): OpenAI's
+# tiktoken encodings, which the crate embeds (no download at run time); the
+# legacy Claude BPE is read through the same `CoreBPE`. Version and licence are
+# recorded in `crates/ah-llm-cost/data/tokenizers/THIRD-PARTY.md`.
+rustc-hash = "2"
+tiktoken-rs = "0.12.1"
+# NFKC normalisation before the legacy Claude BPE, as `@anthropic-ai/tokenizer` does.
+unicode-normalization = { workspace = true }
 
 # Configuration
 brotli-decompressor = "5.0"
