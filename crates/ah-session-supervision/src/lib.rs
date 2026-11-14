@@ -6,6 +6,7 @@
 //! later milestones; this crate makes M0 coverage omissions fail closed.
 
 pub mod canonical_launch;
+pub mod capability_selection;
 pub mod inventory;
 pub mod launch;
 pub mod model_check;
@@ -16,6 +17,11 @@ pub mod requirements;
 pub mod runtime;
 
 pub use canonical_launch::{CanonicalLaunchIntent, CanonicalLaunchPolicyInputs};
+pub use capability_selection::{
+    ACP_CLIENT_INTEGRATION, AGENT_EXECUTABLE_SETTING, AdmissionCapability,
+    CAPABILITY_SELECTION_SETTING, NATIVE_CLI_INTEGRATION, admission_capability,
+    integration_backend, integration_kind, recovery_capability, recovery_capability_in,
+};
 pub use inventory::{
     AGENT_RECOVERY_INVENTORY, AgentRecoveryInventoryEntry, COMMON_COORDINATOR_PATH,
     CURRENT_BEHAVIOR_CHARACTERIZATIONS, CapabilityEvidence, CurrentBehaviorCharacterization,

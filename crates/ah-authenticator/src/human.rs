@@ -159,6 +159,7 @@ impl<R: NotificationRouter> AuthenticatorService for HumanAttentionAuthenticator
             response_schema: Some(Self::response_schema(challenge.kind)),
             expires_in_secs: Some(self.expires_in_secs),
             visual_handoff_url: None,
+            answer_by_person: false,
         };
 
         let resp = request_human_attention(

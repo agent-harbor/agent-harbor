@@ -258,7 +258,8 @@ pub struct CommonAgentFlags {
     /// Strategy for selecting an account when multiple are available and
     /// `--account` is not given. Overrides `accounts.toml` for this
     /// invocation. One of: `default` | `round-robin` | `highest-limit` |
-    /// `auto`. See `specs/Credentials-Management.md` for the
+    /// `balanced` (the scored selection; `auto` is accepted as its alias,
+    /// ASTR-AREQ1 of `specs/Remote-LLM-Proxy-Account-Selection.md`). See `specs/Credentials-Management.md` for the
     /// policy description. Has no effect when `--account` pins a single
     /// account.
     #[arg(long = "accounts-strategy", value_name = "STRATEGY")]

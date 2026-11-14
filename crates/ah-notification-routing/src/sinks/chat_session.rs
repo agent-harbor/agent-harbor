@@ -335,11 +335,15 @@ fn render_automation_handoff(
         }
         out.push_str(body);
     }
-    let extras = &notif.payload.extras;
-    let url = extras.get("visual_handoff_url").and_then(|v| v.as_str()).map(|s| s.to_string());
-    if let Some(ref url) = url {
+    // A person-answered request reaches this sink with its link redacted
+    // (`crate::person_answer::notification_for_sink`): the chat is an
+    // agent's, so it points to the inbox instead.
+    if let Some(url) = crate::person_answer::deliverable_handoff_url(notif) {
         out.push_str("\n\nOpen the visual handoff to continue: ");
         out.push_str(&format!("[{url}]({url})"));
+    } else if crate::person_answer::requires_person_answer(notif) {
+        out.push_str("\n\n");
+        out.push_str(crate::person_answer::INBOX_ONLY_HINT);
     }
     let hint_text = match notif.kind {
         NotificationKind::AutomationTwoFactor => {

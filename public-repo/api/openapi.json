@@ -2374,6 +2374,212 @@
           }
         }
       },
+      "AccountPickerAccount": {
+        "type": "object",
+        "description": "One account of the agent, as the picker lists it.",
+        "required": [
+          "account",
+          "current"
+        ],
+        "properties": {
+          "account": {
+            "type": "string",
+            "description": "The registry name."
+          },
+          "authMode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What kind of credential the account holds (`subscription`, `api_key`,\n`issued_token`); `null` when the facts state none."
+          },
+          "current": {
+            "type": "boolean",
+            "description": "Whether it is the session's account now (`sessionId` only)."
+          },
+          "disabled": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountPickerDisabled",
+                "description": "`null` for an account the operator can choose."
+              }
+            ]
+          },
+          "headroom": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountPickerHeadroom",
+                "description": "The binding window and its remaining share; `null` with no reading."
+              }
+            ]
+          },
+          "plan": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The plan as the account limits data states it; `null` when it states\nnone."
+          },
+          "resetsAtMs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the binding window resets (Unix milliseconds); `null` when\nunknown."
+          }
+        }
+      },
+      "AccountPickerDisabled": {
+        "type": "object",
+        "description": "The reason an account is listed but cannot be chosen.",
+        "required": [
+          "reason",
+          "message"
+        ],
+        "properties": {
+          "message": {
+            "type": "string",
+            "description": "The reason in words, as a client shows it (`5-hour limit, resets in 12m`)."
+          },
+          "reason": {
+            "$ref": "#/components/schemas/AccountPickerDisabledReason",
+            "description": "The kind of reason."
+          },
+          "untilMs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "For `limited`: when the limit resets (Unix milliseconds)."
+          }
+        }
+      },
+      "AccountPickerDisabledReason": {
+        "type": "string",
+        "description": "Why an account cannot be chosen (`disabled.reason`).",
+        "enum": [
+          "limited",
+          "policy",
+          "current",
+          "unavailable"
+        ]
+      },
+      "AccountPickerHeadroom": {
+        "type": "object",
+        "description": "The binding window of an account: the one with the least remaining share.",
+        "required": [
+          "window",
+          "remainingFraction"
+        ],
+        "properties": {
+          "remainingFraction": {
+            "type": "number",
+            "format": "double",
+            "description": "The remaining share of the window, 0 to 1."
+          },
+          "window": {
+            "type": "string",
+            "description": "The window (`5h`, `weekly`, `daily`, `monthly`)."
+          }
+        }
+      },
+      "AccountPickerItems": {
+        "type": "object",
+        "description": "The answer of `GET /api/v1/account-picker`.",
+        "required": [
+          "agent",
+          "pinned",
+          "strategies",
+          "accounts"
+        ],
+        "properties": {
+          "accounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountPickerAccount"
+            },
+            "description": "Every account of the agent the caller may see, in the order of the\naccount limits page."
+          },
+          "agent": {
+            "type": "string",
+            "description": "The agent the items are for."
+          },
+          "pinned": {
+            "type": "boolean",
+            "description": "Whether the session (`sessionId`) was launched with a named account;\n`false` without a session."
+          },
+          "strategies": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountPickerStrategy"
+            },
+            "description": "The strategies the serving component offers, the default first, then\n`highest-limit` and `round-robin`."
+          }
+        }
+      },
+      "AccountPickerQuery": {
+        "type": "object",
+        "description": "Query of `GET /api/v1/account-picker`. Unknown fields are ignored: clients\nappend routing hints (the selected team) to every URL.",
+        "properties": {
+          "agent": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The agent type whose accounts are listed (`claude`, `codex`, …).\nRequired: the server answers `400` without it."
+          },
+          "repo": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For a launch with no session yet: the repository whose LLM policy\napplies. With neither this nor `sessionId`, only the agent's own limits\nand status count."
+          },
+          "sessionId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session being switched: the repository LLM policy that applies is\nthe session's, `current` marks its account and `pinned` says whether it\nwas launched with a named account."
+          }
+        }
+      },
+      "AccountPickerStrategy": {
+        "type": "object",
+        "description": "One automatic-selection strategy the serving component offers\n(ASTR-AREQ1 of `specs/Remote-LLM-Proxy-Account-Selection.md`).",
+        "required": [
+          "name",
+          "title",
+          "description",
+          "default"
+        ],
+        "properties": {
+          "default": {
+            "type": "boolean",
+            "description": "Whether this is the default strategy (`balanced`)."
+          },
+          "description": {
+            "type": "string",
+            "description": "One line saying what the strategy does."
+          },
+          "name": {
+            "type": "string",
+            "description": "The name requests carry (`balanced`, `highest-limit`, `round-robin`)."
+          },
+          "title": {
+            "type": "string",
+            "description": "The title the picker shows (`Balanced (default)`)."
+          }
+        }
+      },
       "AccountPlan": {
         "type": "object",
         "description": "An account's plan tier after Anthropic's 2026-10-30 rename (milestone\nAL48): Max 5x is Max, Max 20x is Ultra. Served for `anthropic` accounts.",

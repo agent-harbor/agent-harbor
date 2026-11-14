@@ -4,6 +4,7 @@
 //! Request handlers
 
 pub mod account_limits;
+pub mod account_picker;
 pub mod agentharborfs;
 pub mod analytics;
 pub mod api_key_session;

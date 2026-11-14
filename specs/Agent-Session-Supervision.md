@@ -557,6 +557,88 @@ that revision unless a compatible migration is explicitly proven. If no
 capability matches, AH either refuses the supervised launch or presents an
 explicit best-effort mode whose weaker behavior is visible before consent.
 
+### SS-7: Select the capability from a probe of the actual binary
+
+Before AH promises supervision of a launch, and again before a recovery
+relaunches anything, it probes the binary or backend that launch will run and
+selects the registry entry from that probe. Rationale: a capability is a
+property of an exact integration and version (this section), so only the
+binary actually run can prove one. Satisfaction is observed in the
+obligation and by the registry's typed refusals.
+
+- The probe resolves the executable exactly as the launch does, from the
+  environment the launch hands the agent, and returns the exact version
+  output and the `sha256:<hex>` digest of the resolved file. An ACP adapter
+  is probed by the ACP `initialize` handshake; it must negotiate every
+  capability the entry requires, and its version output is the `agentInfo`
+  it declares.
+- Selection refuses, with a typed refusal and without falling back to any
+  other entry, when the probe failed, the digest is not `sha256:<64 hex>`,
+  no version can be read, the version is outside the tested range (SemVer
+  precedence: a pre-release of the minimum is outside), the entry declares
+  no tested range, or the entry declares no probe. An entry that declares no
+  probe or no tested range is refused before anything is run.
+- A selected launch records the entry's revision id as
+  `capability_revision`, `=<version>` as `agent_version_constraint`, and in
+  the capsule's policy settings `capabilitySelection = selected` and
+  `agentExecutableDigest = <digest>`. The capsule's `executable_identity`
+  remains the Agent Harbor runtime that starts the agent.
+- Supervision is promised only by an entry that is `Supported` and names its
+  evidence test. A generated capability report or matrix cell renders every
+  other entry (`Unproven`, `Blocked`, or `Supported` without a test) as not
+  supported, so it can never count as passing.
+
+### SS-8: Recovery re-resolves the recorded revision
+
+Recovery re-resolves the obligation's recorded `capability_revision` against
+the current registry before it relaunches. Rationale: any change to an entry
+changes its revision id, and a session recorded under one recipe must not be
+resumed by another unless someone stated that the two recover alike.
+Satisfaction is observed by recovery's refusal of an unlisted change.
+
+- Recovery proceeds only when the recorded revision is the current entry's
+  revision id, or an explicit compatible-migration table lists exactly the
+  pair (recorded, current) with a justification. Pairs are not chained.
+- The fresh recovery probe must then select the current entry, by the same
+  rules as SS-7.
+- A record that lacks the software, the integration kind or the revision,
+  or names an integration kind that is no backend, is refused.
+- A record whose capsule records `capabilitySelection = refused:<refusal>`
+  is refused, whatever a later probe selects: that launch was never
+  promised supervision.
+
+> **Decision Needed:** When SS-7 refuses the capability selection of a
+> first launch, what happens to the launch?
+>
+> - Option A: The launch is refused (fail closed). Today this refuses every
+>   launch of an agent whose installed version is outside its tested range,
+>   and every ACP-client launch, because no ACP entry declares a tested
+>   range.
+> - Option B: The launch proceeds with no supervision promised, records the
+>   refusal, and recovery refuses to relaunch it (current behavior).
+> - Option C: The launch proceeds only after an explicit best-effort
+>   consent that shows the weaker behavior first (this section's
+>   best-effort mode); no consent input exists yet.
+>
+> Current behavior is Option B: the launch records
+> `capabilitySelection = refused:<refusal>`, the classified entry's
+> revision id as `capability_revision` and the requested version as
+> `agent_version_constraint`. The paragraph above SS-7 names only Options A
+> and C; Option B keeps what the REST first launch did before SS-7, which
+> launched every entry without an admission check.
+
+**Implementation.** The registry, its selection and refusals are
+`crates/ah-recovery-capability` (`Registry::select_software`,
+`Registry::probe_plan`, `Registry::select_for_recovery`); the migration table
+is `COMPATIBLE_MIGRATIONS` in its `migration.rs`. The probe is
+`crates/ah-agents/src/recovery_probe.rs`. What a launch records and how
+recovery re-resolves an obligation are `admission_capability` and
+`recovery_capability` in
+`crates/ah-session-supervision/src/capability_selection.rs`. The REST first
+launch (`crates/ah-rest-server/src/executor/managed_launch.rs`) probes and
+records; no recovery relaunch exists yet (milestone M5), so
+`recovery_capability` has no production caller.
+
 ### Baseline agent families
 
 The registry must classify every `AgentSoftware` launchable by AH, including

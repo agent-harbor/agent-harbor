@@ -1108,6 +1108,31 @@ fn allowed_tools_cli_args(session: &Session) -> Vec<String> {
     }
 }
 
+/// The launcher flags that carry the account a session's agent entry chose
+/// (ACCP-AREQ2): `--account NAME` for `settings.account`,
+/// `--accounts-strategy NAME` for `settings.accountsStrategy` other than the
+/// default, nothing for the default `balanced`
+/// ([`ah_domain_types::AccountChoice::cli_args`], the rule the local launch
+/// path applies too).
+///
+/// Shared by a session's first launch and its relaunch after a dormant
+/// continuation, so a relaunch cannot come back on another account than the
+/// one the task named. A choice that cannot be read (the request was
+/// validated at creation, so only a stored row written by something else) or
+/// that the launcher has no flag for (`ah acp client`) is an error: the agent
+/// is not started on an account nobody chose.
+fn account_choice_cli_args(session: &Session) -> anyhow::Result<Vec<String>> {
+    let choice = session
+        .agent
+        .account_choice()
+        .map_err(|error| anyhow::anyhow!("the session's account choice is invalid: {error}"))?;
+    let args = choice.cli_args();
+    if !args.is_empty() && session_launches_through_acp(session) {
+        anyhow::bail!("an account choice is not supported for an agent launched over ACP");
+    }
+    Ok(args)
+}
+
 /// The largest prompt the executor passes as an argv element. Linux refuses a
 /// single argument over `MAX_ARG_STRLEN` (32 pages, 128 KiB); half of that
 /// leaves room for the multi-byte expansion of a prompt's encoding on any
@@ -4170,6 +4195,9 @@ impl TaskExecutor {
         let mut extra_cli_args = sandbox_extra_cli_args_for_session(&session.session);
         extra_cli_args.extend(envelope.args);
         extra_cli_args.extend(allowed_tools_cli_args(&session.session));
+        extra_cli_args.extend(account_choice_cli_args(&session.session).with_context(|| {
+            format!("refusing to relaunch session {session_id} other than as its task declared")
+        })?);
         // The task's Extensions reach the relaunched agent as on its first
         // launch: their MCP configuration is rebuilt from the request stored with
         // the session (`stored_task_extras_request`), because the file the first
@@ -5842,6 +5870,7 @@ impl TaskExecutor {
         // have sandbox enabled by default and use --no-sandbox to disable.
         let mut extra_cli_args = sandbox_extra_cli_args_for_session(&internal_session.session);
         extra_cli_args.extend(allowed_tools_cli_args(&internal_session.session));
+        extra_cli_args.extend(account_choice_cli_args(&internal_session.session)?);
         // The Extension MCP servers the agent takes through its launch
         // (`session_extension_mcp_config`): the launcher merges them into the
         // session's own `--mcp-config`, never into a file in the workspace.

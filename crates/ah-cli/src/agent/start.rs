@@ -13539,6 +13539,12 @@ impl AgentStartArgs {
                 let persisted = session_record.as_ref().map(|record| record.account_affinity());
                 let llm_policy = self.resolve_remote_llm_policy(persisted.as_ref()).await?;
                 let hint = persisted.and_then(|persisted| persisted.associated_account);
+                // The host serves only `balanced`: an unserved strategy is
+                // refused before a capture session is opened, not run as it.
+                super::remote_llm_proxy::refuse_unserved_strategy(
+                    self.accounts_strategy,
+                    self.account.as_deref(),
+                )?;
                 // RAR-AREQ6, decision Q119: a passthrough `--resume <id>` (or
                 // `--fork-session`, `codex exec resume|fork <id>`) is a new AH
                 // session, which neither the proxy's AH-session record nor the
@@ -14347,7 +14353,7 @@ impl AgentStartArgs {
         if host_home_implicit
             && credentials_config.selection_strategy == ah_credentials::SelectionStrategy::Default
         {
-            credentials_config.selection_strategy = ah_credentials::SelectionStrategy::Auto;
+            credentials_config.selection_strategy = ah_credentials::SelectionStrategy::Balanced;
         }
 
         let resolution_config = AccountResolutionConfig {

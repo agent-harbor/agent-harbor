@@ -243,6 +243,14 @@
         "version": "0.164.0"
       },
       "version": "0.164.0"
+    },
+    "below_min_prerelease": {
+      "refused": {
+        "key": "codex/native_cli@0.165.0..=0.165.0",
+        "refusal": "version_outside_range",
+        "version": "0.165.0-rc.1"
+      },
+      "version": "0.165.0-rc.1"
     }
   }
 }
