@@ -51,6 +51,7 @@ pub mod reaper;
 pub mod request_attention;
 pub mod resolver;
 pub mod router;
+pub mod session_handoff;
 pub mod sink;
 pub mod sinks;
 pub mod state_machine;

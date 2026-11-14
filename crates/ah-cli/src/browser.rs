@@ -281,16 +281,11 @@ fn parse_rfc3339(raw: &str) -> std::result::Result<chrono::DateTime<Utc>, String
 
 impl HandoffsFilterArgs {
     async fn load(&self) -> Result<Vec<crate::browser_handoff::HandoffRecord>> {
-        let database = crate::browser_handoff::handoff_database_path()?;
-        crate::browser_handoff::load_handoffs(
-            &database,
-            &crate::browser_handoff::handoff_org_id(),
-            &crate::browser_handoff::HandoffQuery {
-                site: self.site.clone(),
-                since: self.since,
-                limit: self.limit,
-            },
-        )
+        crate::browser_handoff::load_handoffs_from_env(&crate::browser_handoff::HandoffQuery {
+            site: self.site.clone(),
+            since: self.since,
+            limit: self.limit,
+        })
         .await
     }
 }

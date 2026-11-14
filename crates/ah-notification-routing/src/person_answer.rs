@@ -184,6 +184,9 @@ pub fn redact_person_only_extras(notification: &mut Notification) {
                 answer.remove("proof");
             }
         }
+        // The broker key's digest names nothing secret, but is nobody's
+        // business but the broker's (`crate::session_handoff`).
+        extras.remove(crate::session_handoff::BROKER_KEY_DIGEST_EXTRAS_KEY);
     }
 }
 
