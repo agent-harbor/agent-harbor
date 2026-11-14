@@ -605,6 +605,56 @@ fn test_a_kill_from_the_supervisor_reads_as_tree_wide() {
     assert_eq!(killed_by(0, 0), SignalOrigin::Sent);
 }
 
+/// What the macOS signal handler reads from a delivery. Darwin 25 delivers a
+/// `kill(2)` with `si_code` 0 rather than `SI_USER`, and the terminal's
+/// signals the same way (measured,
+/// `issues/2026-10-24-macos-reports-si-code-0-for-kill-so-every-stop-signal-reads-as-unknown.org`),
+/// so the sender decides: one from the command supervisor the launch runs
+/// under is a tree-wide stop whatever `si_code` says, and the agent must not
+/// be sent a second copy. Any other delivery with `si_code` 0 has no origin
+/// (the terminal rule applies); a `SI_USER` one is a `kill(2)`.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[cfg(target_os = "macos")]
+#[test]
+#[serial_test::parallel(env)]
+fn test_a_darwin_delivery_from_the_supervisor_reads_as_tree_wide_whatever_its_code() {
+    let delivery = |si_code: libc::c_int, si_pid: libc::pid_t| {
+        // SAFETY: `siginfo_t` is plain data, for which all zeroes is valid.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        info.si_signo = libc::SIGTERM;
+        info.si_code = si_code;
+        info.si_pid = si_pid;
+        info
+    };
+    assert_eq!(
+        siginfo_origin(&delivery(0, 4242), 4242),
+        (SignalOrigin::TreeWide, 4242)
+    );
+    assert_eq!(
+        siginfo_origin(&delivery(DARWIN_SI_USER, 4242), 4242),
+        (SignalOrigin::TreeWide, 4242)
+    );
+    assert_eq!(
+        siginfo_origin(&delivery(0, 4243), 4242),
+        (SignalOrigin::Unknown, 4243)
+    );
+    assert_eq!(
+        siginfo_origin(&delivery(0, 4242), 0),
+        (SignalOrigin::Unknown, 4242)
+    );
+    assert_eq!(
+        siginfo_origin(&delivery(DARWIN_SI_USER, 4243), 4242),
+        (SignalOrigin::Sent, 4243)
+    );
+    assert_eq!(
+        siginfo_origin(&delivery(0, 0), 0),
+        (SignalOrigin::Unknown, 0)
+    );
+}
+
 /// Re-run this test binary for the single test `test` (of this module), with
 /// `env`: how a test observes what ends a process — a signal death, a
 /// parent-death signal — without ending its own.
