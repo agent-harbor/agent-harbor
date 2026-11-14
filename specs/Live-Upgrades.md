@@ -1657,7 +1657,8 @@ from, to }`. From this frame on, viewers draw the placeholder
      `.ahr` (Session-Activity-States.md T10). The ledger's classes are
      unobservable until the rebuild is complete and the watcher follows the
      resumed transcript (above), and they block the next checkpoint until
-     then.
+     then. A rebuild that cannot be read keeps them unobservable until the
+     first quiescent turn end of the resumed transcript (T10).
 5. **Hand over the files.** The old runner flushes and closes the `.ahr`,
    writes its manifest's final state, and releases the session socket by
    closing its listener without unlinking the path (the
