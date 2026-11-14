@@ -929,6 +929,15 @@ async fn run() -> Result<()> {
                 args.clone().run(config_result.config.research.as_ref()).await
             }
             AgentCommands::Audit(args) => ah_cli::agent::audit::execute(args.clone()).await,
+            AgentCommands::SendEmail(args) => {
+                // Sent = 0; nothing sent (rejected, expired, withdrawn,
+                // suppressed) = 2 with the reason printed; any failure = 1.
+                let status = ah_cli::agent::send_email::execute(args.clone()).await?;
+                if status == 0 {
+                    return Ok(());
+                }
+                std::process::exit(status);
+            }
             AgentCommands::RequestSudo(args) => {
                 // The grant/deny outcome is carried by the process exit code
                 // (0 = granted, non-zero = denied/error), per the spec.

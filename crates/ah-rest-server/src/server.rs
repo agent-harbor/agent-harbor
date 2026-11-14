@@ -1462,6 +1462,29 @@ impl Server {
                 "/approval-requests/:id/withdraw",
                 post(handlers::approvals::withdraw_approval_request),
             )
+            // The first message an agent sends from an agent mailbox to a new
+            // address (EML-AREQ2): waits on an approval request, sent once it
+            // is approved; and the addresses a bounce or complaint suppressed.
+            .route(
+                "/email/outbound",
+                post(handlers::email_outbound::send_first_email),
+            )
+            .route(
+                "/email/outbound/:id",
+                get(handlers::email_outbound::get_first_email),
+            )
+            .route(
+                "/email/outbound/:id/deliver",
+                post(handlers::email_outbound::deliver_first_email),
+            )
+            .route(
+                "/email/suppressions",
+                get(handlers::email_outbound::list_email_suppressions),
+            )
+            .route(
+                "/email/suppressions/:address",
+                delete(handlers::email_outbound::lift_email_suppression),
+            )
             // Session capabilities (APR-AREQ4): policy, grants, revocation.
             .route(
                 "/capability-policy",

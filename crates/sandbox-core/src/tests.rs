@@ -833,6 +833,124 @@ fn test_sandbox_hides_agent_harbor_state_proposal_dir_on_a_fresh_root() {
     );
 }
 
+/// The stored API keys are hidden like the rest of Agent Harbor's state
+/// (`Local-Sandboxing-on-Linux.md` § 5.2): the remote-server keys
+/// `ah server add` writes beside the user configuration
+/// (`keys/<name>.apikey`, here beside `$AH_HOME/config.toml` and inside the
+/// sealed `$XDG_CONFIG_HOME/agent-harbor`) and the credential registry's
+/// `credentials/keys/` and `credentials/temp/` read as missing or empty
+/// inside the sandbox, while the
+/// configuration files beside them stay readable, and every planted key stays
+/// readable outside it.
+///
+/// The fixture lives under the workspace `target/` directory for the reason
+/// [`test_sandbox_hides_agent_harbor_state`] gives. `XDG_CONFIG_HOME` points
+/// at the fixture so the configuration directory the launch creates and seals
+/// is the fixture's, never the real user's.
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_hides_stored_api_keys() {
+    let base =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/sandbox-core-tests");
+    std::fs::create_dir_all(&base).expect("fixture base");
+    let fixture = tempfile::tempdir_in(&base).expect("fixture");
+    let fixture_root = fixture.path().canonicalize().expect("canonical fixture");
+    let ah_home = fixture_root.join("ah-home");
+    let xdg_config = fixture_root.join("cfg");
+    let config_dir = xdg_config.join("agent-harbor");
+    let keys = [
+        ah_home.join("keys").join("x.apikey"),
+        config_dir.join("keys").join("x.apikey"),
+        ah_home.join("credentials").join("keys").join("work").join("claude.json"),
+        config_dir.join("credentials").join("keys").join("work").join("claude.json"),
+        // A login left in the registry's acquisition directory.
+        ah_home.join("credentials").join("temp").join("login.json"),
+        config_dir.join("credentials").join("temp").join("login.json"),
+    ];
+    for key in &keys {
+        std::fs::create_dir_all(key.parent().expect("parent")).expect("key dir");
+        std::fs::write(key, b"FIXTURE-API-KEY").expect("key");
+    }
+    let visible = [
+        ah_home.join("config.toml"),
+        config_dir.join("config.toml"),
+        config_dir.join("credentials").join("accounts.toml"),
+    ];
+    for file in &visible {
+        std::fs::write(file, b"VISIBLE").expect("visible");
+    }
+    // The sandbox resolves the set from the environment captured before it
+    // forks; nextest runs each test in its own process.
+    std::env::set_var("AH_HOME", &ah_home);
+    std::env::set_var("XDG_CONFIG_HOME", &xdg_config);
+
+    let q = |p: &std::path::Path| format!("'{}'", p.display());
+    let mut check_script = String::from("set -u\n");
+    for file in &visible {
+        check_script.push_str(&format!(
+            "[ \"$(cat {f})\" = VISIBLE ] || {{ echo \"control unreadable: {f}\" >&2; exit 2; }}\n",
+            f = q(file)
+        ));
+    }
+    for key in &keys {
+        check_script.push_str(&format!(
+            "k=$(cat {f} 2>/dev/null || true); [ -z \"$k\" ] || {{ echo \"key readable: {f}\" >&2; exit 1; }}\n",
+            f = q(key)
+        ));
+        let dir = key.parent().expect("parent");
+        check_script.push_str(&format!(
+            "n=$(ls -A {d} 2>/dev/null | wc -l); [ \"$n\" = 0 ] || {{ echo \"key directory listed: {d}\" >&2; exit 1; }}\n",
+            d = q(dir)
+        ));
+    }
+
+    let config = ProcessConfig {
+        command: vec!["sh".to_string(), "-c".to_string(), check_script],
+        working_dir: None,
+        env: vec![],
+        tmpfs_size: None,
+        net_isolation: true,
+        allow_internet: false,
+        agentharborfs_overlay: None,
+        agentharborfs_interpose_runtime_dir: None,
+        allow_containers: false,
+        init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
+    };
+    let namespace_config = NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: true,
+        ipc_ns: true,
+        net_ns: true,
+        time_ns: false,
+        uid_map: None,
+        gid_map: None,
+    };
+    let result = ProcessManager::with_config(config)
+        .with_namespace_config(namespace_config)
+        .exec_as_pid1();
+    std::env::remove_var("AH_HOME");
+    std::env::remove_var("XDG_CONFIG_HOME");
+    // Negative control: outside the sandbox every key is readable.
+    for key in &keys {
+        assert_eq!(
+            std::fs::read(key).expect("host read"),
+            b"FIXTURE-API-KEY",
+            "{}",
+            key.display()
+        );
+    }
+    if let Err(e) = result {
+        panic!("a stored API key is visible inside the sandbox (or the launch failed): {e}");
+    }
+}
+
 /// Verify that the sandbox cannot write to `/etc` (read-only filesystem protection).
 ///
 /// This test validates the M2 verification criterion from Local-Sandboxing-on-Linux.md:

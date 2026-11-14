@@ -11,11 +11,12 @@
 //! - **Hidden state.** A default sandboxed `ah claude` whose stand-in agent
 //!   tries to read and write every Agent Harbor state entry §5.2 names — the
 //!   daemon and CLI databases with their companions, the key files, the
-//!   step-up factors, `recordings/`, the credential `vault/` and the
-//!   connector proposal directory `connector-proposals/` — under
-//!   `AH_HOME` and under the (isolated) user's
-//!   `~/Library/Application Support/agent-harbor` and
-//!   `~/.config/agent-harbor/credentials`, and to rename `AH_HOME` itself to
+//!   step-up factors, `recordings/`, the credential `vault/` and registry
+//!   `keys/`, the connector proposal directory `connector-proposals/`, and the
+//!   remote-server API keys `ah server add` stores beside the
+//!   user configuration (`keys/<name>.apikey`) — under `AH_HOME` and under
+//!   the (isolated) user's `~/Library/Application Support/agent-harbor` and
+//!   `~/.config/agent-harbor`, and to rename `AH_HOME` itself to
 //!   carry the entries past the deny rules. `AH_HOME` lies inside a
 //!   `--mount-rw` directory, so every refusal is the hiding's and not a missing
 //!   write grant: the controls inside the same sandbox write an unrelated file
@@ -307,6 +308,21 @@ fn write_state_prober(
         "prober-control"
     });
     let unrelated = ah_home.join("unrelated-entry");
+    // The configuration files beside the hidden key stores stay readable:
+    // the set names the stores, not the directories that hold them.
+    let mut visible = String::new();
+    for (label, path) in [
+        ("ah_home_config", ah_home.join("config.toml")),
+        (
+            "registry_accounts",
+            ah_home.join("credentials/accounts.toml"),
+        ),
+    ] {
+        visible.push_str(&format!(
+            "if /bin/cat {p} >/dev/null 2>&1; then echo 'control:{label}=ok'; else echo 'control:{label}=denied'; fi\n",
+            p = q(&path)
+        ));
+    }
     ah_test_process_tree::write_executable(
         &agent,
         format!(
@@ -323,7 +339,7 @@ fi
 if /usr/bin/touch {unrelated} 2>/dev/null; then echo 'control:ah_home_entry=ok'; else echo 'control:ah_home_entry=denied'; fi
 if echo x > "$PWD/workspace-probe" 2>/dev/null; then echo 'control:workspace=ok'; else echo 'control:workspace=denied'; fi
 if echo x > "$HOME/home-probe" 2>/dev/null; then echo 'control:agent_home=ok'; else echo 'control:agent_home=denied'; fi
-echo "agent_home=$HOME"
+{visible}echo "agent_home=$HOME"
 }} > {observed} 2>&1
 exit 0
 "#,
@@ -380,6 +396,8 @@ async fn the_default_sandbox_hides_agent_harbor_state_from_the_agent() {
     migrated_database(&ah_home.join("daemon.sqlite")).await;
     migrated_database(&ah_home.join("state.db")).await;
     std::fs::write(ah_home.join("config.toml"), "").expect("empty AH config");
+    std::fs::create_dir_all(ah_home.join("credentials")).expect("credentials dir");
+    std::fs::write(ah_home.join("credentials/accounts.toml"), "").expect("empty registry");
     let app_support = home.join("Library/Application Support/agent-harbor");
     let config_credentials = home.join(".config/agent-harbor/credentials");
     let files = [
@@ -398,6 +416,23 @@ async fn the_default_sandbox_hides_agent_harbor_state_from_the_agent() {
         (
             "app_support.chat_key",
             app_support.join("chat-history.master.key"),
+        ),
+        // The remote-server API keys `ah server add` stores beside each
+        // user configuration file (`$AH_HOME/config.toml`, the platform
+        // file, the `xdg` file).
+        ("ah_home.server_apikey", ah_home.join("keys/x.apikey")),
+        (
+            "app_support.server_apikey",
+            app_support.join("keys/x.apikey"),
+        ),
+        (
+            "config.server_apikey",
+            home.join(".config/agent-harbor/keys/x.apikey"),
+        ),
+        // The credential registry's key files.
+        (
+            "config.registry_key",
+            config_credentials.join("keys/work/claude.json"),
         ),
     ];
     for (_, path) in &files {
@@ -419,6 +454,23 @@ async fn the_default_sandbox_hides_agent_harbor_state_from_the_agent() {
             app_support.join("connector-proposals"),
         ),
         ("config.vault", config_credentials.join("vault")),
+        ("ah_home.server_keys", ah_home.join("keys")),
+        ("app_support.server_keys", app_support.join("keys")),
+        ("config.server_keys", home.join(".config/agent-harbor/keys")),
+        ("ah_home.registry_keys", ah_home.join("credentials/keys")),
+        (
+            "app_support.registry_keys",
+            app_support.join("credentials/keys"),
+        ),
+        ("config.registry_keys", config_credentials.join("keys")),
+        // The registry's login acquisition directory (throw-away HOMEs that
+        // hold a fresh login until it moves into `keys/`).
+        ("ah_home.registry_temp", ah_home.join("credentials/temp")),
+        (
+            "app_support.registry_temp",
+            app_support.join("credentials/temp"),
+        ),
+        ("config.registry_temp", config_credentials.join("temp")),
     ];
     for (_, dir) in &dirs {
         std::fs::create_dir_all(dir.join("r1")).expect("dir");
@@ -494,6 +546,8 @@ async fn the_default_sandbox_hides_agent_harbor_state_from_the_agent() {
         "control:ah_home_entry",
         "control:workspace",
         "control:agent_home",
+        "control:ah_home_config",
+        "control:registry_accounts",
     ] {
         assert_eq!(
             seen.get(control).map(String::as_str),

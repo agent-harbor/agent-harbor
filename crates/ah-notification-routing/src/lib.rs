@@ -151,12 +151,14 @@ pub use request_attention::{
     DesktopHandoffUrlResolver, RequestHumanAttentionOpts, SessionTtlGuard, ampa_publish_rate_limit,
     ampa_request_human_attention, build_ampa_new_notification, build_ampa_rate_limit_notification,
     build_new_notification, desktop_request_human_attention, request_human_attention,
+    request_human_attention_via_store,
 };
 pub use resolver::{ResolverError, RouteResolver, match_filter};
 pub use router::{
-    BasicNotificationRouter, DEFAULT_AWAIT_TIMEOUT, LevelTriggeredOutcome, NotificationRouter,
-    ResolvedNotification, RouterError, publish_with, record_level_triggered_response,
-    record_response, retract_siblings,
+    BasicNotificationRouter, DEFAULT_AWAIT_TIMEOUT, DEFAULT_STORE_POLL_INTERVAL,
+    LevelTriggeredOutcome, NotificationRouter, ResolvedNotification, RouterError,
+    await_response_in_store, publish_with, record_level_triggered_response, record_response,
+    retract_open_notification, retract_siblings,
 };
 pub use sink::{Sink, SinkError, SinkRegistry};
 pub use sinks::{

@@ -190,7 +190,7 @@ pub(crate) fn parse_id(raw: &str) -> ServerResult<LoginRequestId> {
         .map_err(|_| ServerError::BadRequest(format!("Invalid request ID: '{raw}'")))
 }
 
-fn approval_document(record: &LoginRequestRecord) -> ServerResult<ApprovalDocument> {
+pub(crate) fn approval_document(record: &LoginRequestRecord) -> ServerResult<ApprovalDocument> {
     let value = record.approval.clone().ok_or_else(|| {
         ServerError::BadRequest(format!(
             "request {} carries no approval document",
@@ -228,7 +228,7 @@ fn request_links(id: &str) -> ApprovalRequestLinks {
     }
 }
 
-fn request_response(record: &LoginRequestRecord) -> ServerResult<ApprovalRequest> {
+pub(crate) fn request_response(record: &LoginRequestRecord) -> ServerResult<ApprovalRequest> {
     let document = approval_document(record)?;
     let id = record.id.0.to_string();
     Ok(ApprovalRequest {
@@ -326,7 +326,7 @@ pub(crate) fn store_error(error: ah_local_db::Error) -> ServerError {
 /// passed (so a requester long-polling the resource sees `Expired` without
 /// waiting for the sweep). `NotFound` for another kind, another tenant, or an
 /// SDK caller's other task.
-async fn load_request(
+pub(crate) async fn load_request(
     state: &AppState,
     tenant: &TenantContext,
     caller: &Caller,
@@ -446,6 +446,22 @@ pub async fn create_approval_request(
     Json(body): Json<CreateApprovalRequest>,
 ) -> ServerResult<Json<ApprovalRequest>> {
     let caller = resolve_caller(&principal, &tenant_principal, sdk.as_ref().map(|s| &s.0));
+    let record = raise_approval(&state, &tenant, &caller, sdk.as_ref().map(|s| &s.0), body).await?;
+    Ok(Json(request_response(&record)?))
+}
+
+/// Raise an approval request for `caller` (the body of
+/// [`create_approval_request`], shared with the other server paths that take an
+/// irreversible outward step, such as the first email to a new address). Applies
+/// a covering capability grant of the session, and returns the stored request
+/// after it.
+pub(crate) async fn raise_approval(
+    state: &AppState,
+    tenant: &TenantContext,
+    caller: &Caller,
+    sdk: Option<&SdkAuthContext>,
+    body: CreateApprovalRequest,
+) -> ServerResult<LoginRequestRecord> {
     let category = parse_category(&body.category)?;
     let expires_at = parse_expiry(&body.expires_at)?;
 
@@ -457,7 +473,7 @@ pub async fn create_approval_request(
     let mut body = body;
     body.step.rendered_from_template = false;
     if let Some(values) = body.step.template_fields.clone() {
-        render_step_from_template(&state, &tenant, &mut body.step, &values).await?;
+        render_step_from_template(state, tenant, &mut body.step, &values).await?;
     }
     let step = &body.step;
     if step.summary.trim().is_empty() {
@@ -477,10 +493,10 @@ pub async fn create_approval_request(
     }
 
     // An agent's request belongs to the task its token is scoped to.
-    let (task_id, session_id) = match (&caller.task_scope, &sdk) {
+    let (task_id, session_id) = match (&caller.task_scope, sdk) {
         (Some(task), Some(sdk)) => (
             Some(task.clone()),
-            body.session_id.clone().or(sdk.0.session_id.clone()),
+            body.session_id.clone().or(sdk.session_id.clone()),
         ),
         _ => (body.task_id.clone(), body.session_id.clone()),
     };
@@ -495,12 +511,12 @@ pub async fn create_approval_request(
         pending_grant: None,
         audit: vec![audit_entry(
             ApprovalAuditEvent::Raised,
-            Some(&caller),
+            Some(caller),
             None,
             None,
         )],
     };
-    let store = LoginRequestStore::new(state.db.as_ref(), &tenant);
+    let store = LoginRequestStore::new(state.db.as_ref(), tenant);
     let record = store
         .create_approval(&CreateApprovalRequestParams {
             kind: RequestKind::Approval,
@@ -519,8 +535,8 @@ pub async fn create_approval_request(
     if let Some(session_id) = record.session_id.clone() {
         let request_id = record.id.0.to_string();
         if let Some(covered) = reserve_cover(
-            &state,
-            &tenant,
+            state,
+            tenant,
             &session_id,
             category,
             &body.step,
@@ -528,10 +544,10 @@ pub async fn create_approval_request(
         )
         .await?
         {
-            record = apply_cover(&state, &tenant, &record, &covered).await.unwrap_or(record);
+            record = apply_cover(state, tenant, &record, &covered).await.unwrap_or(record);
         }
     }
-    Ok(Json(request_response(&record)?))
+    Ok(record)
 }
 
 /// Render a message step's text from the workspace's approved template and the

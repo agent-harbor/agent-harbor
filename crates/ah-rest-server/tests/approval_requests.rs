@@ -422,6 +422,7 @@ fn approved_templates() -> std::collections::BTreeMap<String, MessageTemplate> {
             name.to_string(),
             MessageTemplate {
                 body: body.to_string(),
+                subject: None,
             },
         )
     })
@@ -1604,6 +1605,7 @@ async fn free_text_labelled_with_a_granted_template_still_needs_approval() {
                     "broken".to_string(),
                     MessageTemplate {
                         body: "Hi {{Bad Name}}".into(),
+                        subject: None,
                     },
                 )]
                 .into_iter()

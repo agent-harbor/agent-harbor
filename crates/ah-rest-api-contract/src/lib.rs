@@ -14,6 +14,7 @@ pub mod channels;
 pub mod cross_agent_messaging;
 pub mod direct_sessions;
 pub mod domain;
+pub mod email_outbound;
 pub mod endpoint;
 pub mod error;
 pub mod execution_profiles;
@@ -54,6 +55,7 @@ pub use channels::*;
 pub use cross_agent_messaging::*;
 pub use direct_sessions::*;
 pub use domain::*;
+pub use email_outbound::*;
 pub use endpoint::*;
 pub use error::*;
 pub use execution_profiles::*;
@@ -505,6 +507,13 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             CapabilityGrantList,
             CapabilityGrantQuery,
             RevokeCapabilityGrant,
+            // First messages from agent mailboxes (EML-AREQ2)
+            SendFirstEmailRequest,
+            FirstEmailState,
+            SentEmailIds,
+            FirstEmailStatus,
+            EmailSuppressionView,
+            EmailSuppressionList,
             // Interactive login request types
             LoginStatus,
             CreateLoginRequest,
