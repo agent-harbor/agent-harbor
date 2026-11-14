@@ -7,8 +7,8 @@
 //! `/api/v1/chat-history/*`, which serves the `llm-chat-history` and
 //! `session-history` sources, `/api/v1/account-limits/*`, which serves the
 //! `account-limits` source, the reads (`GET`, `HEAD`) of
-//! `/api/v1/credentials/*`, which serve the same source (the credential
-//! registry's accounts), and the reads of the session search
+//! `/api/v1/credentials/*` and `/api/v1/account-picker`, which serve the same
+//! source (the credential registry's accounts), and the reads of the session search
 //! (`/api/v1/search/sessions`, `/api/v1/sessions/{id}/excerpt`), which serve
 //! the `session-history` source. On a single-user daemon every other REST route
 //! still takes the unauthenticated tenant-zero path when no REST credential is
@@ -295,7 +295,12 @@ pub fn data_endpoint_sources(method: &Method, path: &str) -> Option<&'static [&'
         ("/api/v1/account-limits", ACCOUNT_LIMITS_SOURCES),
     ];
     /// Trees that are data endpoints for `GET` and `HEAD` only.
-    const READ_ONLY_TREES: [(&str, &[&str]); 1] = [("/api/v1/credentials", ACCOUNT_LIMITS_SOURCES)];
+    const READ_ONLY_TREES: [(&str, &[&str]); 2] = [
+        ("/api/v1/credentials", ACCOUNT_LIMITS_SOURCES),
+        // The account picker's items are the account-limits data and the
+        // registry's account names, as the picker lists them (ACCP-AREQ1).
+        ("/api/v1/account-picker", ACCOUNT_LIMITS_SOURCES),
+    ];
     let under = |prefix: &str| {
         path.strip_prefix(prefix)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
@@ -1872,6 +1877,32 @@ mod tests {
             data_endpoint_sources(&Method::POST, "/api/v1/account-limits/claude%3Awork-a"),
             Some(ACCOUNT_LIMITS_SOURCES)
         );
+    }
+
+    /// The account picker's items (ACCP-AREQ1) are the account-limits data and
+    /// the registry's account names, so `GET /api/v1/account-picker` is a read
+    /// data endpoint of the `account-limits` source and nothing near it is.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_account_picker_is_a_read_data_endpoint_of_the_account_limits_source() {
+        for method in [Method::GET, Method::HEAD] {
+            assert_eq!(
+                data_endpoint_sources(&method, "/api/v1/account-picker"),
+                Some(ACCOUNT_LIMITS_SOURCES)
+            );
+        }
+        assert_eq!(
+            data_endpoint_sources(&Method::POST, "/api/v1/account-picker"),
+            None,
+            "the tree is read-only"
+        );
+        for path in [
+            "/api/v1/account-pickers",
+            "/account-picker",
+            "/api/v2/account-picker",
+        ] {
+            assert_eq!(data_endpoint_sources(&Method::GET, path), None, "{path}");
+        }
     }
 
     /// Account-Limits-Dashboard AL11: the two refresh `POST`s are data

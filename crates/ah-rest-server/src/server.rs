@@ -4516,6 +4516,13 @@ fn account_limits_routes() -> Router<AppState> {
             "/account-limits/:account_id/history",
             get(handlers::account_limits::account_limit_history),
         )
+        // The account picker's items (ACCP-AREQ1): the same data, as the
+        // picker lists it. It serves the `account-limits` source too, so the
+        // same grants admit it (`crate::data_auth::data_endpoint_sources`).
+        .route(
+            "/account-picker",
+            get(handlers::account_picker::get_account_picker),
+        )
 }
 
 /// The device daemon's breakage-report outbox routes, relative to `/api/v1`
