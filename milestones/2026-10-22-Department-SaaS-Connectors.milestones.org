@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M7 next (operator order, before M4): close the connector runtime enforcement residuals of M2 and M3 — broker materialization (which lifts decision C's launch refusal of write-gated connectors that declare credentials), live shielding (blocked on a human spec decision for the connector-policy-to-proxy-session configuration surface), tools/list filtering, the chat-binding fallback, and stdio or http/sse transports for approved calls; break it into sub-milestones when a human assigns it. M3 is completed: proposals and their effects are recorded in ah-local-db (connector_proposals, connector_proposal_effects; SQLite and PostgreSQL), hosted as class U (decision A). M4 (Finance connectors) depends on M3 and follows M7; its connectors have write-gated tools and credentials, so they cannot be launched until M7 lifts the decision C refusal, and an approved call reaches a connector as an MCP tools/call over HTTP, so M4's connectors need an HTTP endpoint (or a stdio executor). A live check of the seven OAuth providers needs registered OAuth applications (human step).
-  :last_updated: 2026-11-12
+  :next_steps: M7 assigned 2026-11-14 and broken into M7a-M7f plus the closing M7 (operator order: before M4). Start with M7a (tools/list filtering, unblocked). M7b-M7f wait on human decisions E-J (briefs given to the operator 2026-11-14; listed in M7's Notes): E shielding surface (M7f), F broker process and routing (M7c, M7d), G which credentials are brokered (M7d), H the service a placeholder names (M7c, M7d), I stdio executor and http/sse (M7e), J chat-binding reachability (M7b). M7d lifts operator decision C and must complete before M4, whose credentialed write-gated connectors are refused until then; M4 also needs M7e (or an HTTP endpoint per connector) for approved calls. The M7 block now sits before M4 so M4 may depend on M7d/M7e (its :depends_on: is not changed here). A live check of the seven OAuth providers needs registered OAuth applications (human step).
+  :last_updated: 2026-11-14
   :current_milestone: M7
   :executive_summary: Turnkey SaaS connectors and extension presets (--with <connector>) for Finance & Billing (Stripe, QuickBooks, Xero, Mercury/Brex), Marketing & CRM (HubSpot, Salesforce, GA4/Search Console, CMS/Social), and Legal & Knowledge (Google Workspace, Notion, DocuSign/PandaDoc), with vault OAuth/credential brokering, outbound secret shielding, write-gated tool approval proposals, and webhook triggers.
   :status: active
@@ -919,6 +919,382 @@
     - crates/ah-rest-server/tests/connector_proposals.rs - The REST handlers over the real proposal store and a recording connector, restart recovery included
     - issues/2026-11-07-the-gw-operation-contract-scenario-overflows-the-default-test-thread-stack.org - Pre-existing stack overflow found while verifying M3 (not caused by it)
 
+** M7a: Connector Gateway tools/list Filtering
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :complexity: small
+   :END:
+
+   First of the M7 sub-milestones (M7 was broken down when the operator
+   assigned it, 2026-11-14). Unblocked: the behaviour is fixed by the tier rule
+   already specified ("A tool no tier lists fails closed", Department-SaaS-Connectors.md
+   § Read-Only Default vs. Write-Gated Tool Policies), and only the sentence of
+   § The interceptor that says `tools/list` is not rewritten changes.
+
+*** Deliverables
+    - [ ] In `crates/ah-cli/src/extras/gateway.rs`, rewrite the connector's answer to every `tools/list` request the agent sent (matched by the agent's request id, on every page of a paginated list, `nextCursor` kept) so it advertises only the tools `evaluate_connector_tool` classifies `read_only` or `write_gated`; forbidden tools, unclassified tools and, under `forbidden_tools = ["*"]`, everything outside `read_only_tools` are removed. A call to a hidden tool is still refused exactly as today.
+    - [ ] Read the connector's output with the same bounded reader the agent side uses (`read_bounded_line`), parse only lines that answer a pending `tools/list`, forward every other line unchanged, and fail closed: an answer to a pending `tools/list` that is not JSON, over the limit, or whose `result.tools` is not an array is replaced by a JSON-RPC error to the agent, never relayed unfiltered. `notifications/tools/list_changed` passes through, and the agent's re-list is filtered again.
+    - [ ] Amend `specs/Department-SaaS-Connectors.md` § The interceptor ("`tools/list` is not rewritten: a forbidden tool stays listed and is refused when called" becomes the filtering rule above) and `specs/CLI/proposals.md` § ah extensions connector-gateway ("The server's output reaches the agent unchanged" gains the `tools/list` exception), in the same commit as the code; record a `*** Spec Changes` entry with `approval: pending` (decision D approved the item, not its text).
+
+*** Verification
+    - test_name: test_gateway_tools_list_hides_forbidden_and_unclassified_tools
+      file: crates/ah-cli/src/extras/gateway.rs
+      description: Verifies that tools/list through the connector gateway omits forbidden and unclassified tools and that calling a hidden tool is still refused. Drives run_proxy in front of a recording stdio connector that advertises read-only, write-gated, forbidden and unclassified tools: the agent's answer lists exactly the read-only and write-gated ones, each tool object otherwise byte-for-byte the connector's, and a call to a hidden tool gets the tool error and never reaches the connector
+      status: pending
+      falsifying_mutation: Relaying the connector's tools/list answer unchanged (today's behaviour) leaves the forbidden and unclassified names in the agent's list
+    - test_name: a_catch_all_forbidden_connector_lists_only_its_read_only_tools
+      file: crates/ah-cli/src/extras/gateway.rs
+      description: A treasury-style policy with forbidden_tools = ["*"] whose connector advertises reads and a wire transfer: only the read_only_tools are listed
+      status: pending
+    - test_name: every_page_of_a_paginated_tools_list_is_filtered
+      file: crates/ah-cli/src/extras/gateway.rs
+      description: A connector answering in three pages (cursor/nextCursor): every page is filtered, nextCursor is passed through unchanged, and a page whose tools are all hidden is an empty array, not an error
+      status: pending
+    - test_name: only_answers_to_the_agents_tools_list_requests_are_rewritten
+      file: crates/ah-cli/src/extras/gateway.rs
+      description: A tools/call result, a notification and a response to an id the agent never used for tools/list pass through byte-identical even when they contain a "tools" array; list_changed passes through and the following re-list is filtered
+      status: pending
+      negative_control: Responses that are not tools/list answers are compared byte-for-byte with what the connector wrote
+    - test_name: an_unparseable_tools_list_answer_fails_closed
+      file: crates/ah-cli/src/extras/gateway.rs
+      description: An answer to a pending tools/list that is not JSON, over the line limit, or has a non-array result.tools reaches the agent as a JSON-RPC error and none of its bytes are relayed; the proxy goes on with the next line
+      status: pending
+    - test_name: e2e_gateway_tools_list_through_the_ah_binary_lists_only_callable_tools
+      file: crates/ah-cli/tests/connector_gateway_cli.rs
+      description: The ah binary end to end (ah extensions connector-gateway in front of the stand-in MCP server): initialize, tools/list returns only read-only and write-gated tools, and a call to a hidden tool is refused without reaching the stand-in
+      status: pending
+
+*** Modules to Study & Entry Points
+    - `crates/ah-cli/src/extras/gateway.rs`: `run_proxy` (the server-to-agent relay task is the one to change), `Interceptor::on_agent_line` (where agent request ids are seen), `read_bounded_line`.
+    - `crates/ah-extensions/src/capability.rs`: `evaluate_connector_tool`, the only classifier to use.
+
+*** Implementation Details
+    The interceptor records the ids of pending `tools/list` requests (bounded:
+    a request id is removed when answered; at most a fixed number are pending,
+    further ones are answered with an error) and the relay task consults that
+    set. The relay keeps forwarding every other line as written: only a
+    `tools/list` answer is re-serialized, which matches the rule that the
+    gateway forwards what it parsed. M7f reuses this response-path parsing if
+    decision E puts shielding in the gateway.
+
+** M7b: Proposal Decisions Resolve Principals Through the Org Identity Chain
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :complexity: small
+   :END:
+
+   Blocked on decision J: the authenticated branch this changes is not
+   reachable on any server that serves proposals today (see Notes under M7).
+
+*** Deliverables
+    - [ ] (Blocked on decision J.) In `crates/ah-rest-server/src/handlers/proposals.rs` `approver_for`, map an authenticated principal to an org person by the identity chain of Organizational-Context.md § Identity-resolution chain: `person_for_account(sub)` first, then the principal's active chat bindings in the caller's tenant (`ChatBindingStore::list_for_user`) through `OrgContext::person_for_bindings`. Use one shared function with `DefaultGranteeResolver` (`crates/ah-rest-server/src/grantee_resolver.rs`) instead of a second copy, so the two resolvers cannot drift.
+    - [ ] Amend `specs/Department-SaaS-Connectors.md` § Approval Proposals "Who may decide" to name the identity chain, with a pending Spec Changes entry.
+
+*** Verification
+    - test_name: a_principal_known_only_by_a_chat_binding_decides_as_that_person
+      file: crates/ah-rest-server/tests/connector_proposals.rs
+      description: On the real SQLite proposal store, a signed-in principal with no ah_user_ids entry but an active chat binding matching a [[people]].chat entry in the chain approves a proposal within that person's envelope; the effect runs once
+      status: pending
+      falsifying_mutation: Removing the binding lookup (today's code) makes the same approval 403
+    - test_name: an_inactive_or_foreign_tenant_chat_binding_decides_nothing
+      file: crates/ah-rest-server/tests/connector_proposals.rs
+      description: A revoked binding, and an active binding recorded for another tenant, map to nobody: the decision is 403 and the proposal is unchanged in the store
+      status: pending
+    - test_name: the_account_match_wins_over_a_chat_binding
+      file: crates/ah-rest-server/tests/connector_proposals.rs
+      description: A principal whose account maps to a person outside the chain and whose chat binding maps to one inside it is decided as the account's person (403); the grantee resolver gives the same person for the same principal
+      status: pending
+
+*** Implementation Details
+    The chain and its Telegram-handle caveat are already specified and
+    implemented for the grantee resolver; this sub-milestone only stops the
+    proposal path from using a shorter copy of it.
+
+** M7c: SaaS Connector Egress Broker
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :complexity: large
+   :END:
+
+   The broker half of "Delivered by M2, and what is not" items 1 and 2
+   (Department-SaaS-Connectors.md): a running process that terminates TLS for
+   a connector's `allowed_egress_hosts` and calls `ConnectorRelay::substitute`.
+   Blocked on decisions F (which process, and how traffic reaches it) and H
+   (the service a placeholder names). The test files below assume the
+   recommended option of F; they move with the decision.
+
+*** Deliverables
+    - [ ] (Blocked on decision F.) A broker that accepts the connector's HTTPS traffic (HTTP CONNECT from a client given `HTTPS_PROXY`), presents a leaf certificate for the requested host signed by a per-session CA, extracts the `ObservedEgress` (SNI, every `Host`/`:authority`, absolute-form target), and for each request calls `ConnectorRelay::substitute` before opening any upstream connection; a refusal is answered locally (HTTP 403 with the refusal's code, no secret, no issuer body) and nothing is sent upstream (Department-SaaS-Connectors.md § Destination lock, rules 1-3).
+    - [ ] Forward a released request to the real host over TLS verified against the system roots (never the per-session CA), on port 443 only, and apply the redirect rule (§ Destination lock rule 4) to every `Location` the upstream returns before the client may follow it with the credential.
+    - [ ] A CONNECT to a host no bound connector allows is refused, not tunnelled (an unlisted host gets neither a credential nor a route through the broker).
+    - [ ] Load bindings from the unlocked vault with `broker_bridge::load_connector_relay` (sealed hosts intersected with the manifest's), refresh and re-seal through `VaultTokenService` (§ Destination lock rule 5 and "Refresh"), serialising every `substitute` on one owner so a rotated refresh token is used once. Move `broker_bridge` out of `ah-cli` into a library the broker links if decision F places the broker outside the `ah` process.
+    - [ ] Amend `specs/Department-SaaS-Connectors.md` § Credential Vault Acquisition and Egress Brokering (status line and "Delivered by M2, and what is not" item 2) and the Architecture diagram's "Unseals DEK from ah-vault" box to describe the process decision F chose; pending Spec Changes entry.
+
+*** Verification
+    - test_name: e2e_connector_broker_releases_the_secret_only_to_an_allowlisted_host_over_tls
+      file: crates/ah-cli/tests/connector_egress_broker.rs
+      description: A real broker in front of two loopback HTTPS mock SaaS servers (api.stripe.test-style names resolved locally, certificates from a test root the broker trusts): a client given only HTTPS_PROXY, the per-session CA and the placeholder reaches the allowlisted host, which receives the real secret in Authorization; the same request to the second, non-allowlisted host is refused by the broker and that server records no connection; the broker's lend count is 1
+      status: pending
+      vacuity_guard: The allowlisted mock asserts it received exactly the sealed secret, so a broker that forwarded the placeholder unchanged fails
+      falsifying_mutation: Skipping substitute() for CONNECT tunnels (plain tunnelling) delivers the placeholder upstream and fails the first assertion
+    - test_name: a_placeholder_outside_header_values_is_refused_by_the_running_broker
+      file: crates/ah-cli/tests/connector_egress_broker.rs
+      description: The placeholder in the request target, a header name or the body, a SNI/Host mismatch and a trailing-dot Host are each refused with the destination lock's code, and the mock SaaS server records no request
+      status: pending
+    - test_name: the_broker_does_not_carry_the_credential_through_an_off_host_redirect
+      file: crates/ah-cli/tests/connector_egress_broker.rs
+      description: The allowlisted mock answers 302 to a sibling allowlisted host and to an unrelated host; the client is not given a followable redirect carrying the credential, and the second host records no request with the secret
+      status: pending
+    - test_name: the_broker_refreshes_an_expired_oauth_token_and_reseals_it
+      file: crates/ah-cli/tests/connector_egress_broker.rs
+      description: An OAuth bundle sealed in a real temporary vault with an expired access token: the first request makes one refresh call to the loopback mock issuer, the API mock receives the new access token, the rotated refresh token is re-sealed in the vault, and neither token appears in anything returned to the client
+      status: pending
+    - test_name: the_broker_verifies_the_upstream_certificate
+      file: crates/ah-cli/tests/connector_egress_broker.rs
+      description: An allowlisted host presenting a certificate the system roots do not trust (and one signed by the per-session CA) is refused before any request is sent; the secret is never written to that connection
+      status: pending
+    - test_name: a_connect_to_a_host_no_connector_allows_is_refused
+      file: crates/ah-cli/tests/connector_egress_broker.rs
+      description: CONNECT to a host outside every binding's allowlist is refused rather than tunnelled, and the target records no connection
+      status: pending
+
+*** Modules to Study & Entry Points
+    - `crates/ah-credential-broker/src/relay.rs`: `ConnectorRelay::{register_static, register_oauth, substitute}`, `EgressRequest`, `SubstitutedRequest`, `OAuthTokenService`.
+    - `crates/ah-credential-broker/src/destination.rs`: `ConnectorEgressPolicy`, `ObservedEgress`, `validate_connector_destination`, the redirect check.
+    - `crates/ah-cli/src/credentials/service_credentials.rs`: `broker_bridge::load_connector_relay`, `VaultTokenService` (holds `RefCell<Vault>`: not `Sync`; `block_on` per refresh).
+    - `crates/llm-api-proxy/src/mitm.rs`: the per-session CA (`generate_ca`, `write_ca_cert_to_dir`), CONNECT handling and `ConnectPolicy::DenyUnrouted` — reuse, do not copy.
+    - `crates/llm-api-proxy/src/credential_broker.rs`: the TPWI out-of-uid LLM broker; it validates only the four LLM hosts (`validate_destination`) and loads one secret from `--secret-file`, not from the vault.
+
+*** Implementation Details
+    Substitution is header-values-only by design (§ Destination lock rule 3),
+    so a brokered connector must put the placeholder verbatim in a header
+    value (`Authorization: Bearer <placeholder>`, or the provider's key
+    header). A connector that base64-encodes its key (HTTP Basic) hides the
+    placeholder from the broker and gets a 401; M4-M6 connector handlers must
+    use the bearer form, which each of their providers accepts.
+
+** M7d: Brokered Launch Materialization (lifts operator decision C)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M7c
+   :complexity: large
+   :END:
+
+   The launch half of "Delivered by M2, and what is not" item 1. Lands before
+   M4: M4's connectors have write-gated tools and credentials, and decision C
+   refuses to launch them until this sub-milestone is complete. Blocked on
+   decisions F (routing), G (which credentials are brokered) and H (service
+   identity).
+
+*** Deliverables
+    - [ ] (Blocked on G and H.) On both launch paths (`crates/ah-cli/src/agent/extras_launch.rs` `materialize_and_apply_for_session` / `inject_credentials`, and the server's `crates/ah-rest-server/src/extras_consume.rs` handing off to `ah agent start`), materialize each brokered connector credential as `ah_broker_ref:<svc>:<cred>` in its declared `inject_as` target (env, file or session keychain) instead of the sealed secret; neither the access token nor the refresh token enters the agent's environment, the connector server's environment, an injected file or the keychain (§ Vault Sealing & OAuth2 Flows item 3).
+    - [ ] (Blocked on F.) Start the M7c broker for the session before the sandbox is built, bind exactly the session's brokered credentials, and give the connector's MCP server (the gateway's child) `HTTPS_PROXY` and the per-session CA bundle (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `CURL_CA_BUNDLE`); a launch whose broker cannot start, or whose credential cannot be bound (no vault entry, empty intersection of sealed and manifest hosts), is refused before anything is materialized. Stop the broker when the session ends.
+    - [ ] (Blocked on G.) Honour `broker_only` (or retire it) as decision G specifies, including the `third_party_no_store` rule.
+    - [ ] Lift operator decision C: `gateway_launch::refuse_cleartext_write_gated_credentials` refuses only a write-gated connector credential that would still reach the sandbox in cleartext (under decision G's recommended option, none can); update M3's decision C tests accordingly (`a_write_gated_connector_with_a_credential_is_refused_until_brokering_exists`, `test_write_gated_connector_with_cleartext_credential_is_refused_at_launch`, `a_write_gated_connector_with_a_cleartext_credential_is_refused_at_task_launch`) and their Verification entries.
+    - [ ] Amend `specs/Department-SaaS-Connectors.md` § The interceptor ("What the gateway binds today", "Write-gated connectors with credentials are refused until M7"), § `--with` Selection item 4, "Delivered by M2, and what is not" item 1, `specs/CLI/proposals.md` (the decision C sentence) and `specs/Extensions.md` § Credential Integration (connector credentials are brokered, not materialized in cleartext); pending Spec Changes entries.
+
+*** Verification
+    - test_name: e2e_brokered_connector_session_holds_only_placeholders
+      file: crates/ah-cli/tests/connector_broker_launch.rs
+      description: ah agent start with a write-gated connector whose static key and OAuth bundle are sealed in a real temporary vault, a stand-in stdio connector inside the real sandbox and a loopback mock SaaS API: the launch succeeds (decision C lifted); the agent's environment, the connector's /proc/self/environ, every injected file and the session keychain contain the placeholders and none of the access token, refresh token or static key in any of the leak oracle's encodings (raw, base64, hex, URL); a read-only call reaches the mock with the real secret through the broker
+      status: pending
+      vacuity_guard: The mock asserts it received the real secret, so a launch with brokering disabled cannot pass by sending nothing
+      falsifying_mutation: Resolving the credential through resolve_credential_placeholders (today's cleartext path) puts the secret in the environment scan and fails
+    - test_name: the_sandbox_calling_the_saas_host_directly_gets_only_the_placeholder
+      file: crates/ah-cli/tests/connector_broker_launch.rs
+      description: A process in the sandbox that ignores HTTPS_PROXY and calls the mock SaaS host directly sends the placeholder, which the mock records; the secret is never sent on that route
+      status: pending
+    - test_name: test_write_gated_connector_with_brokered_credential_is_launched
+      file: crates/ah-cli/src/agent/extras_launch.rs
+      description: The CLI launch path materializes a write-gated connector with a declared credential: the launch configuration carries ah_broker_ref:<svc>:<cred> in the declared env, file and keychain targets and never the sealed value
+      status: pending
+    - test_name: a_brokered_credential_that_cannot_be_bound_is_refused_at_launch
+      file: crates/ah-cli/src/agent/extras_launch.rs
+      description: A credential missing from the vault, one whose sealed hosts do not intersect the manifest's, and a launch whose broker fails to start are each refused before anything is materialized, naming the connector and credential
+      status: pending
+    - test_name: a_write_gated_connector_with_a_brokered_credential_is_materialized_at_task_launch
+      file: crates/ah-rest-server/tests/task_create_extras_consume.rs
+      description: The server's task launch path accepts the same connector (decision C lifted), hands it to the executor with placeholders only, and still refuses it without a session (decision B)
+      status: pending
+    - test_name: a_third_party_no_store_session_follows_the_decided_broker_rule
+      file: crates/ah-cli/src/agent/extras_launch.rs
+      description: Under AH_THIRD_PARTY_GRANT the launch applies decision G's third_party_no_store rule (recommended: a credentialed connector is refused until the out-of-uid broker serves connector hosts), and never materializes a cleartext secret
+      status: pending
+
+*** Modules to Study & Entry Points
+    - `crates/ah-cli/src/agent/extras_launch.rs`: `materialize_and_apply_for_session` (the decision B/C refusals and gateway wrapping), `inject_credentials`, `resolve_credential_placeholders`, `open_service_secret_by_name` (finds a credential's service by scanning names: the manifest carries no service).
+    - `crates/ah-agents/src/extras_translate.rs`: `apply_to_launch_config`, `EXTRA_CREDENTIAL_ENV_PLACEHOLDER_PREFIX` (the env placeholders land in the agent's whole environment).
+    - `crates/ah-extensions/src/gateway_launch.rs`: `refuse_cleartext_write_gated_credentials`, `wrap_connector_servers`.
+    - `crates/ah-config-types/src/session_trust.rs`: `third_party_grant_presence_from_env` (extras_launch takes no trust-class parameter today).
+
+*** Implementation Details
+    The gateway and the connector's MCP server run inside the agent sandbox
+    (the agent's MCP client spawns the gateway, which spawns the server), so
+    the broker must run outside it and the placeholder is the only
+    credential-shaped value the sandbox sees. Because a placeholder is useless
+    off the broker, direct egress from the sandbox to a SaaS host leaks
+    nothing; the sandbox's network allowlist is not widened with
+    `allowed_egress_hosts` (feeding it is unspecified; see the M7 Notes).
+
+** M7e: Approved-Call Execution Against Stdio Connectors
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M7d
+   :complexity: large
+   :END:
+
+   Today an approval executes the held call only as an MCP `tools/call` POST
+   to an integration action the operator registered under the tool's name
+   (`[operations.integration-actions."<tool>"]`, HTTP only, its bearer token
+   from the server's environment), while the agent side can launch only stdio
+   connectors. M4's connectors need one of the two to change. Blocked on
+   decision I.
+
+*** Deliverables
+    - [ ] (Blocked on decision I.) Let an approval execute a held call against the connector's declared stdio MCP server: the server starts the command its own Extension store declares for the proposal's connector (never one from the request or the workspace), with brokered credentials only (the M7c broker), performs `initialize` and the one `tools/call` with the proposal id as idempotency key, and records the outcome through the existing claim/outcome state machine.
+    - [ ] Map stdio outcomes onto the specified table (§ Approval Proposals "Execution"): a tool result is `executed` or `execution_failed` as for HTTP; a server that never starts is `dispatch_failed` (retryable); a server that exits, times out or answers nothing after the call was written is a lost answer and, since stdio has no reconcile URL, `ambiguous` unless the connector's registration declares it idempotent.
+    - [ ] Keep the launch refusal of `http`/`sse` connector servers (decision I's recommended option), and keep the registered HTTP integration action as the alternative execution target, chosen per tool by whether an action is registered.
+    - [ ] Amend `specs/Department-SaaS-Connectors.md` § Approval Proposals "Execution" and "Scope", `specs/Graph-Workflows.md` § Shared operation API (a proposal may execute against a stdio connector) and `specs/CLI/proposals.md` § ah proposals approve; pending Spec Changes entries.
+
+*** Verification
+    - test_name: approving_a_proposal_for_a_stdio_connector_runs_the_call_once
+      file: crates/ah-rest-server/tests/connector_proposals.rs
+      description: With no integration action registered, approving a held stripe.refunds.create runs it once through a server-started recording stdio connector, with the proposal id as idempotency key; a replay is 409 and the connector records one call
+      status: pending
+      falsifying_mutation: Starting the connector once per approval attempt without the claim check records two calls on a concurrent double approval
+    - test_name: a_stdio_connector_that_dies_after_the_call_is_ambiguous_and_never_resent
+      file: crates/ah-rest-server/tests/connector_proposals.rs
+      description: A connector that reads the call and exits without answering leaves the proposal ambiguous; approving again sends nothing to a non-idempotent connector
+      status: pending
+    - test_name: the_stdio_executor_starts_only_the_store_declared_command_with_brokered_credentials
+      file: crates/ah-rest-server/tests/connector_proposals.rs
+      description: The command run is the one the server's Extension store declares even when the workspace carries a different manifest; the connector's environment carries placeholders and the mock SaaS API receives the real secret through the broker
+      status: pending
+    - test_name: e2e_proposals_approve_executes_against_a_stdio_connector
+      file: crates/ah-cli/tests/connector_gateway_cli.rs
+      description: The ah binary end to end: a gateway holds a refund, ah proposals approve runs it once against the stdio stand-in connector the server starts, and the receipt is appended to the artifact
+      status: pending
+
+*** Implementation Details
+    The executor is a third `operation_effects` dispatch (beside `send` and
+    `lookup`) so the claim lease, the outcome rules and the effect log are
+    the existing ones. Where it runs (and whether inside a sandbox) is part of
+    decision I: an Extension's command run by the daemon outside any sandbox
+    is new third-party code execution with the operator's authority.
+
+** M7f: Live Shielding of Connector Data
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M7a
+   :complexity: large
+   :END:
+
+   "Delivered by M2, and what is not" item 3. Blocked on decision E, the
+   connector-policy-to-proxy-session configuration surface (where
+   tokenization runs, who owns the token map, what restores a token the agent
+   passes back). The deliverables below are written for the recommended
+   option of E (the session's LLM proxy); under the gateway option they move
+   to `gateway.rs`.
+
+*** Deliverables
+    - [ ] (Blocked on decision E.) Carry the union of the session's effective connectors' `shield_patterns` from the launch to the session's LLM proxy through the configuration surface decision E defines (distinct from the boolean `--shield-patterns` backstop toggle), resolving names with `ah_active_proxy::shield::resolve_patterns` at launch so an unknown name is a launch-time error (Outbound-Secret-Shielding.md § Department pattern registry).
+    - [ ] (Blocked on decision E.) Link `ah-active-proxy`'s department detectors into `llm-api-proxy`'s request path so tool-result content and tool-call inputs are tokenized into the same `PlaceholderMap` the secret engine uses (one map, one rehydrator: § Department pattern registry), with the 8 MiB / depth-128 bounds failing closed.
+    - [ ] (Blocked on decision E.) Apply the trust-class rule: rehydration in trusted-local sessions only; in a `third_party_no_store` session the gateway refuses a tool call whose arguments carry an `[AH_TKN_…]` token (nothing can restore it there), as decision E specifies.
+    - [ ] Refuse a launch whose connectors declare `shield_patterns` when the session's LLM traffic does not pass through a shielding proxy: a pattern that silently does not run is worse than none.
+    - [ ] Amend `specs/Department-SaaS-Connectors.md` § Outbound Secret Shielding for Department Data and "Delivered by M2" item 3, `specs/Outbound-Secret-Shielding.md` § Department pattern registry, and `specs/Configuration.md` § `[secret-shielding]` with the surface; correct the Architecture diagram's "contract dollar figures" (the registry has no such pattern); pending Spec Changes entries.
+
+*** Verification
+    - test_name: e2e_connector_tool_results_are_tokenized_before_the_provider_sees_them
+      file: crates/llm-api-proxy/tests/department_shield_live.rs
+      description: The real proxy process between a scripted agent and a recording mock provider, configured with a stripe-finance policy's patterns: a conversation whose tool_result carries an IBAN, a routing number, an EIN and a CRM email reaches the provider with [AH_TKN_<hex>] tokens only (leak oracle over raw, base64, hex and URL encodings); in a trusted-local session the provider's answer naming a token reaches the agent with the original value
+      status: pending
+      vacuity_guard: The mock provider asserts the tokens it received are present and distinct per value, so a proxy that dropped the tool_result passes no assertion
+      falsifying_mutation: Omitting the department patterns from the proxy configuration sends the IBAN to the provider in cleartext
+    - test_name: department_and_secret_tokens_share_one_rehydrator
+      file: crates/llm-api-proxy/tests/department_shield_live.rs
+      description: One request carrying a shielded secret and a shielded IBAN: both tokens are restored by the one response rehydrator in a trusted-local session and neither is in a third_party_no_store session
+      status: pending
+    - test_name: the_launch_passes_the_union_of_connector_shield_patterns_to_the_proxy
+      file: crates/ah-cli/src/agent/extras_launch.rs
+      description: Two connectors with overlapping shield_patterns produce one deduplicated pattern list on the proxy's configuration; an unknown pattern name refuses the launch before anything is materialized
+      status: pending
+    - test_name: a_connector_with_shield_patterns_is_refused_without_a_shielding_proxy
+      file: crates/ah-cli/src/agent/extras_launch.rs
+      description: A launch whose LLM traffic does not pass through the shielding proxy is refused when any effective connector declares shield_patterns, and allowed when none does
+      status: pending
+    - test_name: a_tokenized_argument_is_refused_in_a_third_party_no_store_session
+      file: crates/ah-cli/src/extras/gateway.rs
+      description: In a third_party_no_store session a read-only or write-gated call whose arguments contain an [AH_TKN_<hex>] token is refused with a tool error and reaches neither the connector nor the proposal store; in a trusted-local session the same call is forwarded
+      status: pending
+
+*** Modules to Study & Entry Points
+    - `crates/ah-active-proxy/src/shield/`: `resolve_patterns`, `ShieldSession::{tokenize_json, tokenize_text, rehydrate_for}` (in-memory, per process; tokens depend on mint order, so two processes cannot share a map).
+    - `crates/llm-api-proxy/src/request_shield.rs` (`RequestShieldRuntime`), `response_rehydrate.rs`, `pattern_backstop.rs`, `main.rs` (`SecretShieldingCliArgs`).
+    - `crates/ah-cli/src/agent_launchers.rs`: `secret_shielding_launch_args` (today's env-to-flag surface: `AH_SHIELD_PATTERNS` is a boolean).
+
+*** Implementation Details
+    `llm-api-proxy` does not depend on `ah-active-proxy` today, and
+    `ShieldSession` keeps its own map; the department detectors must feed the
+    proxy's `PlaceholderMap` rather than a second map, or one rehydrator
+    cannot restore both kinds of token.
+
+** M7: Connector Runtime Enforcement Closure (live shielding, broker materialization, tools/list, chat-binding)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M7a M7b M7c M7d M7e M7f
+   :complexity: large
+   :END:
+
+   Proposed during the M3 review and approved 2026-11-08 by operator (relayed
+   by fm-mgr; operator decision D): it gives an owner to the items M2 and M3
+   deliberately left outside their deliverables, so that none is orphaned.
+   Assigned by the operator on 2026-11-14 (ordered before M4) and broken into
+   M7a-M7f, one per original deliverable except broker materialization, which
+   is split into the broker (M7c) and the launch (M7d). This entry closes M7:
+   it is complete when its sub-milestones are and the closure test below
+   passes.
+
+*** Deliverables
+    - [ ] Filter `tools/list` (M7a).
+    - [ ] The chat-binding fallback for proposal decisions (M7b; blocked on decision J).
+    - [ ] The SaaS egress broker (M7c) and brokered launch materialization, lifting operator decision C (M7d); blocked on decisions F, G and H.
+    - [ ] Approved-call execution against stdio connectors, and the fate of `http`/`sse` connector servers (M7e; blocked on decision I).
+    - [ ] Live shielding of connector data (M7f; blocked on decision E).
+
+*** Verification
+    - test_name: e2e_write_gated_credentialed_connector_session_end_to_end
+      file: crates/ah-cli/tests/connector_runtime_closure.rs
+      description: One ah launch with a write-gated connector whose credential is sealed in a real temporary vault, a stand-in stdio connector, a loopback mock SaaS API and a recording mock LLM provider: tools/list lists only callable tools, the sandbox holds only the placeholder, a read call reaches the mock with the real secret through the broker, a refund is held, ah proposals approve executes it once with a brokered credential, and the provider sees department values only as tokens
+      status: pending
+
+*** Notes (open decisions, 2026-11-14)
+    Each sub-milestone deliverable marked "Blocked" waits on a human decision
+    the specs do not settle; the briefs were given to the operator with this
+    breakdown. E: the connector-policy-to-proxy-session shielding surface
+    (gateway or LLM proxy, token-map ownership, token restoration in tool-call
+    arguments and proposals). F: which process terminates TLS for SaaS hosts
+    and how connector traffic reaches it. G: which connector credentials are
+    brokered (`broker_only`, the trust class, EX1/EX4). H: the service a
+    placeholder names (the manifest carries none). I: transports for approved
+    calls and proxied servers (stdio executor, `http`/`sse`). J: whether to
+    change a principal mapping that no proposal-serving server can reach
+    today. Also unspecified, recorded for the operator rather than decided:
+    feeding `allowed_egress_hosts` into the sandbox egress allowlist.
+
+*** Implementation Details
+    Each sub-milestone is a residual of M2 or M3; their rationale is in the M2
+    and M3 scope judgments above and in Department-SaaS-Connectors.md
+    "Delivered by M2, and what is not".
+
+*** Key Source Files
+    - crates/ah-cli/src/extras/gateway.rs - The stdio interceptor (`tools/list`, tokenized-argument refusal)
+    - crates/ah-credential-broker/src/relay.rs - Placeholder substitution
+    - crates/ah-active-proxy/src/shield/ - Department shield
+    - crates/ah-rest-server/src/handlers/proposals.rs - Principal-to-person mapping for decisions (`approver_for`)
+
 ** M4: Built-In Finance & Billing Connectors (Stripe, QuickBooks, Xero, Mercury/Brex)
    :PROPERTIES:
    :status: planned
@@ -1039,41 +1415,3 @@
     - ah-lib/extensions/legal-suite/extension.toml - Legal & Knowledge department preset bundle
     - webui/app/src/routes/(app)/marketplace.tsx - WebUI Department Connectors catalog tab
     - webui/app/src/components/portal/CredentialsManager.tsx - Service connector credential wizard
-
-** M7: Connector Runtime Enforcement Closure (live shielding, broker materialization, tools/list, chat-binding)
-   :PROPERTIES:
-   :status: planned
-   :depends_on: M2, M3
-   :complexity: large
-   :END:
-
-   Proposed during the M3 review and approved 2026-11-08 by operator (relayed
-   by fm-mgr; operator decision D): it gives an owner to the items M2 and M3
-   deliberately left outside their deliverables, so that none is orphaned. Every item is stated by
-   `specs/Department-SaaS-Connectors.md` or `specs/Organizational-Context.md`
-   already; item 1 is blocked on a spec decision a human must make first.
-
-*** Deliverables
-    - [ ] Launch materialization and the broker process (M2 residual): put `ah_broker_ref:<svc>:<cred>` placeholders (never the access or refresh token) into the sandbox environment, honour `broker_only`, and run the SaaS-aware TLS egress path that calls `ConnectorRelay::substitute` on the `ObservedEgress`. Then lift M3's launch refusal of write-gated connectors that declare credentials (operator decision C), which exists only because the secret reaches the sandbox in cleartext until this lands.
-    - [ ] Live outbound shielding of tool outputs and requests (M2 residual; blocked on a human spec decision for the connector-policy-to-proxy-session configuration surface): apply `ah_active_proxy::shield` with the connector's `shield_patterns` to the gateway's tool results.
-    - [ ] Filter `tools/list` so a forbidden or unclassified tool is not advertised to the agent (it is only refused when called today).
-    - [ ] Consult the chat-binding fallback (`OrgContext::person_for_bindings`) when mapping a principal to an org person for proposal decisions (only `ah_user_ids` is consulted today).
-    - [ ] Stdio or `http`/`sse` connector transports for approved calls and proxied servers that M3 refuses or cannot execute against.
-
-*** Verification
-    - test_name: test_gateway_tools_list_hides_forbidden_and_unclassified_tools
-      file: crates/ah-cli/src/extras/gateway.rs
-      description: Verifies that tools/list through the connector gateway omits forbidden and unclassified tools and that calling a hidden tool is still refused
-      status: pending
-
-*** Implementation Details
-    Each deliverable is a residual of M2 or M3; their rationale and the code
-    they touch are in the M2 and M3 scope judgments above. Break M7 into
-    sub-milestones when a human assigns it; its verification list is a stub
-    until then.
-
-*** Key Source Files
-    - crates/ah-cli/src/extras/gateway.rs - The stdio interceptor (`tools/list`)
-    - crates/ah-credential-broker/src/relay.rs - Placeholder substitution
-    - crates/ah-active-proxy/src/shield/ - Department shield
-    - crates/ah-extensions/src/proposal/ - Principal-to-person mapping for decisions
