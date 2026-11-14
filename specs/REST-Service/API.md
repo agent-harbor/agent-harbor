@@ -2997,6 +2997,8 @@ them identically:
 
   Required request header `X-AH-Device-Id`: the calling machine's device id (the one `ah` keeps for this machine, as for account-limit batches). It is the session's **origin**: the first registration of `{id}` records it, and every later registration and every `recording/append` and `recording/finalize` of the session must name the same one. The device id is a label the caller declares, not a credential: on a single-user server the credential already carries the user's whole authority, and the origin keeps the sessions of the user's machines apart (one machine's daemon does not overwrite or answer for another's); it does not authenticate the machine.
 
+  The first registration also records the session's **launcher on record**: the user it is authenticated as (none for a credential without a user, such as a single-user server's owner key). A direct session has no task, so this is whose remote-proxy usage records the session takes and serves (`POST /api/v1/llm-proxy/usage`, LRC-AREQ1); the registering machine's device token is issued by the same user. A re-registration never changes it.
+
   Request — only what the server needs to list the session; no working directory, prompt, repository or environment:
 
   ```json
@@ -6955,7 +6957,8 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
   capture session is bound to, as the proxy authenticated it; the item's owner is
   that token's issuing user (or, for a token issued without a user, its device).
   For a session the hub holds a row for, only an item of the session's launcher
-  on record (the creator of its task) is taken; it replaces a binding anyone else
+  on record (the creator of its task; for a direct session, the user its first
+  registration was authenticated as) is taken; it replaces a binding anyone else
   made before the row existed, and that binding's records are dropped. A session
   with no row is bound
   to the owner of its first item, for a day after that owner's last item. Not

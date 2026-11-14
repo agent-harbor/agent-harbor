@@ -35,6 +35,11 @@ pub struct DirectSessionRecord {
     pub origin_device_id: String,
     /// The agent, when the daemon named one.
     pub agent: Option<String>,
+    /// The user the first registration was authenticated as: the session's
+    /// launcher on record (LRC-AREQ1). `None` for a caller with no user id
+    /// (the deployment owner of a single-user server), and for a row
+    /// registered before the column existed.
+    pub launcher_user_id: Option<String>,
     pub registered_at: String,
     pub updated_at: String,
 }
@@ -42,7 +47,8 @@ pub struct DirectSessionRecord {
 /// The `direct_sessions` table.
 pub struct DirectSessions;
 
-const COLUMNS: &str = "session_id, org_id, origin_device_id, agent, registered_at, updated_at";
+const COLUMNS: &str =
+    "session_id, org_id, origin_device_id, agent, launcher_user_id, registered_at, updated_at";
 
 impl DirectSessions {
     fn map(row: &sqlx::any::AnyRow) -> crate::Result<DirectSessionRecord> {
@@ -51,6 +57,7 @@ impl DirectSessions {
             org_id: row.try_get("org_id")?,
             origin_device_id: row.try_get("origin_device_id")?,
             agent: row.try_get("agent")?,
+            launcher_user_id: row.try_get("launcher_user_id")?,
             registered_at: row.try_get("registered_at")?,
             updated_at: row.try_get("updated_at")?,
         })
@@ -87,20 +94,23 @@ impl DirectSessions {
     }
 
     /// Record the origin of `session_id`, whose `sessions` row the caller has
-    /// written on the same connection. Returns `false`, writing nothing, when
-    /// the session already has a row (a concurrent registration won).
+    /// written on the same connection, and its launcher on record
+    /// (`launcher_user_id`, the user the registration was authenticated as).
+    /// Returns `false`, writing nothing, when the session already has a row
+    /// (a concurrent registration won).
     pub async fn insert(
         conn: &mut sqlx::AnyConnection,
         org_id: &str,
         session_id: &str,
         origin_device_id: &str,
         agent: Option<&str>,
+        launcher_user_id: Option<&str>,
     ) -> crate::Result<bool> {
         let now = crate::db_time::db_now_conn(conn).await?;
         let sql = portable_conn(
             conn,
             &format!(
-                "INSERT INTO direct_sessions ({COLUMNS}) VALUES (?, ?, ?, ?, ?, ?) \
+                "INSERT INTO direct_sessions ({COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (session_id) DO NOTHING"
             ),
         );
@@ -109,6 +119,7 @@ impl DirectSessions {
             .bind(org_id)
             .bind(origin_device_id)
             .bind(agent)
+            .bind(launcher_user_id)
             .bind(&now)
             .bind(&now)
             .execute(&mut *conn)
@@ -294,21 +305,36 @@ mod tests {
 
         let mut tx = db.begin_tenant_tx(&org).await.expect("tx");
         assert!(
-            DirectSessions::insert(tx.as_mut(), &org, "s-1", "device-a", Some("codex"))
-                .await
-                .unwrap()
+            DirectSessions::insert(
+                tx.as_mut(),
+                &org,
+                "s-1",
+                "device-a",
+                Some("codex"),
+                Some("alice")
+            )
+            .await
+            .unwrap()
         );
         // A second registration (a concurrent one, or another origin) writes
         // nothing.
         assert!(
-            !DirectSessions::insert(tx.as_mut(), &org, "s-1", "device-b", None)
+            !DirectSessions::insert(tx.as_mut(), &org, "s-1", "device-b", None, Some("bob"))
                 .await
                 .unwrap()
         );
         let row = DirectSessions::get(tx.as_mut(), &org, "s-1").await.unwrap().expect("row");
         assert_eq!(row.origin_device_id, "device-a");
         assert_eq!(row.agent.as_deref(), Some("codex"));
+        // The launcher on record is the first registration's.
+        assert_eq!(row.launcher_user_id.as_deref(), Some("alice"));
         assert!(DirectSessions::touch(tx.as_mut(), &org, "s-1", "device-a", None).await.unwrap());
+        let row = DirectSessions::get(tx.as_mut(), &org, "s-1").await.unwrap().expect("row");
+        assert_eq!(
+            row.launcher_user_id.as_deref(),
+            Some("alice"),
+            "a refresh keeps it"
+        );
         assert!(!DirectSessions::touch(tx.as_mut(), &org, "s-1", "device-b", None).await.unwrap());
         assert!(DirectSessions::get(tx.as_mut(), &org, "s-2").await.unwrap().is_none());
         tx.commit().await.unwrap();

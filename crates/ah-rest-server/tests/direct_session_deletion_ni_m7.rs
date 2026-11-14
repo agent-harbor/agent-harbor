@@ -98,6 +98,7 @@ fn origin_headers(origin: &'static str) -> HeaderMap {
 async fn register(state: &AppState, session_id: &str, origin: &'static str) {
     let registered = direct_sessions::register_direct_session(
         Extension(TenantContext::default()),
+        None,
         State(state.clone()),
         Path(session_id.to_string()),
         origin_headers(origin),
