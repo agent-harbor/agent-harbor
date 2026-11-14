@@ -124,6 +124,9 @@ ah-ipc = { workspace = true }
 ah-lib-loader = { workspace = true }
 # EP14: `usd` budgets are priced from the versioned price table.
 ah-llm-cost = { workspace = true }
+# The wire usage record's ledger feed: the usage summary counts each request
+# once through the same conversion every other ledger reader uses.
+ah-llm-usage = { workspace = true }
 # Project materializers: the closure a profile preview plans (WA2/WA4).
 ah-project-materializer = { workspace = true }
 # Session prompt assembly shared with the CLI launchers (Enabled-Practices EP2).

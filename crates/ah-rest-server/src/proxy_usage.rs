@@ -632,6 +632,21 @@ impl ProxyUsageBus {
             .collect()
     }
 
+    /// What [`Self::stream`] sends first, as a snapshot: the records the bus
+    /// holds of `session_id` for a caller of `org_id` pinned to `pinned`
+    /// (a gap marker first when the backlog was cut); nothing when the session
+    /// is bound to any other owner or to none. A reader that wants the figures
+    /// of those records once (the usage summary's one-shot read) takes this
+    /// instead of subscribing.
+    pub fn backlog(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        pinned: Option<&str>,
+    ) -> Vec<SessionEvent> {
+        Self::snapshot(&self.lock(), org_id, session_id, pinned)
+    }
+
     /// The records of `session_id` for a caller of `org_id`, pinned to the
     /// records of `pinned` (the user the stream was admitted for: the
     /// session's bound owner for a session with no row, its launcher for a

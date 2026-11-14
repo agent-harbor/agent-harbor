@@ -286,16 +286,18 @@ fn update_event(update: &TrafficUpdate) -> Option<Result<Event, Infallible>> {
 }
 
 /// The session events appended to its recording since `seen` of them were
-/// read: each poll re-reads the file only when its size changed.
-fn recording_tail(
+/// read: each poll, every `poll`, re-reads the file only when its size
+/// changed.
+pub(crate) fn recording_tail(
     path: std::path::PathBuf,
     seen: usize,
+    poll: Duration,
 ) -> impl futures::Stream<Item = SessionEvent> + Send {
     stream::unfold(
         (path, seen, None::<u64>),
-        |(path, mut seen, mut last_len)| async move {
+        move |(path, mut seen, mut last_len)| async move {
             loop {
-                tokio::time::sleep(RECORDING_POLL).await;
+                tokio::time::sleep(poll).await;
                 let len = tokio::fs::metadata(&path).await.map(|meta| meta.len()).ok();
                 if len.is_none() || len == last_len {
                     continue;
@@ -379,7 +381,7 @@ pub async fn stream_llm_traffic(
     }
     if !ended {
         if let Some(path) = loaded.ahr_events_path.clone() {
-            sources.push(recording_tail(path, loaded.ahr_event_count).boxed());
+            sources.push(recording_tail(path, loaded.ahr_event_count, RECORDING_POLL).boxed());
         }
     }
     let follows = !sources.is_empty() && !ended;

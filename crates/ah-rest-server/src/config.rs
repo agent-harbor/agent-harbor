@@ -1113,6 +1113,20 @@ pub struct ServerConfig {
     /// the token.
     pub llm_proxy_allow_plain_http: bool,
 
+    /// How often the usage-summary stream
+    /// (`GET /api/v1/sessions/{id}/usage-summary/stream`) sends a
+    /// `: keep-alive` comment while it has nothing else to send, so a quiet
+    /// stream (an idle session whose rates have fallen to zero) is told from
+    /// a dead one (`specs/REST-Service/API.md` § The usage-summary stream).
+    /// [`crate::usage_summary::DEFAULT_KEEP_ALIVE`] (15 s) by default;
+    /// `[usage-summary] keep-alive-millis` in the server's TOML file. The
+    /// stream tests set it short. Milliseconds in a `u32`, not a `Duration`
+    /// ([`Self::usage_summary_keep_alive`] reads it as one): the field then
+    /// fits the padding of this struct, which debug builds copy through many
+    /// frames of a test thread's small stack (servers started from a test
+    /// body overflow it with little growth).
+    pub usage_summary_keep_alive_millis: u32,
+
     /// How often each replica's operation progress driver advances every
     /// unsettled operation (`specs/Graph-Workflows.md` §"Shared operation
     /// API", GW2).
@@ -1455,6 +1469,7 @@ impl Default for ServerConfig {
             workspace_feed_sweep_interval: DEFAULT_WORKSPACE_FEED_SWEEP_INTERVAL,
             workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList::none(),
             llm_proxy_allow_plain_http: false,
+            usage_summary_keep_alive_millis: crate::usage_summary::DEFAULT_KEEP_ALIVE_MILLIS,
             operation_progress_interval: DEFAULT_OPERATION_PROGRESS_INTERVAL,
             operation_execution_lease: DEFAULT_OPERATION_EXECUTION_LEASE,
             operations: crate::operation_registry::OperationsConfig::default(),
@@ -2048,6 +2063,10 @@ pub struct TomlConfig {
     #[serde(default, rename = "llm-proxy")]
     pub llm_proxy: TomlLlmProxyConfig,
 
+    /// `[usage-summary]`: the usage-summary stream's keep-alive period.
+    #[serde(default, rename = "usage-summary")]
+    pub usage_summary: TomlUsageSummaryConfig,
+
     /// `[operations]`: registered workflow commands and integration actions,
     /// and the operation execution and wait-event limits.
     #[serde(default)]
@@ -2077,6 +2096,17 @@ impl TomlLlmProxyConfig {
             allow_plain_http: section.map(|section| section.allow_plain_http),
         }
     }
+}
+
+/// `[usage-summary]` section of the server's TOML config
+/// (`specs/Configuration.md` § "`[usage-summary]` Section (server)").
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TomlUsageSummaryConfig {
+    /// `keep-alive-millis` ([`ServerConfig::usage_summary_keep_alive_millis`]); must
+    /// be positive.
+    #[serde(rename = "keep-alive-millis")]
+    pub keep_alive_millis: Option<u64>,
 }
 
 /// `[workspace-feed]` section of the TOML config.
@@ -2331,6 +2361,12 @@ pub struct TomlRendezvousConfig {
 }
 
 impl ServerConfig {
+    /// The usage-summary stream's keep-alive period
+    /// ([`Self::usage_summary_keep_alive_millis`]).
+    pub fn usage_summary_keep_alive(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(u64::from(self.usage_summary_keep_alive_millis))
+    }
+
     /// Apply a server `[llm-proxy]` section (`specs/Configuration.md`
     /// § "`[llm-proxy]` Section (server)"). The one place the section reaches
     /// a [`ServerConfig`]: `ah-rest-server --config` applies its TOML file's
@@ -2475,6 +2511,19 @@ impl ServerConfig {
                 }
                 config.operation_progress_interval = std::time::Duration::from_millis(millis);
             }
+        }
+        if let Some(millis) = toml_config.usage_summary.keep_alive_millis {
+            if millis == 0 {
+                return Err(ConfigError::Invalid {
+                    path: path.to_string(),
+                    message: "usage-summary.keep-alive-millis must be positive".to_string(),
+                });
+            }
+            config.usage_summary_keep_alive_millis =
+                u32::try_from(millis).map_err(|_| ConfigError::Invalid {
+                    path: path.to_string(),
+                    message: "usage-summary.keep-alive-millis is too large".to_string(),
+                })?;
         }
         // Outbound exceptions widen what tenants' URLs can reach, so a
         // malformed entry stops the server rather than being skipped.
@@ -2964,6 +3013,37 @@ mod toml_tests {
         std::fs::write(&path, "[server]\nport = 8080\n").unwrap();
         let loaded = ServerConfig::default().load_toml_file(path.to_str().unwrap()).unwrap();
         assert!(loaded.workspace_feed_fetch_allow.is_empty());
+    }
+
+    /// `[usage-summary] keep-alive-millis` sets the usage-summary stream's
+    /// keep-alive period (15 s by default); zero and unknown keys fail the
+    /// load.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_load_toml_usage_summary_keep_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.toml");
+        let load = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            ServerConfig::default().load_toml_file(path.to_str().unwrap())
+        };
+        assert_eq!(
+            ServerConfig::default().usage_summary_keep_alive(),
+            std::time::Duration::from_secs(15)
+        );
+        let loaded = load("[usage-summary]\nkeep-alive-millis = 250\n").unwrap();
+        assert_eq!(
+            loaded.usage_summary_keep_alive(),
+            std::time::Duration::from_millis(250)
+        );
+        let loaded = load("[server]\nport = 8080\n").unwrap();
+        assert_eq!(
+            loaded.usage_summary_keep_alive(),
+            std::time::Duration::from_secs(15),
+            "absent keeps the default"
+        );
+        assert!(load("[usage-summary]\nkeep-alive-millis = 0\n").is_err());
+        assert!(load("[usage-summary]\nkeep-alive = 5\n").is_err());
     }
 
     /// Decision Q29: `[llm-proxy] allow-plain-http` is off by default, read

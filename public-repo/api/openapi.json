@@ -24385,6 +24385,533 @@
           }
         }
       },
+      "SessionUsageCompaction": {
+        "type": "object",
+        "description": "One compaction with the occupancy before and after it.",
+        "required": [
+          "requestId",
+          "completedAtMs"
+        ],
+        "properties": {
+          "afterPercent": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The occupancy of the first main request after it; omitted until one\nhas.",
+            "minimum": 0
+          },
+          "beforePercent": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The occupancy of the last main request before it; omitted when none\ncompleted before it.",
+            "minimum": 0
+          },
+          "completedAtMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it completed, Unix milliseconds (0 when unknown).",
+            "minimum": 0
+          },
+          "requestId": {
+            "type": "string",
+            "description": "The compaction request's id."
+          }
+        }
+      },
+      "SessionUsageContext": {
+        "type": "object",
+        "description": "The context occupancy of the session's last measurable main request\n(`ah_llm_cost::occupancy::ContextOccupancy`).",
+        "required": [
+          "requestId",
+          "model",
+          "percent",
+          "tokens",
+          "window",
+          "estimated",
+          "uncachedInputTokens",
+          "cacheReadTokens",
+          "cacheWrite5mTokens",
+          "cacheWrite1hTokens",
+          "cacheWriteDefaultTokens",
+          "outputTokens",
+          "compactions"
+        ],
+        "properties": {
+          "cacheReadTokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Input tokens read from the cache.",
+            "minimum": 0
+          },
+          "cacheWrite1hTokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Input tokens written to a 1-hour cache entry.",
+            "minimum": 0
+          },
+          "cacheWrite5mTokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Input tokens written to a 5-minute cache entry.",
+            "minimum": 0
+          },
+          "cacheWriteDefaultTokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Input tokens written at the provider's single default lifetime.",
+            "minimum": 0
+          },
+          "compactions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionUsageCompaction"
+            },
+            "description": "The session's compactions in the order they completed."
+          },
+          "estimated": {
+            "type": "boolean",
+            "description": "The request's output was estimated (a cut stream)."
+          },
+          "model": {
+            "type": "string",
+            "description": "The model that served it."
+          },
+          "outputTokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Output tokens.",
+            "minimum": 0
+          },
+          "percent": {
+            "type": "integer",
+            "format": "int32",
+            "description": "`tokens` over the window, whole percent, at most 100.",
+            "minimum": 0
+          },
+          "requestId": {
+            "type": "string",
+            "description": "The request it was measured on."
+          },
+          "tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "`input + cache read + cache write + output`.",
+            "minimum": 0
+          },
+          "uncachedInputTokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Uncached input tokens of the request.",
+            "minimum": 0
+          },
+          "window": {
+            "$ref": "#/components/schemas/SessionUsageContextWindow",
+            "description": "The model's context window."
+          }
+        }
+      },
+      "SessionUsageContextWindow": {
+        "type": "object",
+        "description": "A model's context window and where it came from.",
+        "required": [
+          "tokens",
+          "source"
+        ],
+        "properties": {
+          "source": {
+            "type": "string",
+            "description": "`record`, `catalog`, `one-million-variant` or `default`."
+          },
+          "tokens": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The window, tokens.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionUsageCost": {
+        "type": "object",
+        "description": "The session's cost in both figures, and the breakdowns of the cost popup.",
+        "required": [
+          "apiEquivalentMicroUsd",
+          "realMicroUsd",
+          "realApproximate",
+          "requestsWithoutReal",
+          "providerReportedMicroUsd",
+          "byModel",
+          "byRole",
+          "byAccount",
+          "byKind",
+          "byBasis"
+        ],
+        "properties": {
+          "apiEquivalentMicroUsd": {
+            "type": "integer",
+            "format": "int64",
+            "description": "`CostPair::api_equivalent`: what the tokens cost at the provider's API\nprices.",
+            "minimum": 0
+          },
+          "byAccount": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionUsageCostRow"
+            },
+            "description": "By account (`(unknown)` when a record names none), in key order."
+          },
+          "byBasis": {
+            "$ref": "#/components/schemas/SessionUsageCostByBasis",
+            "description": "How many requests have each real-cost basis."
+          },
+          "byKind": {
+            "$ref": "#/components/schemas/SessionUsageCostByKind",
+            "description": "The API-equivalent cost by token kind."
+          },
+          "byModel": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionUsageCostRow"
+            },
+            "description": "By model, in key order."
+          },
+          "byRole": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionUsageCostRow"
+            },
+            "description": "By role (`main`, `subagent`, `compaction`, `auxiliary`), in key order."
+          },
+          "lineage": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SessionUsageLineage",
+                "description": "Present when the conversation continues earlier sessions the server\nholds the cost of."
+              }
+            ]
+          },
+          "providerReportedMicroUsd": {
+            "type": "integer",
+            "format": "int64",
+            "description": "API-equivalent dollars the providers reported themselves (no token\nsplit), a part of `apiEquivalentMicroUsd`.",
+            "minimum": 0
+          },
+          "realApproximate": {
+            "type": "boolean",
+            "description": "`CostFigure::approximate` (the `~` mark): true when\n`requestsWithoutReal` is not 0."
+          },
+          "realMicroUsd": {
+            "type": "integer",
+            "format": "int64",
+            "description": "`CostPair::real`: the real cost where known, the API-equivalent cost of\na request with no real cost in its place.",
+            "minimum": 0
+          },
+          "requestsWithoutReal": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Requests that have no real cost (a subscription plan's, whose cost is\nnot estimated, or an account the record does not name).",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionUsageCostByBasis": {
+        "type": "object",
+        "description": "How many requests have each real-cost basis (`RealCostBasis`).",
+        "required": [
+          "apiKey",
+          "planWithoutEstimate",
+          "unknown"
+        ],
+        "properties": {
+          "apiKey": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Served on an API key: the real cost is the API-equivalent cost.",
+            "minimum": 0
+          },
+          "planWithoutEstimate": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Served on a subscription plan whose cost is not estimated: no real\ncost.",
+            "minimum": 0
+          },
+          "unknown": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The record does not say what served it: no real cost.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionUsageCostByKind": {
+        "type": "object",
+        "description": "The API-equivalent cost by token kind (`SessionCost::by_kind`).",
+        "required": [
+          "uncachedInput",
+          "cacheRead",
+          "cacheWrite5m",
+          "cacheWrite1h",
+          "cacheWriteDefault",
+          "output",
+          "webSearch"
+        ],
+        "properties": {
+          "cacheRead": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Input read from the prompt cache.",
+            "minimum": 0
+          },
+          "cacheWrite1h": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Input written to a 1-hour cache entry.",
+            "minimum": 0
+          },
+          "cacheWrite5m": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Input written to a 5-minute cache entry.",
+            "minimum": 0
+          },
+          "cacheWriteDefault": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Input written at the provider's single default cache lifetime.",
+            "minimum": 0
+          },
+          "output": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Output tokens, reasoning included.",
+            "minimum": 0
+          },
+          "uncachedInput": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Input billed at the base input rate.",
+            "minimum": 0
+          },
+          "webSearch": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Server-side web searches.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionUsageCostRow": {
+        "type": "object",
+        "description": "One row of a cost breakdown.",
+        "required": [
+          "key",
+          "apiEquivalentMicroUsd",
+          "realMicroUsd",
+          "requests"
+        ],
+        "properties": {
+          "apiEquivalentMicroUsd": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The group's API-equivalent cost.",
+            "minimum": 0
+          },
+          "key": {
+            "type": "string",
+            "description": "The model, role or account the row groups by."
+          },
+          "realMicroUsd": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The group's real cost.",
+            "minimum": 0
+          },
+          "requests": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The group's requests.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionUsageLineage": {
+        "type": "object",
+        "description": "The cost of the earlier sessions a resumed conversation continues, with\nthis session's.",
+        "required": [
+          "apiEquivalentMicroUsd",
+          "realMicroUsd",
+          "sessions",
+          "partial"
+        ],
+        "properties": {
+          "apiEquivalentMicroUsd": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The lineage's API-equivalent cost (the earlier sessions' and this\none's).",
+            "minimum": 0
+          },
+          "partial": {
+            "type": "boolean",
+            "description": "Some earlier session's cost could not be read: the lineage total is at\nleast this."
+          },
+          "realMicroUsd": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The lineage's real cost.",
+            "minimum": 0
+          },
+          "sessions": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many earlier sessions it covers.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionUsageRate": {
+        "type": "object",
+        "description": "The spending rate at `asOfMs` (`SessionCost::rate_per_hour` and\n`rate_history`).",
+        "required": [
+          "windowMinutes",
+          "apiEquivalentMicroUsdPerHour",
+          "realMicroUsdPerHour",
+          "history"
+        ],
+        "properties": {
+          "apiEquivalentMicroUsdPerHour": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The API-equivalent rate, millionths of a dollar per hour.",
+            "minimum": 0
+          },
+          "history": {
+            "$ref": "#/components/schemas/SessionUsageRateHistory",
+            "description": "The rate over the session's life, one bucket per minute, oldest first."
+          },
+          "realMicroUsdPerHour": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The real rate, millionths of a dollar per hour.",
+            "minimum": 0
+          },
+          "windowMinutes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The trailing window the rate is the cost of, minutes.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionUsageRateHistory": {
+        "type": "object",
+        "description": "The per-minute rate history in both figures, of equal length.",
+        "required": [
+          "apiEquivalentMicroUsdPerHour",
+          "realMicroUsdPerHour"
+        ],
+        "properties": {
+          "apiEquivalentMicroUsdPerHour": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "description": "The API-equivalent rate of each minute, millionths of a dollar per\nhour."
+          },
+          "realMicroUsdPerHour": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "description": "The real rate of each minute, millionths of a dollar per hour."
+          }
+        }
+      },
+      "SessionUsageSummary": {
+        "type": "object",
+        "description": "A session's cost, spending rate and context occupancy, computed by the\nserver from the session's usage records.",
+        "required": [
+          "sessionId",
+          "asOfMs",
+          "usageSource",
+          "requests",
+          "partial",
+          "estimated",
+          "unpricedRequests",
+          "priceTableVersion",
+          "cost",
+          "rate"
+        ],
+        "properties": {
+          "asOfMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the summary was computed (the rate is the rate at this moment),\nUnix milliseconds. The only field a stream frame may differ in without\nbeing a change.",
+            "minimum": 0
+          },
+          "context": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SessionUsageContext",
+                "description": "The context occupancy; absent before the first measurable main request."
+              }
+            ]
+          },
+          "cost": {
+            "$ref": "#/components/schemas/SessionUsageCost",
+            "description": "The session's cost."
+          },
+          "estimated": {
+            "type": "boolean",
+            "description": "Some request's output was estimated (a cut stream)."
+          },
+          "partial": {
+            "type": "boolean",
+            "description": "Some request is counted only from the agent's transcript, or records\nwere lost on their way: the true figures are at least these."
+          },
+          "priceTableVersion": {
+            "type": "string",
+            "description": "The version of the price table the dollars were computed with."
+          },
+          "rate": {
+            "$ref": "#/components/schemas/SessionUsageRate",
+            "description": "The session's spending rate."
+          },
+          "requests": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many requests are counted (each request id once). `0` with\n`usageSource` true is the `0% ctx` of a session before its first main\nrequest.",
+            "minimum": 0
+          },
+          "sessionId": {
+            "type": "string",
+            "description": "The session."
+          },
+          "unpricedRequests": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Requests the price table cannot price; they are in no figure.",
+            "minimum": 0
+          },
+          "usageSource": {
+            "type": "boolean",
+            "description": "A usage source is attached to the session: the server holds usage\nrecords of it, or a remote proxy announced it. `false` means a client\nshows no cost or context chip."
+          }
+        }
+      },
       "SessionUserInputEvent": {
         "type": "object",
         "description": "User input event (for \"YOU WROTE\" / \"YOU SAID\" cards)",
@@ -27270,6 +27797,19 @@
         },
         "additionalProperties": false
       },
+      "UsageSummaryEnd": {
+        "type": "object",
+        "description": "The data of the `end` frame of the usage-summary stream.",
+        "required": [
+          "reason"
+        ],
+        "properties": {
+          "reason": {
+            "type": "string",
+            "description": "Always [`USAGE_SUMMARY_END_REASON_SESSION_ENDED`]."
+          }
+        }
+      },
       "UserPreferences": {
         "type": "object",
         "description": "User preferences for the dashboard and UI behavior.\n\nEach field is optional so that partial updates (merge semantics) are possible:\nonly the fields present in a PUT request are updated; absent fields retain\ntheir previous values.",
@@ -27294,6 +27834,13 @@
                 "description": "Preferred IDE for local `agent-harbor://task/...` Open IDE actions."
               }
             ]
+          },
+          "show_real_cost": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "The WebUI's **Show real cost** choice: the cost and spending-rate chips\nshow the real figure when `true` and the API-equivalent one when\n`false`. Absent until set; a client reads absent as `true`\n(`specs/REST-Service/API.md` § User Preferences, WPAR-AREQ1)."
           },
           "theme": {
             "type": [

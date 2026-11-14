@@ -16267,6 +16267,12 @@ pub struct UserPreferences {
     /// Persisted WebUI voice settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_preferences: Option<UserVoicePreferences>,
+    /// The WebUI's **Show real cost** choice: the cost and spending-rate chips
+    /// show the real figure when `true` and the API-equivalent one when
+    /// `false`. Absent until set; a client reads absent as `true`
+    /// (`specs/REST-Service/API.md` § User Preferences, WPAR-AREQ1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_real_cost: Option<bool>,
 }
 
 /// Request body for `PUT /api/v1/user/preferences`.

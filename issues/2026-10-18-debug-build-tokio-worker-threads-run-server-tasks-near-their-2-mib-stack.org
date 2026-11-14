@@ -107,3 +107,17 @@
   =issues/2026-11-07-gw-operations-e2e-test-overflows-its-stack.org=) overflows
   the same way.
 
+
+* Additional evidence, 2026-11-14 (92b767f0abb)
+
+  A server-side change too small to matter at run time pushed two more tests
+  over the 2 MiB test thread: =telemetry_otel_api
+  otel_health_routes_refuse_callers_who_do_not_administer_the_host= and
+  =gw_script_action_wait e2e_gw_operation_progress_without_polling= overflowed
+  when =ServerConfig= grew by a =Duration= field and when two routes were
+  chained inline in =build_app=. The M12a work holds the config field as a
+  =u32= of milliseconds and builds its two routes in an =#[inline(never)]=
+  function (=usage_summary_routes=), as =llm_proxy_routes= does. That keeps
+  those tests inside the budget; it does not give them any headroom, and the
+  next field or route will meet the same wall until the budget is fixed where
+  this issue says.

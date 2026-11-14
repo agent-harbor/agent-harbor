@@ -3907,6 +3907,7 @@ dependencies = [
  "ah-lib-loader",
  "ah-llm-cost",
  "ah-llm-traffic",
+ "ah-llm-usage",
  "ah-local-db",
  "ah-logging",
  "ah-manager-agent",
