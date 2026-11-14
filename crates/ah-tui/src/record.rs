@@ -9149,7 +9149,9 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
 
     // The recording's control connection to the task manager, which carries
     // its terminal to the task manager's followers (the WebUI terminal panel,
-    // `/pty`) and their input back (`passthrough_control_bridge`).
+    // `/pty`) and their input back (`passthrough_control_bridge`). The stop
+    // is said when the session is handed over (see where the bridge ends).
+    let (control_bridge_stop, control_bridge_stop_rx) = tokio::sync::watch::channel(false);
     let control_bridge = match (
         args.task_manager_socket.as_ref(),
         args.session_id.as_ref(),
@@ -9167,6 +9169,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                         frames: upgrade_frames_rx,
                     }
                 }),
+                stop: control_bridge_stop_rx,
             })
         }
         _ => None,
@@ -9937,13 +9940,20 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             context.discard_transition();
         }
     }
-    if let Some(task) = control_bridge_task {
+    if let Some(mut task) = control_bridge_task {
         if handed_over {
             // The session socket is the next runner's now: a bridge that
             // reconnected to it would forward the next runner's terminal over
-            // this runner's link.
-            task.abort();
-            let _ = task.await;
+            // this runner's link. Stop it rather than abort it, so it still
+            // ends the way a recording's end does: its forwarders stop, and
+            // its link delivers what is queued (the driver's last upgrade
+            // frames) and closes, giving up this session's recorder role.
+            // Only a bridge that overruns that is aborted.
+            let _ = control_bridge_stop.send(true);
+            if tokio::time::timeout(Duration::from_secs(10), &mut task).await.is_err() {
+                task.abort();
+                let _ = task.await;
+            }
         } else {
             // The bridge ends with the session socket; give its link the time
             // to deliver what is queued, but never hold the recording's exit
