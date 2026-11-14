@@ -1,12 +1,14 @@
 ---
 status: Draft
-last_updated: 2026-11-09
+last_updated: 2026-11-14
 ---
 
 # Issue-Hunting Campaigns
 
 > **Status:** ☐ Proposed, 2026-11-09. Serves
-> [FBAL-AREQ5](Fleet-Balance.md#fbal-areq5-a-backlog-deficit-can-be-remedied-with-automated-help).
+> [FBAL-AREQ5](Fleet-Balance.md#fbal-areq5-a-backlog-deficit-can-be-remedied-with-automated-help)
+> and
+> [FBAL-AREQ10](Fleet-Balance.md#fbal-areq10-a-hunted-finding-is-provisional-until-a-test-demonstrates-it).
 > Part of the [Fleet Balance](Fleet-Balance.md) suite. Started by the
 > `backlog.hunt` remedy ([Backlog-Remedies.md](Backlog-Remedies.md#6-hunt)) or by
 > hand with [`ah fleet hunt`](../CLI/fleet.md#ah-fleet-hunt).
@@ -19,8 +21,15 @@ issues for fix sessions. A campaign is a curated-backlog loop
 ([Long-Horizon-Task-Execution.md → CUSTOM LOOP Strategy](../Long-Horizon-Task-Execution.md#custom-loop-strategy)):
 its open items are the scope units to examine, each iteration examines one, and
 every finding is filed through [Agentic Issue Tracking](../Agentic-Issue-Tracking.md)
-after independent confirmation. A campaign measures its **yield** and stops when
+as a **provisional** issue. A provisional issue becomes ready only when an
+**adversarial test** demonstrates it, and that test stays as the regression
+test once the issue is fixed. A campaign measures its **yield** and stops when
 it is no longer finding real issues.
+
+The lifecycle is project-agnostic. It is stated once, for any project and any
+tracker, in
+[`ah-lib/guides/Provisional-Issues.md`](../../ah-lib/guides/Provisional-Issues.md),
+and this specification applies it to campaigns.
 
 ## Campaign kinds
 
@@ -41,6 +50,14 @@ spec change that waits for the operator's approval. A finding against an
 authoritative requirement is never filed as work. It becomes a
 `requirements.change` question for the operator
 ([Spec-Writing.md → Findings against authoritative requirements](../Spec-Writing.md#findings-against-authoritative-requirements)).
+
+Most of what a spec review finds is in the text alone: two statements that
+cannot both hold, a statement the project has moved past, a behaviour nothing
+specifies. No behaviour exists to test, so these findings wait on a decision
+rather than on a test. Findings that wait on the same decision share one issue,
+which lists each pair of quotes and the answer it proposes, so the operator
+answers once. A finding that the code already contradicts is handed to a
+`conformance-audit` iteration, which can test it.
 
 ### Conformance audit
 
@@ -113,18 +130,63 @@ When `backlog.hunt` fires for a pool, it picks the workspace and the kind:
 
 ## Filing and confirmation
 
-- Each finding is filed with `ah agent issue new`
-  ([Agentic-Issue-Tracking.md → `ah agent issue new`](../Agentic-Issue-Tracking.md#ah-agent-issue-new)),
-  which searches for an existing issue before filing. The issue's provenance
-  names the campaign and the iteration.
-- A filed finding is `unconfirmed` until a separate session confirms it. That
-  session has no access to the hunting session's reasoning, reproduces the
-  failure or verifies the cited spec text against the code, and sets the
-  priority. Only confirmed issues are [ready](Balance-Model.md#backlog-supply-b).
-  Rejected findings are closed with the reason, which teaches the next
-  iteration through the campaign's backlog file.
-- A campaign holds at most `fleet.balance.hunt.max-unconfirmed` (default 10)
-  unconfirmed findings at once, so filing never outruns confirmation.
+A finding moves through four steps. Each is a separate session, so that no
+step inherits the reasoning of the one before it.
+
+1. **Check.** A finding made by reading is filed only after a second session,
+   given the claim and its citations and none of the hunter's reasoning,
+   reaches the same conclusion from the sources. That session also applies the
+   bar: a competent implementer following the text would build something that
+   does not work, two implementers would build incompatibly, or a user would be
+   harmed.
+2. **File as provisional.** The finding is filed with
+   `ah agent issue new --status provisional`
+   ([Agentic-Issue-Tracking.md → `ah agent issue new`](../Agentic-Issue-Tracking.md#ah-agent-issue-new)),
+   which searches for an existing issue first. Its `:source:` names the
+   campaign and the iteration, and its `* Confirmation` section says what would
+   demonstrate it ([`Issue-Files.md` → The provisional state](../../ah-lib/specs/Issue-Files.md#the-provisional-state)).
+3. **Confirm with an adversarial test.** The confirming session works from the
+   issue alone. It writes a test built to make the claimed failure happen,
+   watches it fail for the stated reason, records the test under
+   `* Confirmation`, sets the priority and moves the issue to `open`. Only
+   `open` issues are [ready](Balance-Model.md#backlog-supply-b). A finding
+   whose test cannot be made to fail is closed with the reason, which teaches
+   the next iteration through the campaign's backlog file, and the spec is
+   clarified where it invited the misreading.
+4. **Fix against the same test.** The fix session makes the adversarial test
+   pass without weakening it, shows that the test fails again with the fix
+   reverted, and leaves it in the suite as the regression test.
+
+What the adversarial test is depends on the campaign kind:
+
+| Kind                | What confirms a finding                                                                                                                                                                           |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `spec-review`       | A check over the documents, where a program can detect the defect. Otherwise the checking session's reading and the operator's decision on the proposed spec change ([Spec review](#spec-review)) |
+| `conformance-audit` | A test in the repository that owns the behaviour, holding the code to the spec statement                                                                                                          |
+| `review-sweep`      | A test that makes the reported defect happen                                                                                                                                                      |
+| `test-gap`          | A mutation of the code that the existing suite does not catch. The missing test is the fix                                                                                                        |
+| `qa-session`        | The recorded failure. It was measured rather than read, so it is filed `open` with no provisional stage, and its reproduction becomes the regression test when it is fixed                        |
+
+A campaign holds at most `fleet.balance.hunt.max-unconfirmed` (default 10)
+provisional issues at once, so filing never outruns confirmation. While it is at
+the bound, its iterations confirm instead of hunting.
+
+> [!NOTE]
+> The check before filing and the bound are sized from a measurement. The first
+> application of this lifecycle reviewed a 428-document specification corpus
+> with 19 parallel reviewers and filed 351 provisional issues in one day. Two
+> days later none was confirmed. Nothing selected provisional issues for
+> confirmation, 92% of them cited specification text alone, and 41% could not
+> proceed until someone decided which of two statements governed.
+
+### Projects the workspace does not own
+
+A workspace may hunt in a third-party project it depends on. Provisional issues
+then stay in the workspace's own tracker. Upstream receives only confirmed
+defects, filed the way upstream asks, with the adversarial test as the
+reproduction and offered as the regression test. The expected behaviour is
+taken from upstream's own documentation or from the standard it claims to
+implement. A finding with no such source is offered as a proposal.
 
 ## Yield and stopping
 
@@ -154,9 +216,16 @@ workspace is below its floor, the workspace has been hunted out for now, and
   statement the code violates, an untested statement, a crashing CLI flag) files
   one issue per seeded defect and none for the decoy statements the code
   satisfies.
-- **Confirmation.** A finding the confirmer cannot reproduce is closed as
-  rejected and never counted as ready. The confirmer's prompt contains none of
-  the hunter's reasoning.
+- **Lifecycle.** A seeded defect is filed `provisional` and counted as ready
+  only after its adversarial test has failed for the seeded reason. The
+  campaign never holds more provisional issues than its bound.
+- **Confirmation.** A finding whose adversarial test cannot be made to fail is
+  closed as rejected and never counted as ready. The checker's and the
+  confirmer's prompts contain none of the hunter's reasoning.
+- **Regression.** The fix of a confirmed seeded defect ships its adversarial
+  test. With the fix reverted, the test fails.
+- **Third-party scope.** A campaign over a project the workspace does not own
+  files its provisional issues in the workspace's tracker and none upstream.
 - **Stopping.** With a scripted yield below the floor for two windows, the
   campaign stops with that reason. With precision below its floor, the kind's
   rank drops.

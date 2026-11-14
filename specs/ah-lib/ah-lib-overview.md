@@ -59,6 +59,7 @@ ah-lib/
 │   ├── Testing-Architecture.md            # Integration test infrastructure and mock exceptions
 │   ├── Iterative-Planning-Pattern.md      # Milestone decomposition and dependency mapping
 │   ├── Recording-Issues.md                # Standardized bug reporting format in issues/
+│   ├── Provisional-Issues.md              # Suspected defect → adversarial test → regression test
 │   ├── Visual-Design-Iteration.md         # Visual frontend and design review workflow
 │   └── Commercialization-And-Marketing-Playbook.md # Commercial positioning and pricing playbooks
 │
