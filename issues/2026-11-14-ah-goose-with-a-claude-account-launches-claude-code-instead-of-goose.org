@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-11-14
   :recorded: 2026-11-14
   :observed_in: agent-harbor @ 4a90eb77b (agents); ah 0.6.17-dev (channel release); goose 1.50.1, Claude Code 2.1.322 on the host; hub macbook-2012
   :area: crates/ah-cli/src/agent/start.rs (--account, agent selection); crates/ah-core/src/agent_binary.rs
@@ -54,3 +55,27 @@
 * Related
 
   - issues/2026-11-14-ah-goose-acp-opens-an-interactive-claude-code.org
+
+* Resolution
+
+  Root cause: =AgentStartArgs::run= started the agent of the /resolved
+  account/ (=effective_agent_for_account=), a rule written so that
+  =ah agent start --account <name>= with no =--agent= follows its account. It
+  also applied to every launcher: the bare name matched a Claude account
+  (=find_account= falls back across agents), and the account's agent replaced
+  goose. A label of another agent was already refused; a bare name was not.
+
+  Fix: a launch whose agent the command line names (every =ah <agent>=
+  launcher, =ah agent start --agent <agent>=, and an ACP client's bridged
+  agent) narrows its =--account= to that agent's accounts, as a label does
+  (=LaunchAffinityState::agent_pinned=). An account of another agent is then
+  refused before anything starts, naming the account's agent and the launched
+  one ("names a claude account, and this launch needs a goose account") and
+  what to do. Only an =ah agent start= with no =--agent= still lets its account
+  decide the agent. The launch never falls back to another agent.
+
+  Tests (the real =ah= binary, recording stand-ins, fake accounts):
+  =crates/ah-cli/tests/launch_agent_fixed_by_launcher.rs=; each refusal test
+  fails with the fix reverted (Claude Code ran, exit 0), and the existing
+  =agent_account_label.rs= still passes (an unpinned =ah agent start= follows
+  its account).

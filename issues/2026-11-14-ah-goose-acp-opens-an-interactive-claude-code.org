@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-11-14
   :recorded: 2026-11-14
   :observed_in: agent-harbor @ 4a90eb77b (agents); ah 0.6.17-dev (channel release); goose 1.50.1, Claude Code 2.1.322 on the host; hub macbook-2012
   :area: crates/ah-cli/src/agent/start.rs (--acp); the generic `acp` agent's binary resolution
@@ -50,3 +51,25 @@
 * Evidence
 
   - M12 live measurement, 2026-11-14, the first ACP probe for goose.
+
+* Resolution
+
+  Fixed with 2026-11-14-ah-goose-with-a-claude-account-launches-claude-code-instead-of-goose.org:
+  the ACP flavour is an agent-pinned launch too, so =ah goose --acp --account
+  <a Claude account>= is refused before anything starts, naming claude and
+  goose, instead of binding the Claude account to the bridged goose.
+
+  What was reproduced, and what was not: with the real =ah= and recording
+  stand-ins, =ah goose --acp= (with and without a goose account) runs =goose
+  acp= and never Claude Code, and with a Claude account it started =goose
+  acp= on that account (the wrong-account half of the defect). The
+  interactive Claude Code of the filed run could not be reproduced on a host
+  with no =llm-proxy.direct-agents= entry for =acp=; the one launch that
+  showed it passed a Claude account, which can no longer reach the launch.
+  If =ah goose --acp= with a goose account still opens a terminal UI on a
+  host that lists =acp= in =direct-agents=, reopen this issue with that
+  configuration.
+
+  Tests: =ah_goose_acp_refuses_a_claude_account_instead_of_running_claude= and
+  =ah_goose_acp_runs_goose_acp_and_never_claude= in
+  =crates/ah-cli/tests/launch_agent_fixed_by_launcher.rs=.

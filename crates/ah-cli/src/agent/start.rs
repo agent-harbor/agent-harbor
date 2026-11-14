@@ -2997,6 +2997,13 @@ pub struct LaunchAffinityState {
     /// agent's account, and a remote proxy launch refuses it unless its
     /// account can serve the launched agent. `None` for a bare name.
     pub explicit_account_agent: Option<AgentSoftware>,
+    /// Whether the launch's agent was named by the command line (every
+    /// `ah <agent>` launcher, `ah agent start --agent <agent>`) rather than
+    /// defaulted. A named agent is the agent that runs: an `--account` of
+    /// another agent is refused, never followed. Only an `ah agent start`
+    /// with no `--agent` lets its account decide the agent
+    /// ([`effective_agent_for_account`]).
+    pub agent_pinned: bool,
     /// Live AH-managed sessions per account, for scored selection.
     pub live_session_counts: ah_credentials::LiveSessionCounts,
     /// The accounts' usage windows from the daemon database's account limits
@@ -8431,7 +8438,15 @@ impl AgentStartArgs {
                 } else {
                     account
                 };
-            self.launch_affinity.explicit_account_agent = account.agent;
+            // A launch whose agent is named narrows a bare name to that
+            // agent's accounts, as a label does, so an account of another
+            // agent is never found for it (the account's agent would
+            // otherwise replace the launched one,
+            // `effective_agent_for_account`). The ACP client whose bridged
+            // agent is not known has no agent to narrow to.
+            let narrowed_to = Some(self.credential_agent())
+                .filter(|agent| self.launch_affinity.agent_pinned && *agent != AgentSoftware::Acp);
+            self.launch_affinity.explicit_account_agent = account.agent.or(narrowed_to);
             self.account = Some(account.name);
         }
         // FC10: what a re-made launch needs if the agent meets a usage limit at
