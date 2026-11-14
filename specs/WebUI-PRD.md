@@ -626,7 +626,7 @@ Accessed via an Options button, the Advanced Options Modal provides:
 - **Max iterations**: For iterative strategies
 - **Review mode**: Enabled/disabled, parallel/sequential
 - **Timeout settings**: Session duration limits
-- **Account**: one row per agent of the draft, opening the [account picker](#webui-account-picker) (WPAR-AREQ4): an account pins the launch to it, an Auto entry picks a strategy (ACCP-AREQ2). The default is the `balanced` Auto entry.
+- **Account**: one row per agent of the draft, opening the [account picker](#webui-account-picker) (WPAR-AREQ4): an account pins the launch to it, an Auto entry picks a strategy (ACCP-AREQ2). The default is the `balanced` Auto entry. The launch request carries one `agents[]` entry per agent of the draft (with `count` when the draft has several instances of it), so each row's choice lands on its own entry.
 - **Delivery options**: Target branch, PR creation settings
 - **Context attachments**: Files to include in initial context
 - **Scheduling**: Collapsed by default. See [Scheduling sub-section](#scheduling-sub-section-s8-deferred) below.

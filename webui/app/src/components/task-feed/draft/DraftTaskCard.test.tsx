@@ -205,6 +205,7 @@ describe('M8: Draft Card Component Tests', () => {
       removeDraft,
       launchExtras: () => [],
       launchFleet: () => undefined,
+      launchAccounts: () => undefined,
       applyLaunchOptions: vi.fn(),
       specSuggestionsProps: () => ({
         items: [],

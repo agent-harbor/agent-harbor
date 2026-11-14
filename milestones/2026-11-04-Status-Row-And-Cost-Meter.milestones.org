@@ -783,17 +783,24 @@
    Part of M12 (WebUI parity). Needs only M13's picker items and the launch carriers (=agents[].settings.account= and =accountsStrategy=); it can land before M12c.
 
 *** Deliverables
-    - [ ] The task entry card's Advanced Options modal gains an Account row per agent of the draft (default the =balanced= Auto entry) opening the web account picker without a confirm step; an account pins the launch, an Auto entry picks a strategy; the launch request carries the choice in =agents[].settings=.
+    - [x] The task entry card's Advanced Options modal gains an Account row per agent of the draft (default the =balanced= Auto entry) opening the web account picker without a confirm step; an account pins the launch, an Auto entry picks a strategy; the launch request carries the choice in =agents[].settings=.
 
 *** Verification
     - test_name: Playwright test against the real hub and a remote proxy with two enrolled test accounts (provider replayed)
       file: webui/e2e-tests/tests/status-row-parity-launch-account.spec.ts
       description: In the task entry card a draft with two agents shows two Account rows; choosing an account for one of them and launching binds that agent's session to it (the replay provider sees its credential) while the other agent's session takes the scored selection's account; the request body the page sent is read from the mock's log and carries =agents[0].settings.account= only.
-      status: pending
+      status: pending; the page half passes 2026-11-14 (6 passed, 0 failed), the replay provider's credentials are not covered (issues/2026-11-14-webui-e2e-cannot-prove-an-account-pinned-launch-reaches-the-replayed-provider.org)
       vacuity_guard: The assertion is on the credentials the replay server saw and on the recorded request body, not on the page's state.
       negative_control: A limited account cannot be chosen and the request carries none; leaving the row on the default adds neither =account= nor =accountsStrategy=.
     - test_name: just webui-test-unit; just lint-rust; prek run --files on the changed files
       description: The WebUI unit suite and the changed crates' checks, failures checked by name against the base commit.
-      status: pending
+      status: passing 2026-11-14; the WebUI unit suite has 7492 passed and 9 failed, of which 8 fail by name on the base commit (page-architecture wta_areq6_allowlist_only_shrinks, local-mode-shell e2e_local_mode_nav_core_only, six ssr-rendering tests) and 1 (llm-traffic, task-details-parity) is load-dependent and passes alone; no Rust changed; prek run --files passes
       vacuity_guard: Every failure is named and compared with the base commit, not counted only.
       negative_control: Reverting the Advanced Options modal's Account row fails the Playwright test's two-row assertion.
+
+*** Notes
+    The Account rows live in the launch dialog of the task entry card (=LaunchOptionsModal=); the picker is =AccountPickerDialog= over =AccountPickerVM= (=webui/shared=), which lists what =GET /api/v1/account-picker= answers through the rest-client's =getAccountPicker= and holds no strategy list, ordering or reason of its own. A launch carries every agent of the draft as its own =agents[]= entry (=count= when an entry has several instances), each with =settings.account= or =settings.accountsStrategy= only when its row chose one; the default Auto entry adds neither.
+
+    The Playwright spec runs the real SSR WebUI in a browser against the mock REST server: the draft is created through the real draft store, the browser signs in through the real UI login exchange, =GET /api/v1/account-picker= and =POST /api/v1/tasks= are answered by mock-control expectations, and the launch body is read from the mock's request log. The harness starts no remote proxy, replay provider or agent session, so that a launch binds the chosen agent's session to the pinned account (the replay server sees its credential) and that the other agent takes the scored selection's account is not covered; this entry stays pending for that part (the issue named in its status).
+
+    No Rust changed, so =just lint-rust= had nothing to check. The hub the WebUI talks to must serve =GET /api/v1/account-picker= (M13) for the rows to list items.
